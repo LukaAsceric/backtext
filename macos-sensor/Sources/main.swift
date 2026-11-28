@@ -132,6 +132,104 @@ func isAnyInputDeviceRunning() -> Bool {
     return false
 }
 
+struct ActiveMicProcess {
+    let pid: Int32
+    let bundleID: String
+    let command: String
+}
+
+func processCommandName(for pid: Int32) -> String {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+    proc.arguments = ["-o", "comm=", "-p", "\(pid)"]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = Pipe()
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    } catch {
+        return ""
+    }
+}
+
+func isIgnoredSelfOrSystemMicProcess(bundleID: String, command: String) -> Bool {
+    let bLow = bundleID.lowercased()
+    let cLow = command.lowercased()
+    if bLow.hasPrefix("ai.backtext.") || cLow.contains("backtext") {
+        return true
+    }
+    // macOS system audio / dictation / ScreenCaptureKit helper processes
+    if cLow.hasSuffix("/replayd") || cLow == "replayd"
+        || cLow.hasSuffix("/coreaudiod") || cLow == "coreaudiod"
+        || cLow.contains("siri")
+        || cLow.contains("dictationim")
+        || bLow.contains("com.apple.siri")
+        || bLow.contains("com.apple.speech")
+    {
+        return true
+    }
+    return false
+}
+
+/// On macOS 14.2+, enumerates per-process CoreAudio objects actively using microphone input
+/// while excluding backtext's own recording processes (`backtext-macos-sensor`, `backtext-desktop`).
+/// Returns `nil` if the per-process API is unavailable (macOS 13 fallback).
+func activeExternalMicProcesses(pidMap: [Int32: (String, String)]) -> [ActiveMicProcess]? {
+    if #available(macOS 14.2, *) {
+        let systemObj = AudioObjectID(kAudioObjectSystemObject)
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        let sizeStatus = AudioObjectGetPropertyDataSize(systemObj, &listAddr, 0, nil, &dataSize)
+        guard sizeStatus == noErr else { return nil }
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        if count == 0 { return [] }
+        var procObjects = [AudioObjectID](repeating: 0, count: count)
+        let status = AudioObjectGetPropertyData(systemObj, &listAddr, 0, nil, &dataSize, &procObjects)
+        guard status == noErr else { return nil }
+
+        let selfPid = getpid()
+        var active: [ActiveMicProcess] = []
+        for obj in procObjects {
+            var isRunningInput: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let runStatus = AudioObjectGetPropertyData(obj, &runAddr, 0, nil, &runSize, &isRunningInput)
+            if runStatus != noErr || isRunningInput == 0 { continue }
+
+            var pidVal: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let pidStatus = AudioObjectGetPropertyData(obj, &pidAddr, 0, nil, &pidSize, &pidVal)
+            if pidStatus != noErr || pidVal <= 0 || pidVal == selfPid { continue }
+
+            let mapped = pidMap[pidVal]
+            let bundleID = mapped?.0 ?? ""
+            let cmd = processCommandName(for: pidVal)
+            if isIgnoredSelfOrSystemMicProcess(bundleID: bundleID, command: cmd) {
+                continue
+            }
+            active.append(ActiveMicProcess(pid: pidVal, bundleID: bundleID, command: cmd))
+        }
+        return active
+    }
+    return nil
+}
+
 func computeDHash64(from cgImage: CGImage) -> UInt64 {
     let w = 9
     let h = 8
@@ -760,6 +858,19 @@ final class ContinuousMicRecorder {
         lock.unlock()
         return out
     }
+
+    func snapshotSamples(maxTailSamples: Int = 320_000) -> [Int16] {
+        lock.lock()
+        let count = buffer.count
+        let out: [Int16]
+        if count <= maxTailSamples {
+            out = buffer
+        } else {
+            out = Array(buffer[(count - maxTailSamples)..<count])
+        }
+        lock.unlock()
+        return out
+    }
 }
 
 @available(macOS 13.0, *)
@@ -907,7 +1018,7 @@ func handleRecordDualAudio(outDir: String, seconds: Double) {
 
 func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
-    let effectiveChunkSecs = max(3.0, min(30.0, chunkSecs))
+    let effectiveChunkSecs = max(6.0, min(25.0, chunkSecs))
 
     let stopLock = NSLock()
     var shouldStop = false
@@ -992,11 +1103,14 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
     var lastFlush = Date()
     var chunkSeq: Int = 0
 
-    func emitChunk(forceFinal: Bool) {
+    func emitChunk(forceFinal: Bool, hadAudio: Bool) {
         let micSamples = micRec.drainSamples()
         var sysSamples: [Int16] = []
         if #available(macOS 13.0, *), let collector = sysCollector as? SystemAudioCollector {
             sysSamples = collector.drainSamples()
+        }
+        if !forceFinal && !hadAudio {
+            return
         }
         let micCount: Int = micSamples.count
         let sysCount: Int = sysSamples.count
@@ -1025,6 +1139,7 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
 
     var speechMsSinceFlush: Double = 0.0
     var silenceAfterSpeechMs: Double = 0.0
+    var hadAnyAudioSinceFlush: Bool = false
     var loopIter: Int = 0
 
     while !isStopping() {
@@ -1038,7 +1153,10 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         }
 
         let peakRms = max(micRms, sysRms)
-        if peakRms >= 0.045 {
+        if peakRms >= 0.015 {
+            hadAnyAudioSinceFlush = true
+        }
+        if peakRms >= 0.032 {
             speechMsSinceFlush += 200.0
             silenceAfterSpeechMs = 0.0
         } else if speechMsSinceFlush > 0.0 {
@@ -1060,13 +1178,18 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         }
 
         let sinceFlush = Date().timeIntervalSince(lastFlush)
-        let naturalPauseFlush = speechMsSinceFlush >= 1200.0 && silenceAfterSpeechMs >= 700.0 && sinceFlush >= 1.8
-        let maxDurationFlush = sinceFlush >= effectiveChunkSecs
-        if naturalPauseFlush || maxDurationFlush {
+        // Flush cleanly after a genuine sentence-end pause (>= 1.0s silence after >= 2.2s speech)
+        let naturalPauseFlush = speechMsSinceFlush >= 2200.0 && silenceAfterSpeechMs >= 1000.0 && sinceFlush >= 4.0
+        // At effectiveChunkSecs, allow up to +3.0s grace for a brief inter-word dip so words are never cut in half
+        let softMaxFlush = sinceFlush >= effectiveChunkSecs && (silenceAfterSpeechMs >= 350.0 || peakRms < 0.028)
+        let hardMaxFlush = sinceFlush >= (effectiveChunkSecs + 3.0)
+        if naturalPauseFlush || softMaxFlush || hardMaxFlush {
+            let emitAudio = hadAnyAudioSinceFlush
             lastFlush = Date()
             speechMsSinceFlush = 0.0
             silenceAfterSpeechMs = 0.0
-            emitChunk(forceFinal: false)
+            hadAnyAudioSinceFlush = false
+            emitChunk(forceFinal: false, hadAudio: emitAudio)
         }
     }
 
@@ -1080,7 +1203,7 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         }
         _ = sem.wait(timeout: .now() + 2)
     }
-    emitChunk(forceFinal: true)
+    emitChunk(forceFinal: true, hadAudio: true)
     sigTermSrc.cancel()
 }
 
@@ -1221,53 +1344,114 @@ func scanBrowserMeetingTab(runningApps: [NSRunningApplication]) -> (String, Stri
     return nil
 }
 
-func handleAudioEnvironment() {
-    let micRunning: Bool = isAnyInputDeviceRunning()
-    let runningApps = NSWorkspace.shared.runningApplications
+func matchActiveMicProcess(_ proc: ActiveMicProcess) -> (String, String)? {
+    let bLow = proc.bundleID.lowercased()
+    let cLow = proc.command.lowercased()
+    let combined = "\(bLow) \(cLow)"
+    if combined.contains("teams") {
+        return ("Microsoft Teams", "Microsoft Teams Meeting")
+    }
+    if combined.contains("zoom.us") || bLow == "us.zoom.xos" || cLow.contains("cpthost") {
+        return ("Zoom", "Zoom Meeting")
+    }
+    if combined.contains("facetime") || combined.contains("avconferenced") {
+        return ("FaceTime", "FaceTime")
+    }
+    if combined.contains("webex") {
+        return ("Cisco Webex", "Cisco Webex")
+    }
+    if combined.contains("slack") {
+        return ("Slack Huddle", "Slack Huddle")
+    }
+    if combined.contains("discord") {
+        return ("Discord", "Discord Call")
+    }
+    return nil
+}
 
+func handleAudioEnvironment() {
+    let runningApps = NSWorkspace.shared.runningApplications
     var pidMap: [Int32: (String, String)] = [:]
     for app in runningApps {
         pidMap[app.processIdentifier] = (app.bundleIdentifier ?? "", app.localizedName ?? "")
     }
 
+    // Prefer macOS 14.2+ per-process CoreAudio mic check that ignores backtext's own recorder PID!
+    let externalMics = activeExternalMicProcesses(pidMap: pidMap)
+    let perProcessAvailable = externalMics != nil
+    let externalMicRunning: Bool = externalMics.map { !$0.isEmpty } ?? isAnyInputDeviceRunning()
+
     var detectedApp: String? = nil
     var detectedTitle: String? = nil
     var hasCallControls: Bool = false
 
-    // 1. Scan ALL on-screen windows (not just frontmost!) — catches Teams Desktop, Teams Browser, Zoom, Meet, Slack Huddle
-    if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-        var teamsWindowCount: Int = 0
-        for win in list {
-            let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
-            if layer != 0 { continue }
-            let ownerPid = (win[kCGWindowOwnerPID as String] as? Int32) ?? 0
-            let info = pidMap[ownerPid]
-            let bid = info?.0 ?? ""
-            let ownerName = (win[kCGWindowOwnerName as String] as? String) ?? (info?.1 ?? "")
-            let winTitle = (win[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let bounds = win[kCGWindowBounds as String] as? [String: Any]
-            let width = (bounds?["Width"] as? Double) ?? 0.0
-            let height = (bounds?["Height"] as? Double) ?? 0.0
-            if width < 120.0 || height < 80.0 { continue }
+    // When macOS 14.2+ per-process API confirms NO external app holds the mic, any open
+    // Teams/Zoom/Meet window is just an idle lobby/chat window — do NOT report an active call
+    // so MeetingDetector cleanly enters GraceCooldown and ends the meeting!
+    if externalMicRunning || !perProcessAvailable {
+        // 1. Scan ALL on-screen windows (not just frontmost!) — catches Teams Desktop, Teams Browser, Zoom, Meet, Slack Huddle
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            var teamsWindowCount: Int = 0
+            for win in list {
+                let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
+                if layer != 0 { continue }
+                let ownerPid = (win[kCGWindowOwnerPID as String] as? Int32) ?? 0
+                let info = pidMap[ownerPid]
+                let bid = info?.0 ?? ""
+                let ownerName = (win[kCGWindowOwnerName as String] as? String) ?? (info?.1 ?? "")
+                let winTitle = (win[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let bounds = win[kCGWindowBounds as String] as? [String: Any]
+                let width = (bounds?["Width"] as? Double) ?? 0.0
+                let height = (bounds?["Height"] as? Double) ?? 0.0
+                if width < 120.0 || height < 80.0 { continue }
 
-            let bLow = bid.lowercased()
-            if bLow.contains("com.microsoft.teams") || ownerName.lowercased().contains("microsoft teams") {
-                teamsWindowCount += 1
+                let bLow = bid.lowercased()
+                if bLow.contains("com.microsoft.teams") || ownerName.lowercased().contains("microsoft teams") {
+                    teamsWindowCount += 1
+                }
+
+                if let (appLabel, mtgTitle) = matchMeetingFromStrings(bundleID: bid, ownerName: ownerName, title: winTitle, url: "") {
+                    let tLow = winTitle.lowercased()
+                    let isDedicatedCallTitle = tLow.contains("besprechung")
+                        || tLow.contains("meeting")
+                        || tLow.contains("anruf")
+                        || tLow.contains("call")
+                        || tLow.contains("huddle")
+                        || tLow.contains("meet.google")
+                        || tLow.contains("meet - ")
+                        || tLow.contains("meet – ")
+                        || (appLabel.contains("Teams") && !winTitle.isEmpty && tLow != "microsoft teams" && tLow != "teams" && !tLow.hasPrefix("chat |") && !tLow.hasPrefix("kalender |") && !tLow.hasPrefix("calendar |") && !tLow.hasPrefix("aktivität |") && !tLow.hasPrefix("activity |"))
+                    if (externalMicRunning && isDedicatedCallTitle) || (!perProcessAvailable && isDedicatedCallTitle) {
+                        detectedApp = appLabel
+                        detectedTitle = mtgTitle
+                        hasCallControls = true
+                        break
+                    }
+                }
             }
+            // Teams desktop opens a 2nd dedicated meeting window alongside main chat window during active calls
+            if detectedApp == nil && teamsWindowCount >= 2 && externalMicRunning {
+                detectedApp = "Microsoft Teams"
+                detectedTitle = "Microsoft Teams Meeting"
+                hasCallControls = true
+            }
+        }
 
-            if let (appLabel, mtgTitle) = matchMeetingFromStrings(bundleID: bid, ownerName: ownerName, title: winTitle, url: "") {
-                // Avoid false positives when Teams/Zoom/FaceTime main lobby sits idle without mic or active call window
-                let tLow = winTitle.lowercased()
-                let isDedicatedCallTitle = tLow.contains("besprechung")
-                    || tLow.contains("meeting")
-                    || tLow.contains("anruf")
-                    || tLow.contains("call")
-                    || tLow.contains("huddle")
-                    || tLow.contains("meet.google")
-                    || tLow.contains("meet - ")
-                    || tLow.contains("meet – ")
-                    || (appLabel.contains("Teams") && !winTitle.isEmpty && tLow != "microsoft teams" && tLow != "teams" && !tLow.hasPrefix("chat |") && !tLow.hasPrefix("kalender |") && !tLow.hasPrefix("calendar |"))
-                if micRunning || isDedicatedCallTitle {
+        // 2. If an external app is actively holding the mic and no visible window title matched,
+        //    scan open browser tabs (e.g. Teams/Meet/Zoom in a background tab or another Space)
+        if detectedApp == nil && externalMicRunning {
+            if let (appLabel, mtgTitle) = scanBrowserMeetingTab(runningApps: runningApps) {
+                detectedApp = appLabel
+                detectedTitle = mtgTitle
+                hasCallControls = true
+            }
+        }
+
+        // 3. Match directly against the exact external process(es) holding the microphone
+        //    (never blindly checks idle background Teams/Zoom apps!)
+        if detectedApp == nil, let activeProcs = externalMics {
+            for proc in activeProcs {
+                if let (appLabel, mtgTitle) = matchActiveMicProcess(proc) {
                     detectedApp = appLabel
                     detectedTitle = mtgTitle
                     hasCallControls = true
@@ -1275,49 +1459,11 @@ func handleAudioEnvironment() {
                 }
             }
         }
-        // Teams desktop opens a 2nd dedicated meeting window alongside main chat window during active calls
-        if detectedApp == nil && teamsWindowCount >= 2 && micRunning {
-            detectedApp = "Microsoft Teams"
-            detectedTitle = "Microsoft Teams Meeting"
-            hasCallControls = true
-        }
-    }
-
-    // 2. If mic is active and no visible window title matched (e.g. Teams/Meet in background browser tab or another Space), scan open browser tabs
-    if detectedApp == nil && micRunning {
-        if let (appLabel, mtgTitle) = scanBrowserMeetingTab(runningApps: runningApps) {
-            detectedApp = appLabel
-            detectedTitle = mtgTitle
-            hasCallControls = true
-        }
-    }
-
-    // 3. Final fallback when mic is active and a dedicated native call app (Teams Desktop / Zoom / FaceTime) is running in another Space
-    if detectedApp == nil && micRunning {
-        for app in runningApps {
-            let bid = (app.bundleIdentifier ?? "").lowercased()
-            if bid.contains("com.microsoft.teams") {
-                detectedApp = "Microsoft Teams"
-                detectedTitle = "Microsoft Teams Meeting"
-                hasCallControls = true
-                break
-            } else if bid == "us.zoom.xos" {
-                detectedApp = "Zoom"
-                detectedTitle = "Zoom Meeting"
-                hasCallControls = true
-                break
-            } else if bid == "com.apple.facetime" {
-                detectedApp = "FaceTime"
-                detectedTitle = "FaceTime"
-                hasCallControls = true
-                break
-            }
-        }
     }
 
     let payload: [String: Any] = [
-        "microphone_in_use": micRunning,
-        "system_audio_active": micRunning && (detectedApp != nil),
+        "microphone_in_use": externalMicRunning,
+        "system_audio_active": externalMicRunning && (detectedApp != nil),
         "has_call_controls_ui": hasCallControls,
         "detected_meeting_app": jsonNullable(detectedApp),
         "detected_meeting_title": jsonNullable(detectedTitle)
@@ -1361,12 +1507,19 @@ func handleRecordDictation(outPath: String) {
     let micRec = ContinuousMicRecorder()
     micRec.start()
     let startTime = Date()
+    let previewPath = outPath + ".preview.wav"
+    let previewTmp = outPath + ".preview.tmp.wav"
+    var lastPreviewTime = Date()
+    var hadSpeechSincePreview = false
 
     // Max safety limit: 5 minutes continuous dictation
     while !isStopping() && Date().timeIntervalSince(startTime) < 300.0 {
         Thread.sleep(forTimeInterval: 0.15)
         let elapsedMs: Int = Int(Date().timeIntervalSince(startTime) * 1000.0)
         let rms: Double = micRec.currentRms()
+        if rms >= 0.024 {
+            hadSpeechSincePreview = true
+        }
         let lvl: [String: Any] = [
             "type": "level",
             "rms": rms,
@@ -1375,10 +1528,32 @@ func handleRecordDictation(outPath: String) {
             "error": jsonNullable(micRec.errorMessage)
         ]
         JSONOut.emit(lvl)
+
+        // Emit rolling live-preview WAV every ~1.5s when new speech arrived
+        if hadSpeechSincePreview && Date().timeIntervalSince(lastPreviewTime) >= 1.5 {
+            let snap = micRec.snapshotSamples(maxTailSamples: 320_000)
+            if snap.count >= 11_200 {
+                if (try? writeMono16kWav(samples: snap, to: previewTmp)) != nil {
+                    try? FileManager.default.removeItem(atPath: previewPath)
+                    if (try? FileManager.default.moveItem(atPath: previewTmp, toPath: previewPath)) != nil {
+                        let previewPayload: [String: Any] = [
+                            "type": "preview",
+                            "wav_path": previewPath,
+                            "elapsed_ms": elapsedMs
+                        ]
+                        JSONOut.emit(previewPayload)
+                    }
+                }
+                lastPreviewTime = Date()
+                hadSpeechSincePreview = false
+            }
+        }
     }
 
     micRec.stop()
     sigTermSrc.cancel()
+    try? FileManager.default.removeItem(atPath: previewPath)
+    try? FileManager.default.removeItem(atPath: previewTmp)
     let samples = micRec.drainSamples()
     let sampleCount: Int = samples.count
     let durMs: Int = Int(Date().timeIntervalSince(startTime) * 1000.0)

@@ -256,6 +256,18 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
             : prev,
         );
+      } else if (ev.event === 'transcript_segment_updated') {
+        const seg = ev.payload as TranscriptSegment;
+        setSelectedMeeting((prev) => {
+          if (!prev || prev.meeting.id !== seg.meeting_id) return prev;
+          const exists = prev.transcript.some((t) => t.id === seg.id);
+          return {
+            ...prev,
+            transcript: exists
+              ? prev.transcript.map((t) => (t.id === seg.id ? seg : t))
+              : [...prev.transcript, seg],
+          };
+        });
       } else if (ev.event === 'screenshare_captured') {
         const frame = ev.payload as ScreenShareFrame;
         setSelectedMeeting((prev) => {
@@ -654,31 +666,25 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                       : t(lang, 'statusActive')}
                 </span>
               </div>
-              <span className="mono-ts">MCP :{data.mcp_policy.http_port}</span>
-            </div>
 
-            <div className="pause-pills">
               {status.mode === 'paused' ? (
                 <button
                   type="button"
-                  id="resume-capture-btn"
+                  id="toggle-capture-pause-btn"
                   className="mini-btn active-choice"
                   onClick={() => handlePause(null)}
                 >
                   {t(lang, 'resume')}
                 </button>
               ) : (
-                <>
-                  <button type="button" className="mini-btn" onClick={() => handlePause(15)}>
-                    Pause 15m
-                  </button>
-                  <button type="button" className="mini-btn" onClick={() => handlePause(60)}>
-                    Pause 1h
-                  </button>
-                  <button type="button" className="mini-btn" onClick={() => handlePause(0)}>
-                    Pause ∞
-                  </button>
-                </>
+                <button
+                  type="button"
+                  id="toggle-capture-pause-btn"
+                  className="mini-btn"
+                  onClick={() => handlePause(0)}
+                >
+                  Pause
+                </button>
               )}
             </div>
           </div>
@@ -1066,10 +1072,10 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setSelectedMeeting(detail);
               await refreshBootstrap(meetingId);
             }}
-            onAddParticipant={async (meetingId, displayName, email, personId) => {
+            onAddParticipant={async (meetingId, displayName, email, personId, company) => {
               const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
                 'add_meeting_participant',
-                { meetingId, displayName, email, personId },
+                { meetingId, displayName, email, personId, company },
               );
               if (res.detail) {
                 setSelectedMeeting(res.detail);
@@ -1418,28 +1424,63 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         )}
       </main>
 
-      {/* Floating Bottom Voice Typing Status Pill */}
-      {voiceTypingState && (voiceTypingState.active || voiceTypingState.status) && (
-        <div
-          id="voice-typing-floating-pill"
-          className={`voice-typing-pill ${voiceTypingState.active ? 'active' : ''}`}
-        >
-          <span className={`status-dot ${voiceTypingState.active ? 'recording' : 'active'}`} />
-          <Mic size={13} />
-          <span>{voiceTypingState.status}</span>
-          {voiceTypingState.active && (
-            <button
-              type="button"
-              className="mini-btn active-choice"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}
-              onClick={handleToggleSystemVoiceTyping}
-            >
-              <Square size={10} />
-              {lang === 'de' ? 'Stop' : 'Stop'}
-            </button>
-          )}
-        </div>
-      )}
+      {/* Floating Bottom Voice Typing Preview Card (in-app chat dictation or Web fallback; macOS system mode uses native Design B HUD) */}
+      {voiceTypingState &&
+        (voiceTypingState.active || voiceTypingState.status) &&
+        !(isTauriRuntime() && voiceTypingState.mode === 'system') && (
+          <div
+            id="voice-typing-floating-pill"
+            className={`voice-typing-pill ${voiceTypingState.active ? 'active' : ''}`}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
+              <span className={`status-dot ${voiceTypingState.active ? 'recording' : 'active'}`} />
+              <Mic size={13} style={{ flexShrink: 0 }} />
+              <span style={{ fontWeight: 600, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {voiceTypingState.status}
+              </span>
+              {voiceTypingState.active && (
+                <>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => {
+                      void callRpc('cancel_dictation');
+                    }}
+                  >
+                    {lang === 'de' ? 'Abbrechen' : 'Cancel'}
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn active-choice"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    onClick={handleToggleSystemVoiceTyping}
+                  >
+                    <Square size={10} />
+                    {lang === 'de' ? 'Einfügen ↵' : 'Insert ↵'}
+                  </button>
+                </>
+              )}
+            </div>
+            {voiceTypingState.text && (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  background: 'var(--bg-surface-subtle)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 8,
+                  padding: '5px 8px',
+                  width: '100%',
+                  maxHeight: 54,
+                  overflowY: 'auto',
+                  lineHeight: 1.4,
+                }}
+              >
+                {voiceTypingState.text}
+              </div>
+            )}
+          </div>
+        )}
 
       {/* In-window Hover Overlay Modal (for Web Preview & In-Window ⌥ Space) */}
       <HoverModal

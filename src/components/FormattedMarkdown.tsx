@@ -122,8 +122,9 @@ function renderInline(
   onJumpToTranscript?: (segmentId: string) => void,
 ): React.ReactNode[] {
   const line = unescapeMarkdown(rawLine);
-  // Matches: **bold**, `code`, [MM:SS] / [H:MM:SS] citations, or *italic*
-  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|\[(?:\d+:)?\d{1,2}:\d{2}\]|\*[^*\s][^*]*\*)/g;
+  // Matches: **bold**, `code`, [MM:SS] / [H:MM:SS] citations, [Notiz]/[Note] user-note tags, or *italic*
+  const tokenRegex =
+    /(\*\*[^*]+\*\*|`[^`]+`|\[(?:\d+:)?\d{1,2}:\d{2}\]|\[(?:Notiz|Note)\]|\*[^*\s][^*]*\*)/gi;
   const parts = line.split(tokenRegex);
 
   return parts.map((part, idx) => {
@@ -156,6 +157,25 @@ function renderInline(
     }
 
     if (part.startsWith('[') && part.endsWith(']')) {
+      const inner = part.slice(1, -1);
+      if (inner.toLowerCase() === 'notiz' || inner.toLowerCase() === 'note') {
+        const isDeTag = inner.toLowerCase() === 'notiz';
+        return (
+          <span
+            key={idx}
+            className="user-note-source-pill"
+            data-source="user-note"
+            title={
+              isDeTag
+                ? 'Aus deinen eigenen Meeting-Notizen übernommen'
+                : 'Derived from your own meeting notes'
+            }
+          >
+            ✎ {isDeTag ? 'Notiz' : 'Note'}
+          </span>
+        );
+      }
+
       const tsMs = parseTimestampMs(part);
       if (tsMs !== null) {
         const label = part.slice(1, -1);

@@ -14,6 +14,7 @@ const WHISPER_SERVER_PORT: u16 = 39422;
 
 struct WhisperServerProc {
     model_path: PathBuf,
+    language: String,
     child: Child,
 }
 
@@ -21,6 +22,86 @@ static WHISPER_SERVER_STATE: OnceLock<AsyncMutex<Option<WhisperServerProc>>> = O
 
 fn whisper_server_lock() -> &'static AsyncMutex<Option<WhisperServerProc>> {
     WHISPER_SERVER_STATE.get_or_init(|| AsyncMutex::new(None))
+}
+
+/// Resolves the effective Whisper / STT ISO-639-1 language code (`"de"`, `"en"`, or `"auto"`).
+pub fn resolve_stt_language(settings: &AiProviderSettings, profile_lang_code: &str) -> String {
+    match settings.stt_language.trim().to_lowercase().as_str() {
+        "de" => "de".to_string(),
+        "en" => "en".to_string(),
+        "auto" => "auto".to_string(),
+        _ => {
+            if profile_lang_code.eq_ignore_ascii_case("en") {
+                "en".to_string()
+            } else {
+                "de".to_string()
+            }
+        }
+    }
+}
+
+/// Detects common Whisper silence/subtitle hallucinations so background noise or trailing pauses
+/// never pollute the meeting transcript.
+pub fn is_whisper_hallucination(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('(') && trimmed.ends_with(')'))
+        || (trimmed.starts_with('*') && trimmed.ends_with('*'))
+        || trimmed.contains('♪')
+        || trimmed.contains('♫')
+    {
+        return true;
+    }
+
+    let cleaned: String = trimmed
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() || norm.chars().count() < 2 {
+        return true;
+    }
+
+    const PHANTOM_PHRASES: &[&str] = &[
+        "vielen dank für ihre aufmerksamkeit",
+        "vielen dank fürs zuschauen",
+        "vielen dank fürs zuhören",
+        "danke fürs zuschauen",
+        "danke fürs zuhören",
+        "danke für ihre aufmerksamkeit",
+        "bis zum nächsten mal",
+        "untertitel der amara org community",
+        "untertitel von",
+        "untertitel",
+        "thank you for watching",
+        "thanks for watching",
+        "thanks for listening",
+        "please subscribe",
+        "subscribe",
+        "subtitles by",
+        "you",
+        "mbc",
+    ];
+    if PHANTOM_PHRASES.contains(&norm.as_str())
+        || norm.starts_with("untertitel ")
+        || norm.starts_with("subtitles ")
+        || norm.contains("amara org")
+        || norm.contains("copyright")
+    {
+        return true;
+    }
+
+    // Drop runaway single-word repetition loops (e.g. "ja ja ja ja ja")
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.len() >= 4 && words.iter().all(|w| *w == words[0]) {
+        return true;
+    }
+
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,12 +199,13 @@ pub async fn stop_whisper_server() {
     }
 }
 
-/// Ensures `whisper-server` is running warm in Apple Metal for `model_path`.
+/// Ensures `whisper-server` is running warm in Apple Metal for `model_path` and `language`.
 /// Keeps the 574MB GGML model resident across chunks instead of cold-loading 30x/minute.
 async fn ensure_whisper_server_running(
     http: &reqwest::Client,
     server_bin: &Path,
     model_path: &Path,
+    language: &str,
 ) -> Result<String> {
     let mut guard = whisper_server_lock().lock().await;
     let base_url = format!("http://127.0.0.1:{WHISPER_SERVER_PORT}");
@@ -131,7 +213,7 @@ async fn ensure_whisper_server_running(
 
     if let Some(ref mut proc) = *guard {
         let alive = matches!(proc.child.try_wait(), Ok(None));
-        if alive && proc.model_path == model_path {
+        if alive && proc.model_path == model_path && proc.language == language {
             return Ok(inference_url);
         }
         let _ = proc.child.kill().await;
@@ -149,7 +231,7 @@ async fn ensure_whisper_server_running(
             "-t",
             "4",
             "-l",
-            "auto",
+            language,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -159,6 +241,7 @@ async fn ensure_whisper_server_running(
 
     *guard = Some(WhisperServerProc {
         model_path: model_path.to_path_buf(),
+        language: language.to_string(),
         child,
     });
 
@@ -365,24 +448,26 @@ pub async fn download_whisper_model(
 
 /// Transcribes a 16kHz PCM WAV file using the user's configured STT provider:
 /// - `deepgram`: Deepgram Nova-3 with built-in multi-language & speaker diarization
-/// - `openai_audio`: OpenAI Whisper / `gpt-4o-transcribe` with Custom Vocabulary prompt
+/// - `openai_audio`: OpenAI Whisper with Custom Vocabulary + rolling context prompt
 /// - `groq_whisper`: Groq `whisper-large-v3-turbo`
-/// - `local_whisper`: Local Apple Metal `whisper-cli` + downloaded GGML model
+/// - `local_whisper`: Local Apple Metal `whisper-server` / `whisper-cli` + downloaded GGML model
 pub async fn transcribe_wav_file(
     http: &reqwest::Client,
     wav_path: &Path,
     vocabulary_prompt: &str,
+    profile_lang_code: &str,
     settings: &AiProviderSettings,
     vault: &SecretVault,
 ) -> Result<Vec<TranscribedUtterance>> {
     if !wav_path.exists() {
         return Ok(Vec::new());
     }
+    let language = resolve_stt_language(settings, profile_lang_code);
 
     match settings.stt_provider.as_str() {
         "deepgram" => {
             if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
-                return transcribe_deepgram(http, wav_path, &key).await;
+                return transcribe_deepgram(http, wav_path, &language, &key).await;
             }
         }
         "openai_audio" => {
@@ -393,6 +478,7 @@ pub async fn transcribe_wav_file(
                     "whisper-1",
                     wav_path,
                     vocabulary_prompt,
+                    &language,
                     &key,
                 )
                 .await;
@@ -406,6 +492,7 @@ pub async fn transcribe_wav_file(
                     "whisper-large-v3-turbo",
                     wav_path,
                     vocabulary_prompt,
+                    &language,
                     &key,
                 )
                 .await;
@@ -418,25 +505,37 @@ pub async fn transcribe_wav_file(
     let model_path = models_directory().join(format!("{}.bin", settings.whisper_model_id));
     if model_path.exists() {
         if let Some(server_bin) = detect_whisper_server_path() {
-            if let Ok(endpoint) = ensure_whisper_server_running(http, &server_bin, &model_path).await
+            if let Ok(endpoint) =
+                ensure_whisper_server_running(http, &server_bin, &model_path, &language).await
             {
-                if let Ok(utts) =
-                    transcribe_via_whisper_server(http, &endpoint, wav_path, vocabulary_prompt)
-                        .await
+                if let Ok(utts) = transcribe_via_whisper_server(
+                    http,
+                    &endpoint,
+                    wav_path,
+                    vocabulary_prompt,
+                    &language,
+                )
+                .await
                 {
                     return Ok(utts);
                 }
             }
         }
         if let Some(cli) = detect_whisper_cli_path() {
-            return transcribe_local_whisper_cli(&cli, &model_path, wav_path, vocabulary_prompt)
-                .await;
+            return transcribe_local_whisper_cli(
+                &cli,
+                &model_path,
+                wav_path,
+                vocabulary_prompt,
+                &language,
+            )
+            .await;
         }
     }
 
     // Opportunistic fallback if user stored Deepgram / OpenAI / Groq keys
     if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
-        return transcribe_deepgram(http, wav_path, &key).await;
+        return transcribe_deepgram(http, wav_path, &language, &key).await;
     }
     if let Some(key) = vault.get_secret(KEY_OPENAI) {
         return transcribe_openai_compatible(
@@ -445,6 +544,7 @@ pub async fn transcribe_wav_file(
             "whisper-1",
             wav_path,
             vocabulary_prompt,
+            &language,
             &key,
         )
         .await;
@@ -458,22 +558,27 @@ async fn transcribe_via_whisper_server(
     endpoint: &str,
     wav_path: &Path,
     vocabulary_prompt: &str,
+    language: &str,
 ) -> Result<Vec<TranscribedUtterance>> {
     let bytes = tokio::fs::read(wav_path).await?;
     let file_part = reqwest::multipart::Part::bytes(bytes)
         .file_name("chunk.wav")
         .mime_str("audio/wav")?;
 
-    let form = reqwest::multipart::Form::new()
+    let mut form = reqwest::multipart::Form::new()
         .part("file", file_part)
         .text("temperature", "0.0")
+        .text("temperature_inc", "0.2")
         .text("response_format", "verbose_json")
         .text("prompt", vocabulary_prompt.to_string());
+    if language != "auto" {
+        form = form.text("language", language.to_string());
+    }
 
     let resp = http
         .post(endpoint)
         .multipart(form)
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(28))
         .send()
         .await?
         .error_for_status()?;
@@ -482,8 +587,11 @@ async fn transcribe_via_whisper_server(
     let mut out = Vec::new();
     if let Some(segs) = v["segments"].as_array() {
         for seg in segs {
+            if seg["no_speech_prob"].as_f64().unwrap_or(0.0) > 0.72 {
+                continue;
+            }
             let text = seg["text"].as_str().unwrap_or("").trim().to_string();
-            if text.is_empty() || (text.starts_with('[') && text.ends_with(']')) {
+            if is_whisper_hallucination(&text) {
                 continue;
             }
             let start_ms = (seg["start"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
@@ -498,7 +606,7 @@ async fn transcribe_via_whisper_server(
         }
     } else if let Some(text) = v["text"].as_str() {
         let trimmed = text.trim();
-        if !trimmed.is_empty() && !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        if !is_whisper_hallucination(trimmed) {
             out.push(TranscribedUtterance {
                 start_ms: 0,
                 end_ms: 4000,
@@ -516,6 +624,7 @@ async fn transcribe_local_whisper_cli(
     model_path: &Path,
     wav_path: &Path,
     vocabulary_prompt: &str,
+    language: &str,
 ) -> Result<Vec<TranscribedUtterance>> {
     let out_prefix = wav_path.with_extension("whisper");
     let status = Command::new(cli_path)
@@ -527,7 +636,7 @@ async fn transcribe_local_whisper_cli(
             "-t",
             "4",
             "-l",
-            "auto",
+            language,
             "--prompt",
             vocabulary_prompt,
             "-oj",
@@ -552,7 +661,7 @@ async fn transcribe_local_whisper_cli(
     if let Some(arr) = parsed["transcription"].as_array() {
         for item in arr {
             let text = item["text"].as_str().unwrap_or("").trim().to_string();
-            if text.is_empty() || text.starts_with('[') && text.ends_with(']') {
+            if is_whisper_hallucination(&text) {
                 continue;
             }
             let start_ms = item["offsets"]["from"].as_u64().unwrap_or(0);
@@ -572,11 +681,20 @@ async fn transcribe_local_whisper_cli(
 async fn transcribe_deepgram(
     http: &reqwest::Client,
     wav_path: &Path,
+    language: &str,
     api_key: &str,
 ) -> Result<Vec<TranscribedUtterance>> {
     let bytes = tokio::fs::read(wav_path).await?;
+    let lang_param = if language == "auto" {
+        "detect_language=true".to_string()
+    } else {
+        format!("language={language}")
+    };
+    let url = format!(
+        "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&punctuate=true&diarize=true&utterances=true&{lang_param}"
+    );
     let resp = http
-        .post("https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&diarize=true&utterances=true&detect_language=true")
+        .post(&url)
         .header("Authorization", format!("Token {api_key}"))
         .header("Content-Type", "audio/wav")
         .body(bytes)
@@ -589,7 +707,7 @@ async fn transcribe_deepgram(
     if let Some(utts) = v["results"]["utterances"].as_array() {
         for u in utts {
             let text = u["transcript"].as_str().unwrap_or("").trim().to_string();
-            if text.is_empty() {
+            if is_whisper_hallucination(&text) {
                 continue;
             }
             let start_ms = (u["start"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
@@ -614,6 +732,7 @@ async fn transcribe_openai_compatible(
     model: &str,
     wav_path: &Path,
     vocabulary_prompt: &str,
+    language: &str,
     api_key: &str,
 ) -> Result<Vec<TranscribedUtterance>> {
     let bytes = tokio::fs::read(wav_path).await?;
@@ -621,11 +740,15 @@ async fn transcribe_openai_compatible(
         .file_name("chunk.wav")
         .mime_str("audio/wav")?;
 
-    let form = reqwest::multipart::Form::new()
+    let mut form = reqwest::multipart::Form::new()
         .part("file", file_part)
         .text("model", model.to_string())
+        .text("temperature", "0.0")
         .text("response_format", "verbose_json")
         .text("prompt", vocabulary_prompt.to_string());
+    if language != "auto" {
+        form = form.text("language", language.to_string());
+    }
 
     let resp = http
         .post(endpoint)
@@ -639,8 +762,11 @@ async fn transcribe_openai_compatible(
     let mut out = Vec::new();
     if let Some(segs) = v["segments"].as_array() {
         for seg in segs {
+            if seg["no_speech_prob"].as_f64().unwrap_or(0.0) > 0.72 {
+                continue;
+            }
             let text = seg["text"].as_str().unwrap_or("").trim().to_string();
-            if text.is_empty() {
+            if is_whisper_hallucination(&text) {
                 continue;
             }
             let start_ms = (seg["start"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
@@ -655,7 +781,7 @@ async fn transcribe_openai_compatible(
         }
     } else if let Some(text) = v["text"].as_str() {
         let trimmed = text.trim();
-        if !trimmed.is_empty() {
+        if !is_whisper_hallucination(trimmed) {
             out.push(TranscribedUtterance {
                 start_ms: 0,
                 end_ms: 5000,
@@ -666,4 +792,36 @@ async fn transcribe_openai_compatible(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_hallucination_filter_drops_subtitles_and_keeps_real_speech() {
+        assert!(is_whisper_hallucination("[BLANK_AUDIO]"));
+        assert!(is_whisper_hallucination("(Musik)"));
+        assert!(is_whisper_hallucination("Vielen Dank fürs Zuschauen!"));
+        assert!(is_whisper_hallucination("Untertitel der Amara.org-Community"));
+        assert!(is_whisper_hallucination("ja ja ja ja ja"));
+        assert!(is_whisper_hallucination("..."));
+
+        assert!(!is_whisper_hallucination("Vielen Dank für das Update, lass uns starten."));
+        assert!(!is_whisper_hallucination("Tschüss, bis morgen!"));
+        assert!(!is_whisper_hallucination("Wir liefern Version 0.8 am Freitag aus."));
+    }
+
+    #[test]
+    fn stt_language_resolution_honors_explicit_and_profile_defaults() {
+        let mut cfg = AiProviderSettings::default();
+        assert_eq!(resolve_stt_language(&cfg, "de"), "de");
+        assert_eq!(resolve_stt_language(&cfg, "en"), "en");
+
+        cfg.stt_language = "auto".into();
+        assert_eq!(resolve_stt_language(&cfg, "de"), "auto");
+
+        cfg.stt_language = "en".into();
+        assert_eq!(resolve_stt_language(&cfg, "de"), "en");
+    }
 }

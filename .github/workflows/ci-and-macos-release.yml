@@ -47,7 +47,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v0.7.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v0.8.0 .dmg & .app.zip
     runs-on: macos-15
     needs: verify-rust-and-ui
     steps:
@@ -202,18 +202,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v0.7.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v0.8.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_0.7.0_macos_arm64.dmg
+            dist-macos/backtext_0.8.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_0.7.0_macos_arm64.app.zip
+            dist-macos/backtext_0.8.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -221,44 +221,46 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v0.7.0
+          name: backtext-macos-apple-silicon-arm64-v0.8.0
           path: |
-            dist-macos/backtext_0.7.0_macos_arm64.dmg
-            dist-macos/backtext_0.7.0_macos_arm64.app.zip
+            dist-macos/backtext_0.8.0_macos_arm64.dmg
+            dist-macos/backtext_0.8.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
-      - name: Publish / Update GitHub Release v0.7.0
+      - name: Publish / Update GitHub Release v0.8.0
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v0.7.0 — Native macOS Polish, Single-Keychain Vault, Rich Notes, Auto-Titles & Context Capture Fix (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v0.8.0 — Live-Vorschau im Diktat-HUD, aufgeräumte Einstellungen, bessere Transkripte & Auto-Meeting-Ende (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Behoben in v0.7.0' \
-            '- **Max. 1× Schlüsselbund-Abfrage beim Start:** Alle API-Keys werden jetzt über einen einzigen Master-Key (`db_master_key`) im AES-256-GCM-Tresor geschützt — statt bis zu 8 separater macOS-Keychain-Prompts.' \
-            '- **Native macOS-Benachrichtigungen (kein Skripteditor mehr!):** Meeting-Vorbereitungs- & Start-Benachrichtigungen laufen direkt über `tauri-plugin-notification` als `ai.backtext.desktop`; ein Klick öffnet direkt das passende Meeting-Briefing in backtext.' \
-            '- **Integrierte macOS-Titelleiste (`Overlay`):** Die klassische Titelleiste entfällt — Ampel-Buttons sitzen integriert in der linken Leiste mit Drag-Regionen.' \
-            '- **Kontext-Gedächtnis-Aufzeichnung behoben:** Ein CoreGraphics-Bug (`CGEventType.null` lieferte System-Uptime statt Benutzer-Idle-Zeit) blockierte die Hintergrund-Erfassung. Jetzt werden Fenster, Browser-Tabs, Vision-OCR & Zwischenablage zuverlässig live aufgezeichnet.' \
-            '- **Smarte Notizen mit Bildern & Auto-Formatierung (ohne Editor-Ballast):** `- ` / `1. ` / `[] ` / `## ` werden beim Tippen automatisch formatiert; Bilder lassen sich direkt per `⌘V` oder Drag & Drop einfügen.' \
-            '- **Automatische Meeting-Titel bei der Zusammenfassung:** Platzhalter-Titel wie „Neues Meeting (12:36)“ werden beim Verdichten automatisch durch prägnante KI-Titel ersetzt (manuelle & Kalender-Titel bleiben unberührt).' \
-            '- **Aufgeräumte UI & Scrollbars:** „MCP & Datenschutz“ jetzt als Tab in den Einstellungen, kein „Dual-Audio“-Rauschen im Meeting-Header, keine horizontalen Scrollbars mehr, 3-stufige Meeting-Lesebreite (`Standard` / `Breit` / `Füllen`), ins Design integrierte Scrollleisten & butterweiche Sidebar-Animation.' \
+            '### Neu & Behoben in v0.8.0' \
+            '- **Globales Diktat-HUD mit Live-Vorschau (Design B „Floating Caption Card“):** Während du systemweit diktierst (`⌥⇧ D`), schwebt eine ruhige 2–3-zeilige Caption-Card im Granola-Stil (Hell & Dunkel) mit laufender Wort-Vorschau, Engine-Badge (`Whisper`/`Deepgram`/`Groq`/`OpenAI`), Timer sowie direkten *Abbrechen*- und *Einfügen ↵*-Buttons über allen macOS-Apps.' \
+            '- **Aufgeräumte Einstellungen + kompakter API-Key-Tresor:** 6 klare Tabs (`KI & API-Keys`, `Lokale Modelle`, `Voice & Shortcuts`, `Meetings & Kalender`, `MCP & Datenschutz`, `System & Updates`). Nur bereits hinterlegte Provider bleiben dauerhaft sichtbar; neue Provider fügst du über ein kompaktes Dropdown hinzu.' \
+            '- **Durchsuchbare Modell-Combobox:** Beim Abrufen von Modellen (z. B. OpenRouter, OpenAI, Anthropic, Groq, Ollama) kannst du durch die Liste scrollen, live filtern (`↑`/`↓`/`Enter`) oder eine eigene Modell-ID bestätigen.' \
+            '- **Aufgeräumte Sidebar-Statusbox:** Der MCP-Port wurde aus der Seitenleiste entfernt und die 3 Pause-Tasten auf einen einzigen **Pause / Fortsetzen**-Toggle reduziert.' \
+            '- **Anti-Phantom-Sprecher & klare Teilnehmer-Chips:** Kurz-Segmente (`< 2,2 s` / `< 4 Wörter`) erzeugen keine neuen Geister-Sprecher mehr; 1:1-Kalendercalls werden stabil auf einen Remote-Sprecher gebündelt und die kryptische `%`-Zahl in den Chips wurde durch Redezeit bzw. *„Benennen“* ersetzt.' \
+            '- **Auto-Ableitung aus E-Mail-Adressen:** Beim Hinzufügen von Teilnehmern oder Kontakten werden Vorname, Nachname und Firma automatisch aus der E-Mail abgeleitet (Freemail-Domains wie Gmail/GMX werden dabei sauber ignoriert).' \
+            '- **Eigene Notizen sichtbar in KI-Notizen (`✎ Notiz`):** Deine eigenen Meeting-Notizen fließen direkt in die KI-Zusammenfassung ein und werden mit warmen **`✎ Notiz`**-Badges klar von Transkript-Zitaten (`[MM:SS]`) unterschieden.' \
+            '- **Deutlich flüssigere Transkripte:** 12s-Standard-Chunks mit echter Satzpausen-Erkennung (`>= 1,0 s` Stille), explizite STT-Sprachauswahl (`Aus Profil`, `DE`, `EN`, `Auto`), Whisper-Halluzinationsfilter, fortlaufender Kontext-Prompt und automatisches Zusammenführen direkt aufeinanderfolgender Passagen desselben Sprechers.' \
+            '- **Automatische Meeting-Ende-Erkennung:** Über macOS 14.2+ CoreAudio Per-Process-Mikrofon-Erkennung erkennt backtext zuverlässig, sobald Teams, Zoom, Meet, Webex oder FaceTime das Mikrofon wieder freigeben (ohne eigene Solo-Notizen abzubrechen), beendet die Aufnahme nach kurzer Kulanzzeit und erstellt automatisch die Zusammenfassung inkl. nativer Benachrichtigung.' \
             '' \
             '### 1-Klick-Update (ab v0.6.0)' \
-            '- Da das Repo jetzt öffentlich ist: In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v0.7.0 jetzt installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_0.7.0_macos_arm64.dmg`** installieren.')
-          if gh release view v0.7.0 >/dev/null 2>&1; then
-            gh release upload v0.7.0 \
-              dist-macos/backtext_0.7.0_macos_arm64.dmg \
-              dist-macos/backtext_0.7.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v0.8.0 jetzt installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_0.8.0_macos_arm64.dmg`** installieren.')
+          if gh release view v0.8.0 >/dev/null 2>&1; then
+            gh release upload v0.8.0 \
+              dist-macos/backtext_0.8.0_macos_arm64.dmg \
+              dist-macos/backtext_0.8.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v0.7.0 --notes "$NOTES"
+            gh release edit v0.8.0 --notes "$NOTES"
           else
-            gh release create v0.7.0 \
-              dist-macos/backtext_0.7.0_macos_arm64.dmg \
-              dist-macos/backtext_0.7.0_macos_arm64.app.zip \
+            gh release create v0.8.0 \
+              dist-macos/backtext_0.8.0_macos_arm64.dmg \
+              dist-macos/backtext_0.8.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v0.7.0 — Native macOS Polish, Single-Keychain, Rich Notes & Context Fix" \
+              --title "backtext v0.8.0 — Live Dictation HUD, Settings Cleanup, Better Transcripts & Auto-End" \
               --notes "$NOTES"
           fi

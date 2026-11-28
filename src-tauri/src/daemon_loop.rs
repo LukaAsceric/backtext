@@ -341,9 +341,19 @@ pub fn spawn_background_daemon(controller: AppController) {
                             }
                         }
                         DetectorTransition::EndMeeting { meeting_id } => {
-                            let _ = controller
+                            if let Ok(detail) = controller
                                 .stop_and_summarize_meeting_internal(&meeting_id, false)
-                                .await;
+                                .await
+                            {
+                                controller.events.publish(
+                                    BacktextEvent::NativeNotificationRequested {
+                                        title: format!("Meeting beendet: {}", detail.meeting.title),
+                                        body: "Aufzeichnung gestoppt — deine KI-Notizen sind fertig."
+                                            .to_string(),
+                                        meeting_id: Some(meeting_id),
+                                    },
+                                );
+                            }
                         }
                         _ => {}
                     }

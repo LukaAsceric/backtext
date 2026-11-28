@@ -18,7 +18,7 @@ use backtext_meeting::{
 };
 use backtext_platform::{
     default_platform_sensors, fetch_and_parse_ics_url, DictationCaptureSession,
-    DualAudioStreamEvent, PermissionStatus, PlatformSensors,
+    DictationPreviewEvent, DualAudioStreamEvent, PermissionStatus, PlatformSensors,
 };
 use backtext_storage::secrets::{
     KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_GROQ, KEY_OPENAI, KEY_OPENROUTER, KEY_PRIMALABS,
@@ -36,8 +36,78 @@ struct LiveMeetingRuntime {
     attribution: SpeakerAttributionSession,
     screenshare_dedup: ScreenShareDeduplicator,
     sim_step: usize,
+    started_at: chrono::DateTime<Utc>,
     elapsed_ms: u64,
     recent_system_texts: Vec<String>,
+    last_system_tail: String,
+    last_mic_tail: String,
+    last_segment: Option<TranscriptSegment>,
+}
+
+fn build_rolling_stt_prompt(vocab_prompt: &str, recent_tail: &str) -> String {
+    let tail = recent_tail.trim();
+    if tail.is_empty() {
+        return vocab_prompt.to_string();
+    }
+    // Keep trailing ~140 chars of previous utterance on this channel for Whisper sentence continuity
+    let chars: Vec<char> = tail.chars().collect();
+    let snippet: String = if chars.len() > 140 {
+        chars[chars.len() - 140..].iter().collect()
+    } else {
+        tail.to_string()
+    };
+    if vocab_prompt.trim().is_empty() {
+        snippet
+    } else {
+        format!("{vocab_prompt} {snippet}")
+    }
+}
+
+fn append_rolling_tail(current: &mut String, next: &str) {
+    let clean = next.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if !current.is_empty() {
+        current.push(' ');
+    }
+    current.push_str(clean);
+    let chars: Vec<char> = current.chars().collect();
+    if chars.len() > 180 {
+        *current = chars[chars.len() - 180..].iter().collect();
+    }
+}
+
+fn merge_utterance_text(prev: &str, next: &str) -> String {
+    let a = prev.trim();
+    let b = next.trim();
+    if a.is_empty() {
+        return b.to_string();
+    }
+    if b.is_empty() {
+        return a.to_string();
+    }
+    // Avoid duplicating exact overlapping boundary words across chunks
+    let a_words: Vec<&str> = a.split_whitespace().collect();
+    let b_words: Vec<&str> = b.split_whitespace().collect();
+    let max_overlap = a_words.len().min(b_words.len()).min(3);
+    for overlap in (1..=max_overlap).rev() {
+        let a_tail = &a_words[a_words.len() - overlap..];
+        let b_head = &b_words[..overlap];
+        if a_tail
+            .iter()
+            .zip(b_head.iter())
+            .all(|(x, y)| x.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(y.trim_matches(|c: char| !c.is_alphanumeric())))
+        {
+            let rest = b_words[overlap..].join(" ");
+            return if rest.is_empty() {
+                a.to_string()
+            } else {
+                format!("{a} {rest}")
+            };
+        }
+    }
+    format!("{a} {b}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +147,9 @@ pub struct AppController {
     capture_status: Arc<Mutex<CaptureStatus>>,
     live_sessions: Arc<Mutex<HashMap<String, LiveMeetingRuntime>>>,
     active_recorders: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    active_dictation: Arc<Mutex<Option<(String, String, DictationCaptureSession)>>>,
+    active_dictation: Arc<
+        Mutex<Option<(String, String, DictationCaptureSession, Option<tokio::task::JoinHandle<()>>)>>,
+    >,
     telemetry: Arc<Mutex<DaemonTelemetry>>,
     pending_manual_stop: Arc<Mutex<bool>>,
 }
@@ -354,8 +426,12 @@ impl AppController {
                 ),
                 screenshare_dedup: ScreenShareDeduplicator::default(),
                 sim_step: 0,
+                started_at: now,
                 elapsed_ms: 0,
                 recent_system_texts: Vec::new(),
+                last_system_tail: String::new(),
+                last_mic_tail: String::new(),
+                last_segment: None,
             },
         );
 
@@ -401,7 +477,7 @@ impl AppController {
     }
 
     /// Spawns a persistent background dual-audio recording & live transcription task for `meeting_id`.
-    /// Streams real-time audio levels every 500ms and flushes WAV chunks with VAD pause detection.
+    /// Streams real-time audio levels every 500ms and flushes WAV chunks with natural sentence-pause detection.
     pub fn start_continuous_recorder_for_meeting(&self, meeting_id: &str) {
         self.stop_all_recorders();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -421,8 +497,8 @@ impl AppController {
             let chunk_secs = ctrl
                 .storage
                 .get_ai_settings()
-                .map(|s| s.stt_max_chunk_secs.clamp(3, 12) as u64)
-                .unwrap_or(4);
+                .map(|s| s.stt_max_chunk_secs.clamp(6, 20) as u64)
+                .unwrap_or(12);
 
             let mut session = match ctrl
                 .sensors
@@ -578,6 +654,7 @@ impl AppController {
         system_wav_path: Option<String>,
     ) -> Result<usize> {
         let profile = self.storage.get_user_profile()?;
+        let profile_lang = profile.preferred_output_language.as_code().to_string();
         let vocab = self.storage.list_vocabulary()?;
         let ai_settings = self.storage.get_ai_settings()?;
         let attendee_names: Vec<String> = self
@@ -603,26 +680,83 @@ impl AppController {
             .and_then(|p| read_wav_and_spans(&PathBuf::from(p)).ok().map(|d| (PathBuf::from(p), d)));
 
         let mut added = 0usize;
-        // Seed with recent System utterances from previous chunks so cross-chunk speaker bleed is also caught
-        let mut system_utterance_texts: Vec<String> = self
-            .live_sessions
-            .lock()
-            .get(meeting_id)
-            .map(|rt| rt.recent_system_texts.clone())
-            .unwrap_or_default();
+        // Seed with recent System utterances + rolling Whisper tails for continuity across chunks
+        let (mut system_utterance_texts, sys_tail_snapshot, mic_tail_snapshot) = {
+            let sessions = self.live_sessions.lock();
+            sessions
+                .get(meeting_id)
+                .map(|rt| {
+                    (
+                        rt.recent_system_texts.clone(),
+                        rt.last_system_tail.clone(),
+                        rt.last_mic_tail.clone(),
+                    )
+                })
+                .unwrap_or_default()
+        };
+
+        // Helper to coalesce consecutive segments from the exact same speaker/channel within <= 4.5s
+        let coalesce_or_commit = |rt: &mut LiveMeetingRuntime, seg: TranscriptSegment| -> (TranscriptSegment, bool) {
+            if let Some(prev) = rt.last_segment.as_mut() {
+                let gap_ms = seg.start_ms.saturating_sub(prev.end_ms);
+                let combined_chars = prev.text.chars().count() + seg.text.chars().count();
+                let combined_span_ms = seg.end_ms.saturating_sub(prev.start_ms);
+                if prev.speaker_label == seg.speaker_label
+                    && prev.channel == seg.channel
+                    && gap_ms <= 4_500
+                    && combined_chars <= 520
+                    && combined_span_ms <= 35_000
+                {
+                    prev.text = merge_utterance_text(&prev.text, &seg.text);
+                    prev.end_ms = prev.end_ms.max(seg.end_ms);
+                    return (prev.clone(), true);
+                }
+            }
+            rt.last_segment = Some(seg.clone());
+            (seg, false)
+        };
 
         // 1. Always transcribe System Audio FIRST so we can deduplicate residual loudspeaker echo on the mic channel
         if let Some((sys_path, (sr, samples, spans))) = sys_loaded.as_ref() {
             if !spans.is_empty() {
                 let chunk_vp = extract_acoustic_voiceprint_256(samples, *sr);
+                let sys_prompt = build_rolling_stt_prompt(&vocab_prompt, &sys_tail_snapshot);
                 let utterances = transcribe_wav_file(
                     self.ai.http_client(),
                     sys_path,
-                    &vocab_prompt,
+                    &sys_prompt,
+                    &profile_lang,
                     &ai_settings,
                     self.storage.secrets(),
                 )
                 .await?;
+
+                let chunk_dur_ms =
+                    ((samples.len() as u64).saturating_mul(1000)) / ((*sr).max(1) as u64);
+                let chunk_base_ms = {
+                    let mut sessions = self.live_sessions.lock();
+                    let rt = sessions
+                        .entry(meeting_id.to_string())
+                        .or_insert_with(|| LiveMeetingRuntime {
+                            attribution: SpeakerAttributionSession::new(
+                                meeting_id,
+                                &profile.display_name,
+                                vec![],
+                            ),
+                            screenshare_dedup: ScreenShareDeduplicator::default(),
+                            sim_step: 0,
+                            started_at: Utc::now(),
+                            elapsed_ms: 0,
+                            recent_system_texts: Vec::new(),
+                            last_system_tail: String::new(),
+                            last_mic_tail: String::new(),
+                            last_segment: None,
+                        });
+                    let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
+                    wall_ms
+                        .saturating_sub(chunk_dur_ms)
+                        .max(rt.elapsed_ms.saturating_sub(1500))
+                };
 
                 for utt in utterances {
                     if !utt.text.trim().is_empty() {
@@ -643,8 +777,12 @@ impl AppController {
                             ),
                             screenshare_dedup: ScreenShareDeduplicator::default(),
                             sim_step: 0,
+                            started_at: Utc::now(),
                             elapsed_ms: 0,
                             recent_system_texts: Vec::new(),
+                            last_system_tail: String::new(),
+                            last_mic_tail: String::new(),
+                            last_segment: None,
                         });
                     if !utt.text.trim().is_empty() {
                         rt.recent_system_texts.push(utt.text.clone());
@@ -652,12 +790,12 @@ impl AppController {
                             let excess = rt.recent_system_texts.len() - 5;
                             rt.recent_system_texts.drain(0..excess);
                         }
+                        append_rolling_tail(&mut rt.last_system_tail, &utt.text);
                     }
 
-                    let base_ms = rt.elapsed_ms;
-                    let start_ms = base_ms + utt.start_ms;
-                    let end_ms = base_ms + utt.end_ms.max(utt.start_ms + 1000);
-                    rt.elapsed_ms = end_ms;
+                    let start_ms = chunk_base_ms + utt.start_ms;
+                    let end_ms = chunk_base_ms + utt.end_ms.max(utt.start_ms + 800);
+                    rt.elapsed_ms = rt.elapsed_ms.max(end_ms);
 
                     let hint = utt.speaker_hint.as_deref().or(visual_speaker_hint.as_deref());
                     let (seg, participant) = rt.attribution.attribute_segment(
@@ -669,10 +807,17 @@ impl AppController {
                         &seg_vp,
                         hint,
                     )?;
+                    let (final_seg, is_update) = coalesce_or_commit(rt, seg);
                     drop(sessions);
 
-                    self.storage.insert_transcript_segment(&seg)?;
-                    self.events.publish(BacktextEvent::TranscriptSegmentAdded(seg));
+                    self.storage.insert_transcript_segment(&final_seg)?;
+                    if is_update {
+                        self.events
+                            .publish(BacktextEvent::TranscriptSegmentUpdated(final_seg));
+                    } else {
+                        self.events
+                            .publish(BacktextEvent::TranscriptSegmentAdded(final_seg));
+                    }
                     added += 1;
                     if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
                         upsert_participant_vec(&mut detail.meeting.participants, participant.clone());
@@ -716,10 +861,12 @@ impl AppController {
 
                 if should_transcribe_mic {
                     let chunk_vp = extract_acoustic_voiceprint_256(&effective_samples, sr);
+                    let mic_prompt = build_rolling_stt_prompt(&vocab_prompt, &mic_tail_snapshot);
                     let utterances = transcribe_wav_file(
                         self.ai.http_client(),
                         &effective_wav_path,
-                        &vocab_prompt,
+                        &mic_prompt,
+                        &profile_lang,
                         &ai_settings,
                         self.storage.secrets(),
                     )
@@ -728,6 +875,33 @@ impl AppController {
                         let _ = std::fs::remove_file(p);
                     }
                     let utterances = utterances?;
+
+                    let chunk_dur_ms =
+                        ((effective_samples.len() as u64).saturating_mul(1000)) / (sr.max(1) as u64);
+                    let chunk_base_ms = {
+                        let mut sessions = self.live_sessions.lock();
+                        let rt = sessions
+                            .entry(meeting_id.to_string())
+                            .or_insert_with(|| LiveMeetingRuntime {
+                                attribution: SpeakerAttributionSession::new(
+                                    meeting_id,
+                                    &profile.display_name,
+                                    vec![],
+                                ),
+                                screenshare_dedup: ScreenShareDeduplicator::default(),
+                                sim_step: 0,
+                                started_at: Utc::now(),
+                                elapsed_ms: 0,
+                                recent_system_texts: Vec::new(),
+                                last_system_tail: String::new(),
+                                last_mic_tail: String::new(),
+                                last_segment: None,
+                            });
+                        let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
+                        wall_ms
+                            .saturating_sub(chunk_dur_ms)
+                            .max(rt.elapsed_ms.saturating_sub(1500))
+                    };
 
                     for utt in utterances {
                         // Layer 3: Drop residual loudspeaker bleed duplicated from System Audio (current or previous chunk)
@@ -753,14 +927,18 @@ impl AppController {
                                 ),
                                 screenshare_dedup: ScreenShareDeduplicator::default(),
                                 sim_step: 0,
+                                started_at: Utc::now(),
                                 elapsed_ms: 0,
                                 recent_system_texts: Vec::new(),
+                                last_system_tail: String::new(),
+                                last_mic_tail: String::new(),
+                                last_segment: None,
                             });
+                        append_rolling_tail(&mut rt.last_mic_tail, &utt.text);
 
-                        let base_ms = rt.elapsed_ms;
-                        let start_ms = base_ms + utt.start_ms;
-                        let end_ms = base_ms + utt.end_ms.max(utt.start_ms + 1000);
-                        rt.elapsed_ms = end_ms;
+                        let start_ms = chunk_base_ms + utt.start_ms;
+                        let end_ms = chunk_base_ms + utt.end_ms.max(utt.start_ms + 800);
+                        rt.elapsed_ms = rt.elapsed_ms.max(end_ms);
 
                         let hint = utt.speaker_hint.as_deref().or(visual_speaker_hint.as_deref());
                         let (seg, participant) = rt.attribution.attribute_segment(
@@ -772,10 +950,17 @@ impl AppController {
                             &seg_vp,
                             hint,
                         )?;
+                        let (final_seg, is_update) = coalesce_or_commit(rt, seg);
                         drop(sessions);
 
-                        self.storage.insert_transcript_segment(&seg)?;
-                        self.events.publish(BacktextEvent::TranscriptSegmentAdded(seg));
+                        self.storage.insert_transcript_segment(&final_seg)?;
+                        if is_update {
+                            self.events
+                                .publish(BacktextEvent::TranscriptSegmentUpdated(final_seg));
+                        } else {
+                            self.events
+                                .publish(BacktextEvent::TranscriptSegmentAdded(final_seg));
+                        }
                         added += 1;
                         if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
                             upsert_participant_vec(
@@ -825,7 +1010,8 @@ impl AppController {
             .ok_or_else(|| anyhow::anyhow!("Meeting not found"))
     }
 
-    /// Starts continuous Voice Typing dictation (either system-wide paste or in-app chat mic).
+    /// Starts continuous Voice Typing dictation (either system-wide paste or in-app chat mic)
+    /// and streams live transcription previews to the Design B Floating Caption Card.
     pub async fn start_dictation(&self, mode: &str) -> Result<bool> {
         let mode_clean = if mode == "chat" { "chat" } else { "system" }.to_string();
         let target_app = if mode_clean == "chat" {
@@ -842,20 +1028,119 @@ impl AppController {
             "backtext_dictation_{}.wav",
             uuid::Uuid::new_v4().simple()
         ));
-        let session = self
+        let mut session = self
             .sensors
             .start_dictation_capture(&wav_path.display().to_string())
             .await?;
 
+        let preview_handle = if let Some(mut preview_rx) = session.take_preview_rx() {
+            let ctrl = self.clone();
+            let mode_bg = mode_clean.clone();
+            let app_bg = target_app.clone();
+            Some(tokio::spawn(async move {
+                let profile = ctrl.storage.get_user_profile().unwrap_or_default();
+                let profile_lang = profile.preferred_output_language.as_code().to_string();
+                let vocab = ctrl.storage.list_vocabulary().unwrap_or_default();
+                let ai_settings = ctrl.storage.get_ai_settings().unwrap_or_default();
+                let vocab_prompt = build_stt_vocabulary_prompt(&profile, &vocab, &[]);
+
+                while let Some(mut ev) = preview_rx.recv().await {
+                    // Always skip stale queued snapshots so live preview stays crisp and real-time
+                    while let Ok(newer) = preview_rx.try_recv() {
+                        ev = newer;
+                    }
+                    if ctrl.active_dictation.lock().is_none() {
+                        break;
+                    }
+
+                    let maybe_text = match ev {
+                        DictationPreviewEvent::SimulatedPartial { text, .. } => Some(text),
+                        DictationPreviewEvent::AudioSnapshot { wav_path, .. } => {
+                            let src = PathBuf::from(&wav_path);
+                            let snap_copy = std::env::temp_dir().join(format!(
+                                "backtext_dict_preview_{}.wav",
+                                uuid::Uuid::new_v4().simple()
+                            ));
+                            if std::fs::copy(&src, &snap_copy).is_ok() {
+                                let res = transcribe_wav_file(
+                                    ctrl.ai.http_client(),
+                                    &snap_copy,
+                                    &vocab_prompt,
+                                    &profile_lang,
+                                    &ai_settings,
+                                    ctrl.storage.secrets(),
+                                )
+                                .await;
+                                let _ = std::fs::remove_file(&snap_copy);
+                                res.ok().map(|utts| {
+                                    utts.into_iter()
+                                        .map(|u| u.text)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                        .trim()
+                                        .to_string()
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    };
+
+                    if ctrl.active_dictation.lock().is_none() {
+                        break;
+                    }
+                    if let Some(live_text) = maybe_text {
+                        if !live_text.is_empty() {
+                            ctrl.events.publish(BacktextEvent::VoiceTypingStateChanged {
+                                active: true,
+                                mode: mode_bg.clone(),
+                                status: format!("Diktat · {app_bg}"),
+                                text: Some(live_text),
+                                target_app: Some(app_bg.clone()),
+                            });
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         {
             let mut guard = self.active_dictation.lock();
-            *guard = Some((mode_clean.clone(), target_app.clone(), session));
+            if let Some((_, _, _, Some(old_handle))) = guard.take() {
+                old_handle.abort();
+            }
+            *guard = Some((mode_clean.clone(), target_app.clone(), session, preview_handle));
         }
 
         self.events.publish(BacktextEvent::VoiceTypingStateChanged {
             active: true,
             mode: mode_clean,
-            status: format!("Hört zu ({target_app})…"),
+            status: format!("Diktat · {target_app}"),
+            text: None,
+            target_app: Some(target_app),
+        });
+        Ok(true)
+    }
+
+    /// Cancels an active Voice Typing session without transcribing or pasting anything.
+    pub async fn cancel_dictation(&self) -> Result<bool> {
+        let taken = { self.active_dictation.lock().take() };
+        let Some((mode, target_app, session, preview_handle)) = taken else {
+            return Ok(false);
+        };
+        if let Some(handle) = preview_handle {
+            handle.abort();
+        }
+        let capture = session.stop_and_finish().await;
+        if let Some(wav_path) = capture.wav_path {
+            let _ = std::fs::remove_file(wav_path);
+        }
+        self.events.publish(BacktextEvent::VoiceTypingStateChanged {
+            active: false,
+            mode,
+            status: "Abgebrochen".into(),
             text: None,
             target_app: Some(target_app),
         });
@@ -866,9 +1151,12 @@ impl AppController {
     /// pastes at cursor when in `system` mode, and stores a `DictationEntry`.
     pub async fn stop_dictation(&self) -> Result<DictationEntry> {
         let taken = { self.active_dictation.lock().take() };
-        let Some((mode, target_app, session)) = taken else {
+        let Some((mode, target_app, session, preview_handle)) = taken else {
             anyhow::bail!("Keine aktive Diktat-Aufnahme gefunden.");
         };
+        if let Some(handle) = preview_handle {
+            handle.abort();
+        }
 
         self.events.publish(BacktextEvent::VoiceTypingStateChanged {
             active: false,
@@ -892,6 +1180,7 @@ impl AppController {
                 self.ai.http_client(),
                 &wav_path,
                 &vocab_prompt,
+                profile.preferred_output_language.as_code(),
                 &ai_settings,
                 self.storage.secrets(),
             )
@@ -1015,8 +1304,12 @@ impl AppController {
                 ),
                 screenshare_dedup: ScreenShareDeduplicator::default(),
                 sim_step: 0,
+                started_at: Utc::now(),
                 elapsed_ms: 0,
                 recent_system_texts: Vec::new(),
+                last_system_tail: String::new(),
+                last_mic_tail: String::new(),
+                last_segment: None,
             });
 
         let step = rt.sim_step % 4;
@@ -1777,13 +2070,17 @@ impl AppController {
                     .get("email")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
+                let company = args
+                    .get("company")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
                 let person_id = args
                     .get("personId")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
                 let detail = self
                     .storage
-                    .add_meeting_participant(mid, name, email, person_id)?;
+                    .add_meeting_participant(mid, name, email, company, person_id)?;
                 let persons = self.storage.list_persons()?;
                 Ok(serde_json::json!({
                     "detail": detail,
@@ -1889,6 +2186,10 @@ impl AppController {
                 let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("system");
                 self.toggle_voice_typing(mode).await
             }
+            "cancel_dictation" => Ok(serde_json::json!({
+                "cancelled": self.cancel_dictation().await?
+            })),
+            "get_ai_settings" => Ok(serde_json::to_value(self.storage.get_ai_settings()?)?),
             "get_chat_messages" => {
                 let thread_id = args
                     .get("threadId")

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Cpu,
   KeyRound,
@@ -14,6 +14,10 @@ import {
   ShieldCheck,
   Mic,
   Square,
+  Pencil,
+  ChevronDown,
+  ChevronRight,
+  SlidersHorizontal,
 } from 'lucide-react';
 import type {
   AiProviderSettings,
@@ -33,6 +37,7 @@ import type {
   WhisperModelInfo,
 } from '../types';
 import { McpAndPrivacyView } from './McpAndPrivacyView';
+import { ModelCombobox } from '../components/ModelCombobox';
 
 interface SettingsViewProps {
   lang: Language;
@@ -126,6 +131,8 @@ const KEY_PROVIDERS = [
   },
 ] as const;
 
+type KeyProviderId = (typeof KEY_PROVIDERS)[number]['id'];
+
 const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
   hybrid_auto: 'claude-sonnet-4-20250514',
   openrouter: 'anthropic/claude-sonnet-4',
@@ -179,6 +186,8 @@ const VOICE_TYPING_PRESETS = [
   { value: 'Alt+V', label: '⌥ V' },
 ] as const;
 
+type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'mcp' | 'system';
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   lang,
   profile,
@@ -222,12 +231,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onAddPrivacyRule,
   onDeletePrivacyRule,
 }) => {
-  const [activeTab, setActiveTab] = useState<'ai' | 'local' | 'shortcuts' | 'mcp' | 'system'>('ai');
+  const [activeTab, setActiveTab] = useState<SettingsTab>('ai');
   const [aiForm, setAiForm] = useState<AiProviderSettings>(aiSettings);
   const [aiSaved, setAiSaved] = useState(false);
 
-  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  // Clean API Key Vault state: show configured providers + 1 dropdown to add a new provider
+  const [selectedAddProvider, setSelectedAddProvider] = useState<KeyProviderId>('openrouter');
+  const [newApiKeyDraft, setNewApiKeyDraft] = useState('');
+  const [editingKeyProvider, setEditingKeyProvider] = useState<string | null>(null);
+  const [editKeyDraft, setEditKeyDraft] = useState('');
+  const [savingKey, setSavingKey] = useState(false);
+  const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ProviderTestResult>>({});
+
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
 
@@ -239,6 +255,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [vtFeedback, setVtFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [vtCustomSaved, setVtCustomSaved] = useState(false);
+  const [showDictationHistory, setShowDictationHistory] = useState(false);
 
   const [feedName, setFeedName] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
@@ -267,13 +284,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setVtShortcutDraft(aiSettings.voice_typing_shortcut || 'Alt+Shift+D');
   }, [aiSettings]);
 
-  const modelSuggestions = Array.from(
-    new Set([
-      ...fetchedModels,
-      ...(PROVIDER_PRESET_MODELS[aiForm.llm_provider] ?? []),
-      ...(aiForm.llm_provider === 'local_ollama' ? ollamaModels : []),
-      ...Object.values(PROVIDER_DEFAULT_MODELS),
-    ]),
+  const configuredProviders = useMemo(
+    () => KEY_PROVIDERS.filter((p) => Boolean(aiForm[p.field])),
+    [aiForm],
+  );
+
+  const unconfiguredProviders = useMemo(
+    () => KEY_PROVIDERS.filter((p) => !aiForm[p.field]),
+    [aiForm],
+  );
+
+  // Keep the "Add Provider" dropdown pointed at an available unconfigured provider
+  useEffect(() => {
+    if (
+      unconfiguredProviders.length > 0 &&
+      !unconfiguredProviders.some((p) => p.id === selectedAddProvider)
+    ) {
+      setSelectedAddProvider(unconfiguredProviders[0].id);
+    }
+  }, [unconfiguredProviders, selectedAddProvider]);
+
+  const selectedAddMeta =
+    unconfiguredProviders.find((p) => p.id === selectedAddProvider) ?? unconfiguredProviders[0];
+
+  const modelSuggestions = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...fetchedModels,
+          ...(PROVIDER_PRESET_MODELS[aiForm.llm_provider] ?? []),
+          ...(aiForm.llm_provider === 'local_ollama' ? ollamaModels : []),
+          ...(aiForm.llm_model ? [aiForm.llm_model] : []),
+          ...Object.values(PROVIDER_DEFAULT_MODELS),
+        ]),
+      ),
+    [fetchedModels, aiForm.llm_provider, aiForm.llm_model, ollamaModels],
   );
 
   const handleProviderChange = (nextProvider: string) => {
@@ -326,6 +371,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleAddApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = newApiKeyDraft.trim();
+    if (!val || !selectedAddMeta) return;
+    setSavingKey(true);
+    try {
+      await onSetApiKey(selectedAddMeta.id, val);
+      setNewApiKeyDraft('');
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
   return (
     <div className="page-container">
       <header className="page-header">
@@ -333,8 +391,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <h1 className="page-title">{lang === 'de' ? 'Einstellungen' : 'Settings'}</h1>
           <p className="page-subtitle">
             {lang === 'de'
-              ? 'KI-Router (OpenRouter, PrimaLabs, Claude, OpenAI, Gemini), API-Tresor, lokale Modelle, Voice Typing & macOS-System.'
-              : 'AI router (OpenRouter, PrimaLabs, Claude, OpenAI, Gemini), API key vault, local models, Voice Typing, and macOS system.'}
+              ? 'Klar gegliedert nach KI-Modellen, lokalen Engines, Voice Typing, Meetings, MCP & System.'
+              : 'Cleanly organized across AI models, local engines, Voice Typing, meetings, MCP & system.'}
           </p>
         </div>
 
@@ -345,7 +403,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className={`tab-btn ${activeTab === 'ai' ? 'active' : ''}`}
             onClick={() => setActiveTab('ai')}
           >
-            {lang === 'de' ? 'KI-Router & API-Keys' : 'AI Router & Keys'}
+            {lang === 'de' ? 'KI & API-Keys' : 'AI & Keys'}
           </button>
           <button
             type="button"
@@ -361,7 +419,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className={`tab-btn ${activeTab === 'shortcuts' ? 'active' : ''}`}
             onClick={() => setActiveTab('shortcuts')}
           >
-            {lang === 'de' ? 'Shortcuts, Voice & Kalender' : 'Shortcuts, Voice & Calendar'}
+            {lang === 'de' ? 'Voice & Shortcuts' : 'Voice & Shortcuts'}
+          </button>
+          <button
+            type="button"
+            id="settings-tab-meetings"
+            className={`tab-btn ${activeTab === 'meetings' ? 'active' : ''}`}
+            onClick={() => setActiveTab('meetings')}
+          >
+            {lang === 'de' ? 'Meetings & Kalender' : 'Meetings & Calendar'}
           </button>
           <button
             type="button"
@@ -382,14 +448,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </header>
 
-      {/* TAB 1: AI Router & API Key Vault */}
+      {/* TAB 1: AI Router, Searchable Model Combobox & Clean API Key Vault */}
       {activeTab === 'ai' && (
         <div className="two-col-grid" style={{ alignItems: 'start' }}>
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <h2 className="section-heading">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                 <Cpu size={15} />
-                {lang === 'de' ? 'KI-Router & Transkription' : 'AI Router & Transcription'}
+                {lang === 'de' ? 'KI-Router & Spracherkennung' : 'AI Router & Transcription'}
               </span>
               {aiSaved && <span className="pill pill-sage">Gespeichert</span>}
             </h2>
@@ -416,54 +482,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </label>
 
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                <label htmlFor="llm-model-input" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                  LLM-Modellname
-                </label>
-                <button
-                  type="button"
-                  className="mini-btn"
-                  disabled={fetchingModels}
-                  onClick={async () => {
-                    setFetchingModels(true);
-                    try {
-                      const list = await onFetchProviderModels(aiForm.llm_provider);
-                      setFetchedModels(list);
-                    } finally {
-                      setFetchingModels(false);
-                    }
-                  }}
-                >
-                  {fetchingModels ? 'Lade…' : 'Modelle vom Provider abrufen'}
-                </button>
-              </div>
-              <input
+              <label
+                htmlFor="llm-model-input"
+                style={{ display: 'block', fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}
+              >
+                {lang === 'de' ? 'LLM-Modell (suchen oder scrollen)' : 'LLM Model (search or scroll)'}
+              </label>
+              <ModelCombobox
                 id="llm-model-input"
-                className="input-field"
-                style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5 }}
                 value={aiForm.llm_model}
-                onChange={(e) => setAiForm({ ...aiForm, llm_model: e.target.value })}
-                list="provider-models-datalist"
+                options={modelSuggestions}
+                loading={fetchingModels}
+                placeholder={
+                  lang === 'de'
+                    ? 'Modell suchen oder aus Liste wählen…'
+                    : 'Search or pick a model…'
+                }
+                refreshLabel={lang === 'de' ? 'Modelle abrufen' : 'Fetch Models'}
+                onChange={(nextModel) => setAiForm({ ...aiForm, llm_model: nextModel })}
+                onRefresh={async () => {
+                  setFetchingModels(true);
+                  try {
+                    const list = await onFetchProviderModels(aiForm.llm_provider);
+                    setFetchedModels(list);
+                  } finally {
+                    setFetchingModels(false);
+                  }
+                }}
               />
-              <datalist id="provider-models-datalist">
-                {modelSuggestions.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-              {fetchedModels.length > 0 && (
-                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 8 }}>
-                  {fetchedModels.slice(0, 8).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      className={`mini-btn ${aiForm.llm_model === m ? 'active-choice' : ''}`}
-                      onClick={() => setAiForm({ ...aiForm, llm_model: m })}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
@@ -477,26 +523,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onChange={(e) => setAiForm({ ...aiForm, stt_provider: e.target.value })}
                 >
                   <option value="local_whisper">Lokal: Whisper.cpp (Apple Metal)</option>
-                  <option value="deepgram">Cloud: Deepgram Nova-3 (inkl. Diarisierung)</option>
+                  <option value="deepgram">Cloud: Deepgram Nova-3 (Diarisierung)</option>
                   <option value="openai_audio">Cloud: OpenAI Whisper</option>
                   <option value="groq_whisper">Cloud: Groq Whisper Large-v3-Turbo</option>
                 </select>
               </label>
 
               <label style={{ fontSize: 12.5, fontWeight: 600 }}>
-                Semantische Embeddings
+                Transkriptions-Sprache
                 <select
+                  id="stt-language-select"
                   className="select-field"
                   style={{ marginTop: 4 }}
-                  value={aiForm.embedding_provider}
-                  onChange={(e) => setAiForm({ ...aiForm, embedding_provider: e.target.value })}
+                  value={aiForm.stt_language || 'profile'}
+                  onChange={(e) => setAiForm({ ...aiForm, stt_language: e.target.value })}
                 >
-                  <option value="local_hybrid">Offline Multilingual Hash-256 (0.2ms)</option>
-                  <option value="ollama">Ollama Lokal (nomic-embed-text)</option>
-                  <option value="openai">OpenAI text-embedding-3-small</option>
+                  <option value="profile">Aus Profil (Empfohlen · DE/EN)</option>
+                  <option value="de">Deutsch fest (höchste Genauigkeit)</option>
+                  <option value="en">Englisch fest</option>
+                  <option value="auto">Automatisch (mehrsprachige Calls)</option>
                 </select>
               </label>
             </div>
+
+            <label style={{ fontSize: 12.5, fontWeight: 600 }}>
+              Semantische Embeddings (Suche & Kontext-Gedächtnis)
+              <select
+                className="select-field"
+                style={{ marginTop: 4 }}
+                value={aiForm.embedding_provider}
+                onChange={(e) => setAiForm({ ...aiForm, embedding_provider: e.target.value })}
+              >
+                <option value="local_hybrid">Offline Multilingual Hash-256 (0.2 ms)</option>
+                <option value="ollama">Ollama Lokal (nomic-embed-text)</option>
+                <option value="openai">OpenAI text-embedding-3-small</option>
+              </select>
+            </label>
 
             <button
               type="button"
@@ -509,7 +571,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </section>
 
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <h2 className="section-heading">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                 <KeyRound size={15} />
@@ -519,85 +581,186 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </h2>
             <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
               {lang === 'de'
-                ? 'Schlüssel werden verschlüsselt gespeichert und niemals im Klartext zurückgegeben.'
-                : 'Keys are stored encrypted and never returned in plaintext.'}
+                ? 'Schlüssel werden AES-256-GCM verschlüsselt gespeichert und niemals im Klartext zurückgegeben.'
+                : 'Keys are stored AES-256-GCM encrypted and never returned in plaintext.'}
             </p>
 
-            {KEY_PROVIDERS.map((prov) => {
-              const isSet = Boolean(aiForm[prov.field]);
-              const testRes = testResults[prov.id];
-              return (
-                <div key={prov.id} className="transcript-row" style={{ gap: 7 }}>
-                  <div className="transcript-meta">
-                    <strong style={{ fontSize: 12.8 }}>{prov.label}</strong>
-                    <span className={`pill ${isSet ? 'pill-sage' : 'pill-neutral'}`}>
-                      {isSet ? 'Gespeichert' : 'Offen'}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <input
-                      id={`apikey-input-${prov.id}`}
-                      type="password"
-                      className="input-field"
-                      style={{ flex: 1, minWidth: 150, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                      placeholder={isSet ? '•••••••• (neu eingeben zum Überschreiben)' : prov.placeholder}
-                      value={keyDrafts[prov.id] ?? ''}
-                      onChange={(e) => setKeyDrafts({ ...keyDrafts, [prov.id]: e.target.value })}
-                    />
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={async () => {
-                        const val = (keyDrafts[prov.id] ?? '').trim();
-                        if (!val) return;
-                        await onSetApiKey(prov.id, val);
-                        setKeyDrafts({ ...keyDrafts, [prov.id]: '' });
-                      }}
-                    >
-                      Speichern
-                    </button>
-                    {isSet && (
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        onClick={async () => {
-                          const res = await onTestProvider(prov.id);
-                          setTestResults({ ...testResults, [prov.id]: res });
-                        }}
-                      >
-                        Test
-                      </button>
-                    )}
-                    {isSet && (
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        title="Schlüssel entfernen"
-                        onClick={() => onDeleteApiKey(prov.id)}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    )}
-                  </div>
-                  {testRes && (
-                    <div
-                      className="mono-ts"
-                      style={{ color: testRes.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)' }}
-                    >
-                      {testRes.ok ? '✓ ' : '✗ '}
-                      {testRes.message} ({testRes.latency_ms} ms)
-                    </div>
-                  )}
+            {/* Always display already-configured providers cleanly */}
+            <div id="configured-apikeys-list" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {configuredProviders.length === 0 ? (
+                <div
+                  className="transcript-row"
+                  style={{ fontSize: 12.3, color: 'var(--text-secondary)', background: 'var(--bg-surface-subtle)' }}
+                >
+                  {lang === 'de'
+                    ? 'Noch kein Cloud-Provider hinterlegt. Wähle unten einen Provider aus oder arbeite 100% lokal mit Whisper + Ollama.'
+                    : 'No cloud providers configured yet. Add one below or run 100% locally with Whisper + Ollama.'}
                 </div>
-              );
-            })}
+              ) : (
+                configuredProviders.map((prov) => {
+                  const testRes = testResults[prov.id];
+                  const isEditing = editingKeyProvider === prov.id;
+                  return (
+                    <div key={prov.id} className="transcript-row" style={{ gap: 7 }}>
+                      <div className="transcript-meta">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                          <strong style={{ fontSize: 12.8 }}>{prov.label}</strong>
+                          <span className="pill pill-sage">Verbunden</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={testingProvider === prov.id}
+                            onClick={async () => {
+                              setTestingProvider(prov.id);
+                              try {
+                                const res = await onTestProvider(prov.id);
+                                setTestResults({ ...testResults, [prov.id]: res });
+                              } finally {
+                                setTestingProvider(null);
+                              }
+                            }}
+                          >
+                            {testingProvider === prov.id ? 'Teste…' : 'Test'}
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            title="Schlüssel aktualisieren"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingKeyProvider(null);
+                                setEditKeyDraft('');
+                              } else {
+                                setEditingKeyProvider(prov.id);
+                                setEditKeyDraft('');
+                              }
+                            }}
+                          >
+                            <Pencil size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            title="Schlüssel entfernen"
+                            onClick={async () => {
+                              await onDeleteApiKey(prov.id);
+                              if (editingKeyProvider === prov.id) {
+                                setEditingKeyProvider(null);
+                              }
+                            }}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditing && (
+                        <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                          <input
+                            type="password"
+                            className="input-field"
+                            style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                            placeholder={`Neuer Key (${prov.placeholder})`}
+                            value={editKeyDraft}
+                            onChange={(e) => setEditKeyDraft(e.target.value)}
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: '5px 10px', fontSize: 12 }}
+                            disabled={!editKeyDraft.trim()}
+                            onClick={async () => {
+                              const val = editKeyDraft.trim();
+                              if (!val) return;
+                              await onSetApiKey(prov.id, val);
+                              setEditingKeyProvider(null);
+                              setEditKeyDraft('');
+                            }}
+                          >
+                            Speichern
+                          </button>
+                        </div>
+                      )}
+
+                      {testRes && (
+                        <div
+                          className="mono-ts"
+                          style={{
+                            color: testRes.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)',
+                          }}
+                        >
+                          {testRes.ok ? '✓ ' : '✗ '}
+                          {testRes.message} ({testRes.latency_ms} ms)
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Compact Dropdown to Add a New Provider */}
+            {unconfiguredProviders.length > 0 && selectedAddMeta && (
+              <form
+                onSubmit={handleAddApiKey}
+                className="transcript-row"
+                style={{
+                  gap: 8,
+                  marginTop: 2,
+                  background: 'var(--bg-surface-subtle)',
+                  borderStyle: 'dashed',
+                }}
+              >
+                <div style={{ fontSize: 12.2, fontWeight: 600, color: 'var(--text-primary)' }}>
+                  {lang === 'de' ? 'Neuen Provider hinzufügen' : 'Add New Provider'}
+                </div>
+                <select
+                  id="add-apikey-provider-select"
+                  className="select-field"
+                  value={selectedAddMeta.id}
+                  onChange={(e) => {
+                    setSelectedAddProvider(e.target.value as KeyProviderId);
+                    setNewApiKeyDraft('');
+                  }}
+                >
+                  {unconfiguredProviders.map((prov) => (
+                    <option key={prov.id} value={prov.id}>
+                      {prov.label}
+                    </option>
+                  ))}
+                </select>
+                <div style={{ display: 'flex', gap: 7 }}>
+                  <input
+                    id="add-apikey-input"
+                    type="password"
+                    className="input-field"
+                    style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                    placeholder={selectedAddMeta.placeholder}
+                    value={newApiKeyDraft}
+                    onChange={(e) => setNewApiKeyDraft(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    id="add-apikey-submit-btn"
+                    className="btn btn-primary"
+                    disabled={savingKey || !newApiKeyDraft.trim()}
+                  >
+                    <Plus size={13} />
+                    {lang === 'de' ? 'Hinzufügen' : 'Add'}
+                  </button>
+                </div>
+              </form>
+            )}
           </section>
         </div>
       )}
 
       {/* TAB 2: Local Models (Whisper Metal & Ollama) */}
       {activeTab === 'local' && (
-        <div className="two-col-grid">
+        <div className="two-col-grid" style={{ alignItems: 'start' }}>
           <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
             <h2 className="section-heading">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -612,18 +775,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }`}
               >
                 {telemetry.whisper_server_detected
-                  ? 'Warm-Server bereit (kühl)'
+                  ? 'Warm-Server bereit'
                   : telemetry.whisper_cli_detected
                     ? 'whisper-cli bereit'
                     : 'whisper-cli fehlt'}
               </span>
             </h2>
-            <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            <p style={{ margin: 0, fontSize: 12.3, color: 'var(--text-secondary)' }}>
               {telemetry.whisper_server_detected
-                ? 'Persistenter whisper-server (Apple Metal) gebündelt: Modell wird pro Meeting nur einmal geladen (statt 30×/Min) — deutlich kühler & schneller inkl. Pure-Rust Lautsprecher-Echo-Filter ohne Lautstärke-Absenkung.'
+                ? 'Persistenter whisper-server (Apple Metal): Modell wird pro Meeting nur einmal geladen — kühl, lokal und mit kontextueller Satzfortführung.'
                 : telemetry.whisper_cli_detected
-                  ? 'Lokale Apple-Silicon-Transkription ist startklar. Lade ein Modell herunter und aktiviere es für 100% lokale Meeting-Transkripte.'
-                  : 'Installiere whisper-cpp (brew install whisper-cpp) oder nutze Deepgram/OpenAI/Groq unter KI-Router & API-Keys.'}
+                  ? 'Lokale Apple-Silicon-Transkription ist startklar. Lade ein Modell herunter für 100% lokale Meeting-Transkripte.'
+                  : 'Installiere whisper-cpp (brew install whisper-cpp) oder hinterlege Deepgram/OpenAI/Groq unter KI & API-Keys.'}
             </p>
             {whisperModels.map((m) => {
               const isSelected = aiForm.whisper_model_id === m.id;
@@ -638,28 +801,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                       {m.installed ? (
-                        <>
-                          {isSelected ? (
-                            <span className="pill pill-sage">
-                              <CheckCircle2 size={11} />
-                              Aktiv
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              onClick={() =>
-                                onSaveAiSettings({
-                                  ...aiForm,
-                                  stt_provider: 'local_whisper',
-                                  whisper_model_id: m.id,
-                                })
-                              }
-                            >
-                              Aktivieren
-                            </button>
-                          )}
-                        </>
+                        isSelected ? (
+                          <span className="pill pill-sage">
+                            <CheckCircle2 size={11} />
+                            Aktiv
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() =>
+                              onSaveAiSettings({
+                                ...aiForm,
+                                stt_provider: 'local_whisper',
+                                whisper_model_id: m.id,
+                              })
+                            }
+                          >
+                            Aktivieren
+                          </button>
+                        )
                       ) : (
                         <button
                           type="button"
@@ -698,30 +859,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="transcript-meta">
                 <strong style={{ fontSize: 12.8 }}>
                   {lang === 'de'
-                    ? 'Live-STT Latenz & Energiebilanz (VAD-Pausen-Flush)'
-                    : 'Live STT Latency & Thermal Balance (VAD Pause Flush)'}
+                    ? 'Satz-Segmentierung & Transkript-Kontinuität'
+                    : 'Sentence Chunking & Transcript Continuity'}
                 </strong>
                 <span className="pill pill-sage">
-                  {lang === 'de' ? 'Max.' : 'Max'} {aiForm.stt_max_chunk_secs || 5}s
+                  {lang === 'de' ? 'Max.' : 'Max'} {aiForm.stt_max_chunk_secs || 12}s
                 </span>
               </div>
               <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
                 {lang === 'de'
-                  ? 'backtext flusht gesprochene Sätze nach 0,7 s Sprechpause oder spätestens nach dem gewählten Intervall. 5 s bietet optimale Balance aus Echtzeit-Gefühl und kühler MacBook-Temperatur.'
-                  : 'backtext flushes speech after a 0.7s pause or at most after the selected interval. 5s balances responsiveness with cool MacBook thermals.'}
+                  ? 'Längere Fenster geben Whisper vollen Satzkontext und vermeiden abgehackte Passagen. Aufeinanderfolgende Aussagen desselben Sprechers werden automatisch zusammengefügt.'
+                  : 'Longer windows give Whisper full sentence context and prevent chopped passages. Consecutive utterances by the same speaker are coalesced automatically.'}
               </p>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {[4, 5, 8].map((sec) => (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {(
+                  [
+                    [8, lang === 'de' ? '8s (Schnell)' : '8s (Fast)'],
+                    [12, lang === 'de' ? '12s (Empfohlen)' : '12s (Recommended)'],
+                    [18, lang === 'de' ? '18s (Satzqualität)' : '18s (Max Fluency)'],
+                  ] as const
+                ).map(([sec, label]) => (
                   <button
                     key={sec}
                     type="button"
                     id={`stt-chunk-btn-${sec}`}
-                    className={`mini-btn ${(aiForm.stt_max_chunk_secs || 5) === sec ? 'active-choice' : ''}`}
-                    onClick={() =>
-                      onSaveAiSettings({ ...aiForm, stt_max_chunk_secs: sec })
-                    }
+                    className={`mini-btn ${(aiForm.stt_max_chunk_secs || 12) === sec ? 'active-choice' : ''}`}
+                    onClick={() => onSaveAiSettings({ ...aiForm, stt_max_chunk_secs: sec })}
                   >
-                    {sec}s {sec === 5 ? (lang === 'de' ? '(Empfohlen)' : '(Recommended)') : ''}
+                    {label}
                   </button>
                 ))}
               </div>
@@ -812,22 +977,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Hover Shortcut, System-Wide Voice Typing & Calendar */}
+      {/* TAB 3: Voice Typing & Global Shortcuts (Cleanly separated from Calendar!) */}
       {activeTab === 'shortcuts' && (
         <div className="two-col-grid" style={{ alignItems: 'start' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-            <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <h2 className="section-heading">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <Command size={15} />
-                  Systemweiter Hover-Shortcut
-                </span>
-                <span className="kbd">{telemetry.global_shortcut}</span>
-              </h2>
-              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                Öffnet das vor Screen-Sharing geschützte Hover-Overlay über jeder macOS-App.
-              </p>
+          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <h2 className="section-heading">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                <Command size={15} />
+                Globale Tastenkürzel
+              </span>
+            </h2>
 
+            {/* Hover Assistant Shortcut */}
+            <div className="transcript-row" style={{ gap: 9 }}>
+              <div className="transcript-meta">
+                <strong style={{ fontSize: 12.8 }}>Hover-Assistent (Over-App Overlay)</strong>
+                <span className="kbd">{telemetry.global_shortcut}</span>
+              </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {SHORTCUT_PRESETS.map((preset) => (
                   <button
@@ -840,26 +1006,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 ))}
               </div>
-
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   id="hover-shortcut-input"
                   className="input-field"
-                  style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5 }}
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
                   value={shortcutDraft}
                   onChange={(e) => setShortcutDraft(e.target.value)}
-                  placeholder="z. B. Alt+Space oder CommandOrControl+Shift+Space"
+                  placeholder="z. B. Alt+Space"
                 />
                 <button
                   type="button"
                   id="apply-shortcut-btn"
-                  className="btn btn-primary"
+                  className="btn"
                   onClick={() => handleApplyShortcut(shortcutDraft)}
                 >
                   Übernehmen
                 </button>
               </div>
-
               {shortcutFeedback && (
                 <div
                   className="mono-ts"
@@ -870,23 +1034,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {shortcutFeedback.msg}
                 </div>
               )}
-            </section>
+            </div>
 
-            {/* System-Wide Voice Typing Card (Feature 2.7) */}
-            <section className="surface-sheet" id="voice-typing-settings-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <h2 className="section-heading">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <Mic size={15} style={{ color: 'var(--accent-terracotta)' }} />
-                  {lang === 'de' ? 'Systemweites Voice Typing (Diktat)' : 'System-Wide Voice Typing'}
-                </span>
+            {/* Voice Typing Shortcut */}
+            <div className="transcript-row" style={{ gap: 9 }}>
+              <div className="transcript-meta">
+                <strong style={{ fontSize: 12.8 }}>Voice Typing (Systemweites Diktat)</strong>
                 <span className="kbd">{telemetry.voice_typing_shortcut || '⌥⇧ D'}</span>
-              </h2>
-              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                {lang === 'de'
-                  ? 'Drücke den Shortcut in einer beliebigen macOS-App (Slack, Mail, Cursor, Browser), sprich und drücke erneut: backtext transkribiert mit deinem Fachwörterbuch und fügt den Text direkt am Cursor ein.'
-                  : 'Press the shortcut inside any macOS app to start/stop dictation: backtext transcribes using your custom dictionary and pastes directly at your cursor.'}
-              </p>
-
+              </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {VOICE_TYPING_PRESETS.map((preset) => (
                   <button
@@ -899,12 +1054,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 ))}
               </div>
-
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   id="voice-typing-shortcut-input"
                   className="input-field"
-                  style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5 }}
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
                   value={vtShortcutDraft}
                   onChange={(e) => setVtShortcutDraft(e.target.value)}
                   placeholder="z. B. Alt+Shift+D"
@@ -912,13 +1066,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   id="apply-vt-shortcut-btn"
-                  className="btn btn-primary"
+                  className="btn"
                   onClick={() => handleApplyVtShortcut(vtShortcutDraft)}
                 >
                   Übernehmen
                 </button>
               </div>
-
               {vtFeedback && (
                 <div
                   className="mono-ts"
@@ -929,239 +1082,265 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {vtFeedback.msg}
                 </div>
               )}
+            </div>
+          </section>
 
-              {/* Granular Voice Typing AI Polish Control (v0.6.0) */}
-              <div
-                className="transcript-row"
-                id="voice-typing-polish-controls"
-                style={{ gap: 9, background: 'var(--bg-surface-subtle)' }}
-              >
-                <div className="transcript-meta">
-                  <strong style={{ fontSize: 12.5 }}>
-                    {lang === 'de' ? 'KI-Feinschliff-Engine' : 'AI Polish Engine'}
-                  </strong>
-                  <span className="pill pill-neutral">
-                    {(aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish ? 'router' : 'off')) === 'off'
-                      ? 'Nur Wörterbuch'
-                      : aiForm.voice_typing_polish_mode === 'local_ollama'
-                        ? `Lokal (${aiForm.voice_typing_ollama_model || 'qwen3:4b'})`
-                        : 'Standard KI-Router'}
-                  </span>
-                </div>
+          <section
+            className="surface-sheet"
+            id="voice-typing-settings-card"
+            style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+          >
+            <h2 className="section-heading">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                <Mic size={15} style={{ color: 'var(--accent-terracotta)' }} />
+                Voice Typing & KI-Feinschliff
+              </span>
+              <span className="pill pill-neutral">
+                {(aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish ? 'router' : 'off')) === 'off'
+                  ? 'Nur Wörterbuch'
+                  : aiForm.voice_typing_polish_mode === 'local_ollama'
+                    ? `Lokal (${aiForm.voice_typing_ollama_model || 'qwen3:4b'})`
+                    : 'Standard KI-Router'}
+              </span>
+            </h2>
 
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {(
-                    [
-                      ['off', lang === 'de' ? 'Aus (nur Wörterbuch)' : 'Off (Dictionary only)'],
-                      ['local_ollama', lang === 'de' ? 'Lokal via Ollama (schnell & offline)' : 'Local via Ollama'],
-                      ['router', lang === 'de' ? 'Standard KI-Router' : 'Default AI Router'],
-                    ] as const
-                  ).map(([modeKey, label]) => {
-                    const currentMode =
-                      aiForm.voice_typing_polish_mode ||
-                      (aiForm.voice_typing_ai_polish === false ? 'off' : 'router');
-                    return (
+            <div
+              className="transcript-row"
+              id="voice-typing-polish-controls"
+              style={{ gap: 10, background: 'var(--bg-surface-subtle)' }}
+            >
+              <div style={{ fontSize: 12.2, fontWeight: 600 }}>
+                {lang === 'de' ? 'Feinschliff-Engine' : 'Polish Engine'}
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {(
+                  [
+                    ['off', lang === 'de' ? 'Aus (nur Wörterbuch)' : 'Off (Dictionary only)'],
+                    ['local_ollama', lang === 'de' ? 'Lokal via Ollama' : 'Local via Ollama'],
+                    ['router', lang === 'de' ? 'Standard KI-Router' : 'Default AI Router'],
+                  ] as const
+                ).map(([modeKey, label]) => {
+                  const currentMode =
+                    aiForm.voice_typing_polish_mode ||
+                    (aiForm.voice_typing_ai_polish === false ? 'off' : 'router');
+                  return (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      id={`vt-polish-mode-${modeKey}`}
+                      className={`mini-btn ${currentMode === modeKey ? 'active-choice' : ''}`}
+                      onClick={() =>
+                        onSaveAiSettings({
+                          ...aiForm,
+                          voice_typing_ai_polish: modeKey !== 'off',
+                          voice_typing_polish_mode: modeKey,
+                        })
+                      }
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {aiForm.voice_typing_polish_mode === 'local_ollama' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                    Lokales Ollama-Modell (3B–4B empfohlen)
+                    <input
+                      id="vt-ollama-model-input"
+                      className="input-field"
+                      style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                      value={aiForm.voice_typing_ollama_model ?? 'qwen3:4b'}
+                      onChange={(e) =>
+                        setAiForm({ ...aiForm, voice_typing_ollama_model: e.target.value })
+                      }
+                      onBlur={() => onSaveAiSettings(aiForm)}
+                      placeholder="qwen3:4b"
+                    />
+                  </label>
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                    {Array.from(
+                      new Set([...ollamaModels.slice(0, 4), 'qwen3:4b', 'gemma3:4b', 'llama3.2:3b']),
+                    ).map((m) => (
                       <button
-                        key={modeKey}
+                        key={m}
                         type="button"
-                        id={`vt-polish-mode-${modeKey}`}
-                        className={`mini-btn ${currentMode === modeKey ? 'active-choice' : ''}`}
+                        className={`mini-btn ${(aiForm.voice_typing_ollama_model ?? 'qwen3:4b') === m ? 'active-choice' : ''}`}
                         onClick={() =>
-                          onSaveAiSettings({
-                            ...aiForm,
-                            voice_typing_ai_polish: modeKey !== 'off',
-                            voice_typing_polish_mode: modeKey,
-                          })
+                          onSaveAiSettings({ ...aiForm, voice_typing_ollama_model: m })
                         }
                       >
-                        {label}
+                        {m}
                       </button>
-                    );
-                  })}
+                    ))}
+                  </div>
                 </div>
+              )}
 
-                {aiForm.voice_typing_polish_mode === 'local_ollama' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <label style={{ fontSize: 12, fontWeight: 600 }}>
-                      {lang === 'de'
-                        ? 'Lokales Ollama-Modell für Diktat (leichtgewichtige 3B–4B Modelle empfohlen)'
-                        : 'Local Ollama Model for Dictation (3B–4B recommended)'}
-                      <input
-                        id="vt-ollama-model-input"
-                        className="input-field"
-                        style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                        value={aiForm.voice_typing_ollama_model ?? 'qwen3:4b'}
-                        onChange={(e) =>
-                          setAiForm({ ...aiForm, voice_typing_ollama_model: e.target.value })
-                        }
-                        onBlur={() => onSaveAiSettings(aiForm)}
-                        placeholder="qwen3:4b"
-                      />
-                    </label>
-                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                      {Array.from(
-                        new Set([...ollamaModels.slice(0, 4), 'qwen3:4b', 'gemma3:4b', 'llama3.2:3b']),
-                      ).map((m) => (
+              {(aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish === false ? 'off' : 'router')) !== 'off' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600 }}>
+                    {lang === 'de' ? 'Feinschliff-Stil' : 'Polish Style'}
+                  </div>
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                    {(
+                      [
+                        ['minimal', lang === 'de' ? 'Minimal (Zeichensetzung)' : 'Minimal'],
+                        ['clean', lang === 'de' ? 'Klar & Professionell' : 'Clean & Pro'],
+                        ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullet Points'],
+                        ['custom', lang === 'de' ? 'Eigener Prompt' : 'Custom Prompt'],
+                      ] as const
+                    ).map(([styleKey, label]) => {
+                      const curStyle = aiForm.voice_typing_polish_style || 'minimal';
+                      return (
                         <button
-                          key={m}
+                          key={styleKey}
                           type="button"
-                          className={`mini-btn ${(aiForm.voice_typing_ollama_model ?? 'qwen3:4b') === m ? 'active-choice' : ''}`}
+                          id={`vt-polish-style-${styleKey}`}
+                          className={`mini-btn ${curStyle === styleKey ? 'active-choice' : ''}`}
                           onClick={() =>
-                            onSaveAiSettings({ ...aiForm, voice_typing_ollama_model: m })
+                            onSaveAiSettings({ ...aiForm, voice_typing_polish_style: styleKey })
                           }
                         >
-                          {m}
+                          {label}
                         </button>
-                      ))}
-                    </div>
+                      );
+                    })}
                   </div>
-                )}
 
-                {(aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish === false ? 'off' : 'router')) !== 'off' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div style={{ fontSize: 12, fontWeight: 600 }}>
-                      {lang === 'de' ? 'Feinschliff-Stil' : 'Polish Style'}
-                    </div>
-                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                      {(
-                        [
-                          ['minimal', lang === 'de' ? 'Minimal (nur Zeichensetzung & Füllwörter)' : 'Minimal'],
-                          ['clean', lang === 'de' ? 'Klar & Professionell' : 'Clean & Pro'],
-                          ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullet Points'],
-                          ['custom', lang === 'de' ? 'Eigener Prompt' : 'Custom Prompt'],
-                        ] as const
-                      ).map(([styleKey, label]) => {
-                        const curStyle = aiForm.voice_typing_polish_style || 'minimal';
-                        return (
-                          <button
-                            key={styleKey}
-                            type="button"
-                            id={`vt-polish-style-${styleKey}`}
-                            className={`mini-btn ${curStyle === styleKey ? 'active-choice' : ''}`}
-                            onClick={() =>
-                              onSaveAiSettings({ ...aiForm, voice_typing_polish_style: styleKey })
-                            }
-                          >
-                            {label}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {aiForm.voice_typing_polish_style === 'custom' && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        <textarea
-                          id="vt-custom-prompt-input"
-                          className="textarea-field"
-                          rows={3}
-                          style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
-                          value={aiForm.voice_typing_custom_prompt ?? ''}
-                          onChange={(e) =>
-                            setAiForm({ ...aiForm, voice_typing_custom_prompt: e.target.value })
-                          }
-                          placeholder={
-                            lang === 'de'
-                              ? 'z. B. Formuliere das Diktat als kurze, freundliche Slack-Nachricht auf Deutsch ohne Füllwörter.'
-                              : 'e.g. Rewrite as a concise Slack message without fillers.'
-                          }
-                        />
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                          <button
-                            type="button"
-                            id="save-vt-custom-prompt-btn"
-                            className="mini-btn active-choice"
-                            onClick={async () => {
-                              await onSaveAiSettings(aiForm);
-                              setVtCustomSaved(true);
-                              window.setTimeout(() => setVtCustomSaved(false), 1800);
-                            }}
-                          >
-                            {lang === 'de' ? 'Prompt speichern' : 'Save Prompt'}
-                          </button>
-                          {vtCustomSaved && <span className="pill pill-sage">Gespeichert</span>}
-                        </div>
+                  {aiForm.voice_typing_polish_style === 'custom' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <textarea
+                        id="vt-custom-prompt-input"
+                        className="textarea-field"
+                        rows={3}
+                        style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
+                        value={aiForm.voice_typing_custom_prompt ?? ''}
+                        onChange={(e) =>
+                          setAiForm({ ...aiForm, voice_typing_custom_prompt: e.target.value })
+                        }
+                        placeholder="z. B. Formuliere das Diktat als kurze, freundliche Slack-Nachricht ohne Füllwörter."
+                      />
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          id="save-vt-custom-prompt-btn"
+                          className="mini-btn active-choice"
+                          onClick={async () => {
+                            await onSaveAiSettings(aiForm);
+                            setVtCustomSaved(true);
+                            window.setTimeout(() => setVtCustomSaved(false), 1800);
+                          }}
+                        >
+                          Prompt speichern
+                        </button>
+                        {vtCustomSaved && <span className="pill pill-sage">Gespeichert</span>}
                       </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {!permissions.accessibility_granted && (
-                <div
-                  className="transcript-row"
-                  style={{
-                    flexDirection: 'row',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    background: 'var(--accent-ochre-soft)',
-                  }}
-                >
-                  <span style={{ fontSize: 12 }}>
-                    {lang === 'de'
-                      ? 'Für automatisches Einfügen in Word, Safari & externe Apps wird „Bedienungshilfen“ benötigt (In-Process ⌘V).'
-                      : 'Accessibility permission is required to auto-paste into Word, Safari & external apps.'}
-                  </span>
-                  <button
-                    type="button"
-                    className="mini-btn active-choice"
-                    onClick={() => onRequestPermission('accessibility')}
-                  >
-                    Freigeben
-                  </button>
+                    </div>
+                  )}
                 </div>
               )}
+            </div>
 
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {!permissions.accessibility_granted && (
+              <div
+                className="transcript-row"
+                style={{
+                  flexDirection: 'row',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  background: 'var(--accent-ochre-soft)',
+                }}
+              >
+                <span style={{ fontSize: 12 }}>
+                  Für Auto-Einfügen in Word & Safari wird „Bedienungshilfen“ benötigt.
+                </span>
                 <button
                   type="button"
-                  id="test-voice-typing-btn"
-                  className={voiceTypingActive ? 'btn btn-recording' : 'btn'}
-                  onClick={onToggleVoiceTyping}
+                  className="mini-btn active-choice"
+                  onClick={() => onRequestPermission('accessibility')}
                 >
-                  {voiceTypingActive ? <Square size={12} /> : <Mic size={13} />}
-                  {voiceTypingActive
-                    ? lang === 'de'
-                      ? 'Diktat stoppen & einfügen'
-                      : 'Stop & Paste Dictation'
-                    : lang === 'de'
-                      ? 'Voice Typing jetzt testen'
-                      : 'Test Voice Typing Now'}
+                  Freigeben
                 </button>
-                <span className="mono-ts">{dictations.length} Diktate gespeichert</span>
               </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                id="test-voice-typing-btn"
+                className={voiceTypingActive ? 'btn btn-recording' : 'btn'}
+                onClick={onToggleVoiceTyping}
+              >
+                {voiceTypingActive ? <Square size={12} /> : <Mic size={13} />}
+                {voiceTypingActive ? 'Diktat stoppen & einfügen' : 'Voice Typing testen'}
+              </button>
 
               {dictations.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 160, overflowY: 'auto' }}>
-                  {dictations.slice(0, 5).map((d) => (
-                    <div key={d.id} className="transcript-row" style={{ padding: '7px 10px' }}>
-                      <div className="transcript-meta">
-                        <span className="mono-ts">{d.target_app}</span>
-                        <span className="mono-ts">
-                          {new Date(d.created_at).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 12.5 }}>{d.cleaned_text}</div>
-                    </div>
-                  ))}
-                </div>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  onClick={() => setShowDictationHistory((v) => !v)}
+                >
+                  {showDictationHistory ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  Letzte Diktate ({dictations.length})
+                </button>
               )}
-            </section>
+            </div>
 
-            <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <h2 className="section-heading">Meeting-Verhalten</h2>
-              <label style={{ display: 'flex', gap: 9, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
+            {showDictationHistory && dictations.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 170, overflowY: 'auto' }}>
+                {dictations.slice(0, 6).map((d) => (
+                  <div key={d.id} className="transcript-row" style={{ padding: '7px 10px' }}>
+                    <div className="transcript-meta">
+                      <span className="mono-ts">{d.target_app}</span>
+                      <span className="mono-ts">
+                        {new Date(d.created_at).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12.3 }}>{d.cleaned_text}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 4: Meetings & Calendar */}
+      {activeTab === 'meetings' && (
+        <div className="two-col-grid" style={{ alignItems: 'start' }}>
+          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+            <h2 className="section-heading">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                <SlidersHorizontal size={15} />
+                Meeting-Erkennung & Darstellung
+              </span>
+            </h2>
+
+            <div className="transcript-row" style={{ gap: 10 }}>
+              <label style={{ display: 'flex', gap: 9, alignItems: 'flex-start', fontSize: 13, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
+                  style={{ marginTop: 3 }}
                   checked={profile.auto_record_meetings}
                   onChange={(e) =>
                     onSaveProfile({ ...profile, auto_record_meetings: e.target.checked })
                   }
                 />
-                Meetings bei erkanntem Call-/Mikrofon-Signal automatisch starten
+                <span>
+                  <strong>Meetings automatisch starten & beenden</strong>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                    Erkennt aktive Teams-, Zoom-, Meet-, FaceTime- & Huddle-Calls — und beendet die Aufnahme nach dem Auflegen automatisch (~35 s Nachlauf) inkl. KI-Zusammenfassung.
+                  </div>
+                </span>
               </label>
+
               <label style={{ display: 'flex', gap: 9, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -1172,14 +1351,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
                 Einwilligungs-Erinnerung (Consent-Hinweis) bei Meeting-Start anzeigen
               </label>
-            </section>
-          </div>
+            </div>
+
+            <div className="transcript-row" style={{ gap: 8 }}>
+              <div className="transcript-meta">
+                <strong>Breite der Meeting-Detailseite</strong>
+                <span className="mono-ts">
+                  {(profile.meeting_content_width || 'standard') === 'full'
+                    ? 'Füllen (100 %)'
+                    : (profile.meeting_content_width || 'standard') === 'wide'
+                      ? 'Breit (1120 px)'
+                      : 'Standard (820 px)'}
+                </span>
+              </div>
+              <div className="width-segmented-control" id="settings-width-control">
+                {(
+                  [
+                    { id: 'standard', label: 'Standard', hint: '820 px' },
+                    { id: 'wide', label: 'Breit', hint: '1120 px' },
+                    { id: 'full', label: 'Füllen', hint: '100 %' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`width-seg-btn ${(profile.meeting_content_width || 'standard') === opt.id ? 'active' : ''}`}
+                    onClick={() => onSaveProfile({ ...profile, meeting_content_width: opt.id })}
+                  >
+                    <span>{opt.label}</span>
+                    <span className="mono-ts">{opt.hint}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
 
           <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="section-heading" style={{ marginBottom: 0 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                 <Calendar size={15} />
-                Kalender (EventKit + ICS-Feeds)
+                Kalender (EventKit & ICS-Feeds)
               </span>
               <button
                 type="button"
@@ -1194,11 +1405,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   }
                 }}
               >
-                <RefreshCw size={13} />
+                <RefreshCw size={13} className={syncingCal ? 'spin-icon' : ''} />
                 {syncingCal ? 'Synchronisiere…' : 'Synchronisieren'}
               </button>
             </div>
-            <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            <p style={{ margin: 0, fontSize: 12.3, color: 'var(--text-secondary)' }}>
               Apple Kalender wird nativ per EventKit gelesen. Optional kannst du geheime <code>.ics</code>-Links (Google Calendar, Outlook) hinzufügen.
             </p>
 
@@ -1210,9 +1421,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="transcript-row"
                     style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
                   >
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <strong>{f.name}</strong>
-                      <div className="mono-ts">{f.ics_url}</div>
+                      <div className="mono-ts" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {f.ics_url}
+                      </div>
                     </div>
                     <button type="button" className="mini-btn" onClick={() => onDeleteCalendarFeed(f.id)}>
                       <Trash2 size={12} />
@@ -1254,9 +1467,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {/* TAB 4: System, Permissions & 1-Click In-App Updater */}
+      {/* TAB 5: MCP Server, Agent Governance & Privacy Shield */}
+      {activeTab === 'mcp' && (
+        <McpAndPrivacyView
+          embedded
+          lang={lang}
+          policy={mcpPolicy}
+          snippets={mcpSnippets}
+          auditLogs={mcpAuditLogs}
+          privacyRules={privacyRules}
+          onSavePolicy={onSaveMcpPolicy}
+          onInvokeInspector={onInvokeMcpInspector}
+          onTogglePrivacyRule={onTogglePrivacyRule}
+          onAddPrivacyRule={onAddPrivacyRule}
+          onDeletePrivacyRule={onDeletePrivacyRule}
+        />
+      )}
+
+      {/* TAB 6: System, Permissions & 1-Click In-App Updater */}
       {activeTab === 'system' && (
-        <div className="two-col-grid">
+        <div className="two-col-grid" style={{ alignItems: 'start' }}>
           <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
             <h2 className="section-heading">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -1295,9 +1525,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="transcript-row"
                 style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
               >
-                <div>
-                  <strong style={{ fontSize: 13 }}>{label}</strong>
-                </div>
+                <strong style={{ fontSize: 12.8 }}>{label}</strong>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                   <span className={`pill ${ok ? 'pill-sage' : 'pill-ochre'}`}>
                     {ok ? 'Erteilt' : 'Ausstehend'}
@@ -1315,7 +1543,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             ))}
 
-            {/* Persistent Local Code-Signing Card (Preserves macOS TCC permissions across all future updates!) */}
+            {/* Persistent Local Code-Signing Card */}
             <div
               className="transcript-row"
               id="persistent-signing-card"
@@ -1323,51 +1551,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             >
               <div className="transcript-meta">
                 <strong style={{ fontSize: 12.8 }}>
-                  Dauerhafte Berechtigungen bei Updates (Lokale Signatur)
+                  Dauerhafte Berechtigungen bei Updates
                 </strong>
                 <span
                   className={`pill ${telemetry.persistent_signing_ready ? 'pill-sage' : 'pill-ochre'}`}
                 >
-                  {telemetry.persistent_signing_ready
-                    ? 'Zertifikat aktiv'
-                    : 'Noch nicht eingerichtet'}
+                  {telemetry.persistent_signing_ready ? 'Zertifikat aktiv' : 'Einmalig einrichten'}
                 </span>
               </div>
               <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
                 {telemetry.persistent_signing_ready
-                  ? 'Das lokale Code-Signing-Zertifikat „backtext Local Signer“ ist im macOS-Schlüsselbund aktiv. Künftige In-App-Updates behalten automatisch alle Berechtigungen (Bedienungshilfen, Bildschirmaufnahme, Mikrofon).'
-                  : 'Erstelle einmalig ein lokales Code-Signing-Zertifikat („backtext Local Signer“) in deinem macOS-Schlüsselbund. Künftige In-App-Updates signieren damit automatisch — du musst Berechtigungen danach nie wieder neu erteilen!'}
+                  ? '„backtext Local Signer“ ist aktiv — künftige Updates behalten automatisch alle macOS-Berechtigungen.'
+                  : 'Erstelle einmalig das lokale Zertifikat „backtext Local Signer“, damit macOS nach künftigen Updates keine Rechte zurücksetzt.'}
               </p>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  id="setup-persistent-signing-btn"
-                  className="btn"
-                  disabled={signingBusy}
-                  onClick={async () => {
-                    setSigningBusy(true);
-                    setSigningFeedback(null);
-                    try {
-                      const res = await onSetupPersistentSigning();
-                      setSigningFeedback({ ok: res.ok, msg: res.message });
-                    } catch (err) {
-                      setSigningFeedback({
-                        ok: false,
-                        msg: err instanceof Error ? err.message : String(err),
-                      });
-                    } finally {
-                      setSigningBusy(false);
-                    }
-                  }}
-                >
-                  <ShieldCheck size={13} />
-                  {signingBusy
-                    ? 'Richte ein…'
-                    : telemetry.persistent_signing_ready
-                      ? 'App jetzt neu signieren'
-                      : 'Lokales Signatur-Zertifikat einrichten'}
-                </button>
-              </div>
+              <button
+                type="button"
+                id="setup-persistent-signing-btn"
+                className="btn"
+                style={{ alignSelf: 'flex-start' }}
+                disabled={signingBusy}
+                onClick={async () => {
+                  setSigningBusy(true);
+                  setSigningFeedback(null);
+                  try {
+                    const res = await onSetupPersistentSigning();
+                    setSigningFeedback({ ok: res.ok, msg: res.message });
+                  } catch (err) {
+                    setSigningFeedback({
+                      ok: false,
+                      msg: err instanceof Error ? err.message : String(err),
+                    });
+                  } finally {
+                    setSigningBusy(false);
+                  }
+                }}
+              >
+                <ShieldCheck size={13} />
+                {signingBusy
+                  ? 'Richte ein…'
+                  : telemetry.persistent_signing_ready
+                    ? 'App jetzt neu signieren'
+                    : 'Signatur-Zertifikat einrichten'}
+              </button>
               {signingFeedback && (
                 <div
                   className="mono-ts"
@@ -1385,42 +1610,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <h2 className="section-heading">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                 <Lock size={15} />
-                Sicherheit, Darstellung & In-App-Updates
+                Sicherheit & In-App-Updates
               </span>
-              <span className="pill pill-sage">v0.7.0</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '0.8.0'}</span>
             </h2>
-
-            <div className="transcript-row" style={{ gap: 8 }}>
-              <div className="transcript-meta">
-                <strong>Breite der Meeting-Detailseite</strong>
-                <span className="mono-ts">
-                  {(profile.meeting_content_width || 'standard') === 'full'
-                    ? 'Füllen (100 %)'
-                    : (profile.meeting_content_width || 'standard') === 'wide'
-                      ? 'Breit (1120 px)'
-                      : 'Standard (820 px)'}
-                </span>
-              </div>
-              <div className="width-segmented-control" id="settings-width-control">
-                {(
-                  [
-                    { id: 'standard', label: 'Standard', hint: '820 px' },
-                    { id: 'wide', label: 'Breit', hint: '1120 px' },
-                    { id: 'full', label: 'Füllen', hint: '100 %' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className={`width-seg-btn ${(profile.meeting_content_width || 'standard') === opt.id ? 'active' : ''}`}
-                    onClick={() => onSaveProfile({ ...profile, meeting_content_width: opt.id })}
-                  >
-                    <span>{opt.label}</span>
-                    <span className="mono-ts">{opt.hint}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
 
             <div className="transcript-row">
               <div className="transcript-meta">
@@ -1475,7 +1668,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </div>
               <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
-                Lädt neue macOS-Versionen direkt herunter, entfernt das Quarantine-Flag, signiert mit deinem lokalen Zertifikat, aktualisiert <code>/Applications/backtext.app</code> und startet automatisch neu.
+                Lädt neue macOS-Versionen direkt herunter, signiert lokal, aktualisiert <code>/Applications/backtext.app</code> und startet neu.
               </p>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1494,7 +1687,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     }
                   }}
                 >
-                  <RefreshCw size={13} />
+                  <RefreshCw size={13} className={checkingUpdate ? 'spin-icon' : ''} />
                   {checkingUpdate ? 'Prüfe Releases…' : 'Nach Updates suchen'}
                 </button>
 
@@ -1517,7 +1710,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <Download size={13} />
                     {installingUpdate
                       ? 'Installiere Update…'
-                      : `v${updateInfo.latest_version} jetzt installieren & neu starten`}
+                      : `v${updateInfo.latest_version} installieren & neu starten`}
                   </button>
                 )}
               </div>
@@ -1545,7 +1738,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               {updateInfo && updateInfo.release_notes && !updateProgress && (
                 <div style={{ fontSize: 11.8, color: 'var(--text-tertiary)', whiteSpace: 'pre-wrap' }}>
-                  {updateInfo.release_notes.slice(0, 260)}
+                  {updateInfo.release_notes.slice(0, 240)}
                 </div>
               )}
             </div>
@@ -1560,23 +1753,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </section>
         </div>
-      )}
-
-      {/* TAB 5: MCP Server, Agent Governance & Privacy Shield */}
-      {activeTab === 'mcp' && (
-        <McpAndPrivacyView
-          embedded
-          lang={lang}
-          policy={mcpPolicy}
-          snippets={mcpSnippets}
-          auditLogs={mcpAuditLogs}
-          privacyRules={privacyRules}
-          onSavePolicy={onSaveMcpPolicy}
-          onInvokeInspector={onInvokeMcpInspector}
-          onTogglePrivacyRule={onTogglePrivacyRule}
-          onAddPrivacyRule={onAddPrivacyRule}
-          onDeletePrivacyRule={onDeletePrivacyRule}
-        />
       )}
     </div>
   );

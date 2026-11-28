@@ -130,6 +130,12 @@ pub struct SafeClipboardObservation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DictationPreviewEvent {
+    AudioSnapshot { wav_path: String, elapsed_ms: u64 },
+    SimulatedPartial { text: String, elapsed_ms: u64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DictationCaptureResult {
     pub wav_path: Option<String>,
     pub duration_ms: u64,
@@ -140,6 +146,7 @@ pub struct DictationCaptureResult {
 pub struct DictationCaptureSession {
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     done_rx: Option<tokio::sync::oneshot::Receiver<DictationCaptureResult>>,
+    preview_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>>,
 }
 
 impl DictationCaptureSession {
@@ -150,7 +157,22 @@ impl DictationCaptureSession {
         Self {
             stop_tx: Some(stop_tx),
             done_rx: Some(done_rx),
+            preview_rx: None,
         }
+    }
+
+    pub fn with_preview(
+        mut self,
+        preview_rx: tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>,
+    ) -> Self {
+        self.preview_rx = Some(preview_rx);
+        self
+    }
+
+    pub fn take_preview_rx(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>> {
+        self.preview_rx.take()
     }
 
     pub async fn stop_and_finish(mut self) -> DictationCaptureResult {

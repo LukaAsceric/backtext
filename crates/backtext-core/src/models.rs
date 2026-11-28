@@ -620,6 +620,8 @@ pub struct AiProviderSettings {
     pub whisper_model_id: String,
     #[serde(default = "default_stt_max_chunk_secs")]
     pub stt_max_chunk_secs: u32,
+    #[serde(default = "default_stt_language")]
+    pub stt_language: String,
     #[serde(default = "default_meeting_template_id")]
     pub default_meeting_template_id: String,
     pub llm_provider: String,
@@ -662,7 +664,11 @@ fn default_whisper_model_id() -> String {
 }
 
 fn default_stt_max_chunk_secs() -> u32 {
-    5
+    12
+}
+
+fn default_stt_language() -> String {
+    "profile".to_string()
 }
 
 fn default_meeting_template_id() -> String {
@@ -712,6 +718,7 @@ impl Default for AiProviderSettings {
             stt_model: "whisper-large-v3-turbo (Apple Metal)".to_string(),
             whisper_model_id: default_whisper_model_id(),
             stt_max_chunk_secs: default_stt_max_chunk_secs(),
+            stt_language: default_stt_language(),
             default_meeting_template_id: default_meeting_template_id(),
             llm_provider: "hybrid_auto".to_string(),
             llm_model: "claude-sonnet-4-20250514".to_string(),

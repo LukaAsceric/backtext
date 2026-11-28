@@ -847,6 +847,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();
+        let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -861,12 +862,30 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                         break;
                     }
                     line_res = lines.next_line() => {
-                        if matches!(line_res, Ok(None) | Err(_)) {
-                            break;
+                        match line_res {
+                            Ok(Some(line)) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                                    if v["type"].as_str() == Some("preview") {
+                                        if let Some(wp) = v["wav_path"].as_str() {
+                                            let elapsed_ms = v["elapsed_ms"]
+                                                .as_u64()
+                                                .unwrap_or(started.elapsed().as_millis() as u64);
+                                            let _ = preview_tx.send(
+                                                DictationPreviewEvent::AudioSnapshot {
+                                                    wav_path: wp.to_string(),
+                                                    elapsed_ms,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) | Err(_) => break,
                         }
                     }
                 }
             }
+            drop(preview_tx);
             let mut final_res = DictationCaptureResult {
                 wav_path: None,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -897,7 +916,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             let _ = done_tx.send(final_res);
         });
 
-        Ok(DictationCaptureSession::new(stop_tx, done_rx))
+        Ok(DictationCaptureSession::new(stop_tx, done_rx).with_preview(preview_rx))
     }
 
     async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {

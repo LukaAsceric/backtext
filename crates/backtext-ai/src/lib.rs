@@ -261,23 +261,25 @@ impl HybridAiEngine {
 
         let title_rule = if needs_auto_title {
             if is_de {
-                "4. Da das Meeting bisher nur einen Platzhalter-Titel hat, beginne deine Antwort in der ALLERERSTEN Zeile exakt mit:\n   TITLE: <Prägnanter Meeting-Titel in 3–7 Wörtern ohne Anführungszeichen>\n   Danach eine Leerzeile, gefolgt von der eigentlichen Zusammenfassung.\n"
+                "5. Da das Meeting bisher nur einen Platzhalter-Titel hat, beginne deine Antwort in der ALLERERSTEN Zeile exakt mit:\n   TITLE: <Prägnanter Meeting-Titel in 3–7 Wörtern ohne Anführungszeichen>\n   Danach eine Leerzeile, gefolgt von der eigentlichen Zusammenfassung.\n"
             } else {
-                "4. Because the meeting only has a placeholder title, start the VERY FIRST line of your reply strictly with:\n   TITLE: <Concise 3–7 word meeting title without quotes>\n   Followed by a blank line and the actual summary.\n"
+                "5. Because the meeting only has a placeholder title, start the VERY FIRST line of your reply strictly with:\n   TITLE: <Concise 3–7 word meeting title without quotes>\n   Followed by a blank line and the actual summary.\n"
             }
         } else {
             ""
         };
 
+        let note_tag = if is_de { "[Notiz]" } else { "[Note]" };
         let sys_prompt = format!(
-            "Du bist backtext, ein präziser Meeting-Notiz-Enhancer im Granola-Stil. Nutze die eigenen Stichpunkte als Rückgrat und reichere sie mit Fakten aus Transkript und Folien an.\n\
-            {template_directive}\
+            "Du bist backtext, ein präziser Meeting-Notiz-Enhancer im Granola-Stil. Nutze die eigenen Stichpunkte des Nutzers als Rückgrat und reichere sie mit Fakten aus Transkript und Folien an.\n\
+            {template_directive}\n\
             WICHTIGE FORMATREGELN:\n\
-            1. Setze bei wichtigen Aussagen, Entscheidungen und Fakten direkt inline den exakten Transkript-Zeitstempel im Format [MM:SS] (z. B. [00:42], [02:15]), damit der Nutzer per Klick direkt zur Originalstelle im Transkript springen kann.\n\
-            2. Wenn im Meeting echte, konkrete Aufgaben vereinbart wurden, liste sie am Ende unter der Überschrift `### Action Items` strikt im Format:\n\
+            1. Übernimm alle relevanten Punkte aus „Eigene Notizen“ sinnvoll in die Zusammenfassung und kennzeichne jeden Punkt bzw. jede Information, die auf den eigenen Notizen des Nutzers beruht, direkt inline mit dem Marker {note_tag} (z. B. `- Budget-Freigabe bis Q3 abwarten {note_tag}` oder kombiniert mit Transkript-Beleg `{note_tag} [02:15]`). So sieht der Nutzer sofort, was aus seinen eigenen Notizen stammt.\n\
+            2. Setze bei Aussagen, Entscheidungen und Fakten aus dem Transkript direkt inline den exakten Transkript-Zeitstempel im Format [MM:SS] (z. B. [00:42], [02:15]), damit der Nutzer per Klick direkt zur Originalstelle im Transkript springen kann.\n\
+            3. Wenn im Meeting echte, konkrete Aufgaben vereinbart wurden, liste sie am Ende unter der Überschrift `### Action Items` strikt im Format:\n\
                - [ ] Verantwortlicher: Konkrete Aufgabe (Frist)\n\
                Wenn keine echten Aufgaben vereinbart wurden, lass den Abschnitt `### Action Items` komplett weg.\n\
-            3. Erfinde niemals Fakten oder Aufgaben, die nicht in Notizen, Transkript oder Folien vorkommen.\n\
+            4. Erfinde niemals Fakten oder Aufgaben, die nicht in Notizen, Transkript oder Folien vorkommen.\n\
             {title_rule}{dossier}"
         );
         let usr_prompt = format!(
@@ -421,14 +423,15 @@ impl HybridAiEngine {
                 });
                 match best_seg {
                     Some(seg) => md.push_str(&format!(
-                        "- **{}** [{:02}:{:02}] — *{}*: {}\n",
+                        "- **{}** {} [{:02}:{:02}] — *{}*: {}\n",
                         b,
+                        note_tag,
                         seg.start_ms / 60_000,
                         (seg.start_ms % 60_000) / 1000,
                         seg.speaker_name,
                         seg.text
                     )),
-                    None => md.push_str(&format!("- **{}**\n", b)),
+                    None => md.push_str(&format!("- **{}** {}\n", b, note_tag)),
                 }
             }
             md.push('\n');

@@ -456,28 +456,29 @@ pub fn run() {
                                             let scale = mon.scale_factor();
                                             let w_size = hud.outer_size().unwrap_or_else(|_| {
                                                 tauri::PhysicalSize::new(
-                                                    (360.0 * scale) as u32,
-                                                    (74.0 * scale) as u32,
+                                                    (476.0 * scale) as u32,
+                                                    (132.0 * scale) as u32,
                                                 )
                                             });
                                             let x = m_pos.x
                                                 + ((m_size.width as i32 - w_size.width as i32) / 2);
                                             let y = m_pos.y + m_size.height as i32
                                                 - w_size.height as i32
-                                                - (92.0 * scale) as i32;
+                                                - (84.0 * scale) as i32;
                                             let _ = hud.set_position(tauri::Position::Physical(
                                                 tauri::PhysicalPosition::new(x, y),
                                             ));
                                         }
                                         let _ = hud.show();
                                     }
-                                    // Keep HUD visible while listening or transcribing; auto-hide 2.6s after final confirmation
+                                    // Keep HUD visible while listening or transcribing; hide quickly on cancel or 2.6s after paste
                                     if !active && !status.contains("Transkribiert & bereinigt") {
+                                        let delay_ms = if status == "Abgebrochen" { 180 } else { 2600 };
                                         let handle_hide = app_handle_for_events.clone();
                                         let gen_ref = hud_gen.clone();
                                         tauri::async_runtime::spawn(async move {
                                             tokio::time::sleep(std::time::Duration::from_millis(
-                                                2600,
+                                                delay_ms,
                                             ))
                                             .await;
                                             if gen_ref.load(Ordering::SeqCst) == next_gen {

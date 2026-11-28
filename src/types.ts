@@ -375,6 +375,7 @@ export interface AiProviderSettings {
   stt_model: string;
   whisper_model_id: string;
   stt_max_chunk_secs: number;
+  stt_language?: 'profile' | 'de' | 'en' | 'auto' | string;
   llm_provider: string;
   llm_model: string;
   embedding_provider: string;

@@ -226,26 +226,46 @@ impl PlatformSensors for SimulatorPlatformSensors {
         out_wav_path: &str,
     ) -> Result<DictationCaptureSession> {
         let wav_owned = out_wav_path.to_string();
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();
+        let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
 
         tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let _ = stop_rx.await;
+            let full_sentence =
+                "Bitte fasse die wichtigsten Entscheidungen und offenen Action Items kompakt zusammen.";
+            let words: Vec<&str> = full_sentence.split_whitespace().collect();
+            let mut idx = 0usize;
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(320));
+
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = tick.tick() => {
+                        if idx < words.len() {
+                            idx += 1;
+                            let partial = words[..idx].join(" ");
+                            let _ = preview_tx.send(DictationPreviewEvent::SimulatedPartial {
+                                text: partial,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            });
+                        }
+                    }
+                }
+            }
+            drop(preview_tx);
+
             let dur_ms = started.elapsed().as_millis().max(600) as u64;
             let _ = write_synthetic_voice_wav(&wav_owned, 145.0, 2);
             let _ = done_tx.send(DictationCaptureResult {
                 wav_path: Some(wav_owned),
                 duration_ms: dur_ms,
-                simulated_text: Some(
-                    "Bitte fasse die wichtigsten Entscheidungen und offenen Action Items kompakt zusammen."
-                        .into(),
-                ),
+                simulated_text: Some(full_sentence.into()),
                 error: None,
             });
         });
 
-        Ok(DictationCaptureSession::new(stop_tx, done_rx))
+        Ok(DictationCaptureSession::new(stop_tx, done_rx).with_preview(preview_rx))
     }
 
     async fn paste_text_at_cursor(&self, _text: &str) -> Result<bool> {

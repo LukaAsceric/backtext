@@ -16,6 +16,7 @@ pub enum BacktextEvent {
         confidence: f32,
     },
     TranscriptSegmentAdded(TranscriptSegment),
+    TranscriptSegmentUpdated(TranscriptSegment),
     ParticipantUpdated {
         meeting_id: String,
         participant: MeetingParticipant,

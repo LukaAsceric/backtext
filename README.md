@@ -89,7 +89,7 @@ flowchart LR
 
 ## Installation auf macOS (Apple Silicon M1–M5)
 
-1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_0.7.0_macos_arm64.dmg`** herunter.
+1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_0.8.0_macos_arm64.dmg`** herunter.
 2. Ziehe **`backtext.app`** in deinen `/Applications`-Ordner (`backtext-mcp`, `backtext-macos-sensor`, `whisper-cli` und `whisper-server` sind bereits vollständig im Bundle integriert).
 3. Entferne vor dem allerersten Start einmalig das macOS-Quarantäne-Attribut (oder starte die enthaltene `.command`-Hilfsdatei im DMG):
    ```bash

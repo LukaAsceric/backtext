@@ -64,6 +64,7 @@ pub struct MeetingDetector {
     pub candidate_hold_secs: i64,
     pub cooldown_grace_secs: i64,
     pub suppress_auto_until: Option<DateTime<Utc>>,
+    pub auto_end_armed: bool,
 }
 
 impl Default for MeetingDetector {
@@ -71,8 +72,9 @@ impl Default for MeetingDetector {
         Self {
             phase: DetectorPhase::Idle,
             candidate_hold_secs: 3,
-            cooldown_grace_secs: 45,
+            cooldown_grace_secs: 35,
             suppress_auto_until: None,
+            auto_end_armed: false,
         }
     }
 }
@@ -113,6 +115,7 @@ impl MeetingDetector {
 
         let confidence = Self::compute_signal_confidence(signal, matched_cal);
         let is_live_signal = confidence >= 0.75;
+        let has_external_call = signal.microphone_in_use || signal.detected_meeting_app.is_some();
 
         let inferred_app = signal
             .detected_meeting_app
@@ -158,6 +161,7 @@ impl MeetingDetector {
                     return DetectorTransition::None;
                 }
                 if (now - since).num_seconds() >= self.candidate_hold_secs && auto_record {
+                    self.auto_end_armed = true;
                     return DetectorTransition::StartMeeting {
                         title: title_hint,
                         app: app_hint,
@@ -171,7 +175,10 @@ impl MeetingDetector {
                 meeting_id,
                 started_at,
             } => {
-                if !signal.microphone_in_use && signal.detected_meeting_app.is_none() {
+                if has_external_call {
+                    // External call app/mic observed during recording -> arm automatic end detection!
+                    self.auto_end_armed = true;
+                } else if self.auto_end_armed {
                     self.phase = DetectorPhase::GraceCooldown {
                         meeting_id,
                         started_at,
@@ -185,7 +192,7 @@ impl MeetingDetector {
                 started_at,
                 quiet_since,
             } => {
-                if is_live_signal || signal.microphone_in_use {
+                if is_live_signal || has_external_call {
                     // Reconnected within grace window — seamlessly resume!
                     self.phase = DetectorPhase::Active {
                         meeting_id,
@@ -195,6 +202,7 @@ impl MeetingDetector {
                 }
                 if (now - quiet_since).num_seconds() >= self.cooldown_grace_secs {
                     self.phase = DetectorPhase::Idle;
+                    self.auto_end_armed = false;
                     return DetectorTransition::EndMeeting { meeting_id };
                 }
                 DetectorTransition::None
@@ -212,10 +220,12 @@ impl MeetingDetector {
 
     pub fn mark_idle(&mut self) {
         self.phase = DetectorPhase::Idle;
+        self.auto_end_armed = false;
     }
 
     pub fn mark_manually_stopped(&mut self, now: DateTime<Utc>, suppress_secs: i64) {
         self.phase = DetectorPhase::Idle;
+        self.auto_end_armed = false;
         self.suppress_auto_until = Some(now + chrono::Duration::seconds(suppress_secs));
     }
 }
@@ -229,6 +239,7 @@ struct UnknownCluster {
     label: String,
     centroid: Vec<f32>,
     samples: u32,
+    diarization_tag: Option<String>,
     visual_name_votes: HashMap<String, u32>,
     resolved_person: Option<(Option<String>, String, IdentificationSource, f32)>,
 }
@@ -238,6 +249,7 @@ pub struct SpeakerAttributionSession {
     pub self_name: String,
     pub calendar_attendees: Vec<(String, String)>, // (name, email)
     clusters: Vec<UnknownCluster>,
+    last_remote_cluster_idx: Option<usize>,
     talk_time_by_label: HashMap<String, u64>,
 }
 
@@ -252,15 +264,28 @@ impl SpeakerAttributionSession {
             self_name: self_name.into(),
             calendar_attendees,
             clusters: Vec::new(),
+            last_remote_cluster_idx: None,
             talk_time_by_label: HashMap::new(),
         }
+    }
+
+    fn remote_calendar_attendees(&self) -> Vec<&(String, String)> {
+        let self_low = self.self_name.trim().to_lowercase();
+        self.calendar_attendees
+            .iter()
+            .filter(|(name, _)| {
+                let n = name.trim().to_lowercase();
+                !n.is_empty() && n != self_low && !n.contains("(ich)")
+            })
+            .collect()
     }
 
     /// Attributes an incoming speech segment using 4-stage multi-modal sensor fusion:
     /// 1. Microphone channel -> verified Self
     /// 2. System channel + Voiceprint Cosine Match (boosted by Calendar attendees)
     /// 3. Visual Active-Speaker tile correlation (OCR / Accessibility active border)
-    /// 4. Online speaker embedding clustering (`SPK_1`, `SPK_2`, ...)
+    /// 4. Conservative online speaker embedding clustering (`SPK_1`, `SPK_2`, ...)
+    ///    with anti-fragmentation safeguards so 1:1 / 2-person calls never spawn phantom speakers.
     pub fn attribute_segment(
         &mut self,
         storage: &StorageEngine,
@@ -303,6 +328,13 @@ impl SpeakerAttributionSession {
             };
             return Ok((seg, participant));
         }
+
+        // Separate synthetic STT diarization hints (`DG_SPK_0`) from real human visual speaker names
+        let (diarization_tag, real_visual_name) = match visual_active_speaker_hint.map(|s| s.trim()) {
+            Some(h) if h.starts_with("DG_SPK_") || h.starts_with("SPK_") => (Some(h), None),
+            Some(h) if !h.is_empty() => (None, Some(h)),
+            _ => (None, None),
+        };
 
         // Stage 2: Check known Voiceprints in Storage (with Calendar Email Prior Boost)
         let cal_emails: Vec<String> = self
@@ -359,78 +391,128 @@ impl SpeakerAttributionSession {
             return Ok((seg, participant));
         }
 
-        // Stage 3 & 4: Online Voice Clustering + Visual Active-Speaker Tile Fusion
-        let mut matched_idx: Option<usize> = None;
-        let mut best_sim = 0.0_f32;
+        // Stage 3 & 4: Conservative Online Voice Clustering + Visual Active-Speaker Tile Fusion
+        let word_count = text.split_whitespace().count();
+        let is_short_snippet = duration_ms < 2_200 || word_count < 4;
+        let remote_attendees = self.remote_calendar_attendees();
+        let max_acoustic_clusters = if remote_attendees.len() == 1 && diarization_tag.is_none() {
+            // 1:1 calendar call with exactly 1 remote invitee -> never fracture into phantom speakers
+            1usize
+        } else {
+            4usize
+        };
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_sim = -1.0_f32;
         for (idx, cluster) in self.clusters.iter().enumerate() {
+            if let Some(tag) = diarization_tag {
+                if cluster.diarization_tag.as_deref() == Some(tag) {
+                    best_idx = Some(idx);
+                    best_sim = 1.0;
+                    break;
+                }
+            }
             let sim = cosine_similarity(voice_embedding, &cluster.centroid);
-            if sim >= 0.74 && sim > best_sim {
+            if sim > best_sim {
                 best_sim = sim;
-                matched_idx = Some(idx);
+                best_idx = Some(idx);
             }
         }
 
-        let idx = match matched_idx {
-            Some(i) => {
-                let c = &mut self.clusters[i];
-                c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
-                c.samples += 1;
-                i
-            }
-            None => {
-                let next_num = self.clusters.len() + 1;
-                let mut centroid = voice_embedding.to_vec();
-                l2_normalize(&mut centroid);
-                self.clusters.push(UnknownCluster {
-                    label: format!("SPK_{next_num}"),
-                    centroid,
-                    samples: 1,
-                    visual_name_votes: HashMap::new(),
-                    resolved_person: None,
-                });
-                self.clusters.len() - 1
-            }
+        // Only spawn a new unknown speaker cluster when:
+        // - No cluster exists yet, OR
+        // - Deepgram diarization explicitly reports a new speaker tag, OR
+        // - Segment is substantial (>= 2.2s and >= 4 words), clearly distinct (sim < 0.48),
+        //   and we are below the conservative cluster cap.
+        let should_spawn_new = if self.clusters.is_empty() {
+            true
+        } else if diarization_tag.is_some() && best_sim < 0.99 {
+            true
+        } else if is_short_snippet {
+            false
+        } else {
+            best_sim < 0.48 && self.clusters.len() < max_acoustic_clusters
         };
 
-        // Accumulate visual active-speaker cue if Zoom/Meet/Teams highlights a speaker tile
-        if let Some(raw_visual_name) = visual_active_speaker_hint {
-            let clean_name = raw_visual_name.trim();
-            if !clean_name.is_empty() {
-                let votes = {
-                    let c = &mut self.clusters[idx];
-                    let entry = c.visual_name_votes.entry(clean_name.to_string()).or_insert(0);
-                    *entry += 1;
-                    *entry
-                };
+        let idx = if !should_spawn_new {
+            let target = best_idx
+                .or(self.last_remote_cluster_idx)
+                .unwrap_or(0);
+            // Only reinforce centroid with reliable matches (>= 0.56) and non-trivial audio
+            if best_sim >= 0.56 && duration_ms >= 1_600 {
+                let c = &mut self.clusters[target];
+                c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
+                c.samples += 1;
+            }
+            target
+        } else {
+            let next_num = self.clusters.len() + 1;
+            let mut centroid = voice_embedding.to_vec();
+            l2_normalize(&mut centroid);
 
-                let is_on_calendar = self
+            // If this is a 1:1 calendar call (1 remote invitee) and no visual name yet,
+            // pre-resolve cluster 1 from the calendar invitee so the real name appears immediately!
+            let cal_resolved = if next_num == 1 && remote_attendees.len() == 1 && real_visual_name.is_none() {
+                let (cal_name, _cal_email) = remote_attendees[0];
+                Some((
+                    None,
+                    cal_name.clone(),
+                    IdentificationSource::CalendarPrior,
+                    0.85,
+                ))
+            } else {
+                None
+            };
+
+            self.clusters.push(UnknownCluster {
+                label: format!("SPK_{next_num}"),
+                centroid,
+                samples: 1,
+                diarization_tag: diarization_tag.map(|s| s.to_string()),
+                visual_name_votes: HashMap::new(),
+                resolved_person: cal_resolved,
+            });
+            self.clusters.len() - 1
+        };
+
+        self.last_remote_cluster_idx = Some(idx);
+
+        // Accumulate visual active-speaker cue if Zoom/Meet/Teams highlights a speaker tile
+        if let Some(clean_name) = real_visual_name {
+            let votes = {
+                let c = &mut self.clusters[idx];
+                let entry = c.visual_name_votes.entry(clean_name.to_string()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+
+            let is_on_calendar = self
+                .calendar_attendees
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(clean_name));
+
+            // Promote cluster if visual speaker matches calendar invitee (1+ hit) or 2+ consistent hits
+            if votes >= 2 || is_on_calendar {
+                let cal_email = self
                     .calendar_attendees
                     .iter()
-                    .any(|(n, _)| n.eq_ignore_ascii_case(clean_name));
-
-                // Promote cluster if visual speaker matches calendar invitee (1+ hit) or 2+ consistent hits
-                if votes >= 2 || is_on_calendar {
-                    let cal_email = self
-                        .calendar_attendees
-                        .iter()
-                        .find(|(n, _)| n.eq_ignore_ascii_case(clean_name))
-                        .map(|(_, e)| e.as_str());
-                    let centroid_copy = self.clusters[idx].centroid.clone();
-                    let label_copy = self.clusters[idx].label.clone();
-                    let learned_person = storage.assign_speaker_identity(
-                        &self.meeting_id,
-                        &label_copy,
-                        clean_name,
-                        cal_email,
-                        Some(&centroid_copy),
-                    )?;
-                    self.clusters[idx].resolved_person = Some((
-                        Some(learned_person.id),
-                        learned_person.full_name,
-                        IdentificationSource::VisualActiveSpeaker,
-                        0.90,
-                    ));
-                }
+                    .find(|(n, _)| n.eq_ignore_ascii_case(clean_name))
+                    .map(|(_, e)| e.as_str());
+                let centroid_copy = self.clusters[idx].centroid.clone();
+                let label_copy = self.clusters[idx].label.clone();
+                let learned_person = storage.assign_speaker_identity(
+                    &self.meeting_id,
+                    &label_copy,
+                    clean_name,
+                    cal_email,
+                    Some(&centroid_copy),
+                )?;
+                self.clusters[idx].resolved_person = Some((
+                    Some(learned_person.id),
+                    learned_person.full_name,
+                    IdentificationSource::VisualActiveSpeaker,
+                    0.90,
+                ));
             }
         }
 
@@ -592,6 +674,7 @@ mod tests {
             candidate_hold_secs: 3,
             cooldown_grace_secs: 30,
             suppress_auto_until: None,
+            auto_end_armed: false,
         };
         let t0 = Utc::now();
         let active_sig = AudioEnvironmentSignal {
@@ -627,6 +710,60 @@ mod tests {
             tr_end,
             DetectorTransition::EndMeeting {
                 meeting_id: "mtg_test".into()
+            }
+        );
+    }
+
+    #[test]
+    fn detector_protects_manual_solo_notes_but_auto_ends_manually_started_calls() {
+        let mut det = MeetingDetector {
+            phase: DetectorPhase::Idle,
+            candidate_hold_secs: 3,
+            cooldown_grace_secs: 20,
+            suppress_auto_until: None,
+            auto_end_armed: false,
+        };
+        let t0 = Utc::now();
+        let quiet_sig = AudioEnvironmentSignal {
+            microphone_in_use: false,
+            system_audio_active: false,
+            detected_meeting_app: None,
+            detected_meeting_title: None,
+            has_call_controls_ui: false,
+        };
+        let call_sig = AudioEnvironmentSignal {
+            microphone_in_use: true,
+            system_audio_active: true,
+            detected_meeting_app: Some("Microsoft Teams".into()),
+            detected_meeting_title: Some("Standup".into()),
+            has_call_controls_ui: true,
+        };
+
+        // Manually started in-person meeting without any external call app stays active
+        det.mark_active("mtg_solo".into(), t0);
+        assert_eq!(
+            det.evaluate_tick(t0 + Duration::seconds(5), &quiet_sig, &[], true),
+            DetectorTransition::None
+        );
+        assert_eq!(
+            det.evaluate_tick(t0 + Duration::seconds(60), &quiet_sig, &[], true),
+            DetectorTransition::None
+        );
+
+        // Once Teams call is observed during manual meeting, hanging up arms & triggers auto-end
+        assert_eq!(
+            det.evaluate_tick(t0 + Duration::seconds(70), &call_sig, &[], true),
+            DetectorTransition::None
+        );
+        assert!(det.auto_end_armed);
+        assert_eq!(
+            det.evaluate_tick(t0 + Duration::seconds(80), &quiet_sig, &[], true),
+            DetectorTransition::None
+        );
+        assert_eq!(
+            det.evaluate_tick(t0 + Duration::seconds(105), &quiet_sig, &[], true),
+            DetectorTransition::EndMeeting {
+                meeting_id: "mtg_solo".into()
             }
         );
     }
@@ -689,6 +826,66 @@ mod tests {
             part_sophie.identification_source,
             IdentificationSource::VisualActiveSpeaker
         );
+    }
+
+    #[test]
+    fn anti_phantom_clustering_keeps_single_remote_speaker_stable_across_variations() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let mut session = SpeakerAttributionSession::new("mtg_two_person", "Luka", vec![]);
+
+        let mut base = vec![0.0_f32; EMBEDDING_DIM];
+        base[0] = 0.80;
+        base[1] = 0.60;
+        l2_normalize(&mut base);
+
+        // Same speaker with moderate pitch/intonation drift (~0.62 cosine sim — previously spawned SPK_2!)
+        let mut drift = vec![0.0_f32; EMBEDDING_DIM];
+        drift[0] = 0.55;
+        drift[1] = 0.35;
+        drift[2] = 0.75;
+        l2_normalize(&mut drift);
+
+        // Short noisy backchannel ("Ja, genau.") with very different embedding
+        let mut short_noise = vec![0.0_f32; EMBEDDING_DIM];
+        short_noise[10] = 1.0;
+
+        let (s1, _) = session
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                0,
+                4000,
+                "Wir schauen uns heute die neuen Quartalszahlen zusammen an.",
+                &base,
+                None,
+            )
+            .unwrap();
+        let (s2, _) = session
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                4500,
+                8500,
+                "Und danach gehen wir noch die offenen Punkte aus dem Sprint durch.",
+                &drift,
+                None,
+            )
+            .unwrap();
+        let (s3, _) = session
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                9000,
+                10_200,
+                "Ja, genau.",
+                &short_noise,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(s1.speaker_label, "SPK_1");
+        assert_eq!(s2.speaker_label, "SPK_1", "Moderate voice drift must not spawn phantom SPK_2");
+        assert_eq!(s3.speaker_label, "SPK_1", "Short backchannel must not spawn phantom speaker");
     }
 
     #[test]

@@ -10,6 +10,7 @@ import {
   X,
   MessageSquare,
 } from 'lucide-react';
+import { parseContactFromEmail } from '../lib/emailParser';
 import type { ContextEpisode, Language, Meeting, Person } from '../types';
 
 export interface PersonUpsertInput {
@@ -47,6 +48,9 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
   const [email, setEmail] = useState('');
   const [company, setCompany] = useState('');
   const [roleNotes, setRoleNotes] = useState('');
+  const [nameTouched, setNameTouched] = useState(false);
+  const [companyTouched, setCompanyTouched] = useState(false);
+  const [derivedHint, setDerivedHint] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const openCreate = () => {
@@ -55,6 +59,9 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
     setEmail('');
     setCompany('');
     setRoleNotes('');
+    setNameTouched(false);
+    setCompanyTouched(false);
+    setDerivedHint(false);
     setFormOpen(true);
   };
 
@@ -64,7 +71,25 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
     setEmail(p.email ?? '');
     setCompany(p.company ?? '');
     setRoleNotes(p.role_notes ?? '');
+    setNameTouched(Boolean(p.full_name));
+    setCompanyTouched(Boolean(p.company));
+    setDerivedHint(false);
     setFormOpen(true);
+  };
+
+  const handleEmailChange = (nextEmail: string) => {
+    setEmail(nextEmail);
+    const parsed = parseContactFromEmail(nextEmail);
+    let didDerive = false;
+    if (!nameTouched && parsed.fullName) {
+      setFullName(parsed.fullName);
+      didDerive = true;
+    }
+    if (!companyTouched && parsed.company) {
+      setCompany(parsed.company);
+      didDerive = true;
+    }
+    setDerivedHint(didDerive);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -126,14 +151,32 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
                   ? 'Neuen Kontakt anlegen'
                   : 'Create New Contact'}
             </span>
-            <button type="button" className="mini-btn" onClick={() => setFormOpen(false)}>
-              <X size={12} />
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {derivedHint && (
+                <span className="pill pill-sage" style={{ fontSize: 11 }}>
+                  {lang === 'de' ? 'Name & Firma aus E-Mail abgeleitet' : 'Derived from email'}
+                </span>
+              )}
+              <button type="button" className="mini-btn" onClick={() => setFormOpen(false)}>
+                <X size={12} />
+              </button>
+            </div>
           </div>
           <form
             onSubmit={handleSubmit}
             style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}
           >
+            <label style={{ fontSize: 12.2, fontWeight: 600 }}>
+              {lang === 'de' ? 'E-Mail (leitet Name & Firma ab)' : 'Email (auto-fills Name & Company)'}
+              <input
+                id="person-email-input"
+                className="input-field"
+                style={{ marginTop: 4 }}
+                value={email}
+                onChange={(e) => handleEmailChange(e.target.value)}
+                placeholder="vorname.nachname@firma.de"
+              />
+            </label>
             <label style={{ fontSize: 12.2, fontWeight: 600 }}>
               {lang === 'de' ? 'Vor- & Nachname *' : 'Full Name *'}
               <input
@@ -141,20 +184,12 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
                 className="input-field"
                 style={{ marginTop: 4 }}
                 value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
+                onChange={(e) => {
+                  setFullName(e.target.value);
+                  setNameTouched(e.target.value.trim().length > 0);
+                }}
                 placeholder="z. B. Tobias Richter"
                 required
-              />
-            </label>
-            <label style={{ fontSize: 12.2, fontWeight: 600 }}>
-              {lang === 'de' ? 'E-Mail' : 'Email'}
-              <input
-                id="person-email-input"
-                className="input-field"
-                style={{ marginTop: 4 }}
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@firma.de"
               />
             </label>
             <label style={{ fontSize: 12.2, fontWeight: 600 }}>
@@ -164,7 +199,10 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
                 className="input-field"
                 style={{ marginTop: 4 }}
                 value={company}
-                onChange={(e) => setCompany(e.target.value)}
+                onChange={(e) => {
+                  setCompany(e.target.value);
+                  setCompanyTouched(e.target.value.trim().length > 0);
+                }}
                 placeholder="z. B. Produkt & Design"
               />
             </label>

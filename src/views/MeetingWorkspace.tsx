@@ -45,6 +45,7 @@ import { formatDurationMs, sourceBadgeLabel, t } from '../lib/i18n';
 import { RecipeChatBar } from '../components/RecipeChatBar';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { RichNotepad } from '../components/RichNotepad';
+import { parseContactFromEmail } from '../lib/emailParser';
 
 export interface MeetingTemplateDraft {
   id?: string;
@@ -101,6 +102,7 @@ interface MeetingWorkspaceProps {
     displayName: string,
     email?: string,
     personId?: string,
+    company?: string,
   ) => Promise<void>;
   onRemoveParticipant: (meetingId: string, speakerLabel: string) => Promise<void>;
   onRunMeetingChat: (meetingId: string, input: string, recipeSlug?: string) => Promise<void>;
@@ -224,6 +226,9 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [renameValue, setRenameValue] = useState('');
   const [newPartName, setNewPartName] = useState('');
   const [newPartEmail, setNewPartEmail] = useState('');
+  const [newPartCompany, setNewPartCompany] = useState('');
+  const [partNameTouched, setPartNameTouched] = useState(false);
+  const [partCompanyTouched, setPartCompanyTouched] = useState(false);
   const [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
@@ -1235,38 +1240,48 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   </div>
 
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {current.participants.map((p) => (
-                      <div
-                        key={p.speaker_label}
-                        className="participant-chip"
-                        title={`${sourceBadgeLabel(p.identification_source, lang)} (${Math.round(p.confidence * 100)}%)${p.email ? ` · ${p.email}` : ''}`}
-                      >
-                        <button
-                          type="button"
-                          className="participant-chip-main"
-                          style={{ cursor: p.is_self ? 'default' : 'pointer' }}
-                          onClick={() => {
-                            if (!p.is_self) {
-                              setRenamingLabel(p.speaker_label);
-                              setRenameValue(p.display_name);
-                            }
-                          }}
+                    {current.participants.map((p) => {
+                      const talkHint =
+                        !p.is_self && p.talk_time_ms >= 1000
+                          ? formatDurationMs(p.talk_time_ms)
+                          : !p.is_self && p.identification_source === 'unidentified_cluster'
+                            ? lang === 'de'
+                              ? 'Benennen'
+                              : 'Rename'
+                            : null;
+                      return (
+                        <div
+                          key={p.speaker_label}
+                          className="participant-chip"
+                          title={`${sourceBadgeLabel(p.identification_source, lang)} (${Math.round(p.confidence * 100)}%)${p.email ? ` · ${p.email}` : ''}`}
                         >
-                          <span>{p.display_name}</span>
-                          <span className="mono-ts">· {Math.round(p.confidence * 100)}%</span>
-                        </button>
-                        {!p.is_self && (
                           <button
                             type="button"
-                            className="participant-remove-btn"
-                            title={lang === 'de' ? 'Aus Meeting entfernen' : 'Remove from meeting'}
-                            onClick={() => onRemoveParticipant(current.id, p.speaker_label)}
+                            className="participant-chip-main"
+                            style={{ cursor: p.is_self ? 'default' : 'pointer' }}
+                            onClick={() => {
+                              if (!p.is_self) {
+                                setRenamingLabel(p.speaker_label);
+                                setRenameValue(p.display_name);
+                              }
+                            }}
                           >
-                            <X size={11} />
+                            <span>{p.display_name}</span>
+                            {talkHint && <span className="mono-ts">· {talkHint}</span>}
                           </button>
-                        )}
-                      </div>
-                    ))}
+                          {!p.is_self && (
+                            <button
+                              type="button"
+                              className="participant-remove-btn"
+                              title={lang === 'de' ? 'Aus Meeting entfernen' : 'Remove from meeting'}
+                              onClick={() => onRemoveParticipant(current.id, p.speaker_label)}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
 
                   {renamingLabel && (
@@ -1315,7 +1330,13 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                             className="mini-btn"
                             style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                             onClick={() =>
-                              onAddParticipant(current.id, per.full_name, per.email ?? undefined, per.id)
+                              onAddParticipant(
+                                current.id,
+                                per.full_name,
+                                per.email ?? undefined,
+                                per.id,
+                                per.company ?? undefined,
+                              )
                             }
                           >
                             <Plus size={11} />
@@ -1326,7 +1347,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     </div>
                   )}
 
-                  {/* Add New Participant Form */}
+                  {/* Add New Participant Form (Email auto-derives First Name, Last Name & Company) */}
                   <form
                     style={{
                       display: 'flex',
@@ -1344,26 +1365,59 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                         current.id,
                         newPartName.trim(),
                         newPartEmail.trim() || undefined,
+                        undefined,
+                        newPartCompany.trim() || undefined,
                       );
                       setNewPartName('');
                       setNewPartEmail('');
+                      setNewPartCompany('');
+                      setPartNameTouched(false);
+                      setPartCompanyTouched(false);
                     }}
                   >
                     <input
-                      id="add-participant-name-input"
-                      className="input-field"
-                      style={{ flex: '1 1 160px', padding: '5px 9px', fontSize: 12.5 }}
-                      value={newPartName}
-                      onChange={(e) => setNewPartName(e.target.value)}
-                      placeholder={lang === 'de' ? 'Teilnehmer-Name…' : 'Participant name…'}
-                    />
-                    <input
                       id="add-participant-email-input"
                       className="input-field"
-                      style={{ flex: '1 1 170px', padding: '5px 9px', fontSize: 12.5 }}
+                      style={{ flex: '1 1 180px', padding: '5px 9px', fontSize: 12.5 }}
                       value={newPartEmail}
-                      onChange={(e) => setNewPartEmail(e.target.value)}
-                      placeholder={lang === 'de' ? 'E-Mail (optional)' : 'Email (optional)'}
+                      onChange={(e) => {
+                        const nextEmail = e.target.value;
+                        setNewPartEmail(nextEmail);
+                        const parsed = parseContactFromEmail(nextEmail);
+                        if (!partNameTouched && parsed.fullName) {
+                          setNewPartName(parsed.fullName);
+                        }
+                        if (!partCompanyTouched && parsed.company) {
+                          setNewPartCompany(parsed.company);
+                        }
+                      }}
+                      placeholder={
+                        lang === 'de'
+                          ? 'E-Mail (leitet Name & Firma ab)…'
+                          : 'Email (auto-fills name & company)…'
+                      }
+                    />
+                    <input
+                      id="add-participant-name-input"
+                      className="input-field"
+                      style={{ flex: '1 1 150px', padding: '5px 9px', fontSize: 12.5 }}
+                      value={newPartName}
+                      onChange={(e) => {
+                        setNewPartName(e.target.value);
+                        setPartNameTouched(e.target.value.trim().length > 0);
+                      }}
+                      placeholder={lang === 'de' ? 'Vor- & Nachname…' : 'Full name…'}
+                    />
+                    <input
+                      id="add-participant-company-input"
+                      className="input-field"
+                      style={{ flex: '1 1 130px', padding: '5px 9px', fontSize: 12.5 }}
+                      value={newPartCompany}
+                      onChange={(e) => {
+                        setNewPartCompany(e.target.value);
+                        setPartCompanyTouched(e.target.value.trim().length > 0);
+                      }}
+                      placeholder={lang === 'de' ? 'Firma (optional)' : 'Company (optional)'}
                     />
                     <button
                       type="submit"

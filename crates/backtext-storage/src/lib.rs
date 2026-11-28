@@ -894,6 +894,7 @@ impl StorageEngine {
         meeting_id: &str,
         display_name: &str,
         email: Option<&str>,
+        company: Option<&str>,
         existing_person_id: Option<&str>,
     ) -> Result<Option<MeetingDetail>> {
         let clean_name = display_name.trim();
@@ -904,6 +905,10 @@ impl StorageEngine {
             .map(|e| e.trim())
             .filter(|e| !e.is_empty())
             .map(|e| e.to_string());
+        let clean_company = company
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_string());
 
         let persons = self.list_persons()?;
         let matched = existing_person_id
@@ -925,6 +930,9 @@ impl StorageEngine {
             if clean_email.is_some() && p.email.is_none() {
                 p.email = clean_email.clone();
             }
+            if clean_company.is_some() && p.company.is_none() {
+                p.company = clean_company.clone();
+            }
             self.upsert_person(&p)?;
             p
         } else {
@@ -932,7 +940,7 @@ impl StorageEngine {
                 id: format!("per_{}", uuid::Uuid::new_v4().simple()),
                 full_name: clean_name.to_string(),
                 email: clean_email.clone(),
-                company: None,
+                company: clean_company.clone(),
                 role_notes: "Manuell als Meeting-Teilnehmer hinzugefügt.".into(),
                 voiceprint_samples: 0,
                 voiceprint_confidence: 0.0,
