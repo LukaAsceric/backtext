@@ -239,9 +239,14 @@ struct UnknownCluster {
     label: String,
     centroid: Vec<f32>,
     samples: u32,
-    diarization_tag: Option<String>,
     visual_name_votes: HashMap<String, u32>,
     resolved_person: Option<(Option<String>, String, IdentificationSource, f32)>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSpeakerCandidate {
+    centroid: Vec<f32>,
+    hits: u32,
 }
 
 pub struct SpeakerAttributionSession {
@@ -250,6 +255,11 @@ pub struct SpeakerAttributionSession {
     pub calendar_attendees: Vec<(String, String)>, // (name, email)
     clusters: Vec<UnknownCluster>,
     last_remote_cluster_idx: Option<usize>,
+    /// Tracks Deepgram per-chunk diarization tags (`DG_SPK_0`, `DG_SPK_1`, ...) -> cluster idx
+    /// within the CURRENT audio chunk only, preventing cross-chunk tag-reset speaker swaps
+    /// while enforcing cannot-link separation between distinct tags inside the same chunk.
+    chunk_tag_to_cluster: HashMap<String, usize>,
+    pending_candidate: Option<PendingSpeakerCandidate>,
     talk_time_by_label: HashMap<String, u64>,
 }
 
@@ -265,8 +275,17 @@ impl SpeakerAttributionSession {
             calendar_attendees,
             clusters: Vec::new(),
             last_remote_cluster_idx: None,
+            chunk_tag_to_cluster: HashMap::new(),
+            pending_candidate: None,
             talk_time_by_label: HashMap::new(),
         }
+    }
+
+    /// Marks the start of a new independent audio chunk so per-chunk STT diarization tags
+    /// (e.g. Deepgram resetting `DG_SPK_0` on every WAV upload) are matched acoustically
+    /// across chunks instead of blindly assuming chunk-2 `DG_SPK_0` == chunk-1 `DG_SPK_0`.
+    pub fn begin_audio_chunk(&mut self) {
+        self.chunk_tag_to_cluster.clear();
     }
 
     fn remote_calendar_attendees(&self) -> Vec<&(String, String)> {
@@ -284,8 +303,8 @@ impl SpeakerAttributionSession {
     /// 1. Microphone channel -> verified Self
     /// 2. System channel + Voiceprint Cosine Match (boosted by Calendar attendees)
     /// 3. Visual Active-Speaker tile correlation (OCR / Accessibility active border)
-    /// 4. Conservative online speaker embedding clustering (`SPK_1`, `SPK_2`, ...)
-    ///    with anti-fragmentation safeguards so 1:1 / 2-person calls never spawn phantom speakers.
+    /// 4. Hysteresis-stabilized online speaker embedding clustering (`SPK_1`, `SPK_2`, ...)
+    ///    with chunk-scoped Deepgram cannot-link constraints and anti-fragmentation guards.
     pub fn attribute_segment(
         &mut self,
         storage: &StorageEngine,
@@ -391,75 +410,142 @@ impl SpeakerAttributionSession {
             return Ok((seg, participant));
         }
 
-        // Stage 3 & 4: Conservative Online Voice Clustering + Visual Active-Speaker Tile Fusion
+        // Stage 3 & 4: Hysteresis Online Voice Clustering + Chunk-Scoped Deepgram Constraints
         let word_count = text.split_whitespace().count();
-        let is_short_snippet = duration_ms < 2_200 || word_count < 4;
-        let remote_attendees = self.remote_calendar_attendees();
-        let max_acoustic_clusters = if remote_attendees.len() == 1 && diarization_tag.is_none() {
+        let is_short_snippet = duration_ms < 1_600 || word_count < 3;
+        let (remote_attendee_count, solo_remote_name) = {
+            let remote_attendees = self.remote_calendar_attendees();
+            let count = remote_attendees.len();
+            let solo = if count == 1 {
+                Some(remote_attendees[0].0.clone())
+            } else {
+                None
+            };
+            (count, solo)
+        };
+        let max_acoustic_clusters = if remote_attendee_count == 1 && diarization_tag.is_none() {
             // 1:1 calendar call with exactly 1 remote invitee -> never fracture into phantom speakers
             1usize
         } else {
-            4usize
+            6usize
+        };
+
+        let emb_norm_sq: f32 = voice_embedding.iter().map(|x| x * x).sum();
+        let has_valid_embedding = emb_norm_sq > 0.05;
+
+        // If this exact Deepgram tag was already bound inside the CURRENT audio chunk, reuse it!
+        let existing_chunk_binding = diarization_tag
+            .and_then(|tag| self.chunk_tag_to_cluster.get(tag).copied());
+
+        // Clusters already claimed by OTHER Deepgram tags in this same chunk (cannot-link set)
+        let forbidden_in_chunk: Vec<usize> = match diarization_tag {
+            Some(tag) => self
+                .chunk_tag_to_cluster
+                .iter()
+                .filter(|(k, _)| k.as_str() != tag)
+                .map(|(_, &v)| v)
+                .collect(),
+            None => Vec::new(),
         };
 
         let mut best_idx: Option<usize> = None;
         let mut best_sim = -1.0_f32;
-        for (idx, cluster) in self.clusters.iter().enumerate() {
-            if let Some(tag) = diarization_tag {
-                if cluster.diarization_tag.as_deref() == Some(tag) {
-                    best_idx = Some(idx);
-                    best_sim = 1.0;
-                    break;
+        if let Some(bound_idx) = existing_chunk_binding {
+            best_idx = Some(bound_idx);
+            best_sim = 1.0;
+        } else {
+            for (idx, cluster) in self.clusters.iter().enumerate() {
+                if forbidden_in_chunk.contains(&idx) {
+                    continue;
                 }
-            }
-            let sim = cosine_similarity(voice_embedding, &cluster.centroid);
-            if sim > best_sim {
-                best_sim = sim;
-                best_idx = Some(idx);
+                let sim = if has_valid_embedding {
+                    cosine_similarity(voice_embedding, &cluster.centroid)
+                } else {
+                    0.70
+                };
+                if sim > best_sim {
+                    best_sim = sim;
+                    best_idx = Some(idx);
+                }
             }
         }
 
-        // Only spawn a new unknown speaker cluster when:
-        // - No cluster exists yet, OR
-        // - Deepgram diarization explicitly reports a new speaker tag, OR
-        // - Segment is substantial (>= 2.2s and >= 4 words), clearly distinct (sim < 0.48),
-        //   and we are below the conservative cluster cap.
+        // Decide whether to spawn a new speaker cluster using calibrated zero-mean thresholds:
+        // - Same speaker across varied speech typically scores ~0.62..0.95
+        // - Distinct speakers (even same gender) typically score -0.30..0.45
+        let mut spawn_centroid: Option<Vec<f32>> = None;
         let should_spawn_new = if self.clusters.is_empty() {
             true
-        } else if diarization_tag.is_some() && best_sim < 0.99 {
-            true
-        } else if is_short_snippet {
+        } else if existing_chunk_binding.is_some() {
             false
+        } else if diarization_tag.is_some() && best_idx.is_none() {
+            // Deepgram detected a new speaker in this chunk and all existing clusters are taken
+            self.clusters.len() < max_acoustic_clusters
+        } else if is_short_snippet || !has_valid_embedding {
+            false
+        } else if best_sim < 0.44 && self.clusters.len() < max_acoustic_clusters {
+            // Clearly distinct voice -> spawn immediately
+            true
+        } else if best_sim < 0.56 && self.clusters.len() < max_acoustic_clusters {
+            // Ambiguous zone (0.44..0.56): promote on long clear turn OR 2nd confirming utterance
+            if duration_ms >= 3_600 && word_count >= 8 && best_sim < 0.50 {
+                true
+            } else if let Some(ref mut cand) = self.pending_candidate {
+                let cand_sim = cosine_similarity(voice_embedding, &cand.centroid);
+                if cand_sim >= 0.56 && cand_sim > best_sim + 0.05 {
+                    let promoted = update_voiceprint_centroid(&cand.centroid, cand.hits, voice_embedding);
+                    spawn_centroid = Some(promoted);
+                    self.pending_candidate = None;
+                    true
+                } else {
+                    // Refresh pending candidate with latest borderline segment
+                    let mut c = voice_embedding.to_vec();
+                    l2_normalize(&mut c);
+                    *cand = PendingSpeakerCandidate { centroid: c, hits: 1 };
+                    false
+                }
+            } else {
+                let mut c = voice_embedding.to_vec();
+                l2_normalize(&mut c);
+                self.pending_candidate = Some(PendingSpeakerCandidate { centroid: c, hits: 1 });
+                false
+            }
         } else {
-            best_sim < 0.48 && self.clusters.len() < max_acoustic_clusters
+            // Strong match with an existing cluster -> clear stale pending candidate
+            if best_sim >= 0.64 {
+                self.pending_candidate = None;
+            }
+            false
         };
 
         let idx = if !should_spawn_new {
             let target = best_idx
                 .or(self.last_remote_cluster_idx)
                 .unwrap_or(0);
-            // Only reinforce centroid with reliable matches (>= 0.56) and non-trivial audio
-            if best_sim >= 0.56 && duration_ms >= 1_600 {
+            // Only reinforce centroid with reliable matches (>= 0.60) and non-trivial audio
+            if has_valid_embedding && best_sim >= 0.60 && duration_ms >= 1_500 {
                 let c = &mut self.clusters[target];
                 c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
                 c.samples += 1;
             }
             target
         } else {
+            self.pending_candidate = None;
             let next_num = self.clusters.len() + 1;
-            let mut centroid = voice_embedding.to_vec();
+            let mut centroid = spawn_centroid.unwrap_or_else(|| voice_embedding.to_vec());
             l2_normalize(&mut centroid);
 
             // If this is a 1:1 calendar call (1 remote invitee) and no visual name yet,
             // pre-resolve cluster 1 from the calendar invitee so the real name appears immediately!
-            let cal_resolved = if next_num == 1 && remote_attendees.len() == 1 && real_visual_name.is_none() {
-                let (cal_name, _cal_email) = remote_attendees[0];
-                Some((
-                    None,
-                    cal_name.clone(),
-                    IdentificationSource::CalendarPrior,
-                    0.85,
-                ))
+            let cal_resolved = if next_num == 1 && real_visual_name.is_none() {
+                solo_remote_name.map(|cal_name| {
+                    (
+                        None,
+                        cal_name,
+                        IdentificationSource::CalendarPrior,
+                        0.85,
+                    )
+                })
             } else {
                 None
             };
@@ -468,13 +554,15 @@ impl SpeakerAttributionSession {
                 label: format!("SPK_{next_num}"),
                 centroid,
                 samples: 1,
-                diarization_tag: diarization_tag.map(|s| s.to_string()),
                 visual_name_votes: HashMap::new(),
                 resolved_person: cal_resolved,
             });
             self.clusters.len() - 1
         };
 
+        if let Some(tag) = diarization_tag {
+            self.chunk_tag_to_cluster.insert(tag.to_string(), idx);
+        }
         self.last_remote_cluster_idx = Some(idx);
 
         // Accumulate visual active-speaker cue if Zoom/Meet/Teams highlights a speaker tile
@@ -886,6 +974,92 @@ mod tests {
         assert_eq!(s1.speaker_label, "SPK_1");
         assert_eq!(s2.speaker_label, "SPK_1", "Moderate voice drift must not spawn phantom SPK_2");
         assert_eq!(s3.speaker_label, "SPK_1", "Short backchannel must not spawn phantom speaker");
+    }
+
+    #[test]
+    fn separates_two_distinct_acoustic_speakers_without_phantom_third() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let mut session = SpeakerAttributionSession::new("mtg_two_remote", "Luka", vec![]);
+
+        let make_voice = |f0: f32, bright: f32| -> Vec<f32> {
+            let sr = 16_000_u32;
+            let n = (sr as f32 * 1.8) as usize;
+            let samples: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    let f0_mod = f0 * (1.0 + 0.03 * (2.0 * std::f32::consts::PI * 2.1 * t).sin());
+                    0.50 * (2.0 * std::f32::consts::PI * f0_mod * t).sin()
+                        + (0.30 * bright) * (2.0 * std::f32::consts::PI * f0_mod * 2.0 * t).sin()
+                        + (0.22 * bright) * (2.0 * std::f32::consts::PI * f0_mod * 3.0 * t).sin()
+                        + (0.14 * bright) * (2.0 * std::f32::consts::PI * f0_mod * 5.0 * t).sin()
+                })
+                .collect();
+            extract_acoustic_voiceprint_256(&samples, sr)
+        };
+
+        // Two distinct male speakers (deep baritone 105Hz vs brighter tenor 152Hz)
+        let male_a1 = make_voice(105.0, 0.45);
+        let male_a2 = make_voice(108.0, 0.50);
+        let male_b1 = make_voice(155.0, 1.35);
+        let male_b2 = make_voice(150.0, 1.30);
+
+        let (s1, _) = session
+            .attribute_segment(&store, AudioChannel::System, 0, 4000, "Hier an diesem Ladepark stehen wir gerade.", &male_a1, None)
+            .unwrap();
+        let (s2, _) = session
+            .attribute_segment(&store, AudioChannel::System, 4500, 8500, "Ja genau, die Säule lädt aktuell mit hundertneunzig Kilowatt.", &male_b1, None)
+            .unwrap();
+        let (s3, _) = session
+            .attribute_segment(&store, AudioChannel::System, 9000, 13_000, "Und der Verbrauch liegt tatsächlich unter zwanzig Kilowattstunden.", &male_a2, None)
+            .unwrap();
+        let (s4, _) = session
+            .attribute_segment(&store, AudioChannel::System, 13_500, 17_500, "Das ist für die Geschwindigkeit wirklich ein starker Wert.", &male_b2, None)
+            .unwrap();
+
+        let sim_aa = cosine_similarity(&male_a1, &male_a2);
+        let sim_bb = cosine_similarity(&male_b1, &male_b2);
+        let sim_ab = cosine_similarity(&male_a1, &male_b1);
+        assert_eq!(s1.speaker_label, "SPK_1");
+        assert_eq!(
+            s2.speaker_label, "SPK_2",
+            "Distinct 2nd speaker must separate cleanly (sim_aa={sim_aa:.3}, sim_bb={sim_bb:.3}, sim_ab={sim_ab:.3})"
+        );
+        assert_eq!(s3.speaker_label, "SPK_1", "Returning 1st speaker must match SPK_1");
+        assert_eq!(s4.speaker_label, "SPK_2", "Returning 2nd speaker must match SPK_2");
+    }
+
+    #[test]
+    fn deepgram_per_chunk_tag_reset_preserves_speaker_identities() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let mut session = SpeakerAttributionSession::new("mtg_dg_reset", "Luka", vec![]);
+
+        let mut vp_a = vec![0.0_f32; EMBEDDING_DIM];
+        vp_a[0] = 1.0;
+        let mut vp_b = vec![0.0_f32; EMBEDDING_DIM];
+        vp_b[1] = 1.0;
+
+        // Chunk 1: A is DG_SPK_0, B is DG_SPK_1
+        session.begin_audio_chunk();
+        let (c1_a, _) = session
+            .attribute_segment(&store, AudioChannel::System, 0, 3500, "Erster Beitrag von Sprecher A im Call.", &vp_a, Some("DG_SPK_0"))
+            .unwrap();
+        let (c1_b, _) = session
+            .attribute_segment(&store, AudioChannel::System, 4000, 7500, "Antwort von Sprecher B im selben Chunk.", &vp_b, Some("DG_SPK_1"))
+            .unwrap();
+
+        // Chunk 2: B talks first so Deepgram resets labels -> B is now DG_SPK_0, A is DG_SPK_1!
+        session.begin_audio_chunk();
+        let (c2_b, _) = session
+            .attribute_segment(&store, AudioChannel::System, 12_000, 15_500, "Sprecher B startet den zweiten Audio Chunk.", &vp_b, Some("DG_SPK_0"))
+            .unwrap();
+        let (c2_a, _) = session
+            .attribute_segment(&store, AudioChannel::System, 16_000, 19_500, "Sprecher A antwortet darauf im zweiten Chunk.", &vp_a, Some("DG_SPK_1"))
+            .unwrap();
+
+        assert_eq!(c1_a.speaker_label, "SPK_1");
+        assert_eq!(c1_b.speaker_label, "SPK_2");
+        assert_eq!(c2_b.speaker_label, "SPK_2", "B must stay SPK_2 even when Deepgram resets tag to DG_SPK_0");
+        assert_eq!(c2_a.speaker_label, "SPK_1", "A must stay SPK_1 even when Deepgram resets tag to DG_SPK_1");
     }
 
     #[test]

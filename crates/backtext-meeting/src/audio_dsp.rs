@@ -164,38 +164,63 @@ fn goertzel_power(frame: &[f32], freq_hz: f32, sample_rate: f32) -> f32 {
     (q1 * q1 + q2 * q2 - q1 * q2 * coeff).max(1e-10)
 }
 
-/// Estimates pitch fundamental frequency (F0 in 75–420 Hz) via normalized autocorrelation.
-fn estimate_pitch_hz(frame: &[f32], sample_rate: u32) -> f32 {
+/// Estimates pitch fundamental frequency (F0 in 70–420 Hz) and periodicity strength via
+/// lag-normalized autocorrelation with octave-error resistance.
+fn estimate_pitch_hz_and_voicing(frame: &[f32], sample_rate: u32) -> (f32, f32) {
     let min_lag = (sample_rate / 420).max(16) as usize;
-    let max_lag = ((sample_rate / 75) as usize).min(frame.len() / 2);
-    if max_lag <= min_lag {
-        return 0.0;
+    let max_lag = ((sample_rate / 70) as usize).min(frame.len() / 2);
+    if max_lag <= min_lag + 2 {
+        return (0.0, 0.0);
     }
-    let mut best_lag = 0_usize;
-    let mut best_corr = 0.25_f32;
-    let energy0: f32 = frame.iter().map(|x| x * x).sum::<f32>().max(1e-8);
+
+    let mut corrs = Vec::with_capacity(max_lag - min_lag);
+    let mut global_max = 0.0_f32;
+    let mut global_best_lag = 0_usize;
 
     for lag in min_lag..max_lag {
+        let len = frame.len() - lag;
         let mut num = 0.0_f32;
-        for i in 0..(frame.len() - lag) {
-            num += frame[i] * frame[i + lag];
+        let mut e1 = 0.0_f32;
+        let mut e2 = 0.0_f32;
+        for i in 0..len {
+            let a = frame[i];
+            let b = frame[i + lag];
+            num += a * b;
+            e1 += a * a;
+            e2 += b * b;
         }
-        let norm_corr = num / energy0;
-        if norm_corr > best_corr {
-            best_corr = norm_corr;
-            best_lag = lag;
+        let denom = (e1 * e2).sqrt().max(1e-8);
+        let c = num / denom;
+        corrs.push((lag, c));
+        if c > global_max {
+            global_max = c;
+            global_best_lag = lag;
         }
     }
-    if best_lag == 0 {
-        0.0
-    } else {
-        (sample_rate as f32) / (best_lag as f32)
+
+    if global_max < 0.28 || global_best_lag == 0 {
+        return (0.0, global_max.max(0.0));
     }
+
+    // Prefer the first strong local peak (>= 88% of global max) to avoid octave-halving (2*T0)
+    let threshold = (global_max * 0.88).max(0.32);
+    let mut chosen_lag = global_best_lag;
+    for i in 1..corrs.len().saturating_sub(1) {
+        let (lag, c) = corrs[i];
+        if c >= threshold && c >= corrs[i - 1].1 && c >= corrs[i + 1].1 {
+            chosen_lag = lag;
+            break;
+        }
+    }
+
+    ((sample_rate as f32) / (chosen_lag as f32), global_max)
 }
 
-/// Extracts a deterministic, L2-normalized **256-dim acoustic speaker voiceprint**
-/// directly from PCM audio using 32 Mel log-energies, 16 MFCCs + deltas, pitch histogram,
-/// and formant distribution statistics.
+/// Extracts a deterministic, L2-normalized **256-dim zero-mean acoustic speaker voiceprint**
+/// directly from PCM audio using pre-emphasized 32-band Mel spectral shape & slopes,
+/// CMN MFCCs (c1..c16) + mean-centered modulation, Gaussian-smoothed semitone log-F0
+/// distribution, and vocal-tract timbre ratios — zero positive-orthant bias so distinct
+/// speakers separate sharply even when sharing similar vocal ranges.
 pub fn extract_acoustic_voiceprint_256(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     let mut embedding = vec![0.0_f32; EMBEDDING_DIM];
     if samples.len() < 400 || sample_rate == 0 {
@@ -203,7 +228,14 @@ pub fn extract_acoustic_voiceprint_256(samples: &[f32], sample_rate: u32) -> Vec
     }
 
     const NUM_MELS: usize = 32;
-    const NUM_MFCC: usize = 16;
+    const NUM_MFCC: usize = 16; // c1..c16 (skip c0 energy DC)
+
+    // Pre-emphasis (0.97) amplifies vocal-tract formants (F1–F4) over room rumble
+    let mut pre = Vec::with_capacity(samples.len());
+    pre.push(samples[0]);
+    for i in 1..samples.len() {
+        pre.push(samples[i] - 0.97 * samples[i - 1]);
+    }
 
     let mel_lo = hz_to_mel(80.0);
     let mel_hi = hz_to_mel(((sample_rate as f32) * 0.45).min(7200.0));
@@ -215,110 +247,230 @@ pub fn extract_acoustic_voiceprint_256(samples: &[f32], sample_rate: u32) -> Vec
         .collect();
 
     let frame_len = ((sample_rate as usize) * 25) / 1000; // 25ms
-    let hop_len = ((sample_rate as usize) * 15) / 1000;   // 15ms hop
+    let base_hop = ((sample_rate as usize) * 15) / 1000;  // 15ms
+    if frame_len < 64 || samples.len() < frame_len {
+        return embedding;
+    }
+
+    // Stride uniformly across the entire utterance (not just the first 2.7s)
+    let total_frames = ((samples.len() - frame_len) / base_hop.max(1)) + 1;
+    let max_frames = 220_usize;
+    let stride = (total_frames / max_frames).max(1);
+    let hop_len = base_hop * stride;
+
     let hamming: Vec<f32> = (0..frame_len)
         .map(|i| 0.54 - 0.46 * (2.0 * PI * (i as f32) / ((frame_len - 1) as f32)).cos())
         .collect();
 
     let mut mel_mean = [0.0_f32; NUM_MELS];
-    let mut mel_sq = [0.0_f32; NUM_MELS];
     let mut mfcc_mean = [0.0_f32; NUM_MFCC];
     let mut mfcc_sq = [0.0_f32; NUM_MFCC];
-    let mut delta_mean = [0.0_f32; NUM_MFCC];
     let mut pitch_bins = [0.0_f32; 32];
-    let mut prev_mfcc: Option<[f32; NUM_MFCC]> = None;
-    let mut voiced_frames = 0_usize;
+    let mut log_f0_values: Vec<f32> = Vec::with_capacity(128);
+    let mut spectral_centroid_sum = 0.0_f32;
+    let mut speech_frames = 0_usize;
 
-    let max_frames = 180_usize; // cap analysis at ~2.7s of speech for sub-10ms latency
+    let log_f0_min = 70.0_f32.log2();
+    let log_f0_max = 420.0_f32.log2();
+    let log_f0_span = log_f0_max - log_f0_min;
+
     let mut pos = 0_usize;
-
-    while pos + frame_len <= samples.len() && voiced_frames < max_frames {
-        let slice = &samples[pos..pos + frame_len];
+    while pos + frame_len <= samples.len() && speech_frames < max_frames {
+        let raw_slice = &samples[pos..pos + frame_len];
+        let pre_slice = &pre[pos..pos + frame_len];
         pos += hop_len;
 
-        let rms = (slice.iter().map(|x| x * x).sum::<f32>() / (frame_len as f32)).sqrt();
+        let rms = (raw_slice.iter().map(|x| x * x).sum::<f32>() / (frame_len as f32)).sqrt();
         if rms < 0.008 {
             continue;
         }
 
-        let windowed: Vec<f32> = slice
+        // Pitch F0 from un-emphasized signal (fundamental energy is strongest before pre-emphasis)
+        let (f0, voicing) = estimate_pitch_hz_and_voicing(raw_slice, sample_rate);
+        let is_voiced = (70.0..=420.0).contains(&f0) && voicing >= 0.30;
+
+        // Skip pure unvoiced fricatives/hiss when we already have voiced speech
+        let mut zcr = 0_usize;
+        for w in raw_slice.windows(2) {
+            if (w[0] >= 0.0 && w[1] < 0.0) || (w[0] < 0.0 && w[1] >= 0.0) {
+                zcr += 1;
+            }
+        }
+        let zcr_ratio = (zcr as f32) / (frame_len as f32);
+        if !is_voiced && zcr_ratio > 0.28 {
+            continue;
+        }
+
+        let windowed: Vec<f32> = pre_slice
             .iter()
             .zip(&hamming)
             .map(|(s, w)| s * w)
             .collect();
 
-        // 1. Mel Log-Energies
+        // 1. 32-band Mel Log-Energies + Spectral Centroid
         let mut log_mels = [0.0_f32; NUM_MELS];
+        let mut power_sum = 0.0_f32;
+        let mut weighted_freq_sum = 0.0_f32;
         for (m, &freq) in mel_freqs.iter().enumerate() {
             let p = goertzel_power(&windowed, freq, sample_rate as f32);
             let lm = (p + 1e-6).ln();
             log_mels[m] = lm;
             mel_mean[m] += lm;
-            mel_sq[m] += lm * lm;
+            let mag = p.sqrt();
+            power_sum += mag;
+            weighted_freq_sum += mag * freq;
+        }
+        if power_sum > 1e-6 {
+            spectral_centroid_sum += (weighted_freq_sum / power_sum) / 4000.0;
         }
 
-        // 2. DCT-II MFCCs
-        let mut mfcc = [0.0_f32; NUM_MFCC];
+        // 2. DCT-II MFCCs c1..c16 (c0 omitted for loudness invariance)
         for k in 0..NUM_MFCC {
+            let coeff_idx = (k + 1) as f32;
             let mut sum = 0.0_f32;
             for m in 0..NUM_MELS {
                 sum += log_mels[m]
-                    * (PI * (k as f32) * ((m as f32) + 0.5) / (NUM_MELS as f32)).cos();
+                    * (PI * coeff_idx * ((m as f32) + 0.5) / (NUM_MELS as f32)).cos();
             }
-            mfcc[k] = sum / (NUM_MELS as f32).sqrt();
-            mfcc_mean[k] += mfcc[k];
-            mfcc_sq[k] += mfcc[k] * mfcc[k];
+            let val = sum / (NUM_MELS as f32).sqrt();
+            mfcc_mean[k] += val;
+            mfcc_sq[k] += val * val;
         }
 
-        if let Some(prev) = prev_mfcc {
-            for k in 0..NUM_MFCC {
-                delta_mean[k] += (mfcc[k] - prev[k]).abs();
+        // 3. Soft Gaussian-smoothed semitone Log-Pitch (F0) Histogram
+        if is_voiced {
+            let lf0 = f0.log2();
+            log_f0_values.push(lf0);
+            let bin_pos = ((lf0 - log_f0_min) / log_f0_span) * 31.0;
+            for b in 0..32 {
+                let d = (b as f32) - bin_pos;
+                let weight = (-0.5 * (d / 1.55).powi(2)).exp();
+                pitch_bins[b] += weight;
             }
         }
-        prev_mfcc = Some(mfcc);
 
-        // 3. Pitch F0 Histogram (75 Hz - 395 Hz in 10 Hz bins)
-        let f0 = estimate_pitch_hz(&windowed, sample_rate);
-        if (75.0..=395.0).contains(&f0) {
-            let bin = (((f0 - 75.0) / 10.0) as usize).min(31);
-            pitch_bins[bin] += 1.0;
-        }
-
-        voiced_frames += 1;
+        speech_frames += 1;
     }
 
-    if voiced_frames == 0 {
+    if speech_frames == 0 {
         return embedding;
     }
-    let inv_n = 1.0 / (voiced_frames as f32);
+    let inv_n = 1.0 / (speech_frames as f32);
 
-    // Apply Cepstral Mean Normalization (CMN) to remove shared channel/DC offset across speakers
-    let mel_dc: f32 = (0..NUM_MELS).map(|m| mel_mean[m] * inv_n).sum::<f32>() / (NUM_MELS as f32);
-    for m in 0..NUM_MELS {
-        let mu = (mel_mean[m] * inv_n) - mel_dc;
-        let var = (mel_sq[m] * inv_n - (mel_mean[m] * inv_n).powi(2)).max(0.0);
-        embedding[m] = mu * 0.45;
-        embedding[32 + m] = var.sqrt() * 0.45;
-    }
-    // [64..80]: MFCC means (skipping c0 energy DC bias), [80..96]: MFCC stds, [96..112]: Delta MFCCs
+    // Helper: L2-normalize an individual feature slice in place and multiply by block weight
+    let scale_block = |slice: &mut [f32], weight: f32| {
+        let norm = slice.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 1e-6 {
+            let s = weight / norm;
+            for x in slice.iter_mut() {
+                *x *= s;
+            }
+        }
+    };
+
+    // [0..16]: Liftered vocal-tract MFCCs (skip c0 loudness AND suppress c1 universal speech rolloff!)
+    // Store c2..c16 in [0..15] and zero-centered c1 tilt deviation in [15]
+    let mut mfcc_stds = [0.0_f32; NUM_MFCC];
     for k in 0..NUM_MFCC {
-        let mu = if k == 0 { 0.0 } else { mfcc_mean[k] * inv_n };
-        let var = (mfcc_sq[k] * inv_n - (mfcc_mean[k] * inv_n).powi(2)).max(0.0);
-        embedding[64 + k] = mu * 0.65;
-        embedding[80 + k] = var.sqrt() * 0.55;
-        embedding[96 + k] = (delta_mean[k] * inv_n) * 0.60;
+        let mu = mfcc_mean[k] * inv_n;
+        let var = (mfcc_sq[k] * inv_n - mu * mu).max(0.0);
+        mfcc_stds[k] = var.sqrt();
+        if k >= 1 {
+            // k=1..15 corresponds to cepstral coeffs c2..c16 (pure vocal-tract geometry!)
+            let lifter = 1.0 + 0.35 * (PI * ((k + 1) as f32) / 14.0).sin();
+            embedding[k - 1] = mu * lifter;
+        }
     }
-    // [112..144]: Weighted pitch F0 distribution (strong speaker discriminator!)
-    let pitch_total: f32 = pitch_bins.iter().sum::<f32>().max(1.0);
-    for b in 0..32 {
-        embedding[112 + b] = (pitch_bins[b] / pitch_total) * 5.0;
+    scale_block(&mut embedding[0..16], 0.50);
+
+    // [16..32]: Mean-centered MFCC modulation stds (zero DC positive bias)
+    let std_dc: f32 = mfcc_stds.iter().sum::<f32>() / (NUM_MFCC as f32);
+    for k in 0..NUM_MFCC {
+        embedding[16 + k] = mfcc_stds[k] - std_dc;
     }
-    // [144..256]: Spectral pairwise formant differences (timbre fingerprint)
+    scale_block(&mut embedding[16..32], 0.25);
+
+    // Compute linearly detrended 32-band Mel formant residual:
+    // Removes BOTH DC offset AND universal downward human speech spectral rolloff (a*m + b),
+    // leaving pure speaker-specific vocal-tract resonances (F1, F2, F3, F4)!
+    let mut mel_raw = [0.0_f32; NUM_MELS];
+    let mut sum_m = 0.0_f32;
+    let mut sum_y = 0.0_f32;
+    let mut sum_mm = 0.0_f32;
+    let mut sum_my = 0.0_f32;
+    for m in 0..NUM_MELS {
+        let y = mel_mean[m] * inv_n;
+        let mf = m as f32;
+        mel_raw[m] = y;
+        sum_m += mf;
+        sum_y += y;
+        sum_mm += mf * mf;
+        sum_my += mf * y;
+    }
+    let nf = NUM_MELS as f32;
+    let denom = (nf * sum_mm - sum_m * sum_m).max(1e-6);
+    let slope = (nf * sum_my - sum_m * sum_y) / denom;
+    let intercept = (sum_y - slope * sum_m) / nf;
+
+    let mut mel_detrended = [0.0_f32; NUM_MELS];
+    for m in 0..NUM_MELS {
+        mel_detrended[m] = mel_raw[m] - (intercept + slope * (m as f32));
+        embedding[32 + m] = mel_detrended[m];
+    }
+    scale_block(&mut embedding[32..64], 0.42);
+
+    // [64..96]: First-difference formant peak slopes on detrended Mel bands
+    for m in 0..NUM_MELS {
+        let next = mel_detrended[(m + 1).min(NUM_MELS - 1)];
+        let prev = mel_detrended[m.saturating_sub(1)];
+        embedding[64 + m] = next - prev;
+    }
+    scale_block(&mut embedding[64..96], 0.30);
+
+    // [96..128]: Mean-centered Gaussian-smoothed semitone Log-F0 Pitch Distribution
+    // Block-normalized to strong weight 0.62 so pitch register is NEVER drowned out by spectral tilt!
+    let pitch_total: f32 = pitch_bins.iter().sum();
+    if pitch_total > 1e-4 {
+        let uniform = 1.0 / 32.0;
+        for b in 0..32 {
+            embedding[96 + b] = (pitch_bins[b] / pitch_total) - uniform;
+        }
+        scale_block(&mut embedding[96..128], 0.62);
+    }
+
+    // [128..144]: Zero-centered prosodic register & spectral-tilt/brightness descriptors
+    if !log_f0_values.is_empty() {
+        log_f0_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid_idx = log_f0_values.len() / 2;
+        let p20_idx = log_f0_values.len() / 5;
+        let p80_idx = (log_f0_values.len() * 4) / 5;
+        let median_lf0 = log_f0_values[mid_idx];
+        let iqr_lf0 = log_f0_values[p80_idx.min(log_f0_values.len() - 1)] - log_f0_values[p20_idx];
+        let pitch_rel = (median_lf0 - 148.0_f32.log2()) * 2.4;
+        embedding[128] = pitch_rel;
+        embedding[129] = pitch_rel;
+        embedding[130] = pitch_rel;
+        embedding[131] = (iqr_lf0 - 0.22) * 1.4;
+    }
+    // Spectral tilt deviation (bright vs warm voice relative to typical speech slope ~ -0.18/band)
+    let tilt_dev = (slope - (-0.18)) * 4.0;
+    let centroid_rel = ((spectral_centroid_sum * inv_n) - 0.34) * 3.0;
+    embedding[132] = tilt_dev;
+    embedding[133] = tilt_dev;
+    embedding[134] = centroid_rel;
+    embedding[135] = centroid_rel;
+    for j in 0..8 {
+        embedding[136 + j] = mel_detrended[j * 4] - mel_detrended[(j * 4 + 12) % NUM_MELS];
+    }
+    scale_block(&mut embedding[128..144], 0.42);
+
+    // [144..256]: Zero-mean pairwise detrended formant contrast fingerprint
     for i in 0..112 {
-        let a = embedding[i % 32];
-        let b = embedding[(i * 7 + 5) % 32];
-        embedding[144 + i] = (a - b) * 0.40;
+        let a = mel_detrended[i % NUM_MELS];
+        let b = mel_detrended[(i * 7 + 5) % NUM_MELS];
+        embedding[144 + i] = a - b;
     }
+    scale_block(&mut embedding[144..256], 0.32);
 
     l2_normalize(&mut embedding);
     embedding

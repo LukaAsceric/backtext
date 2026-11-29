@@ -71,7 +71,100 @@ pub async fn list_ollama_models(http: &reqwest::Client, ollama_url: &str) -> Vec
         .unwrap_or_default()
 }
 
-/// Lists curated and (when available) live-fetched models for any configured LLM provider.
+/// Parses OpenRouter `/models` JSON without artificial truncation, returning ALL available model IDs
+/// sorted alphabetically (with `openrouter/auto` pinned to the top if present).
+pub fn parse_openrouter_models_json(v: &serde_json::Value) -> Vec<String> {
+    let mut ids: Vec<String> = v["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["id"].as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    ids.dedup();
+    if let Some(pos) = ids.iter().position(|id| id == "openrouter/auto") {
+        let auto_id = ids.remove(pos);
+        ids.insert(0, auto_id);
+    }
+    ids
+}
+
+/// Parses PrimaLabs `/models` JSON returning ONLY live available models reported by the API
+/// (skipping any entry explicitly flagged inactive, unavailable, disabled, or deprecated).
+pub fn parse_primalabs_models_json(v: &serde_json::Value) -> Vec<String> {
+    let mut ids: Vec<String> = v["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| {
+                    if m["active"].as_bool() == Some(false)
+                        || m["available"].as_bool() == Some(false)
+                        || m["enabled"].as_bool() == Some(false)
+                        || m["deprecated"].as_bool() == Some(true)
+                    {
+                        return false;
+                    }
+                    if let Some(st) = m["status"].as_str() {
+                        let st_low = st.to_lowercase();
+                        if matches!(
+                            st_low.as_str(),
+                            "inactive" | "unavailable" | "disabled" | "deprecated" | "offline"
+                        ) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .filter_map(|m| m["id"].as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    ids.dedup();
+    ids
+}
+
+/// Filters OpenAI `/v1/models` JSON to chat/reasoning models suitable for meeting & assistant prompts.
+pub fn parse_openai_chat_models_json(v: &serde_json::Value) -> Vec<String> {
+    let mut ids: Vec<String> = v["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["id"].as_str().map(|s| s.trim().to_string()))
+                .filter(|id| {
+                    let low = id.to_lowercase();
+                    let is_chat_family = low.starts_with("gpt-")
+                        || low.starts_with("chatgpt-")
+                        || low.starts_with("o1")
+                        || low.starts_with("o3")
+                        || low.starts_with("o4");
+                    let excluded = low.contains("embed")
+                        || low.contains("whisper")
+                        || low.contains("tts")
+                        || low.contains("dall-e")
+                        || low.contains("moderation")
+                        || low.contains("realtime")
+                        || low.contains("transcribe")
+                        || low.contains("audio")
+                        || low.contains("sora")
+                        || low.contains("image")
+                        || low.contains("instruct");
+                    is_chat_family && !excluded
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    ids.dedup();
+    ids
+}
+
+/// Lists live-fetched models for any configured LLM provider without artificial truncation or
+/// mixing unavailable hardcoded model IDs from unrelated providers.
 pub async fn list_provider_models(
     http: &reqwest::Client,
     provider: &str,
@@ -81,106 +174,175 @@ pub async fn list_provider_models(
     match provider {
         "ollama" | "local_ollama" => list_ollama_models(http, &settings.ollama_url).await,
         "primalabs" => {
-            let fallback = vec![
-                "primalabs-ai/DeepSeek-V4.1-Flash-1017".to_string(),
-                "primalabs-ai/Kimi-K3.1-Pro".to_string(),
-                "primalabs-ai/MiMo-V2.6-Pro".to_string(),
-                "primalabs-ai/GLM-5.3-Flash".to_string(),
-                "primalabs-ai/Nemotron-3.5-Lightning-NVFP4".to_string(),
-                "primalabs-ai/Nemotron-3.5-Super-VL-NVFP4".to_string(),
-            ];
             let Some(key) = vault.get_secret(KEY_PRIMALABS) else {
-                return fallback;
+                return Vec::new();
             };
             let Ok(resp) = http
                 .get(format!("{PRIMALABS_BASE_URL}/models"))
                 .bearer_auth(key)
-                .timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(8))
                 .send()
                 .await
             else {
-                return fallback;
+                return Vec::new();
             };
             if !resp.status().is_success() {
-                return fallback;
+                return Vec::new();
             }
             let Ok(v) = resp.json::<serde_json::Value>().await else {
-                return fallback;
+                return Vec::new();
             };
-            let live: Vec<String> = v["data"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if live.is_empty() {
-                fallback
-            } else {
-                live
-            }
+            parse_primalabs_models_json(&v)
         }
         "openrouter" => {
-            let mut curated = vec![
+            // OpenRouter's /models endpoint returns the complete catalog (400+ models) both with and without auth
+            let mut req = http
+                .get(format!("{OPENROUTER_BASE_URL}/models"))
+                .timeout(Duration::from_secs(10));
+            if let Some(key) = vault.get_secret(KEY_OPENROUTER) {
+                req = req.bearer_auth(key);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        let live = parse_openrouter_models_json(&v);
+                        if !live.is_empty() {
+                            return live;
+                        }
+                    }
+                }
+            }
+            // Offline fallback only when openrouter.ai is unreachable
+            vec![
+                "openrouter/auto".to_string(),
                 "anthropic/claude-sonnet-4".to_string(),
-                "anthropic/claude-3.7-sonnet".to_string(),
-                "openai/gpt-4o-mini".to_string(),
                 "openai/gpt-4.1".to_string(),
+                "openai/gpt-4o-mini".to_string(),
                 "google/gemini-2.5-flash".to_string(),
                 "google/gemini-2.5-pro".to_string(),
-                "deepseek/deepseek-chat-v3-0324".to_string(),
-                "moonshotai/kimi-k3.1-pro".to_string(),
-                "openrouter/auto".to_string(),
-            ];
-            if let Some(key) = vault.get_secret(KEY_OPENROUTER) {
+            ]
+        }
+        "anthropic" => {
+            if let Some(key) = vault.get_secret(KEY_ANTHROPIC) {
                 if let Ok(resp) = http
-                    .get(format!("{OPENROUTER_BASE_URL}/models"))
-                    .bearer_auth(key)
-                    .timeout(Duration::from_secs(6))
+                    .get("https://api.anthropic.com/v1/models?limit=100")
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(Duration::from_secs(8))
                     .send()
                     .await
                 {
                     if resp.status().is_success() {
                         if let Ok(v) = resp.json::<serde_json::Value>().await {
-                            if let Some(arr) = v["data"].as_array() {
-                                for m in arr.iter().take(40) {
-                                    if let Some(id) = m["id"].as_str() {
-                                        if !curated.iter().any(|c| c == id) {
-                                            curated.push(id.to_string());
-                                        }
-                                    }
-                                }
+                            let live: Vec<String> = v["data"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !live.is_empty() {
+                                return live;
                             }
                         }
                     }
                 }
             }
-            curated
+            Vec::new()
         }
-        "anthropic" => vec![
-            "claude-sonnet-4-20250514".into(),
-            "claude-3-7-sonnet-latest".into(),
-            "claude-3-5-haiku-latest".into(),
-        ],
-        "openai" => vec![
-            "gpt-4o-mini".into(),
-            "gpt-4.1".into(),
-            "gpt-4.1-mini".into(),
-            "o4-mini".into(),
-        ],
-        "gemini" => vec![
-            "gemini-2.5-flash".into(),
-            "gemini-2.5-pro".into(),
-            "gemini-2.0-flash".into(),
-        ],
-        _ => vec![
-            "claude-sonnet-4-20250514".into(),
-            "anthropic/claude-sonnet-4".into(),
-            "primalabs-ai/DeepSeek-V4.1-Flash-1017".into(),
-            "gpt-4o-mini".into(),
-            "gemini-2.5-flash".into(),
-        ],
+        "openai" => {
+            if let Some(key) = vault.get_secret(KEY_OPENAI) {
+                if let Ok(resp) = http
+                    .get("https://api.openai.com/v1/models")
+                    .bearer_auth(key)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            let live = parse_openai_chat_models_json(&v);
+                            if !live.is_empty() {
+                                return live;
+                            }
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+        "gemini" => {
+            if let Some(key) = vault.get_secret(KEY_GEMINI) {
+                if let Ok(resp) = http
+                    .get(format!(
+                        "https://generativelanguage.googleapis.com/v1beta/models?key={key}&pageSize=100"
+                    ))
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            let mut live: Vec<String> = v["models"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter(|m| {
+                                            m["supportedGenerationMethods"]
+                                                .as_array()
+                                                .map(|ms| {
+                                                    ms.iter()
+                                                        .any(|x| x.as_str() == Some("generateContent"))
+                                                })
+                                                .unwrap_or(false)
+                                        })
+                                        .filter_map(|m| m["name"].as_str())
+                                        .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                                        .filter(|id| {
+                                            let low = id.to_lowercase();
+                                            low.starts_with("gemini") && !low.contains("embedding")
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            live.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                            live.dedup();
+                            if !live.is_empty() {
+                                return live;
+                            }
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+        _ => {
+            // `hybrid_auto`: aggregate ONLY from providers that actually have configured API keys or local Ollama
+            let mut combined = Vec::new();
+            for (key_name, prov) in [
+                (KEY_ANTHROPIC, "anthropic"),
+                (KEY_OPENROUTER, "openrouter"),
+                (KEY_PRIMALABS, "primalabs"),
+                (KEY_OPENAI, "openai"),
+                (KEY_GEMINI, "gemini"),
+            ] {
+                if vault.has_secret(key_name) {
+                    let list = Box::pin(list_provider_models(http, prov, settings, vault)).await;
+                    for id in list {
+                        if !combined.contains(&id) {
+                            combined.push(id);
+                        }
+                    }
+                }
+            }
+            for id in list_ollama_models(http, &settings.ollama_url).await {
+                if !combined.contains(&id) {
+                    combined.push(id);
+                }
+            }
+            combined
+        }
     }
 }
 
@@ -976,5 +1138,40 @@ mod tests {
             select_model_for_provider("openrouter", &cfg),
             "anthropic/claude-sonnet-4"
         );
+    }
+
+    #[test]
+    fn provider_model_parsers_keep_all_openrouter_and_filter_unavailable() {
+        let mut or_items = Vec::new();
+        for i in 0..85 {
+            or_items.push(serde_json::json!({ "id": format!("vendor/model-{i:03}") }));
+        }
+        or_items.push(serde_json::json!({ "id": "openrouter/auto" }));
+        let or_list = parse_openrouter_models_json(&serde_json::json!({ "data": or_items }));
+        assert_eq!(or_list.len(), 86, "OpenRouter list must never truncate at 40");
+        assert_eq!(or_list[0], "openrouter/auto");
+
+        let pl_json = serde_json::json!({
+            "data": [
+                { "id": "primalabs-ai/active-1", "active": true },
+                { "id": "primalabs-ai/disabled-1", "active": false },
+                { "id": "primalabs-ai/deprecated-1", "status": "deprecated" },
+                { "id": "primalabs-ai/available-2", "status": "available" }
+            ]
+        });
+        let pl_list = parse_primalabs_models_json(&pl_json);
+        assert_eq!(pl_list, vec!["primalabs-ai/active-1", "primalabs-ai/available-2"]);
+
+        let oai_json = serde_json::json!({
+            "data": [
+                { "id": "gpt-4.1" },
+                { "id": "o4-mini" },
+                { "id": "text-embedding-3-small" },
+                { "id": "whisper-1" },
+                { "id": "gpt-4o-realtime-preview" }
+            ]
+        });
+        let oai_list = parse_openai_chat_models_json(&oai_json);
+        assert_eq!(oai_list, vec!["gpt-4.1", "o4-mini"]);
     }
 }

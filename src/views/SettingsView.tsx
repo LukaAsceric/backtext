@@ -245,6 +245,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [testResults, setTestResults] = useState<Record<string, ProviderTestResult>>({});
 
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [fetchedForProvider, setFetchedForProvider] = useState<string | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
 
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
@@ -307,28 +308,105 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const selectedAddMeta =
     unconfiguredProviders.find((p) => p.id === selectedAddProvider) ?? unconfiguredProviders[0];
 
-  const modelSuggestions = useMemo(
-    () =>
-      Array.from(
+  const hasKeyForSelectedProvider = useMemo(() => {
+    switch (aiForm.llm_provider) {
+      case 'openrouter':
+        return true; // OpenRouter /models catalog is public & also works with key
+      case 'local_ollama':
+        return true;
+      case 'primalabs':
+        return Boolean(aiForm.primalabs_api_key_set);
+      case 'anthropic':
+        return Boolean(aiForm.anthropic_api_key_set);
+      case 'openai':
+        return Boolean(aiForm.openai_api_key_set);
+      case 'gemini':
+        return Boolean(aiForm.gemini_api_key_set);
+      case 'hybrid_auto':
+        return configuredProviders.length > 0 || ollamaModels.length > 0;
+      default:
+        return false;
+    }
+  }, [aiForm, configuredProviders.length, ollamaModels.length]);
+
+  // Auto-fetch live provider models once whenever active provider changes & can be queried
+  useEffect(() => {
+    if (activeTab !== 'ai') return;
+    if (fetchedForProvider === aiForm.llm_provider) return;
+    if (!hasKeyForSelectedProvider) return;
+    let cancelled = false;
+    setFetchingModels(true);
+    onFetchProviderModels(aiForm.llm_provider)
+      .then((list) => {
+        if (!cancelled) {
+          setFetchedModels(list);
+          setFetchedForProvider(aiForm.llm_provider);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFetchedModels([]);
+          setFetchedForProvider(aiForm.llm_provider);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setFetchingModels(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, aiForm.llm_provider, fetchedForProvider, hasKeyForSelectedProvider, onFetchProviderModels]);
+
+  const isLiveModelList = fetchedForProvider === aiForm.llm_provider;
+
+  const modelSuggestions = useMemo(() => {
+    // Once we have queried the provider's live /models endpoint, show ONLY genuine live models
+    // (never inject unrelated provider defaults or stale hardcoded models!)
+    if (isLiveModelList) {
+      return Array.from(new Set(fetchedModels));
+    }
+    if (aiForm.llm_provider === 'local_ollama') {
+      return Array.from(new Set(ollamaModels));
+    }
+    if (aiForm.llm_provider === 'hybrid_auto') {
+      const activePresets = configuredProviders.flatMap((p) => PROVIDER_PRESET_MODELS[p.id] ?? []);
+      return Array.from(
         new Set([
-          ...fetchedModels,
-          ...(PROVIDER_PRESET_MODELS[aiForm.llm_provider] ?? []),
-          ...(aiForm.llm_provider === 'local_ollama' ? ollamaModels : []),
+          ...activePresets,
+          ...ollamaModels,
           ...(aiForm.llm_model ? [aiForm.llm_model] : []),
-          ...Object.values(PROVIDER_DEFAULT_MODELS),
         ]),
-      ),
-    [fetchedModels, aiForm.llm_provider, aiForm.llm_model, ollamaModels],
-  );
+      );
+    }
+    // Before live fetch on providers without a saved key yet: show only that provider's presets
+    const providerOnlyPresets =
+      aiForm.llm_provider === 'primalabs'
+        ? [] // Never invent unavailable PrimaLabs models without querying /v1/models
+        : PROVIDER_PRESET_MODELS[aiForm.llm_provider] ?? [];
+    return Array.from(
+      new Set([
+        ...providerOnlyPresets,
+        ...(aiForm.llm_model ? [aiForm.llm_model] : []),
+      ]),
+    );
+  }, [
+    isLiveModelList,
+    fetchedModels,
+    aiForm.llm_provider,
+    aiForm.llm_model,
+    ollamaModels,
+    configuredProviders,
+  ]);
 
   const handleProviderChange = (nextProvider: string) => {
-    const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? aiForm.llm_model;
+    const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
     setAiForm({
       ...aiForm,
       llm_provider: nextProvider,
-      llm_model: defaultModel,
+      llm_model: nextProvider === 'primalabs' ? '' : defaultModel,
     });
     setFetchedModels([]);
+    setFetchedForProvider(null);
   };
 
   const handleSaveAi = async () => {
@@ -379,6 +457,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       await onSetApiKey(selectedAddMeta.id, val);
       setNewApiKeyDraft('');
+      setFetchedForProvider(null);
     } finally {
       setSavingKey(false);
     }
@@ -498,6 +577,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     ? 'Modell suchen oder aus Liste wählen…'
                     : 'Search or pick a model…'
                 }
+                emptyLabel={
+                  !hasKeyForSelectedProvider
+                    ? lang === 'de'
+                      ? 'Bitte zuerst rechts den API-Key für diesen Provider hinterlegen.'
+                      : 'Please add an API key for this provider first.'
+                    : lang === 'de'
+                      ? 'Kein passendes Modell gefunden'
+                      : 'No matching model found'
+                }
                 refreshLabel={lang === 'de' ? 'Modelle abrufen' : 'Fetch Models'}
                 onChange={(nextModel) => setAiForm({ ...aiForm, llm_model: nextModel })}
                 onRefresh={async () => {
@@ -505,11 +593,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   try {
                     const list = await onFetchProviderModels(aiForm.llm_provider);
                     setFetchedModels(list);
+                    setFetchedForProvider(aiForm.llm_provider);
+                    if (
+                      list.length > 0 &&
+                      (!aiForm.llm_model || !list.includes(aiForm.llm_model))
+                    ) {
+                      setAiForm((prev) => ({
+                        ...prev,
+                        llm_model: prev.llm_model || list[0],
+                      }));
+                    }
                   } finally {
                     setFetchingModels(false);
                   }
                 }}
               />
+              <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)', marginTop: 4 }}>
+                {fetchingModels
+                  ? lang === 'de'
+                    ? 'Rufe verfügbare Modelle direkt vom Provider ab…'
+                    : 'Fetching available models from provider…'
+                  : isLiveModelList
+                    ? fetchedModels.length > 0
+                      ? lang === 'de'
+                        ? `✓ ${fetchedModels.length} tatsächlich verfügbare Live-Modelle geladen.`
+                        : `✓ ${fetchedModels.length} live available models loaded.`
+                      : lang === 'de'
+                        ? 'Keine Modelle vom Provider erhalten — bitte API-Key prüfen.'
+                        : 'No models returned by provider — please check your API key.'
+                    : !hasKeyForSelectedProvider
+                      ? lang === 'de'
+                        ? 'Hinterlege rechts den API-Key, um alle verfügbaren Live-Modelle abzurufen.'
+                        : 'Add an API key on the right to fetch live available models.'
+                      : null}
+              </div>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
@@ -1612,7 +1729,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Lock size={15} />
                 Sicherheit & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '0.8.0'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '0.9.0'}</span>
             </h2>
 
             <div className="transcript-row">

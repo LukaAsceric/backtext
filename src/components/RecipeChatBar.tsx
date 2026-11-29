@@ -13,6 +13,7 @@ import {
   FilePlus2,
   X,
   FolderOpen,
+  Loader2,
 } from 'lucide-react';
 import type { ChatMessage, DictationEntry, Language, Recipe, TranscriptSegment } from '../types';
 import { callRpc } from '../lib/ipc';
@@ -65,10 +66,16 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   const [appliedId, setAppliedId] = useState<string | null>(null);
   const [dictating, setDictating] = useState(false);
   const [dictationBusy, setDictationBusy] = useState(false);
+  const [pendingPrompt, setPendingPrompt] = useState<{ text: string; slug?: string } | null>(null);
+  const [thinkingSecs, setThinkingSecs] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const hasHistory = messages.length > 0 || Boolean(streamingText && streamingText.length > 0);
+  const isWaitingForAi = busy || Boolean(pendingPrompt);
+  const hasHistory =
+    messages.length > 0 ||
+    Boolean(streamingText && streamingText.length > 0) ||
+    isWaitingForAi;
 
   useEffect(() => {
     if (autoFocus || focusSignal > 0) {
@@ -80,16 +87,27 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   }, [autoFocus, focusSignal]);
 
   useEffect(() => {
-    if (streamingText && streamingText.length > 0) {
+    if ((streamingText && streamingText.length > 0) || isWaitingForAi) {
       setDrawerOpen(true);
     }
-  }, [streamingText]);
+  }, [streamingText, isWaitingForAi]);
+
+  useEffect(() => {
+    if (!isWaitingForAi) {
+      setThinkingSecs(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setThinkingSecs((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isWaitingForAi]);
 
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages.length, streamingText, drawerOpen]);
+  }, [messages.length, streamingText, drawerOpen, isWaitingForAi, pendingPrompt]);
 
   const availableRecipes = useMemo(() => {
     const base =
@@ -130,11 +148,16 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   const runPrompt = async (rawValue: string, explicitSlug?: string) => {
     const val = rawValue.trim();
     if (!val || busy) return;
+    const slug = explicitSlug ?? (val.startsWith('/') ? val.split(/\s+/)[0] : undefined);
     setInput('');
     setShowSlash(false);
     setDrawerOpen(true);
-    const slug = explicitSlug ?? (val.startsWith('/') ? val.split(/\s+/)[0] : undefined);
-    await onExecute(val, slug);
+    setPendingPrompt({ text: val, slug });
+    try {
+      await onExecute(val, slug);
+    } finally {
+      setPendingPrompt(null);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -375,12 +398,30 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               </div>
             );
           })}
-          {streamingText && streamingText.length > 0 && (
-            <div className="chat-bubble assistant streaming">
+          {pendingPrompt &&
+            !(
+              messages.length > 0 &&
+              messages[messages.length - 1].role === 'user' &&
+              messages[messages.length - 1].content.trim() === pendingPrompt.text
+            ) && (
+              <div className="chat-bubble user optimistic" id="chat-optimistic-user-bubble">
+                <div className="chat-bubble-header">
+                  <span className="chat-bubble-author">
+                    <span>{lang === 'de' ? 'Du' : 'You'}</span>
+                    {pendingPrompt.slug && (
+                      <span className="recipe-slug">{pendingPrompt.slug}</span>
+                    )}
+                  </span>
+                </div>
+                <FormattedMarkdown text={pendingPrompt.text} />
+              </div>
+            )}
+          {streamingText && streamingText.length > 0 ? (
+            <div className="chat-bubble assistant streaming" id="chat-streaming-bubble">
               <div className="chat-bubble-header">
                 <span className="chat-bubble-author" style={{ color: 'var(--accent-sage)' }}>
-                  <Sparkles size={11} />
-                  backtext AI · streaming…
+                  <Loader2 size={11} className="spin-icon" />
+                  {lang === 'de' ? 'backtext AI · antwortet…' : 'backtext AI · streaming…'}
                 </span>
               </div>
               <FormattedMarkdown
@@ -389,7 +430,42 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                 onJumpToTranscript={onJumpToTranscript}
               />
             </div>
-          )}
+          ) : isWaitingForAi ? (
+            <div
+              className="chat-bubble assistant streaming chat-thinking-bubble"
+              id="chat-thinking-bubble"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="chat-bubble-header">
+                <span className="chat-bubble-author" style={{ color: 'var(--accent-sage)' }}>
+                  <Loader2 size={12} className="spin-icon" />
+                  <span>
+                    {lang === 'de'
+                      ? 'backtext AI · verarbeitet Anfrage'
+                      : 'backtext AI · processing request'}
+                  </span>
+                  <span className="thinking-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                </span>
+                {thinkingSecs > 0 && (
+                  <span className="mono-ts">{thinkingSecs}s</span>
+                )}
+              </div>
+              <div className="chat-thinking-hint">
+                {thinkingSecs >= 4
+                  ? lang === 'de'
+                    ? 'Analysiert Transkript, Notizen & Kontext…'
+                    : 'Analyzing transcript, notes & context…'
+                  : lang === 'de'
+                    ? 'Verbindet mit KI-Modell…'
+                    : 'Connecting to AI model…'}
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -401,7 +477,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               key={rec.id}
               type="button"
               className="recipe-chip"
-              disabled={busy}
+              disabled={isWaitingForAi}
               onClick={() => handleSelectRecipe(rec)}
               title={lang === 'de' ? rec.description_de : rec.description_en}
             >
@@ -414,12 +490,21 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
         {compact && hasHistory && (
           <button
             type="button"
-            className="mini-btn"
+            className={`mini-btn ${isWaitingForAi ? 'active-choice' : ''}`}
             onClick={() => setDrawerOpen((prev) => !prev)}
             style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
           >
-            {drawerOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-            Chat ({messages.length})
+            {isWaitingForAi ? (
+              <>
+                <Loader2 size={11} className="spin-icon" />
+                {lang === 'de' ? 'Verarbeitet…' : 'Thinking…'}
+              </>
+            ) : (
+              <>
+                {drawerOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                Chat ({messages.length})
+              </>
+            )}
           </button>
         )}
       </div>
@@ -474,11 +559,12 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
           </div>
         )}
 
-        <div className="chat-composer">
+        <div className={`chat-composer ${isWaitingForAi ? 'is-busy' : ''}`}>
           <button
             type="button"
             id="toggle-slash-recipes-btn"
             className={`composer-slash-btn ${isSlashMenuVisible ? 'active' : ''}`}
+            disabled={isWaitingForAi}
             title={lang === 'de' ? 'Recipes öffnen (/ tippen, Tab zum Vervollständigen)' : 'Open Recipes (type /, Tab to complete)'}
             onClick={() => {
               setShowSlash((prev) => !prev);
@@ -504,21 +590,25 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
             }}
             onKeyDown={handleKeyDown}
             placeholder={
-              dictating
+              isWaitingForAi
                 ? lang === 'de'
-                  ? 'Diktat läuft — erneut auf Mikrofon klicken zum Einfügen…'
-                  : 'Listening — click mic again to insert…'
-                : scopeChip
+                  ? 'KI verarbeitet deine Anfrage…'
+                  : 'AI is processing your request…'
+                : dictating
                   ? lang === 'de'
-                    ? `Frage über „${scopeChip.label}“ stellen…`
-                    : `Ask across "${scopeChip.label}"…`
-                  : compact
+                    ? 'Diktat läuft — erneut auf Mikrofon klicken zum Einfügen…'
+                    : 'Listening — click mic again to insert…'
+                  : scopeChip
                     ? lang === 'de'
-                      ? 'Frage zum Meeting, /rewrite zum Umschreiben oder / Recipe…'
-                      : 'Ask about this meeting, /rewrite to edit notes, or / Recipe…'
-                    : t(lang, 'chatPlaceholder')
+                      ? `Frage über „${scopeChip.label}“ stellen…`
+                      : `Ask across "${scopeChip.label}"…`
+                    : compact
+                      ? lang === 'de'
+                        ? 'Frage zum Meeting, /rewrite zum Umschreiben oder / Recipe…'
+                        : 'Ask about this meeting, /rewrite to edit notes, or / Recipe…'
+                      : t(lang, 'chatPlaceholder')
             }
-            disabled={busy}
+            disabled={isWaitingForAi}
             autoComplete="off"
           />
 
@@ -526,7 +616,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
             type="button"
             id="chat-voice-mic-btn"
             className={`composer-mic-btn ${dictating ? 'active' : ''}`}
-            disabled={busy || dictationBusy}
+            disabled={isWaitingForAi || dictationBusy}
             onClick={handleToggleChatMic}
             title={
               dictating
@@ -544,11 +634,11 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
           <button
             type="submit"
             id="recipe-chat-submit"
-            className="composer-send-btn"
-            disabled={busy || !input.trim()}
-            title={t(lang, 'send')}
+            className={`composer-send-btn ${isWaitingForAi ? 'busy' : ''}`}
+            disabled={isWaitingForAi || !input.trim()}
+            title={isWaitingForAi ? (lang === 'de' ? 'Verarbeitet…' : 'Processing…') : t(lang, 'send')}
           >
-            <Send size={14} />
+            {isWaitingForAi ? <Loader2 size={14} className="spin-icon" /> : <Send size={14} />}
           </button>
         </div>
       </form>

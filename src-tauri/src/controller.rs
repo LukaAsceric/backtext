@@ -87,6 +87,10 @@ fn merge_utterance_text(prev: &str, next: &str) -> String {
     if b.is_empty() {
         return a.to_string();
     }
+    // If next starts with punctuation, attach without inserting a stray space
+    if b.starts_with([',', '.', '!', '?', ';', ':', '…']) {
+        return format!("{a}{b}");
+    }
     // Avoid duplicating exact overlapping boundary words across chunks
     let a_words: Vec<&str> = a.split_whitespace().collect();
     let b_words: Vec<&str> = b.split_whitespace().collect();
@@ -97,7 +101,10 @@ fn merge_utterance_text(prev: &str, next: &str) -> String {
         if a_tail
             .iter()
             .zip(b_head.iter())
-            .all(|(x, y)| x.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(y.trim_matches(|c: char| !c.is_alphanumeric())))
+            .all(|(x, y)| {
+                x.trim_matches(|c: char| !c.is_alphanumeric())
+                    .eq_ignore_ascii_case(y.trim_matches(|c: char| !c.is_alphanumeric()))
+            })
         {
             let rest = b_words[overlap..].join(" ");
             return if rest.is_empty() {
@@ -695,17 +702,26 @@ impl AppController {
                 .unwrap_or_default()
         };
 
-        // Helper to coalesce consecutive segments from the exact same speaker/channel within <= 4.5s
+        // Helper to coalesce consecutive segments from the exact same speaker/channel cleanly.
+        // Avoids chopping mid-sentence: once a segment passes ~360 chars or ~26s, wait until
+        // the previous text finishes a sentence (`. ! ? …`) before starting a new citation anchor,
+        // up to a hard safety ceiling of 820 chars / 55s.
         let coalesce_or_commit = |rt: &mut LiveMeetingRuntime, seg: TranscriptSegment| -> (TranscriptSegment, bool) {
             if let Some(prev) = rt.last_segment.as_mut() {
                 let gap_ms = seg.start_ms.saturating_sub(prev.end_ms);
                 let combined_chars = prev.text.chars().count() + seg.text.chars().count();
                 let combined_span_ms = seg.end_ms.saturating_sub(prev.start_ms);
+                let prev_ends_sentence = prev
+                    .text
+                    .trim_end()
+                    .ends_with(['.', '!', '?', '…']);
+                let below_soft_cap = combined_chars <= 380 && combined_span_ms <= 26_000;
+                let continue_mid_sentence =
+                    !prev_ends_sentence && combined_chars <= 820 && combined_span_ms <= 55_000;
                 if prev.speaker_label == seg.speaker_label
                     && prev.channel == seg.channel
-                    && gap_ms <= 4_500
-                    && combined_chars <= 520
-                    && combined_span_ms <= 35_000
+                    && gap_ms <= 6_500
+                    && (below_soft_cap || continue_mid_sentence)
                 {
                     prev.text = merge_utterance_text(&prev.text, &seg.text);
                     prev.end_ms = prev.end_ms.max(seg.end_ms);
@@ -752,6 +768,7 @@ impl AppController {
                             last_mic_tail: String::new(),
                             last_segment: None,
                         });
+                    rt.attribution.begin_audio_chunk();
                     let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
                     wall_ms
                         .saturating_sub(chunk_dur_ms)
@@ -1033,11 +1050,20 @@ impl AppController {
             .start_dictation_capture(&wav_path.display().to_string())
             .await?;
 
-        let preview_handle = if let Some(mut preview_rx) = session.take_preview_rx() {
+        let preview_rx_opt = session.take_preview_rx();
+        {
+            let mut guard = self.active_dictation.lock();
+            if let Some((_, _, _, Some(old_handle))) = guard.take() {
+                old_handle.abort();
+            }
+            *guard = Some((mode_clean.clone(), target_app.clone(), session, None));
+        }
+
+        if let Some(mut preview_rx) = preview_rx_opt {
             let ctrl = self.clone();
             let mode_bg = mode_clean.clone();
             let app_bg = target_app.clone();
-            Some(tokio::spawn(async move {
+            let preview_handle = tokio::spawn(async move {
                 let profile = ctrl.storage.get_user_profile().unwrap_or_default();
                 let profile_lang = profile.preferred_output_language.as_code().to_string();
                 let vocab = ctrl.storage.list_vocabulary().unwrap_or_default();
@@ -1072,14 +1098,20 @@ impl AppController {
                                 )
                                 .await;
                                 let _ = std::fs::remove_file(&snap_copy);
-                                res.ok().map(|utts| {
-                                    utts.into_iter()
-                                        .map(|u| u.text)
-                                        .collect::<Vec<_>>()
-                                        .join(" ")
-                                        .trim()
-                                        .to_string()
-                                })
+                                match res {
+                                    Ok(utts) => Some(
+                                        utts.into_iter()
+                                            .map(|u| u.text)
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                            .trim()
+                                            .to_string(),
+                                    ),
+                                    Err(err) => {
+                                        tracing::debug!("Dictation live preview STT error: {err}");
+                                        None
+                                    }
+                                }
                             } else {
                                 None
                             }
@@ -1101,17 +1133,13 @@ impl AppController {
                         }
                     }
                 }
-            }))
-        } else {
-            None
-        };
-
-        {
+            });
             let mut guard = self.active_dictation.lock();
-            if let Some((_, _, _, Some(old_handle))) = guard.take() {
-                old_handle.abort();
+            if let Some((_, _, _, ref mut handle_slot)) = *guard {
+                *handle_slot = Some(preview_handle);
+            } else {
+                preview_handle.abort();
             }
-            *guard = Some((mode_clean.clone(), target_app.clone(), session, preview_handle));
         }
 
         self.events.publish(BacktextEvent::VoiceTypingStateChanged {

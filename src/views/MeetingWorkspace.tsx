@@ -1717,44 +1717,114 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                           : 'No transcript segments for this meeting yet.'}
                     </div>
                   )}
-                  {selectedDetail.transcript.map((seg) => (
-                    <div
-                      key={seg.id}
-                      id={`transcript-seg-${seg.id}`}
-                      className={`transcript-row ${highlightedSegmentId === seg.id ? 'highlighted' : ''}`}
-                    >
-                      <div className="transcript-meta">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            style={{ fontWeight: 600, color: 'var(--text-primary)' }}
-                            onClick={() => {
-                              if (seg.channel !== 'microphone') {
-                                setShowPeoplePopover(true);
-                                setRenamingLabel(seg.speaker_label);
-                                setRenameValue(seg.speaker_name);
-                              }
-                            }}
-                          >
-                            {seg.speaker_name}
-                          </button>
-                          <span
-                            className={`pill ${
-                              seg.channel === 'microphone' ? 'pill-sage' : 'pill-neutral'
-                            }`}
-                          >
-                            <Mic size={10} />
-                            {seg.channel === 'microphone' ? 'Ich' : 'System-Audio'}
-                          </span>
+                  {(() => {
+                    type SpeakerTurn = {
+                      key: string;
+                      speaker_label: string;
+                      speaker_name: string;
+                      channel: 'microphone' | 'system';
+                      start_ms: number;
+                      end_ms: number;
+                      segments: typeof selectedDetail.transcript;
+                    };
+                    const turns: SpeakerTurn[] = [];
+                    for (const seg of selectedDetail.transcript) {
+                      const prev = turns[turns.length - 1];
+                      const gapMs = prev ? Math.max(0, seg.start_ms - prev.end_ms) : 0;
+                      if (
+                        prev &&
+                        prev.speaker_label === seg.speaker_label &&
+                        prev.channel === seg.channel &&
+                        gapMs <= 45_000
+                      ) {
+                        prev.segments.push(seg);
+                        prev.end_ms = Math.max(prev.end_ms, seg.end_ms);
+                      } else {
+                        turns.push({
+                          key: seg.id,
+                          speaker_label: seg.speaker_label,
+                          speaker_name: seg.speaker_name,
+                          channel: seg.channel,
+                          start_ms: seg.start_ms,
+                          end_ms: seg.end_ms,
+                          segments: [seg],
+                        });
+                      }
+                    }
+
+                    const formatDisplayText = (raw: string) =>
+                      raw
+                        .replace(/\s+([,.;:!?…])/g, '$1')
+                        .replace(/\s{2,}/g, ' ')
+                        .trim();
+
+                    return turns.map((turn) => {
+                      const turnHasHighlight = turn.segments.some(
+                        (s) => s.id === highlightedSegmentId,
+                      );
+                      return (
+                        <div
+                          key={turn.key}
+                          className={`transcript-row ${turnHasHighlight ? 'highlighted' : ''}`}
+                        >
+                          <div className="transcript-meta">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                style={{ fontWeight: 600, color: 'var(--text-primary)' }}
+                                onClick={() => {
+                                  if (turn.channel !== 'microphone') {
+                                    setShowPeoplePopover(true);
+                                    setRenamingLabel(turn.speaker_label);
+                                    setRenameValue(turn.speaker_name);
+                                  }
+                                }}
+                              >
+                                {turn.speaker_name}
+                              </button>
+                              <span
+                                className={`pill ${
+                                  turn.channel === 'microphone' ? 'pill-sage' : 'pill-neutral'
+                                }`}
+                              >
+                                <Mic size={10} />
+                                {turn.channel === 'microphone' ? 'Ich' : 'System-Audio'}
+                              </span>
+                            </div>
+                            <span className="mono-ts">
+                              {formatDurationMs(turn.start_ms)} – {formatDurationMs(turn.end_ms)}
+                            </span>
+                          </div>
+                          <div className="transcript-turn-body">
+                            {turn.segments.map((seg, idx) => {
+                              const prevSeg = idx > 0 ? turn.segments[idx - 1] : null;
+                              const longPauseBreak =
+                                prevSeg !== null && seg.start_ms - prevSeg.end_ms >= 9_000;
+                              const cleanText = formatDisplayText(seg.text);
+                              return (
+                                <React.Fragment key={seg.id}>
+                                  {longPauseBreak ? (
+                                    <span className="transcript-turn-break" aria-hidden="true" />
+                                  ) : idx > 0 ? (
+                                    ' '
+                                  ) : null}
+                                  <span
+                                    id={`transcript-seg-${seg.id}`}
+                                    className={`transcript-turn-span ${
+                                      highlightedSegmentId === seg.id ? 'highlighted' : ''
+                                    }`}
+                                  >
+                                    {cleanText}
+                                  </span>
+                                </React.Fragment>
+                              );
+                            })}
+                          </div>
                         </div>
-                        <span className="mono-ts">
-                          {formatDurationMs(seg.start_ms)} – {formatDurationMs(seg.end_ms)}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 13.8 }}>{seg.text}</div>
-                    </div>
-                  ))}
+                      );
+                    });
+                  })()}
                 </div>
               )}
 

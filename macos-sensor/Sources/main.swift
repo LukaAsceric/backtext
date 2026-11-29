@@ -775,6 +775,7 @@ final class ContinuousMicRecorder {
     private let lock = NSLock()
     private var buffer: [Int16] = []
     private var latestRms: Double = 0.0
+    private var peakRmsSinceCheck: Double = 0.0
     private(set) var isRunning: Bool = false
     private(set) var errorMessage: String? = nil
 
@@ -823,6 +824,9 @@ final class ContinuousMicRecorder {
                 self.lock.lock()
                 self.buffer.append(contentsOf: slice)
                 self.latestRms = rms
+                if rms > self.peakRmsSinceCheck {
+                    self.peakRmsSinceCheck = rms
+                }
                 self.lock.unlock()
             }
         }
@@ -849,6 +853,20 @@ final class ContinuousMicRecorder {
         lock.lock()
         defer { lock.unlock() }
         return latestRms
+    }
+
+    func takePeakRms() -> Double {
+        lock.lock()
+        let p = peakRmsSinceCheck
+        peakRmsSinceCheck = 0.0
+        lock.unlock()
+        return p
+    }
+
+    func sampleCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return buffer.count
     }
 
     func drainSamples() -> [Int16] {
@@ -1507,17 +1525,19 @@ func handleRecordDictation(outPath: String) {
     let micRec = ContinuousMicRecorder()
     micRec.start()
     let startTime = Date()
-    let previewPath = outPath + ".preview.wav"
-    let previewTmp = outPath + ".preview.tmp.wav"
     var lastPreviewTime = Date()
+    var lastPreviewSampleCount: Int = 0
     var hadSpeechSincePreview = false
+    var previewSeq: Int = 0
+    var createdPreviewPaths: [String] = []
 
     // Max safety limit: 5 minutes continuous dictation
     while !isStopping() && Date().timeIntervalSince(startTime) < 300.0 {
         Thread.sleep(forTimeInterval: 0.15)
         let elapsedMs: Int = Int(Date().timeIntervalSince(startTime) * 1000.0)
         let rms: Double = micRec.currentRms()
-        if rms >= 0.024 {
+        let peakRms: Double = micRec.takePeakRms()
+        if peakRms >= 0.010 || rms >= 0.010 {
             hadSpeechSincePreview = true
         }
         let lvl: [String: Any] = [
@@ -1529,22 +1549,30 @@ func handleRecordDictation(outPath: String) {
         ]
         JSONOut.emit(lvl)
 
-        // Emit rolling live-preview WAV every ~1.5s when new speech arrived
-        if hadSpeechSincePreview && Date().timeIntervalSince(lastPreviewTime) >= 1.5 {
+        // Emit rolling live-preview WAV every ~1.1s when new speech arrived
+        let currentCount = micRec.sampleCount()
+        if hadSpeechSincePreview
+            && currentCount >= 8_000
+            && (currentCount - lastPreviewSampleCount) >= 6_400
+            && Date().timeIntervalSince(lastPreviewTime) >= 1.1
+        {
             let snap = micRec.snapshotSamples(maxTailSamples: 320_000)
-            if snap.count >= 11_200 {
-                if (try? writeMono16kWav(samples: snap, to: previewTmp)) != nil {
-                    try? FileManager.default.removeItem(atPath: previewPath)
-                    if (try? FileManager.default.moveItem(atPath: previewTmp, toPath: previewPath)) != nil {
-                        let previewPayload: [String: Any] = [
-                            "type": "preview",
-                            "wav_path": previewPath,
-                            "elapsed_ms": elapsedMs
-                        ]
-                        JSONOut.emit(previewPayload)
-                    }
+            previewSeq += 1
+            let seqPath = "\(outPath).preview.\(previewSeq).wav"
+            if (try? writeMono16kWav(samples: snap, to: seqPath)) != nil {
+                createdPreviewPaths.append(seqPath)
+                if createdPreviewPaths.count > 3 {
+                    let oldPath = createdPreviewPaths.removeFirst()
+                    try? FileManager.default.removeItem(atPath: oldPath)
                 }
+                let previewPayload: [String: Any] = [
+                    "type": "preview",
+                    "wav_path": seqPath,
+                    "elapsed_ms": elapsedMs
+                ]
+                JSONOut.emit(previewPayload)
                 lastPreviewTime = Date()
+                lastPreviewSampleCount = currentCount
                 hadSpeechSincePreview = false
             }
         }
@@ -1552,8 +1580,9 @@ func handleRecordDictation(outPath: String) {
 
     micRec.stop()
     sigTermSrc.cancel()
-    try? FileManager.default.removeItem(atPath: previewPath)
-    try? FileManager.default.removeItem(atPath: previewTmp)
+    for p in createdPreviewPaths {
+        try? FileManager.default.removeItem(atPath: p)
+    }
     let samples = micRec.drainSamples()
     let sampleCount: Int = samples.count
     let durMs: Int = Int(Date().timeIntervalSince(startTime) * 1000.0)

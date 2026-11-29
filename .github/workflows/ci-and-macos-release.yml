@@ -47,7 +47,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v0.8.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v0.9.0 .dmg & .app.zip
     runs-on: macos-15
     needs: verify-rust-and-ui
     steps:
@@ -202,18 +202,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v0.8.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v0.9.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_0.8.0_macos_arm64.dmg
+            dist-macos/backtext_0.9.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_0.8.0_macos_arm64.app.zip
+            dist-macos/backtext_0.9.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -221,46 +221,43 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v0.8.0
+          name: backtext-macos-apple-silicon-arm64-v0.9.0
           path: |
-            dist-macos/backtext_0.8.0_macos_arm64.dmg
-            dist-macos/backtext_0.8.0_macos_arm64.app.zip
+            dist-macos/backtext_0.9.0_macos_arm64.dmg
+            dist-macos/backtext_0.9.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
-      - name: Publish / Update GitHub Release v0.8.0
+      - name: Publish / Update GitHub Release v0.9.0
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v0.8.0 — Live-Vorschau im Diktat-HUD, aufgeräumte Einstellungen, bessere Transkripte & Auto-Meeting-Ende (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v0.9.0 — Live-STT-Vorschau Fix, schärfere Sprechertrennung, vollständiger Modellabruf & KI-Chat-Ladeanzeige (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Behoben in v0.8.0' \
-            '- **Globales Diktat-HUD mit Live-Vorschau (Design B „Floating Caption Card“):** Während du systemweit diktierst (`⌥⇧ D`), schwebt eine ruhige 2–3-zeilige Caption-Card im Granola-Stil (Hell & Dunkel) mit laufender Wort-Vorschau, Engine-Badge (`Whisper`/`Deepgram`/`Groq`/`OpenAI`), Timer sowie direkten *Abbrechen*- und *Einfügen ↵*-Buttons über allen macOS-Apps.' \
-            '- **Aufgeräumte Einstellungen + kompakter API-Key-Tresor:** 6 klare Tabs (`KI & API-Keys`, `Lokale Modelle`, `Voice & Shortcuts`, `Meetings & Kalender`, `MCP & Datenschutz`, `System & Updates`). Nur bereits hinterlegte Provider bleiben dauerhaft sichtbar; neue Provider fügst du über ein kompaktes Dropdown hinzu.' \
-            '- **Durchsuchbare Modell-Combobox:** Beim Abrufen von Modellen (z. B. OpenRouter, OpenAI, Anthropic, Groq, Ollama) kannst du durch die Liste scrollen, live filtern (`↑`/`↓`/`Enter`) oder eine eigene Modell-ID bestätigen.' \
-            '- **Aufgeräumte Sidebar-Statusbox:** Der MCP-Port wurde aus der Seitenleiste entfernt und die 3 Pause-Tasten auf einen einzigen **Pause / Fortsetzen**-Toggle reduziert.' \
-            '- **Anti-Phantom-Sprecher & klare Teilnehmer-Chips:** Kurz-Segmente (`< 2,2 s` / `< 4 Wörter`) erzeugen keine neuen Geister-Sprecher mehr; 1:1-Kalendercalls werden stabil auf einen Remote-Sprecher gebündelt und die kryptische `%`-Zahl in den Chips wurde durch Redezeit bzw. *„Benennen“* ersetzt.' \
-            '- **Auto-Ableitung aus E-Mail-Adressen:** Beim Hinzufügen von Teilnehmern oder Kontakten werden Vorname, Nachname und Firma automatisch aus der E-Mail abgeleitet (Freemail-Domains wie Gmail/GMX werden dabei sauber ignoriert).' \
-            '- **Eigene Notizen sichtbar in KI-Notizen (`✎ Notiz`):** Deine eigenen Meeting-Notizen fließen direkt in die KI-Zusammenfassung ein und werden mit warmen **`✎ Notiz`**-Badges klar von Transkript-Zitaten (`[MM:SS]`) unterschieden.' \
-            '- **Deutlich flüssigere Transkripte:** 12s-Standard-Chunks mit echter Satzpausen-Erkennung (`>= 1,0 s` Stille), explizite STT-Sprachauswahl (`Aus Profil`, `DE`, `EN`, `Auto`), Whisper-Halluzinationsfilter, fortlaufender Kontext-Prompt und automatisches Zusammenführen direkt aufeinanderfolgender Passagen desselben Sprechers.' \
-            '- **Automatische Meeting-Ende-Erkennung:** Über macOS 14.2+ CoreAudio Per-Process-Mikrofon-Erkennung erkennt backtext zuverlässig, sobald Teams, Zoom, Meet, Webex oder FaceTime das Mikrofon wieder freigeben (ohne eigene Solo-Notizen abzubrechen), beendet die Aufnahme nach kurzer Kulanzzeit und erstellt automatisch die Zusammenfassung inkl. nativer Benachrichtigung.' \
+            '### Behoben & Verbessert in v0.9.0' \
+            '- **Live-Vorschau im Diktat-HUD auf macOS behoben:** Das `dictation`-Fenster fehlte in der Tauri-Capability (`default.json`), sodass Live-Events und Buttons auf macOS blockiert waren. Zusätzlich nutzt der Swift-Sensor jetzt Peak-RMS-Erkennung (`0.010`), 1,1s-Takt und rotierende Vorschau-WAVs ohne Race-Condition.' \
+            '- **Deutlich schärfere Sprechertrennung (Acoustic Voiceprint DSP + Deepgram Fix):** Das 256-Dim-Stimmprofil entfernt jetzt den universellen Sprach-Spektralabfall per linearem Detrending und L2-Block-Normalisierung (Pitch F0, Vokaltrakt-MFCCs `c2..c16`, Formanten, Timbre), nutzt Hysterese gegen Phantom-Sprecher und verhindert Deepgram-Sprechertausch über Chunk-Grenzen hinweg.' \
+            '- **Durchgehende Transkript-Abschnitte ohne Wortbrüche:** Aufeinanderfolgende Beiträge desselben Sprechers werden im Transkript zu einem ruhigen, durchgehenden Redebeitrag zusammengefasst (Klick auf `[MM:SS]`-Belege markiert weiterhin exakt die gesprungene Stelle). Zudem werden Whisper-BPE-Wortbrüche (`anf angen` → `anfangen`, `gef ühlt` → `gefühlt`, `fahren ,` → `fahren,`) sauber zusammengefügt und gespeicherte Segmente nur noch an echten Satzenden geteilt.' \
+            '- **Vollständiger & sauberer Modellabruf:** Das 40-Modell-Limit bei OpenRouter wurde entfernt (jetzt werden alle 470+ Live-Modelle abgerufen). Bei PrimaLabs, OpenAI, Anthropic und Gemini werden ausschließlich die tatsächlich live verfügbaren Modelle des jeweiligen Providers angezeigt — ohne fremde Standardmodelle oder veraltete Presets.' \
+            '- **Visuelles Feedback im KI-Chat:** Nach dem Absenden erscheinen sofort deine Frage optimistisch im Thread, eine animierte *„backtext AI · verarbeitet Anfrage…“*-Karte mit Sekunden-Zähler sowie ein Spinner im Senden-Button.' \
+            '- **Kein doppelter Hover-Tooltip mehr bei Transkriptbelegen:** Der native Browser-`title`-Tooltip wurde entfernt, sodass beim Hovern über `[MM:SS]`-Quellen nur noch das gestylte backtext-Popover erscheint.' \
             '' \
             '### 1-Klick-Update (ab v0.6.0)' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v0.8.0 jetzt installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_0.8.0_macos_arm64.dmg`** installieren.')
-          if gh release view v0.8.0 >/dev/null 2>&1; then
-            gh release upload v0.8.0 \
-              dist-macos/backtext_0.8.0_macos_arm64.dmg \
-              dist-macos/backtext_0.8.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v0.9.0 jetzt installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_0.9.0_macos_arm64.dmg`** installieren.')
+          if gh release view v0.9.0 >/dev/null 2>&1; then
+            gh release upload v0.9.0 \
+              dist-macos/backtext_0.9.0_macos_arm64.dmg \
+              dist-macos/backtext_0.9.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v0.8.0 --notes "$NOTES"
+            gh release edit v0.9.0 --notes "$NOTES"
           else
-            gh release create v0.8.0 \
-              dist-macos/backtext_0.8.0_macos_arm64.dmg \
-              dist-macos/backtext_0.8.0_macos_arm64.app.zip \
+            gh release create v0.9.0 \
+              dist-macos/backtext_0.9.0_macos_arm64.dmg \
+              dist-macos/backtext_0.9.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v0.8.0 — Live Dictation HUD, Settings Cleanup, Better Transcripts & Auto-End" \
+              --title "backtext v0.9.0 — Live STT Preview Fix, Better Diarization, Full Model Catalog & Chat Progress" \
               --notes "$NOTES"
           fi

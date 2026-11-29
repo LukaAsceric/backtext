@@ -66,8 +66,11 @@ const CitationPill: React.FC<{
   onJump: (segmentId: string) => void;
 }> = ({ label, segment, onJump }) => {
   const [tipPos, setTipPos] = useState<{ left: number; top: number } | null>(null);
-  const quotePreview =
-    segment.text.length > 150 ? `${segment.text.slice(0, 147)}…` : segment.text;
+  const cleanText = segment.text
+    .replace(/^[,.;:\s]+/, '')
+    .replace(/\s+([,.;:!?…])/g, '$1')
+    .trim();
+  const quotePreview = cleanText.length > 150 ? `${cleanText.slice(0, 147)}…` : cleanText;
 
   const showTooltip = (el: HTMLElement) => {
     const rect = el.getBoundingClientRect();
@@ -86,6 +89,7 @@ const CitationPill: React.FC<{
         className="transcript-cite-pill"
         data-cite-ts={label}
         data-segment-id={segment.id}
+        aria-label={`${segment.speaker_name} (${formatDurationMs(segment.start_ms)}): ${quotePreview}`}
         onMouseEnter={(e) => showTooltip(e.currentTarget)}
         onFocus={(e) => showTooltip(e.currentTarget)}
         onMouseLeave={() => setTipPos(null)}
@@ -95,7 +99,6 @@ const CitationPill: React.FC<{
           setTipPos(null);
           onJump(segment.id);
         }}
-        title={`${segment.speaker_name} (${formatDurationMs(segment.start_ms)}): "${quotePreview}"`}
       >
         {label}
       </button>

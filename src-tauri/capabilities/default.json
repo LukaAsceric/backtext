@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for backtext main and hover windows",
-  "windows": ["main", "hover"],
+  "description": "Default capability for backtext main, hover, and dictation HUD windows",
+  "windows": ["main", "hover", "dictation"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

@@ -113,6 +113,107 @@ pub struct TranscribedUtterance {
     pub confidence: f32,
 }
 
+/// Cleans stray spaces before punctuation (`"fahren ,"` -> `"fahren,"`) and leading orphaned
+/// punctuation (`", kannst du"` -> `"kannst du"`) produced by chunk/BPE boundaries.
+pub fn normalize_transcript_punctuation(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for (bad, good) in [
+        (" ,", ","),
+        (" .", "."),
+        (" !", "!"),
+        (" ?", "?"),
+        (" ;", ";"),
+        (" :", ":"),
+        (" …", "…"),
+    ] {
+        while s.contains(bad) {
+            s = s.replace(bad, good);
+        }
+    }
+    // Collapse double spaces
+    while s.contains("  ") {
+        s = s.replace("  ", " ");
+    }
+    s.trim().to_string()
+}
+
+/// Strips orphaned leading clause punctuation when starting a brand-new standalone utterance.
+fn strip_leading_orphan_punctuation(s: &str) -> String {
+    let trimmed = s.trim_start_matches(|c: char| matches!(c, ',' | ';' | ':' | '.' | ' '));
+    if trimmed.is_empty() {
+        s.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Appends a Whisper segment while stitching BPE sub-word splits (`"anf"` + `"angen"` -> `"anfangen"`)
+/// and punctuation continuations (`"fahren"` + `" , aber"` -> `"fahren, aber"`) using the raw
+/// pre-trimmed leading whitespace signal from Whisper's tokenizer.
+pub fn push_or_stitch_whisper_segment(
+    out: &mut Vec<TranscribedUtterance>,
+    raw_text: &str,
+    start_ms: u64,
+    end_ms: u64,
+    confidence: f32,
+) {
+    let starts_with_space = raw_text
+        .chars()
+        .next()
+        .map(|c| c.is_whitespace())
+        .unwrap_or(false);
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let first_ch = trimmed.chars().next();
+    let starts_with_punct = matches!(
+        first_ch,
+        Some(',' | '.' | '!' | '?' | ';' | ':' | '…' | ')' | ']')
+    );
+    let starts_lowercase = first_ch.map(|c| c.is_lowercase()).unwrap_or(false);
+
+    if let Some(prev) = out.last_mut() {
+        let gap_ms = start_ms.saturating_sub(prev.end_ms);
+        let prev_ends_alpha = prev
+            .text
+            .chars()
+            .last()
+            .map(|c| c.is_alphabetic())
+            .unwrap_or(false);
+
+        if gap_ms <= 350 && starts_with_punct {
+            prev.text.push_str(trimmed);
+            prev.text = normalize_transcript_punctuation(&prev.text);
+            prev.end_ms = prev.end_ms.max(end_ms);
+            return;
+        }
+        if gap_ms <= 350 && !starts_with_space && prev_ends_alpha && starts_lowercase {
+            // Whisper BPE mid-word split (e.g. "anf" + "angen", "gef" + "ühlt", "schlim" + "mer")
+            prev.text.push_str(trimmed);
+            prev.text = normalize_transcript_punctuation(&prev.text);
+            prev.end_ms = prev.end_ms.max(end_ms);
+            return;
+        }
+    }
+
+    if is_whisper_hallucination(trimmed) {
+        return;
+    }
+    let cleaned = normalize_transcript_punctuation(&strip_leading_orphan_punctuation(trimmed));
+    if cleaned.is_empty() || is_whisper_hallucination(&cleaned) {
+        return;
+    }
+    out.push(TranscribedUtterance {
+        start_ms,
+        end_ms: end_ms.max(start_ms + 500),
+        text: cleaned,
+        speaker_hint: None,
+        confidence,
+    });
+}
+
 pub fn models_directory() -> PathBuf {
     if let Ok(p) = std::env::var("BACKTEXT_MODELS_DIR") {
         return PathBuf::from(p);
@@ -590,31 +691,13 @@ async fn transcribe_via_whisper_server(
             if seg["no_speech_prob"].as_f64().unwrap_or(0.0) > 0.72 {
                 continue;
             }
-            let text = seg["text"].as_str().unwrap_or("").trim().to_string();
-            if is_whisper_hallucination(&text) {
-                continue;
-            }
+            let raw_text = seg["text"].as_str().unwrap_or("");
             let start_ms = (seg["start"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
             let end_ms = (seg["end"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
-            out.push(TranscribedUtterance {
-                start_ms,
-                end_ms: end_ms.max(start_ms + 500),
-                text,
-                speaker_hint: None,
-                confidence: 0.94,
-            });
+            push_or_stitch_whisper_segment(&mut out, raw_text, start_ms, end_ms, 0.94);
         }
     } else if let Some(text) = v["text"].as_str() {
-        let trimmed = text.trim();
-        if !is_whisper_hallucination(trimmed) {
-            out.push(TranscribedUtterance {
-                start_ms: 0,
-                end_ms: 4000,
-                text: trimmed.to_string(),
-                speaker_hint: None,
-                confidence: 0.93,
-            });
-        }
+        push_or_stitch_whisper_segment(&mut out, text, 0, 4000, 0.93);
     }
     Ok(out)
 }
@@ -660,19 +743,10 @@ async fn transcribe_local_whisper_cli(
     let mut out = Vec::new();
     if let Some(arr) = parsed["transcription"].as_array() {
         for item in arr {
-            let text = item["text"].as_str().unwrap_or("").trim().to_string();
-            if is_whisper_hallucination(&text) {
-                continue;
-            }
+            let raw_text = item["text"].as_str().unwrap_or("");
             let start_ms = item["offsets"]["from"].as_u64().unwrap_or(0);
             let end_ms = item["offsets"]["to"].as_u64().unwrap_or(start_ms + 3000);
-            out.push(TranscribedUtterance {
-                start_ms,
-                end_ms,
-                text,
-                speaker_hint: None,
-                confidence: 0.94,
-            });
+            push_or_stitch_whisper_segment(&mut out, raw_text, start_ms, end_ms, 0.94);
         }
     }
     Ok(out)
@@ -706,7 +780,9 @@ async fn transcribe_deepgram(
     let mut out = Vec::new();
     if let Some(utts) = v["results"]["utterances"].as_array() {
         for u in utts {
-            let text = u["transcript"].as_str().unwrap_or("").trim().to_string();
+            let text = normalize_transcript_punctuation(
+                &strip_leading_orphan_punctuation(u["transcript"].as_str().unwrap_or("")),
+            );
             if is_whisper_hallucination(&text) {
                 continue;
             }
@@ -765,31 +841,13 @@ async fn transcribe_openai_compatible(
             if seg["no_speech_prob"].as_f64().unwrap_or(0.0) > 0.72 {
                 continue;
             }
-            let text = seg["text"].as_str().unwrap_or("").trim().to_string();
-            if is_whisper_hallucination(&text) {
-                continue;
-            }
+            let raw_text = seg["text"].as_str().unwrap_or("");
             let start_ms = (seg["start"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
             let end_ms = (seg["end"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
-            out.push(TranscribedUtterance {
-                start_ms,
-                end_ms,
-                text,
-                speaker_hint: None,
-                confidence: 0.94,
-            });
+            push_or_stitch_whisper_segment(&mut out, raw_text, start_ms, end_ms, 0.94);
         }
     } else if let Some(text) = v["text"].as_str() {
-        let trimmed = text.trim();
-        if !is_whisper_hallucination(trimmed) {
-            out.push(TranscribedUtterance {
-                start_ms: 0,
-                end_ms: 5000,
-                text: trimmed.to_string(),
-                speaker_hint: None,
-                confidence: 0.92,
-            });
-        }
+        push_or_stitch_whisper_segment(&mut out, text, 0, 5000, 0.92);
     }
     Ok(out)
 }
@@ -823,5 +881,20 @@ mod tests {
 
         cfg.stt_language = "en".into();
         assert_eq!(resolve_stt_language(&cfg, "de"), "en");
+    }
+
+    #[test]
+    fn whisper_bpe_stitching_fixes_split_german_words_and_stray_punctuation() {
+        let mut out = Vec::new();
+        push_or_stitch_whisper_segment(&mut out, " Bevor wir hier anf", 0, 1200, 0.94);
+        push_or_stitch_whisper_segment(&mut out, "angen zu filmen", 1200, 2400, 0.94);
+        push_or_stitch_whisper_segment(&mut out, ", wird geschminkt .", 2400, 3200, 0.94);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "Bevor wir hier anfangen zu filmen, wird geschminkt.");
+
+        let mut out2 = Vec::new();
+        push_or_stitch_whisper_segment(&mut out2, ", kannst du auch glaube ich laden .", 0, 2000, 0.94);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].text, "kannst du auch glaube ich laden.");
     }
 }
