@@ -783,12 +783,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
-            let mut stopping = false;
 
             loop {
                 tokio::select! {
-                    _ = &mut stop_rx, if !stopping => {
-                        stopping = true;
+                    _ = &mut stop_rx => {
                         if let Some(mut stdin) = child_stdin.take() {
                             let _ = stdin.write_all(b"stop\n").await;
                             let _ = stdin.shutdown().await;

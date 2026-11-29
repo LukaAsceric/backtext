@@ -29,16 +29,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-workspace-tests"
 
       - name: Install Linux Tauri WebKitGTK build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config build-essential libsqlite3-dev libssl-dev \
-            libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y --no-install-recommends -qq pkg-config build-essential \
+            libsqlite3-dev libssl-dev libasound2-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Frontend install, typecheck, Vitest & Vite build
         run: |
-          pnpm install
+          pnpm install --frozen-lockfile
           pnpm run typecheck
           pnpm run test
           pnpm run build
@@ -49,7 +52,10 @@ jobs:
   build-macos-bundle:
     name: Build Signed Apple Silicon (M1–M5) v1.1.0 .dmg & .app.zip
     runs-on: macos-15
-    needs: verify-rust-and-ui
+    env:
+      # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift & whisper.cpp
+      # so Cargo never recompiles vendored OpenSSL / SQLCipher twice.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -67,13 +73,21 @@ jobs:
           targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-arm64-deploy13"
 
-      - name: Install frontend dependencies & build UI
-        run: |
-          pnpm install
-          pnpm run build
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Cache Native Swift macOS Sensor
+        id: cache-swift-sensor
+        uses: actions/cache@v4
+        with:
+          path: macos-sensor/build/backtext-macos-sensor
+          key: macos-sensor-arm64-dep13-${{ hashFiles('macos-sensor/Sources/**') }}
 
       - name: Compile Native Swift macOS Sensor (Non-Ducking Dual-Audio Stream, Vision OCR, AX, EventKit)
+        if: steps.cache-swift-sensor.outputs.cache-hit != 'true'
         run: |
           mkdir -p macos-sensor/build
           swiftc -O \
@@ -90,12 +104,26 @@ jobs:
             -framework ScreenCaptureKit \
             -o macos-sensor/build/backtext-macos-sensor
           chmod 755 macos-sensor/build/backtext-macos-sensor
+
+      - name: Verify Native Swift macOS Sensor
+        run: |
+          chmod 755 macos-sensor/build/backtext-macos-sensor
           file macos-sensor/build/backtext-macos-sensor
           ./macos-sensor/build/backtext-macos-sensor permissions
 
+      - name: Cache Self-Contained Apple Silicon Metal whisper-cli & whisper-server
+        id: cache-whisper
+        uses: actions/cache@v4
+        with:
+          path: |
+            macos-sensor/build/whisper-cli
+            macos-sensor/build/whisper-server
+          key: whisper-cpp-arm64-metal-dep13-v1.9.6
+
       - name: Build Self-Contained Apple Silicon Metal whisper-cli & whisper-server (Static, Embedded Metal)
+        if: steps.cache-whisper.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp
+          git clone --depth 1 --branch v1.9.6 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp
           cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -110,6 +138,10 @@ jobs:
           mkdir -p macos-sensor/build
           cp /tmp/whisper.cpp/build/bin/whisper-cli macos-sensor/build/whisper-cli
           cp /tmp/whisper.cpp/build/bin/whisper-server macos-sensor/build/whisper-server
+          chmod 755 macos-sensor/build/whisper-cli macos-sensor/build/whisper-server
+
+      - name: Verify Bundled Metal whisper binaries
+        run: |
           chmod 755 macos-sensor/build/whisper-cli macos-sensor/build/whisper-server
           file macos-sensor/build/whisper-cli macos-sensor/build/whisper-server
           otool -L macos-sensor/build/whisper-cli
@@ -227,8 +259,19 @@ jobs:
             dist-macos/backtext_1.1.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
+  publish-release:
+    name: Publish GitHub Release v1.1.0
+    runs-on: ubuntu-24.04
+    needs: [verify-rust-and-ui, build-macos-bundle]
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Download macOS Apple Silicon Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: backtext-macos-apple-silicon-arm64-v1.1.0
+          path: dist-macos
+
       - name: Publish / Update GitHub Release v1.1.0
-        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -245,15 +288,15 @@ jobs:
             '### 1-Klick-Update' \
             '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.1.0 installieren & neu starten“**.' \
             '- Oder manuell über **`backtext_1.1.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.1.0 >/dev/null 2>&1; then
-            gh release upload v1.1.0 \
+          if gh release view v1.1.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.1.0 -R "${{ github.repository }}" \
               dist-macos/backtext_1.1.0_macos_arm64.dmg \
               dist-macos/backtext_1.1.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.1.0 --notes "$NOTES"
+            gh release edit v1.1.0 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.1.0 \
+            gh release create v1.1.0 -R "${{ github.repository }}" \
               dist-macos/backtext_1.1.0_macos_arm64.dmg \
               dist-macos/backtext_1.1.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
