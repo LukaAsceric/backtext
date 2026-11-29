@@ -808,8 +808,8 @@ pub struct DaemonTelemetry {
     pub claude_cli_detected: bool,
     #[serde(default)]
     pub codex_cli_detected: bool,
-    #[serde(default)]
-    pub gemini_cli_detected: bool,
+    #[serde(default, alias = "gemini_cli_detected")]
+    pub antigravity_cli_detected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -150,12 +150,13 @@ const SUBSCRIPTION_CLIS = [
     telemetryField: 'codex_cli_detected' as const,
   },
   {
-    id: 'gemini_cli',
-    label: 'Gemini / Antigravity Abo',
-    cli: 'gemini',
-    loginCmd: 'gemini',
-    defaultModel: 'gemini-2.5-pro',
-    telemetryField: 'gemini_cli_detected' as const,
+    id: 'antigravity_cli',
+    label: 'Antigravity Abo',
+    cli: 'agy',
+    loginCmd: 'agy',
+    installHint: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    defaultModel: 'default',
+    telemetryField: 'antigravity_cli_detected' as const,
   },
 ] as const;
 
@@ -165,7 +166,7 @@ const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
   hybrid_auto: 'claude-sonnet-4-20250514',
   claude_cli: 'sonnet',
   codex_cli: 'gpt-5.3-codex',
-  gemini_cli: 'gemini-2.5-pro',
+  antigravity_cli: 'default',
   openrouter: 'anthropic/claude-sonnet-4',
   primalabs: 'primalabs-ai/DeepSeek-V4.1-Flash-1017',
   anthropic: 'claude-sonnet-4-20250514',
@@ -177,7 +178,15 @@ const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
 const PROVIDER_PRESET_MODELS: Record<string, string[]> = {
   claude_cli: ['sonnet', 'opus', 'haiku', 'claude-sonnet-4-5', 'claude-opus-4-1'],
   codex_cli: ['gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-mini', 'gpt-5', 'o4-mini'],
-  gemini_cli: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-pro-preview'],
+  antigravity_cli: [
+    'default',
+    'gemini-3.8-flash-high',
+    'gemini-3.8-flash-medium',
+    'gemini-3.8-flash-low',
+    'gemini-3.1-pro-high',
+    'claude-sonnet-4-6',
+    'claude-opus-4-6-thinking',
+  ],
   openrouter: [
     'anthropic/claude-sonnet-4',
     'openai/gpt-4o-mini',
@@ -248,8 +257,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onAddPrivacyRule,
   onDeletePrivacyRule,
 }) => {
+  const normalizeAiSettings = (src: AiProviderSettings): AiProviderSettings =>
+    src.llm_provider === 'gemini_cli'
+      ? {
+          ...src,
+          llm_provider: 'antigravity_cli',
+          llm_model: src.llm_model === 'gemini-2.5-pro' ? 'default' : src.llm_model,
+        }
+      : src;
+
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'ai');
-  const [aiForm, setAiForm] = useState<AiProviderSettings>(aiSettings);
+  const [aiForm, setAiForm] = useState<AiProviderSettings>(() => normalizeAiSettings(aiSettings));
   const [aiSaved, setAiSaved] = useState(false);
 
   const [selectedAddProvider, setSelectedAddProvider] = useState<KeyProviderId>('openrouter');
@@ -302,7 +320,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [externalUpdateInfo]);
 
   useEffect(() => {
-    setAiForm(aiSettings);
+    setAiForm(normalizeAiSettings(aiSettings));
     setShortcutDraft(aiSettings.hover_shortcut || 'Alt+Space');
     setVtShortcutDraft(aiSettings.voice_typing_shortcut || 'Alt+Shift+D');
   }, [aiSettings]);
@@ -335,7 +353,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       case 'local_ollama':
       case 'claude_cli':
       case 'codex_cli':
-      case 'gemini_cli':
+      case 'antigravity_cli':
         return true;
       case 'primalabs':
         return Boolean(aiForm.primalabs_api_key_set);
@@ -349,7 +367,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         return (
           configuredProviders.length > 0 ||
           ollamaModels.length > 0 ||
-          Boolean(telemetry.claude_cli_detected || telemetry.codex_cli_detected || telemetry.gemini_cli_detected)
+          Boolean(
+            telemetry.claude_cli_detected ||
+              telemetry.codex_cli_detected ||
+              telemetry.antigravity_cli_detected,
+          )
         );
       default:
         return false;
@@ -569,7 +591,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <optgroup label={lang === 'de' ? 'Abo-Modelle (CLI-Login · kein API-Key)' : 'Subscriptions (CLI Login · No API Key)'}>
                   <option value="claude_cli">Claude Abo (claude CLI · Pro/Max)</option>
                   <option value="codex_cli">ChatGPT / Codex Abo (codex CLI · Plus/Pro)</option>
-                  <option value="gemini_cli">Gemini / Antigravity Abo (gemini CLI)</option>
+                  <option value="antigravity_cli">Antigravity Abo (agy CLI)</option>
                 </optgroup>
                 <optgroup label={lang === 'de' ? 'API-Provider' : 'API Providers'}>
                   <option value="openrouter">OpenRouter</option>
@@ -715,8 +737,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </h2>
               <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
                 {lang === 'de'
-                  ? 'Nutze bestehende Abos (Claude, ChatGPT/Codex, Gemini) über die lokale CLI — ohne API-Key.'
-                  : 'Use existing subscriptions (Claude, ChatGPT/Codex, Gemini) through local CLIs without API keys.'}
+                  ? 'Nutze bestehende Abos (Claude, ChatGPT/Codex, Antigravity) über die lokale CLI — ohne API-Key.'
+                  : 'Use existing subscriptions (Claude, ChatGPT/Codex, Antigravity) through local CLIs without API keys.'}
               </p>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
@@ -1803,7 +1825,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Download size={15} />
                 System & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.0.0'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.1.0'}</span>
             </h2>
 
             <label

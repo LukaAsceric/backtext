@@ -47,7 +47,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.0.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.1.0 .dmg & .app.zip
     runs-on: macos-15
     needs: verify-rust-and-ui
     steps:
@@ -202,18 +202,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.0.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.1.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.0.0_macos_arm64.dmg
+            dist-macos/backtext_1.1.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.0.0_macos_arm64.app.zip
+            dist-macos/backtext_1.1.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -221,48 +221,42 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.0.0
+          name: backtext-macos-apple-silicon-arm64-v1.1.0
           path: |
-            dist-macos/backtext_1.0.0_macos_arm64.dmg
-            dist-macos/backtext_1.0.0_macos_arm64.app.zip
+            dist-macos/backtext_1.1.0_macos_arm64.dmg
+            dist-macos/backtext_1.1.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
-      - name: Publish / Update GitHub Release v1.0.0
+      - name: Publish / Update GitHub Release v1.1.0
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.0.0 — Abo-Modelle (Claude/Codex/Gemini CLI), STT Enter-Fix, Minimal Hover UI & Studio-Redesign (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.1.0 — Antigravity CLI (`agy`), Fenster-Drag-Fix, Seitenleisten-Polish, Personalisierungs-Redesign & Meeting-Übersicht pro Person/Firma (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Verbessert in v1.0.0' \
-            '- **Abo-Modelle ohne API-Key:** Nutze bestehende Abos (**Claude Pro/Max** via `claude`, **ChatGPT Plus/Pro** via `codex`, **Gemini / Antigravity** via `gemini`) direkt über deine lokale CLI-Anmeldung — inkl. automatischer macOS-Pfaderkennung, Modellauswahl und Verbindungstest.' \
-            '- **STT Einfügen per `Enter` & Abbrechen per `Esc` gefixt:** Während das globale Diktat-HUD aktiv ist, fängt backtext `Enter` (Einfügen) und `Esc` (Abbrechen) temporär systemweit ab und gibt beide Tasten sofort danach wieder frei.' \
-            '- **Direkte Spracheingabe im KI-Chat (ohne Pop-up):** Diktat im Chat streamt jetzt direkt ins Eingabefeld — `Enter` übernimmt den Text sauber, `Esc` bricht ab und stellt den vorherigen Entwurf wieder her.' \
-            '- **Vergrößerbares Chat-Fenster & saubere Recipe-Nachrichten:** Neuer *Größer / Kleiner*-Button im Meeting- und Workspace-Chat sowie deduplizierte User-Nachrichten bei `/`-Recipes (kein doppeltes `/follow-up-email` mehr).' \
-            '- **Minimalistischer Hover-Assistent:** Ruhige, dunkle Composer-Oberfläche mit rundem Senden-Button, kompakten Icon-Aktionen und unaufdringlichem Front-App-Kontext.' \
-            '- **Aufgeräumtes Master-Detail Studio für Recipes & Templates:** Durchsuchbare Liste links, direkter Editor für bestehende und neue Recipes & Templates rechts — ohne Textwände.' \
-            '- **Geführte Stimmprofil-Kalibrierung & verwaltbare KI-Arbeitsregeln:** Konkreter Vorlesesatz mit 5-Sekunden-Fortschrittsbalken sowie volle Verwaltung (Hinzufügen, Aktivieren/Deaktivieren, Löschen) für KI-Arbeitsregeln.' \
-            '- **Schärfere Fenster- & OCR-Kontexterfassung:** Swift AX ignoriert Menüleisten/Toolbars, sodass Apple Vision OCR bei Electron-/Browser-Fenstern zuverlässiger anspringt und bei längerem Arbeiten regelmäßig aktualisiert.' \
-            '- **Automatische Bereinigung alter Kalendertermine:** Vergangene Kalendertermine ohne Aufnahme oder Notizen werden 15 Minuten nach Terminende automatisch entfernt (Termine mit eigenen Notizen bleiben immer erhalten).' \
-            '- **In-App Auto-Updater mit Release Notes & Opt-in-Benachrichtigung:** Vollständige formatierte Änderungsliste direkt vor dem Update sowie optionale macOS-Benachrichtigung bei neuen Versionen.' \
-            '- **Aufgeräumte Oberfläche:** Überflüssige Hinweistexte gekürzt/entfernt, doppelte Meeting-Breiten-Einstellung bereinigt, *Datenbank-Verschlüsselung* und *Live MCP Tool-Inspektor* entfernt (*Echtzeit MCP-Audit-Log* bleibt).' \
+            '### Neu & Verbessert in v1.1.0' \
+            '- **Antigravity CLI (`agy`) ersetzt veraltete Gemini CLI:** Nutze dein Google-Antigravity-Abo direkt über die offizielle lokale `agy` CLI (`agy -p … --output-format text --disable-slash-commands --mode plan`), inkl. Live-Modellabruf via `agy models`, automatischer macOS-Pfaderkennung und nahtloser Migration bisheriger `gemini_cli`-Einstellungen.' \
+            '- **Fenster wieder sauber am oberen Rand greifbar (macOS Overlay-Titelleiste):** Durchgehender 28 px Drag-Bereich über die gesamte obere Fensterkante (frei von Traffic Lights und Buttons) sowie direktes Tauri-v2-`startDragging()` und Doppelklick-Maximieren auf freien Kopfbereichen.' \
+            '- **Eingeklappte Seitenleiste gefixt:** Das `bt`-Icon und der Ausklapp-Button liegen jetzt sauber zentriert untereinander auf einer vertikalen Achse — kein Überlappen mehr.' \
+            '- **Strukturierte Personalisierungs-Seite (3 klare Tabs):** Aufgeräumte Aufteilung in **Profil & Stimme** (ausbalancierte 2-Spalten-Karten ohne Leerraum + horizontale 5s-Stimmprofil-Kalibrierung), **KI-Arbeitsregeln** (einzeilige Karten ohne gequetschte Umbrüche + Kategoriefilter) und **Fachglossar**.' \
+            '- **Meeting-Übersicht pro Person & pro Firma (*Personen & Firmen*):** Master-Detail-Ansicht für **Personen**, **Firmen** und **Projekte** mit chronologischer Liste aller gemeinsamen Meetings, Teilnehmer-Anzeige, 1-Klick-Öffnen direkt ins Meeting und firmenweitem KI-Chat.' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.0.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.0.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.0.0 >/dev/null 2>&1; then
-            gh release upload v1.0.0 \
-              dist-macos/backtext_1.0.0_macos_arm64.dmg \
-              dist-macos/backtext_1.0.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.1.0 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.1.0_macos_arm64.dmg`** installieren.')
+          if gh release view v1.1.0 >/dev/null 2>&1; then
+            gh release upload v1.1.0 \
+              dist-macos/backtext_1.1.0_macos_arm64.dmg \
+              dist-macos/backtext_1.1.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.0.0 --notes "$NOTES"
+            gh release edit v1.1.0 --notes "$NOTES"
           else
-            gh release create v1.0.0 \
-              dist-macos/backtext_1.0.0_macos_arm64.dmg \
-              dist-macos/backtext_1.0.0_macos_arm64.app.zip \
+            gh release create v1.1.0 \
+              dist-macos/backtext_1.1.0_macos_arm64.dmg \
+              dist-macos/backtext_1.1.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.0.0 — Subscription CLIs, STT Enter Fix, Minimal Hover UI & Master-Detail Studio" \
+              --title "backtext v1.1.0 — Antigravity CLI, Window Drag Fix, Sidebar Polish, Personalization Redesign & People/Company Meeting History" \
               --notes "$NOTES"
           fi

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { BacktextRealtimeEvent } from '../types';
 
 declare global {
@@ -10,6 +11,39 @@ declare global {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
+}
+
+/**
+ * Initiates native macOS window dragging (or double-click maximize) when clicking
+ * directly on any empty top-chrome / titlebar area without intercepting interactive controls.
+ */
+export function handleTitlebarMouseDown(e: {
+  button: number;
+  detail: number;
+  target: EventTarget | null;
+}): void {
+  if (!isTauriRuntime()) return;
+  if (e.button !== 0) return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    typeof target.closest === 'function' &&
+    target.closest(
+      'button, a, input, select, textarea, label, [role="button"], [contenteditable="true"], .no-window-drag',
+    )
+  ) {
+    return;
+  }
+  try {
+    const win = getCurrentWindow();
+    if (e.detail === 2) {
+      void win.toggleMaximize();
+    } else {
+      void win.startDragging();
+    }
+  } catch {
+    // Ignore when running outside native Tauri window context
+  }
 }
 
 export async function callRpc<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {

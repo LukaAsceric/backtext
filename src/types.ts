@@ -36,7 +36,7 @@ export interface DaemonTelemetry {
   persistent_signing_ready: boolean;
   claude_cli_detected?: boolean;
   codex_cli_detected?: boolean;
-  gemini_cli_detected?: boolean;
+  antigravity_cli_detected?: boolean;
 }
 
 export interface CalendarFeedConfig {

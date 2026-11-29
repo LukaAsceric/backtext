@@ -49,6 +49,7 @@ import type {
 } from './types';
 import {
   callRpc,
+  handleTitlebarMouseDown,
   isTauriRuntime,
   setNativeAutostart,
   setNativeGlobalShortcut,
@@ -598,12 +599,28 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   return (
     <div className={`app-shell ${navCollapsed ? 'nav-collapsed' : ''}`}>
-      {/* Left Navigation Rail (Smoothly Collapsible to 74px Icon-Rail, aligned with macOS traffic lights) */}
+      {/* Full-width unobscured top-edge macOS Overlay Titlebar drag bar (clear of traffic lights) */}
+      <div
+        id="window-top-drag-bar"
+        className="window-top-drag-bar"
+        data-tauri-drag-region
+        onMouseDown={handleTitlebarMouseDown}
+      />
+
+      {/* Left Navigation Rail (Smoothly Collapsible to 72px Icon-Rail, aligned with macOS traffic lights) */}
       <aside className={`sidebar ${navCollapsed ? 'collapsed' : ''}`}>
         {/* Integrated macOS Overlay Titlebar Drag Strip */}
-        <div className="sidebar-titlebar-drag" data-tauri-drag-region />
+        <div
+          className="sidebar-titlebar-drag"
+          data-tauri-drag-region
+          onMouseDown={handleTitlebarMouseDown}
+        />
 
-        <div className="brand-row" data-tauri-drag-region>
+        <div
+          className="brand-row"
+          data-tauri-drag-region
+          onMouseDown={handleTitlebarMouseDown}
+        >
           <div className="brand-mark" title="backtext">
             <span className="brand-glyph">bt</span>
             <span className="brand-text">backtext</span>
@@ -827,7 +844,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
       {/* Main View Canvas */}
       <main className={activeNav === 'meetings' ? 'workspace-main workspace-main-flush' : 'workspace-main'}>
-        {activeNav !== 'meetings' && <div className="workspace-titlebar-drag" data-tauri-drag-region />}
         {activeNav === 'today' && (
           <TodayView
             lang={lang}
@@ -1190,6 +1206,20 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 label: `${lang === 'de' ? 'Person' : 'Person'}: ${person.full_name}`,
               });
               setActiveNav('today');
+            }}
+            onChatWithCompany={(companyName, meetingIds) => {
+              setChatScope({
+                scope: { meeting_ids: meetingIds },
+                label: `${lang === 'de' ? 'Firma' : 'Company'}: ${companyName}`,
+              });
+              setActiveNav('today');
+            }}
+            onOpenMeeting={async (id) => {
+              const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+                meetingId: id,
+              });
+              setSelectedMeeting(detail);
+              setActiveNav('meetings');
             }}
           />
         )}

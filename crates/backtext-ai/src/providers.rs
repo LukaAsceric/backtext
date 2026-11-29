@@ -28,7 +28,7 @@ pub const PRIMALABS_BASE_URL: &str = "https://api.primalabs.ai/v1";
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Builds a macOS GUI-safe PATH that includes Homebrew, user local bins, npm/volta/bun, and nvm Node versions
-/// so subscription CLIs (`claude`, `codex`, `gemini`) and `#!/usr/bin/env node` shebangs work when launched from Finder.
+/// so subscription CLIs (`claude`, `codex`, `agy`) and `#!/usr/bin/env node` shebangs work when launched from Finder.
 pub fn augmented_cli_path_env() -> String {
     let mut dirs: Vec<String> = Vec::new();
     let home = std::env::var("HOME").unwrap_or_default();
@@ -83,7 +83,7 @@ pub fn augmented_cli_path_env() -> String {
     unique.join(":")
 }
 
-/// Locates an installed subscription CLI binary (`claude`, `codex`, or `gemini`) across standard macOS paths.
+/// Locates an installed subscription CLI binary (`claude`, `codex`, or `agy`) across standard macOS paths.
 pub fn detect_subscription_cli_path(binary_name: &str) -> Option<std::path::PathBuf> {
     let name = binary_name.trim();
     if name.is_empty() || name.contains('/') || name.contains("..") {
@@ -98,6 +98,83 @@ pub fn detect_subscription_cli_path(binary_name: &str) -> Option<std::path::Path
     None
 }
 
+/// Parses `agy models` stdout into valid Antigravity CLI model slugs, stripping ANSI escapes
+/// and pinning `"default"` first so users can always track their configured Antigravity default.
+pub fn parse_antigravity_models_output(raw: &str) -> Vec<String> {
+    let mut slugs: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        // Strip basic ANSI escape sequences like `\x1b[...m`
+        let mut cleaned = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for esc in chars.by_ref() {
+                    if esc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                cleaned.push(c);
+            }
+        }
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|ch: char| ch == '*' || ch == '•' || ch == '|' || ch == ',');
+        let valid_slug = first.len() >= 4
+            && first.contains('-')
+            && first.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+            && first
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_' | '/'));
+        if valid_slug && !slugs.iter().any(|s| s == first) {
+            slugs.push(first.to_string());
+        }
+    }
+    if slugs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec!["default".to_string()];
+    out.extend(slugs);
+    out
+}
+
+/// Queries live models from the locally installed Antigravity CLI (`agy models`),
+/// falling back cleanly to the current documented Antigravity model lineup.
+pub async fn list_antigravity_cli_models() -> Vec<String> {
+    if let Some(bin_path) = detect_subscription_cli_path("agy") {
+        let fut = tokio::process::Command::new(&bin_path)
+            .env("PATH", augmented_cli_path_env())
+            .env("NO_COLOR", "1")
+            .arg("models")
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let parsed = parse_antigravity_models_output(&stdout);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    vec![
+        "default".to_string(),
+        "gemini-3.8-flash-high".to_string(),
+        "gemini-3.8-flash-medium".to_string(),
+        "gemini-3.8-flash-low".to_string(),
+        "gemini-3.1-pro-high".to_string(),
+        "claude-sonnet-4-6".to_string(),
+        "claude-opus-4-6-thinking".to_string(),
+    ]
+}
+
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
         "anthropic" => "claude-sonnet-4-20250514",
@@ -107,7 +184,7 @@ pub fn default_model_for_provider(provider: &str) -> &'static str {
         "primalabs" => "primalabs-ai/DeepSeek-V4.1-Flash-1017",
         "claude_cli" => "sonnet",
         "codex_cli" => "gpt-5.3-codex",
-        "gemini_cli" => "gemini-2.5-pro",
+        "antigravity_cli" | "gemini_cli" => "default",
         "local_ollama" | "ollama" => "qwen3:8b",
         _ => "claude-sonnet-4-20250514",
     }
@@ -406,12 +483,7 @@ pub async fn list_provider_models(
             "gpt-5".to_string(),
             "o4-mini".to_string(),
         ],
-        "gemini_cli" => vec![
-            "gemini-2.5-pro".to_string(),
-            "gemini-2.5-flash".to_string(),
-            "gemini-2.5-flash-lite".to_string(),
-            "gemini-3-pro-preview".to_string(),
-        ],
+        "antigravity_cli" | "gemini_cli" => list_antigravity_cli_models().await,
         _ => {
             // `hybrid_auto`: aggregate ONLY from providers that actually have configured API keys, detected CLIs, or local Ollama
             let mut combined = Vec::new();
@@ -434,7 +506,7 @@ pub async fn list_provider_models(
             for (bin, prov) in [
                 ("claude", "claude_cli"),
                 ("codex", "codex_cli"),
-                ("gemini", "gemini_cli"),
+                ("agy", "antigravity_cli"),
             ] {
                 if detect_subscription_cli_path(bin).is_some() {
                     for id in Box::pin(list_provider_models(http, prov, settings, vault)).await {
@@ -548,7 +620,8 @@ fn select_model_for_provider<'a>(provider: &str, settings: &'a AiProviderSetting
         return default_model_for_provider(provider);
     }
     let explicit = settings.llm_provider == provider
-        || (provider == "ollama" && settings.llm_provider == "local_ollama");
+        || (provider == "ollama" && settings.llm_provider == "local_ollama")
+        || (provider == "antigravity_cli" && settings.llm_provider == "gemini_cli");
     if explicit {
         return configured;
     }
@@ -581,13 +654,19 @@ fn select_model_for_provider<'a>(provider: &str, settings: &'a AiProviderSetting
         {
             configured
         }
-        "gemini_cli" if configured.starts_with("gemini") => configured,
+        "antigravity_cli"
+            if configured == "default"
+                || configured.starts_with("gemini-3")
+                || configured.starts_with("gemini-4") =>
+        {
+            configured
+        }
         _ => default_model_for_provider(provider),
     }
 }
 
 /// Streams a completion across Anthropic Claude, OpenRouter, PrimaLabs, OpenAI, Google Gemini,
-/// Subscription CLIs (`claude`, `codex`, `gemini`), or Local Ollama, emitting real-time
+/// Subscription CLIs (`claude`, `codex`, `agy`), or Local Ollama, emitting real-time
 /// `ChatStreamDelta` events over the `EventBus`.
 pub async fn stream_completion(
     http: &reqwest::Client,
@@ -605,7 +684,7 @@ pub async fn stream_completion(
         "gemini" => vec!["gemini"],
         "claude_cli" => vec!["claude_cli"],
         "codex_cli" => vec!["codex_cli"],
-        "gemini_cli" => vec!["gemini_cli"],
+        "antigravity_cli" | "gemini_cli" => vec!["antigravity_cli"],
         "local_ollama" => vec!["ollama"],
         _ => vec![
             "anthropic",
@@ -615,7 +694,7 @@ pub async fn stream_completion(
             "gemini",
             "claude_cli",
             "codex_cli",
-            "gemini_cli",
+            "antigravity_cli",
             "ollama",
         ], // hybrid_auto
     };
@@ -770,11 +849,11 @@ pub async fn stream_completion(
                 }
                 None => {}
             },
-            "claude_cli" | "codex_cli" | "gemini_cli" => {
+            "claude_cli" | "codex_cli" | "antigravity_cli" => {
                 let (bin, label, login_cmd) = match provider {
                     "claude_cli" => ("claude", "Claude Abo-CLI", "claude login"),
                     "codex_cli" => ("codex", "ChatGPT / Codex CLI", "codex login"),
-                    _ => ("gemini", "Gemini / Antigravity CLI", "gemini"),
+                    _ => ("agy", "Antigravity CLI", "agy"),
                 };
                 match detect_subscription_cli_path(bin) {
                     Some(bin_path) => {
@@ -1111,7 +1190,14 @@ async fn stream_subscription_cli(
     let mut cmd = tokio::process::Command::new(bin_path);
     cmd.env("PATH", augmented_cli_path_env());
     cmd.env("NO_COLOR", "1");
-    cmd.stdin(std::process::Stdio::piped());
+    if provider == "antigravity_cli" {
+        // Passing prompt directly to `-p` with null stdin avoids macOS `agy -p -` stdin issues,
+        // and running in temp_dir with `--mode plan` keeps headless calls strictly read-only.
+        cmd.stdin(std::process::Stdio::null());
+        cmd.current_dir(std::env::temp_dir());
+    } else {
+        cmd.stdin(std::process::Stdio::piped());
+    }
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
@@ -1149,19 +1235,26 @@ async fn stream_subscription_cli(
             cmd.arg("-");
         }
         _ => {
-            // gemini_cli
-            if !model.trim().is_empty() && model != "default" {
-                cmd.arg("-m").arg(model.trim());
-            }
+            // antigravity_cli (`agy`)
             cmd.arg("-p")
-                .arg("Beantworte die obige Anfrage direkt und präzise ohne Rückfragen.");
+                .arg(&combined_prompt)
+                .arg("--output-format")
+                .arg("text")
+                .arg("--disable-slash-commands")
+                .arg("--mode")
+                .arg("plan");
+            if !model.trim().is_empty() && model != "default" {
+                cmd.arg("--model").arg(model.trim());
+            }
         }
     }
 
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(combined_prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+    if provider != "antigravity_cli" {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(combined_prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
     }
 
     let mut stdout = child
@@ -1291,12 +1384,12 @@ pub async fn test_provider_connection(
             )
             .await
         }
-        "gemini_cli" => {
+        "antigravity_cli" | "gemini_cli" => {
             test_subscription_cli_connection(
-                "gemini",
-                "Gemini / Antigravity CLI",
-                "npm i -g @google/gemini-cli",
-                "gemini",
+                "agy",
+                "Antigravity CLI",
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                "agy",
             )
             .await
         }
@@ -1512,9 +1605,17 @@ mod tests {
         cfg.llm_model = "gpt-5.3-codex".into();
         assert_eq!(select_model_for_provider("codex_cli", &cfg), "gpt-5.3-codex");
 
+        cfg.llm_provider = "antigravity_cli".into();
+        cfg.llm_model = "gemini-3.8-flash-high".into();
+        assert_eq!(
+            select_model_for_provider("antigravity_cli", &cfg),
+            "gemini-3.8-flash-high"
+        );
+
+        // Legacy saved `gemini_cli` seamlessly routes through `antigravity_cli`
         cfg.llm_provider = "gemini_cli".into();
-        cfg.llm_model = "gemini-2.5-pro".into();
-        assert_eq!(select_model_for_provider("gemini_cli", &cfg), "gemini-2.5-pro");
+        cfg.llm_model = "default".into();
+        assert_eq!(select_model_for_provider("antigravity_cli", &cfg), "default");
 
         cfg.llm_provider = "hybrid_auto".into();
         cfg.llm_model = "claude-sonnet-4-20250514".into();
@@ -1529,6 +1630,27 @@ mod tests {
         assert_eq!(
             select_model_for_provider("codex_cli", &cfg),
             "gpt-5.3-codex"
+        );
+        assert_eq!(select_model_for_provider("antigravity_cli", &cfg), "default");
+    }
+
+    #[test]
+    fn antigravity_models_parser_extracts_valid_slugs_and_pins_default() {
+        let sample = "\x1b[1mAvailable models:\x1b[0m\n\
+            gemini-3.8-flash-high   Gemini 3.8 Flash (High)\n\
+            gemini-3.8-flash-medium Gemini 3.8 Flash (Medium)\n\
+            claude-sonnet-4-6       Claude Sonnet 4.6\n\
+            gemini-3.8-flash-high   Duplicate line\n\
+            Notes: choose via --model\n";
+        let parsed = parse_antigravity_models_output(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                "default",
+                "gemini-3.8-flash-high",
+                "gemini-3.8-flash-medium",
+                "claude-sonnet-4-6"
+            ]
         );
     }
 

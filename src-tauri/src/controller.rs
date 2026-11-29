@@ -225,7 +225,7 @@ impl AppController {
             persistent_signing_ready: crate::updater::is_persistent_signing_ready(),
             claude_cli_detected: detect_subscription_cli_path("claude").is_some(),
             codex_cli_detected: detect_subscription_cli_path("codex").is_some(),
-            gemini_cli_detected: detect_subscription_cli_path("gemini").is_some(),
+            antigravity_cli_detected: detect_subscription_cli_path("agy").is_some(),
         };
 
         Ok(Self {
@@ -265,7 +265,7 @@ impl AppController {
         guard.persistent_signing_ready = crate::updater::is_persistent_signing_ready();
         guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
         guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
-        guard.gemini_cli_detected = detect_subscription_cli_path("gemini").is_some();
+        guard.antigravity_cli_detected = detect_subscription_cli_path("agy").is_some();
         guard.clone()
     }
 

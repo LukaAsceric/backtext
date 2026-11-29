@@ -46,6 +46,7 @@ import { RecipeChatBar } from '../components/RecipeChatBar';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { RichNotepad } from '../components/RichNotepad';
 import { parseContactFromEmail } from '../lib/emailParser';
+import { handleTitlebarMouseDown } from '../lib/ipc';
 
 export interface MeetingTemplateDraft {
   id?: string;
@@ -471,7 +472,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         {/* Collapsible Meeting List with Search, Folders, Grouping & Multi-Select */}
         {sidebarOpen && (
           <aside className={`granola-list-pane ${isNarrow ? 'overlay-drawer' : ''}`}>
-            <div className="granola-list-header" data-tauri-drag-region>
+            <div
+              className="granola-list-header"
+              data-tauri-drag-region
+              onMouseDown={handleTitlebarMouseDown}
+            >
               <span style={{ fontWeight: 600, fontSize: 13 }}>
                 {lang === 'de' ? 'Meetings' : 'Meetings'}
               </span>
@@ -858,7 +863,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         {current && selectedDetail ? (
           <section className="granola-canvas" data-content-width={contentWidth}>
             {/* Minimal Document Top Bar */}
-            <div className="granola-topbar" data-tauri-drag-region>
+            <div
+              className="granola-topbar"
+              data-tauri-drag-region
+              onMouseDown={handleTitlebarMouseDown}
+            >
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <button
                   type="button"
