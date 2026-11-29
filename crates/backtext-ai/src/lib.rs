@@ -317,6 +317,7 @@ impl HybridAiEngine {
                 .take(2)
                 .collect::<Vec<_>>()
                 .join(" ");
+            storage.ensure_note_revision_backfill(meeting_id)?;
             let mut updated = detail.meeting.clone();
             if let Some(new_title) = generated_title {
                 updated.title = new_title;
@@ -326,6 +327,16 @@ impl HybridAiEngine {
             // Always trust LLM's parsed action items (even if empty -> replaces stale false positives!)
             updated.action_items = parsed_llm_actions;
             storage.save_meeting(&updated)?;
+            let tpl_note = format!("Template: {template_name}");
+            let _ = storage.record_meeting_note_revision(
+                meeting_id,
+                &cleaned_md,
+                &exec_summary,
+                &updated.template_id,
+                &provider_used,
+                "enhance",
+                Some(&tpl_note),
+            );
             return Ok(EnhancedMeetingResult {
                 title: updated.title,
                 executive_summary: exec_summary,
@@ -473,12 +484,23 @@ impl HybridAiEngine {
             }
         }
 
+        storage.ensure_note_revision_backfill(meeting_id)?;
         let mut updated = detail.meeting.clone();
         updated.title = resolved_title;
         updated.executive_summary = executive_summary.clone();
         updated.enhanced_markdown = md.clone();
         updated.action_items = extracted_actions;
         storage.save_meeting(&updated)?;
+        let tpl_note = format!("Template: {template_name}");
+        let _ = storage.record_meeting_note_revision(
+            meeting_id,
+            &md,
+            &executive_summary,
+            &updated.template_id,
+            "local_hybrid_synthesizer",
+            "enhance",
+            Some(&tpl_note),
+        );
 
         Ok(EnhancedMeetingResult {
             title: updated.title,
@@ -596,6 +618,7 @@ impl HybridAiEngine {
             .collect::<Vec<_>>()
             .join(" ");
 
+        storage.ensure_note_revision_backfill(meeting_id)?;
         let mut updated = detail.meeting.clone();
         if !exec_summary.is_empty() {
             updated.executive_summary = exec_summary.clone();
@@ -603,6 +626,15 @@ impl HybridAiEngine {
         updated.enhanced_markdown = cleaned_md.clone();
         updated.action_items = next_actions;
         storage.save_meeting(&updated)?;
+        let _ = storage.record_meeting_note_revision(
+            meeting_id,
+            &cleaned_md,
+            &updated.executive_summary,
+            &updated.template_id,
+            &provider_used,
+            "rewrite",
+            Some(instruction.trim()),
+        );
 
         if let Some(bus) = events {
             bus.publish(BacktextEvent::MeetingNotesUpdated {

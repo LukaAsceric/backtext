@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.1.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.2.0 .dmg & .app.zip
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift & whisper.cpp
@@ -149,29 +149,60 @@ jobs:
           ./macos-sensor/build/whisper-cli --help | head -n 5
           ./macos-sensor/build/whisper-server --help | head -n 5
 
+      - name: Cache Bundled Apple Silicon CoreML Diarizer (speakrs v0.8.1)
+        id: cache-speakrs
+        uses: actions/cache@v4
+        with:
+          path: macos-sensor/build/speakrs
+          key: speakrs-arm64-v0.8.1
+
+      - name: Download & Verify Apple Silicon CoreML Diarizer (speakrs v0.8.1, Apache-2.0)
+        if: steps.cache-speakrs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p macos-sensor/build /tmp/speakrs-dl
+          curl -fsSL "https://github.com/avencera/speakrs/releases/download/v0.8.1/speakrs-v0.8.1-aarch64-apple-darwin.tar.gz" \
+            -o /tmp/speakrs-dl/speakrs.tar.gz
+          echo "1f0a81d4a122eb019efb15c02e6f94ab5f71f5b6819909dd1cdd2f0374898eef  /tmp/speakrs-dl/speakrs.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/speakrs-dl/speakrs.tar.gz -C /tmp/speakrs-dl
+          SPEAKRS_EXTRACTED=$(find /tmp/speakrs-dl -type f -name speakrs | head -n 1)
+          test -n "$SPEAKRS_EXTRACTED"
+          cp "$SPEAKRS_EXTRACTED" macos-sensor/build/speakrs
+          chmod 755 macos-sensor/build/speakrs
+          rm -rf /tmp/speakrs-dl
+
+      - name: Verify Bundled CoreML speakrs binary
+        run: |
+          chmod 755 macos-sensor/build/speakrs
+          file macos-sensor/build/speakrs
+          ./macos-sensor/build/speakrs --version
+          ./macos-sensor/build/speakrs diarize --help | head -n 12
+
       - name: Build Apple Silicon (arm64) backtext-mcp & Tauri .app bundle
         run: |
           cargo build --release --target aarch64-apple-darwin -p backtext-mcp --bin backtext-mcp
           pnpm tauri build --target aarch64-apple-darwin --bundles app
 
-      - name: Bundle macOS Helpers + Metal whisper-cli & whisper-server, Deep Sign & Smoke-Test on Apple Silicon
+      - name: Bundle macOS Helpers + Metal whisper-server + CoreML speakrs, Deep Sign & Smoke-Test on Apple Silicon
         run: |
           APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
           MCP_BIN="target/aarch64-apple-darwin/release/backtext-mcp"
           SENSOR_BIN="macos-sensor/build/backtext-macos-sensor"
           WHISPER_BIN="macos-sensor/build/whisper-cli"
           WHISPER_SRV="macos-sensor/build/whisper-server"
+          SPEAKRS_BIN="macos-sensor/build/speakrs"
 
           cp "$MCP_BIN" "$APP_DIR/Contents/MacOS/backtext-mcp"
           cp "$SENSOR_BIN" "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           cp "$WHISPER_BIN" "$APP_DIR/Contents/MacOS/whisper-cli"
           cp "$WHISPER_SRV" "$APP_DIR/Contents/MacOS/whisper-server"
+          cp "$SPEAKRS_BIN" "$APP_DIR/Contents/MacOS/speakrs"
           chmod 755 \
             "$APP_DIR/Contents/MacOS/backtext-desktop" \
             "$APP_DIR/Contents/MacOS/backtext-mcp" \
             "$APP_DIR/Contents/MacOS/backtext-macos-sensor" \
             "$APP_DIR/Contents/MacOS/whisper-cli" \
-            "$APP_DIR/Contents/MacOS/whisper-server"
+            "$APP_DIR/Contents/MacOS/whisper-server" \
+            "$APP_DIR/Contents/MacOS/speakrs"
 
           echo "=== Verifying arm64 Mach-O architectures ==="
           file "$APP_DIR/Contents/MacOS/backtext-desktop"
@@ -179,17 +210,19 @@ jobs:
           file "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           file "$APP_DIR/Contents/MacOS/whisper-cli"
           file "$APP_DIR/Contents/MacOS/whisper-server"
+          file "$APP_DIR/Contents/MacOS/speakrs"
 
           echo "=== Applying deep ad-hoc code signature for Apple Silicon AMFI ==="
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-mcp"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-cli"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-server"
+          codesign --force --sign - "$APP_DIR/Contents/MacOS/speakrs"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
           codesign --force --deep --sign - "$APP_DIR"
           codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-          echo "=== Smoke-testing live app startup, SQLCipher encryption & bundled Metal whisper-server on arm64 ==="
+          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal whisper-server & CoreML speakrs on arm64 ==="
           CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" &
           APP_PID=$!
           HEALTH_OK=0
@@ -201,7 +234,8 @@ jobs:
               echo "Telemetry: $TEL"
               echo "$TEL" | grep -q '"whisper_cli_detected":true'
               echo "$TEL" | grep -q '"whisper_server_detected":true'
-              echo "macOS arm64 startup + SQLCipher + bundled Metal whisper-server smoke-test PASSED!"
+              echo "$TEL" | grep -q '"speakrs_detected":true'
+              echo "macOS arm64 startup + SQLCipher + Metal whisper-server + CoreML speakrs smoke-test PASSED!"
               HEALTH_OK=1
               break
             fi
@@ -234,18 +268,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.1.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.2.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.1.0_macos_arm64.dmg
+            dist-macos/backtext_1.2.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.1.0_macos_arm64.app.zip
+            dist-macos/backtext_1.2.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -253,14 +287,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.1.0
+          name: backtext-macos-apple-silicon-arm64-v1.2.0
           path: |
-            dist-macos/backtext_1.1.0_macos_arm64.dmg
-            dist-macos/backtext_1.1.0_macos_arm64.app.zip
+            dist-macos/backtext_1.2.0_macos_arm64.dmg
+            dist-macos/backtext_1.2.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.1.0
+    name: Publish GitHub Release v1.2.0
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -268,38 +302,37 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.1.0
+          name: backtext-macos-apple-silicon-arm64-v1.2.0
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.1.0
+      - name: Publish / Update GitHub Release v1.2.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.1.0 — Antigravity CLI (`agy`), Fenster-Drag-Fix, Seitenleisten-Polish, Personalisierungs-Redesign & Meeting-Übersicht pro Person/Firma (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.2.0 — KI-Notizen-Revisionen & Neuronale CoreML-Sprechertrennung (`speakrs`) (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Verbessert in v1.1.0' \
-            '- **Antigravity CLI (`agy`) ersetzt veraltete Gemini CLI:** Nutze dein Google-Antigravity-Abo direkt über die offizielle lokale `agy` CLI (`agy -p … --output-format text --disable-slash-commands --mode plan`), inkl. Live-Modellabruf via `agy models`, automatischer macOS-Pfaderkennung und nahtloser Migration bisheriger `gemini_cli`-Einstellungen.' \
-            '- **Fenster wieder sauber am oberen Rand greifbar (macOS Overlay-Titelleiste):** Durchgehender 28 px Drag-Bereich über die gesamte obere Fensterkante (frei von Traffic Lights und Buttons) sowie direktes Tauri-v2-`startDragging()` und Doppelklick-Maximieren auf freien Kopfbereichen.' \
-            '- **Eingeklappte Seitenleiste gefixt:** Das `bt`-Icon und der Ausklapp-Button liegen jetzt sauber zentriert untereinander auf einer vertikalen Achse — kein Überlappen mehr.' \
-            '- **Strukturierte Personalisierungs-Seite (3 klare Tabs):** Aufgeräumte Aufteilung in **Profil & Stimme** (ausbalancierte 2-Spalten-Karten ohne Leerraum + horizontale 5s-Stimmprofil-Kalibrierung), **KI-Arbeitsregeln** (einzeilige Karten ohne gequetschte Umbrüche + Kategoriefilter) und **Fachglossar**.' \
-            '- **Meeting-Übersicht pro Person & pro Firma (*Personen & Firmen*):** Master-Detail-Ansicht für **Personen**, **Firmen** und **Projekte** mit chronologischer Liste aller gemeinsamen Meetings, Teilnehmer-Anzeige, 1-Klick-Öffnen direkt ins Meeting und firmenweitem KI-Chat.' \
+            '### Neu & Verbessert in v1.2.0' \
+            '- **KI-Notizen-Revisionen (Versionshistorie):** Jede KI-Synthese, jedes `/rewrite`, jede manuelle Bearbeitung und jede Wiederherstellung wird dauerhaft in SQLCipher versioniert (`v1`, `v2`, …) — inklusive **genauem Zeitstempel**, **verwendetem KI-Provider & Modell** (z. B. `Anthropic · claude-sonnet-4`, `Antigravity · gemini-3.8-flash-high`, `Lokale Offline-Synthese`) und **Auslöser/Template**. Im Tab **KI-Notizen** lassen sich alle früheren Fassungen direkt über **Verlauf (N)** als Vorschau öffnen und mit 1 Klick verlustfrei wiederherstellen.' \
+            '- **Neuronale Sprechertrennung auf Apple Silicon (`speakrs` CoreML):** Bundelt `speakrs` v0.8.1 (pyannote community-1 + WeSpeaker ResNet34 + PLDA + VBx nativ auf CoreML, ohne Python) für eine automatische, aufnahmeweite Sprechererkennung direkt nach dem Beenden der Aufnahme. Trennt jetzt auch zwei ähnlich klingende Stimmen im System-Audio (z. B. Podcasts oder Calls ohne Kamera) zuverlässig — inkl. automatischem Pure-Rust-CMVN-Fallback bei Offline-Nutzung.' \
+            '- **Satzgenaue Whisper-Segmentierung:** Mehrere Sätze und Sprecherwechsel innerhalb eines einzelnen Whisper-Chunks werden vor der Stimmzuordnung sauber anhand von Wortpausen und Satzgrenzen getrennt (bei gleichzeitigem Erhalt nahtloser Absätze für denselben Sprecher).' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.1.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.1.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.1.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.1.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.1.0_macos_arm64.dmg \
-              dist-macos/backtext_1.1.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.2.0 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.2.0_macos_arm64.dmg`** installieren.')
+          if gh release view v1.2.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.2.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.2.0_macos_arm64.dmg \
+              dist-macos/backtext_1.2.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.1.0 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.2.0 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.1.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.1.0_macos_arm64.dmg \
-              dist-macos/backtext_1.1.0_macos_arm64.app.zip \
+            gh release create v1.2.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.2.0_macos_arm64.dmg \
+              dist-macos/backtext_1.2.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.1.0 — Antigravity CLI, Window Drag Fix, Sidebar Polish, Personalization Redesign & People/Company Meeting History" \
+              --title "backtext v1.2.0 — AI Notes Revision History & Apple CoreML Neural Speaker Diarization" \
               --notes "$NOTES"
           fi
+

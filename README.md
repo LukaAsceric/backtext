@@ -42,8 +42,8 @@
 | Bereich | Was `backtext` kann |
 |---|---|
 | **Bot-freie Meetings** | Nimmt Mikrofon + System-Audio direkt via `ScreenCaptureKit` & `AVAudioEngine` auf — **ohne Meeting-Bot**, ohne macOS-Audio-Ducking (100 % Gesprächslautstärke) und mit mehrstufigem Pure-Rust-Echo-Filter. Automatische Erkennung für Microsoft Teams (Desktop & Browser), Zoom, Google Meet & Webex. |
-| **Warm Metal `whisper-server`** | Gebündelter statischer Apple-Silicon-Metal-`whisper-server` hält das lokale Whisper-Modell während des Meetings warm im Speicher (~85–90 % geringere GPU-/CPU-Last) + optional Cloud-STT (**Deepgram Nova-3**, **Groq**, **OpenAI Whisper**). |
-| **Rich Notepad & KI-Notizen** | Ruhiges Notizblatt mit automatischer Formatierung (`- ` Listen, `1. ` Nummerierung, `[] ` Checkboxen, `## ` Titel), **Bild-Support via `⌘V` & Drag & Drop**, **automatischen Meeting-Titeln**, klickbaren **`[MM:SS]`-Transkript-Referenzen**, 3-stufiger Lesebreite (`Standard` / `Breit` / `Füllen`), Ordnern, Serien-Verknüpfung & frei editierbaren **Templates** + **`/`-Recipes**. |
+| **Warm Metal `whisper-server` & CoreML `speakrs`** | Gebündelter statischer Apple-Silicon-Metal-`whisper-server` (~85–90 % geringere GPU-/CPU-Last) + gebündeltes **`speakrs` (Apple CoreML)** für neuronale Sprechertrennung (pyannote community-1 + WeSpeaker ResNet34) am Ende jeder Aufnahme + optional Cloud-STT (**Deepgram Nova-3**, **Groq**, **OpenAI Whisper**). |
+| **Rich Notepad, KI-Notizen & Revisionen** | Ruhiges Notizblatt mit automatischer Formatierung (`- ` Listen, `1. ` Nummerierung, `[] ` Checkboxen, `## ` Titel), **Bild-Support via `⌘V` & Drag & Drop**, **KI-Notizen-Revisionen** (vollständige Versionshistorie mit Zeitstempel, KI-Modell, Vorschau & 1-Klick-Wiederherstellung), **automatischen Meeting-Titeln**, klickbaren **`[MM:SS]`-Transkript-Referenzen**, 3-stufiger Lesebreite, Ordnern, Serien-Verknüpfung & frei editierbaren **Templates** + **`/`-Recipes**. |
 | **Kontext-Gedächtnis** | Stiller Hintergrund-Sensor (`AXUIElement`, `ScreenCaptureKit`, Apple `Vision` OCR, sichere Zwischenablage) mit **3-Stufen-Filter**: Privacy-Blocklisten (`1Password`, Banking, Privatfenster, `AXSecureTextField`), lokaler Secret-/PII-Scrubber (API-Keys, JWTs, IBANs, Kreditkarten) & `dHash`-Deduplizierung. |
 | **Systemweites Voice Typing** | Globaler Shortcut (`⌥⇧ D`) mit transparentem, **nicht-fokussierendem Diktat-HUD** über allen macOS-Apps, zuverlässigem In-Process-CoreGraphics-Paste (`Word`, `Safari`, `Slack`, …) sowie konfigurierbarem Feinschliff (`Aus`, lokal via **Ollama**, oder über den **KI-Router**). |
 | **Multi-LLM Router & Abo-CLIs** | Natives SSE-Streaming für **OpenRouter**, **PrimaLabs (Zero Data Retention)**, **Anthropic Claude**, **OpenAI**, **Google Gemini**, lokales **Ollama** sowie bestehende **Abo-Modelle ohne API-Key** über die lokale **`claude`**, **`codex`** und **`agy`** (Antigravity) CLI. |
@@ -59,12 +59,12 @@ flowchart LR
   subgraph macOS["macOS Native Layer (Apple Silicon)"]
     SW["backtext-macos-sensor (Swift)<br/>ScreenCaptureKit · Vision OCR · EventKit · Audio"]
     FFI["In-Process FFI (Rust)<br/>AXUIElement · CoreGraphics · Keychain"]
-    WH["Bundled Metal whisper-server<br/>lokale Live-Transkription"]
+    WH["Bundled Metal whisper-server &amp; CoreML speakrs<br/>lokale Live-Transkription &amp; Sprechertrennung"]
   end
 
   subgraph Core["backtext Core Engine (Rust / Tauri v2)"]
     DL["Daemon Loop & 3-Stufen-Filter<br/>Privacy · Secret Scrubber · dHash"]
-    DSP["Audio DSP & Voiceprints<br/>Pure-Rust Echo-Gate · 256-dim MFCC"]
+    DSP["Audio DSP & Voiceprints<br/>Pure-Rust Echo-Gate · 256-dim MFCC · CMVN"]
     AI["Hybrid AI Router<br/>OpenRouter · PrimaLabs · Claude · OpenAI · Gemini · Ollama"]
     DB[("SQLCipher AES-256 + FTS5 + Vektoren<br/>Single-Master-Key Vault")]
   end
@@ -89,8 +89,8 @@ flowchart LR
 
 ## Installation auf macOS (Apple Silicon M1–M5)
 
-1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_0.9.0_macos_arm64.dmg`** herunter.
-2. Ziehe **`backtext.app`** in deinen `/Applications`-Ordner (`backtext-mcp`, `backtext-macos-sensor`, `whisper-cli` und `whisper-server` sind bereits vollständig im Bundle integriert).
+1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_1.2.0_macos_arm64.dmg`** herunter.
+2. Ziehe **`backtext.app`** in deinen `/Applications`-Ordner (`backtext-mcp`, `backtext-macos-sensor`, `whisper-cli`, `whisper-server` und `speakrs` sind bereits vollständig im Bundle integriert).
 3. Entferne vor dem allerersten Start einmalig das macOS-Quarantäne-Attribut (oder starte die enthaltene `.command`-Hilfsdatei im DMG):
    ```bash
    xattr -cr /Applications/backtext.app && open /Applications/backtext.app

@@ -36,6 +36,7 @@ import type {
   Meeting,
   MeetingDetail,
   MeetingFolder,
+  MeetingNoteRevision,
   MeetingTemplate,
   Person,
   Recipe,
@@ -83,6 +84,7 @@ interface MeetingWorkspaceProps {
   onStopMeeting: (meetingId: string) => Promise<void>;
   onSaveUserNotes: (meetingId: string, notes: string) => Promise<void>;
   onSaveEnhancedNotes: (meetingId: string, enhancedMarkdown: string) => Promise<void>;
+  onRestoreNoteRevision: (meetingId: string, revisionId: string) => Promise<void>;
   onEnhanceMeeting: (meetingId: string) => Promise<void>;
   onSetMeetingTemplate: (meetingId: string, templateId: string, regenerate: boolean) => Promise<void>;
   onSaveTemplate: (tpl: MeetingTemplateDraft) => Promise<void>;
@@ -111,6 +113,67 @@ interface MeetingWorkspaceProps {
 }
 
 const FOLDER_COLORS = ['#2F6B53', '#B85838', '#B87C2E', '#4F6D8A', '#7A5488'];
+
+function formatRevisionProvider(raw: string, lang: Language): string {
+  const clean = (raw || '').trim();
+  if (!clean) return lang === 'de' ? 'Unbekanntes Modell' : 'Unknown Model';
+  if (clean === 'local_hybrid_synthesizer') {
+    return lang === 'de' ? 'Lokale Offline-Synthese' : 'Local Offline Synthesis';
+  }
+  if (clean === 'local_rewrite_fallback') {
+    return lang === 'de' ? 'Lokale Überarbeitung' : 'Local Rewrite';
+  }
+  if (clean === 'Manuelle Bearbeitung') {
+    return lang === 'de' ? 'Manuelle Bearbeitung' : 'Manual Edit';
+  }
+  if (clean === 'Bestehende Version') {
+    return lang === 'de' ? 'Vorherige Fassung' : 'Previous Version';
+  }
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx > 0) {
+    const provider = clean.slice(0, colonIdx).toLowerCase();
+    const model = clean.slice(colonIdx + 1);
+    const providerMap: Record<string, string> = {
+      anthropic: 'Anthropic',
+      openai: 'OpenAI',
+      gemini: 'Google Gemini',
+      openrouter: 'OpenRouter',
+      primalabs: 'PrimaLabs',
+      ollama: 'Ollama',
+      claude_cli: 'Claude Code',
+      codex_cli: 'ChatGPT / Codex',
+      antigravity_cli: 'Antigravity',
+    };
+    const label = providerMap[provider] ?? provider;
+    return model ? `${label} · ${model}` : label;
+  }
+  return clean;
+}
+
+function formatRevisionTrigger(kind: string, lang: Language): string {
+  switch (kind) {
+    case 'rewrite':
+      return lang === 'de' ? 'KI-Rewrite' : 'AI Rewrite';
+    case 'manual_edit':
+      return lang === 'de' ? 'Bearbeitet' : 'Edited';
+    case 'restore':
+      return lang === 'de' ? 'Wiederhergestellt' : 'Restored';
+    default:
+      return lang === 'de' ? 'KI-Synthese' : 'AI Summary';
+  }
+}
+
+function formatRevisionTimestamp(iso: string, lang: Language): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString(lang === 'de' ? 'de-DE' : 'en-US', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 function chronologicalBucket(
   m: Meeting,
@@ -163,6 +226,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onStopMeeting,
   onSaveUserNotes,
   onSaveEnhancedNotes,
+  onRestoreNoteRevision,
   onEnhanceMeeting,
   onSetMeetingTemplate,
   onSaveTemplate,
@@ -197,9 +261,18 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [draftEnhanced, setDraftEnhanced] = useState('');
   const [editingEnhanced, setEditingEnhanced] = useState(false);
   const [showRawCompare, setShowRawCompare] = useState(false);
+  const [showRevisions, setShowRevisions] = useState(false);
+  const [previewRevisionId, setPreviewRevisionId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [enhancedSaveState, setEnhancedSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+
+  const noteRevisions: MeetingNoteRevision[] = selectedDetail?.note_revisions ?? [];
+  const latestRevision = noteRevisions[0] ?? null;
+  const previewRevision = useMemo(
+    () => (previewRevisionId ? noteRevisions.find((r) => r.id === previewRevisionId) ?? null : null),
+    [noteRevisions, previewRevisionId],
+  );
 
   // Sidebar search, folder filter & multi-select state
   const [searchQuery, setSearchQuery] = useState('');
@@ -282,6 +355,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       setDraftNotes(current.raw_user_notes ?? '');
       setDraftEnhanced(current.enhanced_markdown ?? '');
       setEditingEnhanced(false);
+      setShowRevisions(false);
+      setPreviewRevisionId(null);
       setDraftTitle(current.title ?? '');
       setShowPeoplePopover(false);
       setShowFolderPopover(false);
@@ -1584,6 +1659,26 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {noteRevisions.length > 0 && (
+                        <button
+                          type="button"
+                          id="toggle-revisions-btn"
+                          className={`mini-btn ${showRevisions ? 'active-choice' : ''}`}
+                          onClick={() => {
+                            setShowRevisions((v) => {
+                              const next = !v;
+                              if (!next) setPreviewRevisionId(null);
+                              return next;
+                            });
+                          }}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        >
+                          <History size={11} />
+                          {lang === 'de'
+                            ? `Verlauf (${noteRevisions.length})`
+                            : `History (${noteRevisions.length})`}
+                        </button>
+                      )}
                       {current.raw_user_notes.trim().length > 0 && (
                         <button
                           type="button"
@@ -1613,6 +1708,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                             await onSaveEnhancedNotes(current.id, draftEnhanced);
                             setEnhancedSaveState('saved');
                           } else {
+                            setPreviewRevisionId(null);
                             setDraftEnhanced(current.enhanced_markdown ?? '');
                             setEditingEnhanced(true);
                           }
@@ -1630,6 +1726,207 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {/* Active Revision Provenance Bar (collapses smoothly into Revisions panel when open) */}
+                  {latestRevision && !editingEnhanced && !showRevisions && (
+                    <div
+                      id="note-revision-current-meta"
+                      className="note-revision-meta-strip"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setShowRevisions(true)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setShowRevisions(true);
+                        }
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+                        <span className="pill pill-sage" style={{ fontSize: 10.6, padding: '1px 7px' }}>
+                          v{latestRevision.version_number}
+                        </span>
+                        <span className="note-revision-model">
+                          {formatRevisionProvider(latestRevision.provider_model, lang)}
+                        </span>
+                        <span style={{ color: 'var(--text-tertiary)' }}>·</span>
+                        <span>{formatRevisionTimestamp(latestRevision.created_at, lang)}</span>
+                        {latestRevision.trigger_note && (
+                          <>
+                            <span style={{ color: 'var(--text-tertiary)' }}>·</span>
+                            <span style={{ color: 'var(--text-tertiary)' }}>{latestRevision.trigger_note}</span>
+                          </>
+                        )}
+                      </div>
+                      <span style={{ fontSize: 11.2, color: 'var(--text-tertiary)', flexShrink: 0 }}>
+                        {lang === 'de'
+                          ? `${noteRevisions.length} ${noteRevisions.length === 1 ? 'Version' : 'Versionen'}`
+                          : `${noteRevisions.length} ${noteRevisions.length === 1 ? 'version' : 'versions'}`}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Collapsible AI Notes Version History Panel */}
+                  {showRevisions && noteRevisions.length > 0 && (
+                    <div id="note-revisions-panel" className="note-revisions-panel">
+                      <div className="note-revisions-header">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                          <History size={13} style={{ color: 'var(--accent-sage)' }} />
+                          <strong style={{ fontSize: 12.6 }}>
+                            {lang === 'de' ? 'KI-Notizen-Revisionen' : 'AI Notes Revisions'}
+                          </strong>
+                          <span className="mono-ts">({noteRevisions.length})</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => {
+                            setShowRevisions(false);
+                            setPreviewRevisionId(null);
+                          }}
+                          style={{ padding: '2px 6px' }}
+                          aria-label={lang === 'de' ? 'Schließen' : 'Close'}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+
+                      <div className="note-revisions-list">
+                        {noteRevisions.map((rev, idx) => {
+                          const isCurrent = idx === 0;
+                          const isPreviewing = previewRevisionId === rev.id;
+                          return (
+                            <div
+                              key={rev.id}
+                              data-revision-version={rev.version_number}
+                              className={`note-revision-row ${isCurrent ? 'is-current' : ''} ${
+                                isPreviewing ? 'is-previewing' : ''
+                              }`}
+                            >
+                              <div className="note-revision-main">
+                                <div className="note-revision-top">
+                                  <span
+                                    className={`pill ${isCurrent ? 'pill-sage' : 'pill-neutral'}`}
+                                    style={{ fontSize: 10.6, padding: '1px 7px' }}
+                                  >
+                                    v{rev.version_number}
+                                  </span>
+                                  <span className="pill pill-neutral" style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                                    {formatRevisionTrigger(rev.trigger_kind, lang)}
+                                  </span>
+                                  <span className="note-revision-model">
+                                    {formatRevisionProvider(rev.provider_model, lang)}
+                                  </span>
+                                </div>
+                                <div className="note-revision-sub">
+                                  <span>{formatRevisionTimestamp(rev.created_at, lang)}</span>
+                                  {rev.trigger_note && <span>· {rev.trigger_note}</span>}
+                                </div>
+                              </div>
+
+                              <div className="note-revision-actions">
+                                {isCurrent ? (
+                                  previewRevisionId ? (
+                                    <button
+                                      type="button"
+                                      className="mini-btn"
+                                      onClick={() => setPreviewRevisionId(null)}
+                                    >
+                                      {lang === 'de' ? 'Aktuelle anzeigen' : 'View current'}
+                                    </button>
+                                  ) : (
+                                    <span className="pill pill-sage" style={{ fontSize: 10.6 }}>
+                                      {lang === 'de' ? 'Aktuell' : 'Current'}
+                                    </span>
+                                  )
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      id={`preview-revision-btn-${rev.version_number}`}
+                                      className={`mini-btn ${isPreviewing ? 'active-choice' : ''}`}
+                                      onClick={() => {
+                                        setEditingEnhanced(false);
+                                        setPreviewRevisionId(isPreviewing ? null : rev.id);
+                                      }}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                                    >
+                                      <Eye size={11} />
+                                      {isPreviewing
+                                        ? lang === 'de'
+                                          ? 'Aktiv'
+                                          : 'Viewing'
+                                        : lang === 'de'
+                                          ? 'Vorschau'
+                                          : 'Preview'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      id={`restore-revision-btn-${rev.version_number}`}
+                                      className="mini-btn"
+                                      disabled={busy}
+                                      onClick={async () => {
+                                        await onRestoreNoteRevision(current.id, rev.id);
+                                        setPreviewRevisionId(null);
+                                        setEditingEnhanced(false);
+                                      }}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                                    >
+                                      <RotateCcw size={11} />
+                                      {lang === 'de' ? 'Wiederherstellen' : 'Restore'}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Active Preview Banner when inspecting an older revision */}
+                  {previewRevision && !editingEnhanced && (
+                    <div id="note-revision-preview-banner" className="note-revision-preview-banner">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+                        <Eye size={13} style={{ color: 'var(--accent-sage)', flexShrink: 0 }} />
+                        <strong>
+                          {lang === 'de'
+                            ? `Vorschau: Version v${previewRevision.version_number}`
+                            : `Preview: Version v${previewRevision.version_number}`}
+                        </strong>
+                        <span className="note-revision-model">
+                          {formatRevisionProvider(previewRevision.provider_model, lang)}
+                        </span>
+                        <span className="mono-ts">
+                          · {formatRevisionTimestamp(previewRevision.created_at, lang)}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          id="preview-banner-restore-btn"
+                          className="btn btn-primary"
+                          style={{ padding: '4px 9px', fontSize: 11.6 }}
+                          disabled={busy}
+                          onClick={async () => {
+                            await onRestoreNoteRevision(current.id, previewRevision.id);
+                            setPreviewRevisionId(null);
+                          }}
+                        >
+                          <RotateCcw size={11} />
+                          {lang === 'de' ? 'Wiederherstellen' : 'Restore'}
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => setPreviewRevisionId(null)}
+                        >
+                          {lang === 'de' ? 'Schließen' : 'Close'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Optional Side/Top Compare Box for User's Own Rough Bullets */}
                   {showRawCompare && current.raw_user_notes.trim().length > 0 && (
@@ -1669,6 +1966,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     <div className="granola-enhanced-sheet">
                       <FormattedMarkdown
                         text={
+                          previewRevision?.enhanced_markdown ||
                           current.enhanced_markdown ||
                           current.prep_brief ||
                           (lang === 'de'

@@ -1,9 +1,15 @@
 pub mod audio_dsp;
+pub mod diarizer;
 
 pub use audio_dsp::{
     detect_speech_spans, extract_acoustic_voiceprint_256, extract_voiceprint_for_window,
     extract_voiceprint_from_wav, read_wav_and_spans, read_wav_pcm16, suppress_speaker_echo_in_mic,
     write_wav_pcm16, SpeechSpan,
+};
+pub use diarizer::{
+    assign_windows_to_turns, detect_speakrs_binary_path, parse_rttm_turns,
+    recluster_embeddings_session_normalized, recluster_windows_session_normalized,
+    run_speakrs_diarization, speakrs_models_cache_dir, DiarizationTurn, DiarizationWindow,
 };
 
 use anyhow::Result;
@@ -471,8 +477,9 @@ impl SpeakerAttributionSession {
         }
 
         // Decide whether to spawn a new speaker cluster using calibrated zero-mean thresholds:
-        // - Same speaker across varied speech typically scores ~0.62..0.95
-        // - Distinct speakers (even same gender) typically score -0.30..0.45
+        // - Same speaker across varied speech typically scores ~0.68..0.95
+        // - Distinct same-gender speakers sharing podcast/call EQ often score 0.45..0.64
+        // (Final recording-wide neural `speakrs` / CMVN pass refines speaker boundaries on stop.)
         let mut spawn_centroid: Option<Vec<f32>> = None;
         let should_spawn_new = if self.clusters.is_empty() {
             true
@@ -483,16 +490,16 @@ impl SpeakerAttributionSession {
             self.clusters.len() < max_acoustic_clusters
         } else if is_short_snippet || !has_valid_embedding {
             false
-        } else if best_sim < 0.44 && self.clusters.len() < max_acoustic_clusters {
+        } else if best_sim < 0.50 && self.clusters.len() < max_acoustic_clusters {
             // Clearly distinct voice -> spawn immediately
             true
-        } else if best_sim < 0.56 && self.clusters.len() < max_acoustic_clusters {
-            // Ambiguous zone (0.44..0.56): promote on long clear turn OR 2nd confirming utterance
-            if duration_ms >= 3_600 && word_count >= 8 && best_sim < 0.50 {
+        } else if best_sim < 0.64 && self.clusters.len() < max_acoustic_clusters {
+            // Ambiguous zone (0.50..0.64): promote on long clear turn OR 2nd confirming utterance
+            if duration_ms >= 3_600 && word_count >= 8 && best_sim < 0.56 {
                 true
             } else if let Some(ref mut cand) = self.pending_candidate {
                 let cand_sim = cosine_similarity(voice_embedding, &cand.centroid);
-                if cand_sim >= 0.56 && cand_sim > best_sim + 0.05 {
+                if cand_sim >= 0.60 && cand_sim > best_sim + 0.04 {
                     let promoted = update_voiceprint_centroid(&cand.centroid, cand.hits, voice_embedding);
                     spawn_centroid = Some(promoted);
                     self.pending_candidate = None;
@@ -512,7 +519,7 @@ impl SpeakerAttributionSession {
             }
         } else {
             // Strong match with an existing cluster -> clear stale pending candidate
-            if best_sim >= 0.64 {
+            if best_sim >= 0.70 {
                 self.pending_candidate = None;
             }
             false
@@ -522,8 +529,8 @@ impl SpeakerAttributionSession {
             let target = best_idx
                 .or(self.last_remote_cluster_idx)
                 .unwrap_or(0);
-            // Only reinforce centroid with reliable matches (>= 0.60) and non-trivial audio
-            if has_valid_embedding && best_sim >= 0.60 && duration_ms >= 1_500 {
+            // Only reinforce centroid with reliable matches (>= 0.66) and non-trivial audio
+            if has_valid_embedding && best_sim >= 0.66 && duration_ms >= 1_500 {
                 let c = &mut self.clusters[target];
                 c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
                 c.samples += 1;

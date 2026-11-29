@@ -1116,6 +1116,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 ))}
               </div>
             </div>
+
+            <div
+              id="settings-diarization-status"
+              className="transcript-row"
+              style={{ marginTop: 2, gap: 4, background: 'var(--bg-surface-subtle)' }}
+            >
+              <div className="transcript-meta">
+                <strong style={{ fontSize: 12.8 }}>
+                  {lang === 'de' ? 'Sprechertrennung (speakrs)' : 'Speaker Diarization (speakrs)'}
+                </strong>
+                <span className={`pill ${telemetry.speakrs_detected ? 'pill-sage' : 'pill-neutral'}`}>
+                  {telemetry.speakrs_detected
+                    ? 'Apple CoreML bereit'
+                    : lang === 'de'
+                      ? 'Lokaler Fallback aktiv'
+                      : 'Local Fallback Active'}
+                </span>
+              </div>
+              <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
+                {lang === 'de'
+                  ? 'Trennt mehrere Stimmen im System-Audio automatisch beim Beenden der Aufnahme.'
+                  : 'Separates multiple voices in system audio automatically when recording stops.'}
+              </div>
+            </div>
           </section>
 
           <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -1825,7 +1849,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Download size={15} />
                 System & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.1.0'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.2.0'}</span>
             </h2>
 
             <label

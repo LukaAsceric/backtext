@@ -276,3 +276,20 @@ CREATE TABLE IF NOT EXISTS dictation_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_dictation_created ON dictation_history(created_at DESC);
+
+-- v1.2.0 AI Notes Version History (Revisions with timestamp, provider/model & trigger metadata)
+CREATE TABLE IF NOT EXISTS meeting_note_revisions (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    version_number INTEGER NOT NULL,
+    enhanced_markdown TEXT NOT NULL,
+    executive_summary TEXT NOT NULL DEFAULT '',
+    template_id TEXT NOT NULL DEFAULT 'general',
+    provider_model TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL DEFAULT 'enhance',
+    trigger_note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_revisions_meeting ON meeting_note_revisions(meeting_id, version_number DESC);
+

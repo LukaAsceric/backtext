@@ -12,9 +12,10 @@ use backtext_context::{
 use backtext_core::*;
 use backtext_mcp::{McpClientConfigSnippets, McpServer};
 use backtext_meeting::{
-    extract_acoustic_voiceprint_256, extract_voiceprint_for_window, extract_voiceprint_from_wav,
-    read_wav_and_spans, suppress_speaker_echo_in_mic, write_wav_pcm16, ScreenShareDeduplicator,
-    SpeakerAttributionSession,
+    assign_windows_to_turns, detect_speakrs_binary_path, extract_acoustic_voiceprint_256,
+    extract_voiceprint_for_window, extract_voiceprint_from_wav, read_wav_and_spans,
+    recluster_windows_session_normalized, run_speakrs_diarization, suppress_speaker_echo_in_mic,
+    write_wav_pcm16, DiarizationWindow, ScreenShareDeduplicator, SpeakerAttributionSession,
 };
 use backtext_platform::{
     default_platform_sensors, fetch_and_parse_ics_url, DictationCaptureSession,
@@ -30,7 +31,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Max buffered full-meeting system PCM (~45 min @ 16 kHz ≈ 172 MB f32) for post-recording diarization.
+const MAX_FULL_DIARIZATION_SAMPLES: usize = 16_000 * 60 * 45;
+
+#[derive(Clone)]
+struct RawSystemUtterance {
+    audio_start_ms: u64,
+    audio_end_ms: u64,
+    wall_start_ms: u64,
+    wall_end_ms: u64,
+    text: String,
+    confidence: f32,
+    visual_hint: Option<String>,
+    voiceprint: Vec<f32>,
+}
 
 struct LiveMeetingRuntime {
     attribution: SpeakerAttributionSession,
@@ -42,6 +59,41 @@ struct LiveMeetingRuntime {
     last_system_tail: String,
     last_mic_tail: String,
     last_segment: Option<TranscriptSegment>,
+    sys_pcm_full: Vec<f32>,
+    sys_sample_rate: u32,
+    sys_audio_cursor_ms: u64,
+    raw_system_utterances: Vec<RawSystemUtterance>,
+    calendar_attendees: Vec<(String, String)>,
+}
+
+impl LiveMeetingRuntime {
+    fn new(
+        meeting_id: &str,
+        self_name: &str,
+        calendar_attendees: Vec<(String, String)>,
+        started_at: chrono::DateTime<Utc>,
+    ) -> Self {
+        Self {
+            attribution: SpeakerAttributionSession::new(
+                meeting_id,
+                self_name,
+                calendar_attendees.clone(),
+            ),
+            screenshare_dedup: ScreenShareDeduplicator::default(),
+            sim_step: 0,
+            started_at,
+            elapsed_ms: 0,
+            recent_system_texts: Vec::new(),
+            last_system_tail: String::new(),
+            last_mic_tail: String::new(),
+            last_segment: None,
+            sys_pcm_full: Vec::new(),
+            sys_sample_rate: 16_000,
+            sys_audio_cursor_ms: 0,
+            raw_system_utterances: Vec::new(),
+            calendar_attendees,
+        }
+    }
 }
 
 fn build_rolling_stt_prompt(vocab_prompt: &str, recent_tail: &str) -> String {
@@ -153,7 +205,7 @@ pub struct AppController {
     pub sensors: Arc<dyn PlatformSensors>,
     capture_status: Arc<Mutex<CaptureStatus>>,
     live_sessions: Arc<Mutex<HashMap<String, LiveMeetingRuntime>>>,
-    active_recorders: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    active_recorders: Arc<Mutex<HashMap<String, (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>)>>>,
     active_dictation: Arc<
         Mutex<Option<(String, String, DictationCaptureSession, Option<tokio::task::JoinHandle<()>>)>>,
     >,
@@ -222,6 +274,7 @@ impl AppController {
             demo_data_present: demo_present,
             whisper_cli_detected: detect_whisper_cli_path().is_some(),
             whisper_server_detected: detect_whisper_server_path().is_some(),
+            speakrs_detected: detect_speakrs_binary_path().is_some(),
             persistent_signing_ready: crate::updater::is_persistent_signing_ready(),
             claude_cli_detected: detect_subscription_cli_path("claude").is_some(),
             codex_cli_detected: detect_subscription_cli_path("codex").is_some(),
@@ -262,6 +315,7 @@ impl AppController {
         guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
         guard.whisper_cli_detected = detect_whisper_cli_path().is_some();
         guard.whisper_server_detected = detect_whisper_server_path().is_some();
+        guard.speakrs_detected = detect_speakrs_binary_path().is_some();
         guard.persistent_signing_ready = crate::updater::is_persistent_signing_ready();
         guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
         guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
@@ -431,21 +485,7 @@ impl AppController {
 
         self.live_sessions.lock().insert(
             meeting.id.clone(),
-            LiveMeetingRuntime {
-                attribution: SpeakerAttributionSession::new(
-                    &meeting.id,
-                    &profile.display_name,
-                    cal_attendees,
-                ),
-                screenshare_dedup: ScreenShareDeduplicator::default(),
-                sim_step: 0,
-                started_at: now,
-                elapsed_ms: 0,
-                recent_system_texts: Vec::new(),
-                last_system_tail: String::new(),
-                last_mic_tail: String::new(),
-                last_segment: None,
-            },
+            LiveMeetingRuntime::new(&meeting.id, &profile.display_name, cal_attendees, now),
         );
 
         let status = CaptureStatus::RecordingMeeting {
@@ -464,10 +504,12 @@ impl AppController {
             .ok_or_else(|| anyhow::anyhow!("Failed to load started meeting"))
     }
 
-    pub fn stop_recorder_for_meeting(&self, meeting_id: &str) {
-        if let Some(tx) = self.active_recorders.lock().remove(meeting_id) {
+    pub fn stop_recorder_for_meeting(&self, meeting_id: &str) -> Option<Arc<AtomicBool>> {
+        if let Some((tx, done)) = self.active_recorders.lock().remove(meeting_id) {
             let _ = tx.send(());
+            return Some(done);
         }
+        None
     }
 
     fn stop_all_recorders(&self) {
@@ -475,7 +517,7 @@ impl AppController {
             .active_recorders
             .lock()
             .drain()
-            .map(|(_, tx)| tx)
+            .map(|(_, (tx, _))| tx)
             .collect();
         for tx in drains {
             let _ = tx.send(());
@@ -498,9 +540,10 @@ impl AppController {
         };
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
         self.active_recorders
             .lock()
-            .insert(meeting_id.to_string(), stop_tx);
+            .insert(meeting_id.to_string(), (stop_tx, finished.clone()));
 
         let ctrl = self.clone();
         let mid = meeting_id.to_string();
@@ -532,6 +575,7 @@ impl AppController {
                         warning: Some(err.to_string()),
                     });
                     ctrl.active_recorders.lock().remove(&mid);
+                    finished.store(true, Ordering::Release);
                     return;
                 }
             };
@@ -545,7 +589,7 @@ impl AppController {
                     _ = &mut stop_rx => {
                         session.stop();
                         // Drain final flushed chunk if emitted during graceful shutdown
-                        let _ = tokio::time::timeout(std::time::Duration::from_millis(2600), async {
+                        let _ = tokio::time::timeout(std::time::Duration::from_millis(3200), async {
                             while let Some(ev) = session.rx.recv().await {
                                 if let DualAudioStreamEvent::Chunk { mic_wav_path, system_wav_path, .. } = ev {
                                     let _ = ctrl.process_recorded_audio_pair(&mid, mic_wav_path, system_wav_path).await;
@@ -608,6 +652,7 @@ impl AppController {
             }
 
             ctrl.active_recorders.lock().remove(&mid);
+            finished.store(true, Ordering::Release);
         });
     }
 
@@ -740,6 +785,35 @@ impl AppController {
 
         // 1. Always transcribe System Audio FIRST so we can deduplicate residual loudspeaker echo on the mic channel
         if let Some((sys_path, (sr, samples, spans))) = sys_loaded.as_ref() {
+            let chunk_dur_ms =
+                ((samples.len() as u64).saturating_mul(1000)) / ((*sr).max(1) as u64);
+
+            // Always append raw system PCM into the continuous recording buffer (even quiet chunks)
+            // so post-recording neural diarization (`speakrs` / CMVN) aligns 1:1 with utterance offsets.
+            let chunk_audio_offset_ms = {
+                let mut sessions = self.live_sessions.lock();
+                let rt = sessions
+                    .entry(meeting_id.to_string())
+                    .or_insert_with(|| {
+                        LiveMeetingRuntime::new(meeting_id, &profile.display_name, vec![], Utc::now())
+                    });
+                let offset_ms = rt.sys_audio_cursor_ms;
+                if *sr > 0 && !samples.is_empty() {
+                    if rt.sys_pcm_full.is_empty() {
+                        rt.sys_sample_rate = *sr;
+                    }
+                    if rt.sys_sample_rate == *sr
+                        && rt.sys_pcm_full.len() + samples.len() <= MAX_FULL_DIARIZATION_SAMPLES
+                    {
+                        rt.sys_pcm_full.extend_from_slice(samples);
+                        rt.sys_audio_cursor_ms =
+                            ((rt.sys_pcm_full.len() as u64).saturating_mul(1000))
+                                / (rt.sys_sample_rate.max(1) as u64);
+                    }
+                }
+                offset_ms
+            };
+
             if !spans.is_empty() {
                 let chunk_vp = extract_acoustic_voiceprint_256(samples, *sr);
                 let sys_prompt = build_rolling_stt_prompt(&vocab_prompt, &sys_tail_snapshot);
@@ -753,26 +827,17 @@ impl AppController {
                 )
                 .await?;
 
-                let chunk_dur_ms =
-                    ((samples.len() as u64).saturating_mul(1000)) / ((*sr).max(1) as u64);
                 let chunk_base_ms = {
                     let mut sessions = self.live_sessions.lock();
                     let rt = sessions
                         .entry(meeting_id.to_string())
-                        .or_insert_with(|| LiveMeetingRuntime {
-                            attribution: SpeakerAttributionSession::new(
+                        .or_insert_with(|| {
+                            LiveMeetingRuntime::new(
                                 meeting_id,
                                 &profile.display_name,
                                 vec![],
-                            ),
-                            screenshare_dedup: ScreenShareDeduplicator::default(),
-                            sim_step: 0,
-                            started_at: Utc::now(),
-                            elapsed_ms: 0,
-                            recent_system_texts: Vec::new(),
-                            last_system_tail: String::new(),
-                            last_mic_tail: String::new(),
-                            last_segment: None,
+                                Utc::now(),
+                            )
                         });
                     rt.attribution.begin_audio_chunk();
                     let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
@@ -792,20 +857,13 @@ impl AppController {
                     let mut sessions = self.live_sessions.lock();
                     let rt = sessions
                         .entry(meeting_id.to_string())
-                        .or_insert_with(|| LiveMeetingRuntime {
-                            attribution: SpeakerAttributionSession::new(
+                        .or_insert_with(|| {
+                            LiveMeetingRuntime::new(
                                 meeting_id,
                                 &profile.display_name,
                                 vec![],
-                            ),
-                            screenshare_dedup: ScreenShareDeduplicator::default(),
-                            sim_step: 0,
-                            started_at: Utc::now(),
-                            elapsed_ms: 0,
-                            recent_system_texts: Vec::new(),
-                            last_system_tail: String::new(),
-                            last_mic_tail: String::new(),
-                            last_segment: None,
+                                Utc::now(),
+                            )
                         });
                     if !utt.text.trim().is_empty() {
                         rt.recent_system_texts.push(utt.text.clone());
@@ -819,6 +877,22 @@ impl AppController {
                     let start_ms = chunk_base_ms + utt.start_ms;
                     let end_ms = chunk_base_ms + utt.end_ms.max(utt.start_ms + 800);
                     rt.elapsed_ms = rt.elapsed_ms.max(end_ms);
+
+                    if !utt.text.trim().is_empty() {
+                        let audio_start = chunk_audio_offset_ms + utt.start_ms;
+                        let audio_end =
+                            chunk_audio_offset_ms + utt.end_ms.max(utt.start_ms + 400);
+                        rt.raw_system_utterances.push(RawSystemUtterance {
+                            audio_start_ms: audio_start,
+                            audio_end_ms: audio_end,
+                            wall_start_ms: start_ms,
+                            wall_end_ms: end_ms,
+                            text: utt.text.clone(),
+                            confidence: utt.confidence,
+                            visual_hint: visual_speaker_hint.clone(),
+                            voiceprint: seg_vp.clone(),
+                        });
+                    }
 
                     let hint = utt.speaker_hint.as_deref().or(visual_speaker_hint.as_deref());
                     let (seg, participant) = rt.attribution.attribute_segment(
@@ -905,20 +979,13 @@ impl AppController {
                         let mut sessions = self.live_sessions.lock();
                         let rt = sessions
                             .entry(meeting_id.to_string())
-                            .or_insert_with(|| LiveMeetingRuntime {
-                                attribution: SpeakerAttributionSession::new(
+                            .or_insert_with(|| {
+                                LiveMeetingRuntime::new(
                                     meeting_id,
                                     &profile.display_name,
                                     vec![],
-                                ),
-                                screenshare_dedup: ScreenShareDeduplicator::default(),
-                                sim_step: 0,
-                                started_at: Utc::now(),
-                                elapsed_ms: 0,
-                                recent_system_texts: Vec::new(),
-                                last_system_tail: String::new(),
-                                last_mic_tail: String::new(),
-                                last_segment: None,
+                                    Utc::now(),
+                                )
                             });
                         let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
                         wall_ms
@@ -942,20 +1009,13 @@ impl AppController {
                         let mut sessions = self.live_sessions.lock();
                         let rt = sessions
                             .entry(meeting_id.to_string())
-                            .or_insert_with(|| LiveMeetingRuntime {
-                                attribution: SpeakerAttributionSession::new(
+                            .or_insert_with(|| {
+                                LiveMeetingRuntime::new(
                                     meeting_id,
                                     &profile.display_name,
                                     vec![],
-                                ),
-                                screenshare_dedup: ScreenShareDeduplicator::default(),
-                                sim_step: 0,
-                                started_at: Utc::now(),
-                                elapsed_ms: 0,
-                                recent_system_texts: Vec::new(),
-                                last_system_tail: String::new(),
-                                last_mic_tail: String::new(),
-                                last_segment: None,
+                                    Utc::now(),
+                                )
                             });
                         append_rolling_tail(&mut rt.last_mic_tail, &utt.text);
 
@@ -1330,20 +1390,13 @@ impl AppController {
         let mut sessions = self.live_sessions.lock();
         let rt = sessions
             .entry(meeting_id.to_string())
-            .or_insert_with(|| LiveMeetingRuntime {
-                attribution: SpeakerAttributionSession::new(
+            .or_insert_with(|| {
+                LiveMeetingRuntime::new(
                     meeting_id,
                     &profile.display_name,
                     vec![("Clara Novak".into(), "clara.novak@velox-ai.com".into())],
-                ),
-                screenshare_dedup: ScreenShareDeduplicator::default(),
-                sim_step: 0,
-                started_at: Utc::now(),
-                elapsed_ms: 0,
-                recent_system_texts: Vec::new(),
-                last_system_tail: String::new(),
-                last_mic_tail: String::new(),
-                last_segment: None,
+                    Utc::now(),
+                )
             });
 
         let step = rt.sim_step % 4;
@@ -1474,13 +1527,36 @@ impl AppController {
         if manual {
             *self.pending_manual_stop.lock() = true;
         }
-        // Stop continuous audio stream and allow brief graceful flush of the final audio chunk
-        self.stop_recorder_for_meeting(meeting_id);
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        // Stop continuous audio stream and wait for the final flushed chunk to finish transcribing
+        if let Some(done_flag) = self.stop_recorder_for_meeting(meeting_id) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3_800);
+            while !done_flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
         // Release warm whisper-server GPU/RAM immediately once live transcription ends
         stop_whisper_server().await;
 
-        self.live_sessions.lock().remove(meeting_id);
+        let finished_runtime = self.live_sessions.lock().remove(meeting_id);
+
+        // Recording-wide neural speaker diarization pass (`speakrs` CoreML/CPU -> CMVN fallback)
+        // BEFORE AI summarization so multi-speaker calls & podcasts have exact speaker turns!
+        if let Some(rt) = finished_runtime {
+            if rt.raw_system_utterances.len() >= 2
+                && rt.sys_pcm_full.len() >= (rt.sys_sample_rate as usize * 2)
+            {
+                let storage_clone = self.storage.clone();
+                let rec_dir = self.meeting_recordings_dir(meeting_id);
+                let mid = meeting_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    finalize_recording_wide_diarization(&storage_clone, &rec_dir, &mid, rt)
+                })
+                .await;
+            }
+        }
+
         if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
             detail.meeting.status = MeetingStatus::Completed;
             detail.meeting.ended_at = Some(Utc::now());
@@ -1859,6 +1935,21 @@ impl AppController {
                     meeting_id: id.to_string(),
                     enhanced_markdown: md.to_string(),
                 });
+                Ok(serde_json::to_value(detail)?)
+            }
+            "restore_meeting_note_revision" => {
+                let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let rev_id = args
+                    .get("revisionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let detail = self.storage.restore_meeting_note_revision(id, rev_id)?;
+                if let Some(ref d) = detail {
+                    self.events.publish(BacktextEvent::MeetingNotesUpdated {
+                        meeting_id: id.to_string(),
+                        enhanced_markdown: d.meeting.enhanced_markdown.clone(),
+                    });
+                }
                 Ok(serde_json::to_value(detail)?)
             }
             "set_meeting_template" => {
@@ -2652,6 +2743,228 @@ fn is_newer_semver(current: &str, candidate: &str) -> bool {
     }
 }
 
+fn finalize_recording_wide_diarization(
+    storage: &StorageEngine,
+    rec_dir: &std::path::Path,
+    meeting_id: &str,
+    rt: LiveMeetingRuntime,
+) -> Result<usize> {
+    if rt.raw_system_utterances.len() < 2 || rt.sys_pcm_full.is_empty() {
+        return Ok(0);
+    }
+
+    let windows: Vec<DiarizationWindow> = rt
+        .raw_system_utterances
+        .iter()
+        .map(|u| DiarizationWindow {
+            audio_start_ms: u.audio_start_ms,
+            audio_end_ms: u.audio_end_ms,
+        })
+        .collect();
+
+    // Try bundled native neural diarizer (`speakrs` CoreML/CPU) over the full recording first
+    let _ = std::fs::create_dir_all(rec_dir);
+    let full_wav = rec_dir.join("system_full.wav");
+    let mut used_neural = false;
+    let neural_assignments: Option<Vec<usize>> =
+        if write_wav_pcm16(&full_wav, rt.sys_sample_rate, &rt.sys_pcm_full).is_ok() {
+            let res = run_speakrs_diarization(&full_wav);
+            // Privacy: remove full temporary audio immediately after diarization completes
+            let _ = std::fs::remove_file(&full_wav);
+            match res {
+                Ok(turns) if !turns.is_empty() => {
+                    used_neural = true;
+                    Some(assign_windows_to_turns(&windows, &turns))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+    let speaker_indices: Vec<usize> = if let Some(assigned) = neural_assignments {
+        assigned
+    } else {
+        let max_speakers = if rt.calendar_attendees.len() == 1 {
+            1usize
+        } else {
+            6usize
+        };
+        recluster_windows_session_normalized(
+            &rt.sys_pcm_full,
+            rt.sys_sample_rate,
+            &windows,
+            max_speakers,
+        )
+    };
+
+    if speaker_indices.len() != rt.raw_system_utterances.len() {
+        return Ok(0);
+    }
+
+    let num_speakers = speaker_indices.iter().copied().max().map(|m| m + 1).unwrap_or(1);
+    let cal_emails: Vec<String> = rt
+        .calendar_attendees
+        .iter()
+        .map(|(_, email)| email.clone())
+        .collect();
+
+    // Resolve each detected speaker cluster against known voiceprints, visual hints, or clean labels
+    struct ResolvedSpeaker {
+        label: String,
+        display_name: String,
+        person_id: Option<String>,
+        email: Option<String>,
+        source: IdentificationSource,
+        confidence: f32,
+        talk_time_ms: u64,
+    }
+
+    let mut resolved: Vec<ResolvedSpeaker> = Vec::with_capacity(num_speakers);
+    let mut used_person_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for spk_idx in 0..num_speakers {
+        let mut centroid = vec![0.0f32; EMBEDDING_DIM];
+        let mut weight_sum = 0.0f32;
+        let mut visual_votes: HashMap<String, usize> = HashMap::new();
+        let mut talk_ms = 0u64;
+
+        for (utt, &assigned_idx) in rt.raw_system_utterances.iter().zip(speaker_indices.iter()) {
+            if assigned_idx != spk_idx {
+                continue;
+            }
+            let dur = utt.wall_end_ms.saturating_sub(utt.wall_start_ms).max(400);
+            talk_ms += dur;
+            if utt.voiceprint.len() == EMBEDDING_DIM {
+                let norm_sq: f32 = utt.voiceprint.iter().map(|x| x * x).sum();
+                if norm_sq > 0.05 {
+                    let w = (dur as f32 / 1000.0).clamp(0.5, 10.0);
+                    weight_sum += w;
+                    for (c, &v) in centroid.iter_mut().zip(utt.voiceprint.iter()) {
+                        *c += v * w;
+                    }
+                }
+            }
+            if let Some(ref vh) = utt.visual_hint {
+                let clean = vh.trim();
+                if !clean.is_empty() && !clean.starts_with("DG_SPK_") && !clean.starts_with("SPK_") {
+                    *visual_votes.entry(clean.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if weight_sum > 0.0 {
+            l2_normalize(&mut centroid);
+        }
+
+        let mut spk = ResolvedSpeaker {
+            label: format!("SPK_{}", spk_idx + 1),
+            display_name: format!("Sprecher {}", spk_idx + 1),
+            person_id: None,
+            email: None,
+            source: IdentificationSource::UnidentifiedCluster,
+            confidence: if used_neural { 0.92 } else { 0.80 },
+            talk_time_ms: talk_ms,
+        };
+
+        // 1. Match saved voiceprints (avoid assigning the exact same Person to two distinct speakers)
+        if weight_sum > 0.0 {
+            if let Ok(Some((person, sim))) = storage.match_voiceprint(&centroid, &cal_emails, 0.78) {
+                if !used_person_ids.contains(&person.id) {
+                    used_person_ids.insert(person.id.clone());
+                    spk.label = format!("VP_{}", person.id);
+                    spk.display_name = person.full_name;
+                    spk.person_id = Some(person.id);
+                    spk.email = person.email;
+                    spk.source = IdentificationSource::Voiceprint;
+                    spk.confidence = sim;
+                }
+            }
+        }
+
+        // 2. Fall back to dominant visual active-speaker tile if available
+        if spk.person_id.is_none() {
+            if let Some((best_visual, &votes)) = visual_votes.iter().max_by_key(|(_, &v)| v) {
+                if votes >= 2 {
+                    spk.display_name = best_visual.clone();
+                    spk.source = IdentificationSource::VisualActiveSpeaker;
+                    spk.confidence = 0.88;
+                }
+            }
+        }
+
+        // 3. Solo 1:1 calendar prior if exactly 1 remote speaker & 1 calendar invitee
+        if spk.person_id.is_none()
+            && spk.source == IdentificationSource::UnidentifiedCluster
+            && num_speakers == 1
+            && rt.calendar_attendees.len() == 1
+        {
+            spk.display_name = rt.calendar_attendees[0].0.clone();
+            spk.email = Some(rt.calendar_attendees[0].1.clone());
+            spk.source = IdentificationSource::CalendarPrior;
+            spk.confidence = 0.85;
+        }
+
+        resolved.push(spk);
+    }
+
+    // Re-coalesce consecutive utterances from the same final speaker without chopping mid-sentence
+    let mut coalesced: Vec<TranscriptSegment> = Vec::new();
+    for (utt, &spk_idx) in rt.raw_system_utterances.iter().zip(speaker_indices.iter()) {
+        let spk = &resolved[spk_idx];
+        let seg = TranscriptSegment {
+            id: format!("seg_{}", uuid::Uuid::new_v4().simple()),
+            meeting_id: meeting_id.to_string(),
+            speaker_label: spk.label.clone(),
+            speaker_name: spk.display_name.clone(),
+            person_id: spk.person_id.clone(),
+            channel: AudioChannel::System,
+            start_ms: utt.wall_start_ms,
+            end_ms: utt.wall_end_ms,
+            text: utt.text.clone(),
+            confidence: utt.confidence,
+        };
+        if let Some(prev) = coalesced.last_mut() {
+            let gap_ms = seg.start_ms.saturating_sub(prev.end_ms);
+            let combined_chars = prev.text.chars().count() + seg.text.chars().count();
+            let combined_span_ms = seg.end_ms.saturating_sub(prev.start_ms);
+            let prev_ends_sentence = prev
+                .text
+                .trim_end()
+                .ends_with(['.', '!', '?', '…']);
+            let below_soft_cap = combined_chars <= 380 && combined_span_ms <= 26_000;
+            let continue_mid_sentence =
+                !prev_ends_sentence && combined_chars <= 820 && combined_span_ms <= 55_000;
+            if prev.speaker_label == seg.speaker_label
+                && gap_ms <= 6_500
+                && (below_soft_cap || continue_mid_sentence)
+            {
+                prev.text = merge_utterance_text(&prev.text, &seg.text);
+                prev.end_ms = prev.end_ms.max(seg.end_ms);
+                continue;
+            }
+        }
+        coalesced.push(seg);
+    }
+
+    let participants: Vec<MeetingParticipant> = resolved
+        .into_iter()
+        .map(|s| MeetingParticipant {
+            speaker_label: s.label,
+            display_name: s.display_name,
+            person_id: s.person_id,
+            email: s.email,
+            is_self: false,
+            identification_source: s.source,
+            confidence: s.confidence,
+            talk_time_ms: s.talk_time_ms,
+        })
+        .collect();
+
+    storage.replace_system_transcript_segments(meeting_id, &coalesced, &participants)?;
+    Ok(num_speakers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2678,4 +2991,104 @@ mod tests {
         assert!(!is_newer_semver("0.6.0", "0.6.0"));
         assert!(!is_newer_semver("0.6.0", "0.5.0"));
     }
+
+    #[test]
+    fn recording_wide_diarization_splits_two_speaker_podcast_in_storage() {
+        let storage = StorageEngine::open_in_memory().unwrap();
+        let meeting_id = "mtg_podcast_test";
+        let now = Utc::now();
+        let meeting = Meeting {
+            id: meeting_id.into(),
+            title: "Podcast Test".into(),
+            calendar_event_id: None,
+            detected_app: "Manuelle Aufnahme".into(),
+            project_tag: None,
+            started_at: now,
+            ended_at: None,
+            status: MeetingStatus::Live,
+            template_id: "general".into(),
+            prep_brief: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![MeetingParticipant {
+                speaker_label: "SELF".into(),
+                display_name: "Luka (Ich)".into(),
+                person_id: None,
+                email: None,
+                is_self: true,
+                identification_source: IdentificationSource::MicSelf,
+                confidence: 1.0,
+                talk_time_ms: 0,
+            }],
+            transcript_count: 0,
+            screenshare_count: 0,
+            folder_ids: vec![],
+            series_key: None,
+        };
+        storage.save_meeting(&meeting).unwrap();
+
+        // Synthesize 2 distinct male podcast voices sharing studio EQ
+        let sr = 16_000u32;
+        let synth = |f0: f32, f1: f32, f2: f32, seed: f32| -> Vec<f32> {
+            let n = sr as usize * 3;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    let mut v = 0.0f32;
+                    for h in 1..=22 {
+                        let freq = f0 * h as f32;
+                        let g1 = (-((freq - f1) / 140.0).powi(2)).exp();
+                        let g2 = 0.7 * (-((freq - f2) / 220.0).powi(2)).exp();
+                        let eq = 0.8 * (-((freq - 300.0) / 180.0).powi(2)).exp();
+                        v += ((0.1 + g1 + g2 + eq) / (h as f32).powf(0.45))
+                            * (2.0 * std::f32::consts::PI * freq * t + seed * h as f32).sin();
+                    }
+                    (v * 0.09).clamp(-0.9, 0.9)
+                })
+                .collect()
+        };
+
+        let mut rt = LiveMeetingRuntime::new(meeting_id, "Luka", vec![], now);
+        let turns = [
+            ("Hallo, wie geht es dir, Holger?", 118.0, 520.0, 1320.0, 0.3),
+            ("Einen wunderschönen guten Tag, lieber Thomas!", 146.0, 650.0, 1810.0, 1.4),
+            ("Wir sprechen heute über die Märkte.", 120.0, 530.0, 1350.0, 2.5),
+            ("Ja, da gab es eine spannende Entwicklung diese Woche.", 144.0, 635.0, 1770.0, 3.6),
+        ];
+        let mut cursor_ms = 0u64;
+        for (txt, f0, f1, f2, seed) in turns {
+            let pcm = synth(f0, f1, f2, seed);
+            let dur_ms = (pcm.len() as u64 * 1000) / sr as u64;
+            let vp = extract_acoustic_voiceprint_256(&pcm, sr);
+            rt.sys_pcm_full.extend_from_slice(&pcm);
+            rt.raw_system_utterances.push(RawSystemUtterance {
+                audio_start_ms: cursor_ms,
+                audio_end_ms: cursor_ms + dur_ms,
+                wall_start_ms: cursor_ms,
+                wall_end_ms: cursor_ms + dur_ms,
+                text: txt.into(),
+                confidence: 0.95,
+                visual_hint: None,
+                voiceprint: vp,
+            });
+            cursor_ms += dur_ms;
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("bt_diar_test_{}", uuid::Uuid::new_v4().simple()));
+        let speakers = finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(speakers, 2, "Expected 2 distinct podcast speakers");
+        let detail = storage.get_meeting_detail(meeting_id).unwrap().unwrap();
+        assert_eq!(detail.transcript.len(), 4);
+        assert_eq!(detail.transcript[0].speaker_label, "SPK_1");
+        assert_eq!(detail.transcript[1].speaker_label, "SPK_2");
+        assert_eq!(detail.transcript[2].speaker_label, "SPK_1");
+        assert_eq!(detail.transcript[3].speaker_label, "SPK_2");
+        assert!(detail.meeting.participants.iter().any(|p| p.speaker_label == "SPK_1"));
+        assert!(detail.meeting.participants.iter().any(|p| p.speaker_label == "SPK_2"));
+    }
 }
+

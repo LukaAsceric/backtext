@@ -425,11 +425,27 @@ pub fn compute_series_key(title: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeetingNoteRevision {
+    pub id: String,
+    pub meeting_id: String,
+    pub version_number: u32,
+    pub enhanced_markdown: String,
+    pub executive_summary: String,
+    pub template_id: String,
+    pub provider_model: String,
+    pub trigger_kind: String,
+    pub trigger_note: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingDetail {
     pub meeting: Meeting,
     pub transcript: Vec<TranscriptSegment>,
     pub screenshares: Vec<ScreenShareFrame>,
     pub chat_messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub note_revisions: Vec<MeetingNoteRevision>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -802,6 +818,8 @@ pub struct DaemonTelemetry {
     pub whisper_cli_detected: bool,
     #[serde(default)]
     pub whisper_server_detected: bool,
+    #[serde(default)]
+    pub speakrs_detected: bool,
     #[serde(default)]
     pub persistent_signing_ready: bool,
     #[serde(default)]

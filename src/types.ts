@@ -33,6 +33,7 @@ export interface DaemonTelemetry {
   demo_data_present: boolean;
   whisper_cli_detected: boolean;
   whisper_server_detected: boolean;
+  speakrs_detected?: boolean;
   persistent_signing_ready: boolean;
   claude_cli_detected?: boolean;
   codex_cli_detected?: boolean;
@@ -269,11 +270,25 @@ export interface ChatMessage {
   created_at: string;
 }
 
+export interface MeetingNoteRevision {
+  id: string;
+  meeting_id: string;
+  version_number: number;
+  enhanced_markdown: string;
+  executive_summary: string;
+  template_id: string;
+  provider_model: string;
+  trigger_kind: 'enhance' | 'rewrite' | 'manual_edit' | 'restore' | string;
+  trigger_note: string | null;
+  created_at: string;
+}
+
 export interface MeetingDetail {
   meeting: Meeting;
   transcript: TranscriptSegment[];
   screenshares: ScreenShareFrame[];
   chat_messages: ChatMessage[];
+  note_revisions?: MeetingNoteRevision[];
 }
 
 export interface ContextSnapshot {

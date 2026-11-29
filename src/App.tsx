@@ -321,6 +321,17 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
             : prev,
         );
+        void callRpc<MeetingDetail | null>('get_meeting_detail', {
+          meetingId: p.meeting_id,
+        })
+          .then((fresh) => {
+            if (fresh) {
+              setSelectedMeeting((prev) =>
+                prev && prev.meeting.id === p.meeting_id ? fresh : prev,
+              );
+            }
+          })
+          .catch(() => {});
       } else if (ev.event === 'voice_typing_state_changed') {
         const p = ev.payload as VoiceTypingStatePayload;
         setVoiceTypingState(p);
@@ -999,6 +1010,30 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                     }
                   : prev,
               );
+            }}
+            onRestoreNoteRevision={async (meetingId, revisionId) => {
+              setBusy(true);
+              try {
+                const detail = await callRpc<MeetingDetail | null>('restore_meeting_note_revision', {
+                  meetingId,
+                  revisionId,
+                });
+                if (detail) {
+                  setSelectedMeeting(detail);
+                  setData((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          meetings: prev.meetings.map((m) =>
+                            m.id === meetingId ? detail.meeting : m,
+                          ),
+                        }
+                      : prev,
+                  );
+                }
+              } finally {
+                setBusy(false);
+              }
             }}
             onEnhanceMeeting={async (meetingId) => {
               setBusy(true);

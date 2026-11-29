@@ -227,6 +227,42 @@ impl StorageEngine {
         }
         for (meeting, segments, frames) in demo.meetings {
             self.save_meeting(&meeting)?;
+            if !meeting.enhanced_markdown.trim().is_empty() {
+                if meeting.id == "mtg_arch_sync" {
+                    let v1_md = "### Erstentwurf (Automatische Zusammenfassung)\n- **Zero-Video-Prinzip [00:12]:** Primär `AXUIElement`, Vision OCR nur als Fallback bei Canvas-Apps und PDFs.\n- **Screen-Sharing [01:19]:** Folienwechsel per `dHash` erkennen.\n- **Datenschutz [00:55]:** Passwortmanager und private Browserfenster automatisch ausschließen.";
+                    let _ = self.record_meeting_note_revision_at(
+                        &meeting.id,
+                        v1_md,
+                        "Erste Offline-Synthese der Architektur-Abstimmung.",
+                        &meeting.template_id,
+                        "local_hybrid_synthesizer",
+                        "enhance",
+                        Some("Erstzusammenfassung nach Aufnahme"),
+                        meeting.ended_at.unwrap_or(meeting.started_at),
+                    );
+                    let _ = self.record_meeting_note_revision_at(
+                        &meeting.id,
+                        &meeting.enhanced_markdown,
+                        &meeting.executive_summary,
+                        &meeting.template_id,
+                        "anthropic:claude-sonnet-4-20250514",
+                        "enhance",
+                        Some("Template: Architektur & Technik"),
+                        meeting.ended_at.unwrap_or(meeting.started_at) + Duration::minutes(4),
+                    );
+                } else {
+                    let _ = self.record_meeting_note_revision_at(
+                        &meeting.id,
+                        &meeting.enhanced_markdown,
+                        &meeting.executive_summary,
+                        &meeting.template_id,
+                        "anthropic:claude-sonnet-4-20250514",
+                        "enhance",
+                        None,
+                        meeting.ended_at.unwrap_or(meeting.started_at),
+                    );
+                }
+            }
             for seg in segments {
                 self.insert_transcript_segment(&seg)?;
             }
@@ -1148,24 +1184,347 @@ impl StorageEngine {
         Ok(())
     }
 
+    pub fn ensure_note_revision_backfill(&self, meeting_id: &str) -> Result<()> {
+        let existing_count: i64 = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM meeting_note_revisions WHERE meeting_id = ?1",
+                params![meeting_id],
+                |r| r.get(0),
+            )?
+        };
+        if existing_count > 0 {
+            return Ok(());
+        }
+        let snapshot: Option<(String, String, String, DateTime<Utc>)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT enhanced_markdown, executive_summary, template_id, COALESCE(ended_at, started_at)
+                 FROM meetings WHERE id = ?1",
+                params![meeting_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        parse_dt(&r.get::<_, String>(3)?),
+                    ))
+                },
+            )
+            .optional()?
+        };
+        if let Some((md, summary, tpl_id, ts)) = snapshot {
+            if !md.trim().is_empty() {
+                let _ = self.record_meeting_note_revision_at(
+                    meeting_id,
+                    &md,
+                    &summary,
+                    &tpl_id,
+                    "Bestehende Version",
+                    "enhance",
+                    None,
+                    ts,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_meeting_note_revision(
+        &self,
+        meeting_id: &str,
+        enhanced_markdown: &str,
+        executive_summary: &str,
+        template_id: &str,
+        provider_model: &str,
+        trigger_kind: &str,
+        trigger_note: Option<&str>,
+    ) -> Result<Option<MeetingNoteRevision>> {
+        self.record_meeting_note_revision_at(
+            meeting_id,
+            enhanced_markdown,
+            executive_summary,
+            template_id,
+            provider_model,
+            trigger_kind,
+            trigger_note,
+            Utc::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_meeting_note_revision_at(
+        &self,
+        meeting_id: &str,
+        enhanced_markdown: &str,
+        executive_summary: &str,
+        template_id: &str,
+        provider_model: &str,
+        trigger_kind: &str,
+        trigger_note: Option<&str>,
+        created_at: DateTime<Utc>,
+    ) -> Result<Option<MeetingNoteRevision>> {
+        if enhanced_markdown.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock();
+        let latest: Option<(String, u32, String, String, String, DateTime<Utc>)> = conn
+            .query_row(
+                "SELECT id, version_number, enhanced_markdown, provider_model, trigger_kind, created_at
+                 FROM meeting_note_revisions
+                 WHERE meeting_id = ?1
+                 ORDER BY version_number DESC
+                 LIMIT 1",
+                params![meeting_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as u32,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        parse_dt(&r.get::<_, String>(5)?),
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((latest_id, latest_ver, latest_md, latest_prov, latest_kind, latest_ts)) = latest {
+            // Skip exact no-op saves
+            if latest_md.trim() == enhanced_markdown.trim()
+                && (trigger_kind == "manual_edit"
+                    || (latest_prov == provider_model && latest_kind == trigger_kind))
+            {
+                return Ok(None);
+            }
+            // Collapse rapid debounced manual typing saves within 12s into the active edit revision
+            if trigger_kind == "manual_edit"
+                && latest_kind == "manual_edit"
+                && (created_at - latest_ts).num_seconds().abs() <= 12
+            {
+                conn.execute(
+                    "UPDATE meeting_note_revisions
+                     SET enhanced_markdown = ?2, executive_summary = ?3, created_at = ?4
+                     WHERE id = ?1",
+                    params![
+                        latest_id,
+                        enhanced_markdown,
+                        executive_summary,
+                        created_at.to_rfc3339(),
+                    ],
+                )?;
+                return Ok(Some(MeetingNoteRevision {
+                    id: latest_id,
+                    meeting_id: meeting_id.to_string(),
+                    version_number: latest_ver,
+                    enhanced_markdown: enhanced_markdown.to_string(),
+                    executive_summary: executive_summary.to_string(),
+                    template_id: template_id.to_string(),
+                    provider_model: provider_model.to_string(),
+                    trigger_kind: trigger_kind.to_string(),
+                    trigger_note: trigger_note.map(|s| s.to_string()),
+                    created_at,
+                }));
+            }
+            let next_ver = latest_ver + 1;
+            let rev = MeetingNoteRevision {
+                id: format!("rev_{}", uuid::Uuid::new_v4().simple()),
+                meeting_id: meeting_id.to_string(),
+                version_number: next_ver,
+                enhanced_markdown: enhanced_markdown.to_string(),
+                executive_summary: executive_summary.to_string(),
+                template_id: template_id.to_string(),
+                provider_model: provider_model.to_string(),
+                trigger_kind: trigger_kind.to_string(),
+                trigger_note: trigger_note.map(|s| s.to_string()),
+                created_at,
+            };
+            conn.execute(
+                "INSERT INTO meeting_note_revisions (
+                    id, meeting_id, version_number, enhanced_markdown, executive_summary,
+                    template_id, provider_model, trigger_kind, trigger_note, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    rev.id,
+                    rev.meeting_id,
+                    rev.version_number as i64,
+                    rev.enhanced_markdown,
+                    rev.executive_summary,
+                    rev.template_id,
+                    rev.provider_model,
+                    rev.trigger_kind,
+                    rev.trigger_note,
+                    rev.created_at.to_rfc3339(),
+                ],
+            )?;
+            return Ok(Some(rev));
+        }
+
+        let rev = MeetingNoteRevision {
+            id: format!("rev_{}", uuid::Uuid::new_v4().simple()),
+            meeting_id: meeting_id.to_string(),
+            version_number: 1,
+            enhanced_markdown: enhanced_markdown.to_string(),
+            executive_summary: executive_summary.to_string(),
+            template_id: template_id.to_string(),
+            provider_model: provider_model.to_string(),
+            trigger_kind: trigger_kind.to_string(),
+            trigger_note: trigger_note.map(|s| s.to_string()),
+            created_at,
+        };
+        conn.execute(
+            "INSERT INTO meeting_note_revisions (
+                id, meeting_id, version_number, enhanced_markdown, executive_summary,
+                template_id, provider_model, trigger_kind, trigger_note, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rev.id,
+                rev.meeting_id,
+                rev.version_number as i64,
+                rev.enhanced_markdown,
+                rev.executive_summary,
+                rev.template_id,
+                rev.provider_model,
+                rev.trigger_kind,
+                rev.trigger_note,
+                rev.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(Some(rev))
+    }
+
+    pub fn list_meeting_note_revisions(&self, meeting_id: &str) -> Result<Vec<MeetingNoteRevision>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, version_number, enhanced_markdown, executive_summary,
+                    template_id, provider_model, trigger_kind, trigger_note, created_at
+             FROM meeting_note_revisions
+             WHERE meeting_id = ?1
+             ORDER BY version_number DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![meeting_id], |r| {
+                Ok(MeetingNoteRevision {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    version_number: r.get::<_, i64>(2)? as u32,
+                    enhanced_markdown: r.get(3)?,
+                    executive_summary: r.get(4)?,
+                    template_id: r.get(5)?,
+                    provider_model: r.get(6)?,
+                    trigger_kind: r.get(7)?,
+                    trigger_note: r.get(8)?,
+                    created_at: parse_dt(&r.get::<_, String>(9)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn restore_meeting_note_revision(
+        &self,
+        meeting_id: &str,
+        revision_id: &str,
+    ) -> Result<Option<MeetingDetail>> {
+        let target: Option<MeetingNoteRevision> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT id, meeting_id, version_number, enhanced_markdown, executive_summary,
+                        template_id, provider_model, trigger_kind, trigger_note, created_at
+                 FROM meeting_note_revisions
+                 WHERE meeting_id = ?1 AND id = ?2",
+                params![meeting_id, revision_id],
+                |r| {
+                    Ok(MeetingNoteRevision {
+                        id: r.get(0)?,
+                        meeting_id: r.get(1)?,
+                        version_number: r.get::<_, i64>(2)? as u32,
+                        enhanced_markdown: r.get(3)?,
+                        executive_summary: r.get(4)?,
+                        template_id: r.get(5)?,
+                        provider_model: r.get(6)?,
+                        trigger_kind: r.get(7)?,
+                        trigger_note: r.get(8)?,
+                        created_at: parse_dt(&r.get::<_, String>(9)?),
+                    })
+                },
+            )
+            .optional()?
+        };
+        let Some(rev) = target else {
+            return Ok(None);
+        };
+
+        self.ensure_note_revision_backfill(meeting_id)?;
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE meetings
+                 SET enhanced_markdown = ?2,
+                     executive_summary = CASE WHEN ?3 != '' THEN ?3 ELSE executive_summary END,
+                     template_id = CASE WHEN ?4 != '' THEN ?4 ELSE template_id END
+                 WHERE id = ?1",
+                params![
+                    meeting_id,
+                    rev.enhanced_markdown,
+                    rev.executive_summary,
+                    rev.template_id
+                ],
+            )?;
+        }
+        let restore_note = format!("Wiederhergestellt aus v{}", rev.version_number);
+        let _ = self.record_meeting_note_revision(
+            meeting_id,
+            &rev.enhanced_markdown,
+            &rev.executive_summary,
+            &rev.template_id,
+            &rev.provider_model,
+            "restore",
+            Some(&restore_note),
+        )?;
+        if let Some(detail) = self.get_meeting_detail(meeting_id)? {
+            self.save_meeting(&detail.meeting)?;
+        }
+        self.get_meeting_detail(meeting_id)
+    }
+
     pub fn update_meeting_enhanced_markdown(
         &self,
         meeting_id: &str,
         enhanced_markdown: &str,
     ) -> Result<Option<MeetingDetail>> {
+        self.ensure_note_revision_backfill(meeting_id)?;
         let exec_summary = enhanced_markdown
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
             .take(2)
             .collect::<Vec<_>>()
             .join(" ");
-        {
+        let template_id = {
             let conn = self.conn.lock();
+            let tpl = conn
+                .query_row(
+                    "SELECT template_id FROM meetings WHERE id = ?1",
+                    params![meeting_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_else(|_| "general".to_string());
             conn.execute(
                 "UPDATE meetings SET enhanced_markdown = ?2, executive_summary = CASE WHEN ?3 != '' THEN ?3 ELSE executive_summary END WHERE id = ?1",
                 params![meeting_id, enhanced_markdown, exec_summary],
             )?;
-        }
+            tpl
+        };
+        let _ = self.record_meeting_note_revision(
+            meeting_id,
+            enhanced_markdown,
+            &exec_summary,
+            &template_id,
+            "Manuelle Bearbeitung",
+            "manual_edit",
+            None,
+        )?;
         if let Some(detail) = self.get_meeting_detail(meeting_id)? {
             self.save_meeting(&detail.meeting)?;
         }
@@ -1247,8 +1606,82 @@ impl StorageEngine {
         let _ = conn.execute("DELETE FROM screenshare_frames WHERE meeting_id = ?1", params![meeting_id]);
         let _ = conn.execute("DELETE FROM meeting_participants WHERE meeting_id = ?1", params![meeting_id]);
         let _ = conn.execute("DELETE FROM meeting_folder_links WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = conn.execute("DELETE FROM meeting_note_revisions WHERE meeting_id = ?1", params![meeting_id]);
         let affected = conn.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])?;
         Ok(affected > 0)
+    }
+
+    /// Atomically replaces all system-audio (`channel = 'system'`) transcript segments and
+    /// auto-clustered remote participants for a meeting after recording-wide neural diarization.
+    /// Preserves all microphone (`SELF`) segments and manually/calendar-added participants.
+    pub fn replace_system_transcript_segments(
+        &self,
+        meeting_id: &str,
+        new_segments: &[TranscriptSegment],
+        remote_participants: &[MeetingParticipant],
+    ) -> Result<()> {
+        {
+            let conn = self.conn.lock();
+            let old_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM transcript_segments WHERE meeting_id = ?1 AND channel = 'system'",
+                )?;
+                let rows = stmt
+                    .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                rows
+            };
+            for sid in old_ids {
+                let doc_id = format!("transcript:{sid}");
+                let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
+                let _ = conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id]);
+            }
+            conn.execute(
+                "DELETE FROM transcript_segments WHERE meeting_id = ?1 AND channel = 'system'",
+                params![meeting_id],
+            )?;
+            // Remove stale auto-clustered remote participants so final speaker counts are exact
+            conn.execute(
+                "DELETE FROM meeting_participants
+                 WHERE meeting_id = ?1
+                   AND is_self = 0
+                   AND identification_source NOT IN ('manual', 'calendar_prior')",
+                params![meeting_id],
+            )?;
+            for part in remote_participants {
+                if part.is_self {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO meeting_participants (
+                        meeting_id, speaker_label, display_name, person_id, email,
+                        is_self, identification_source, confidence, talk_time_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)
+                     ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        person_id = COALESCE(excluded.person_id, meeting_participants.person_id),
+                        email = COALESCE(excluded.email, meeting_participants.email),
+                        identification_source = excluded.identification_source,
+                        confidence = excluded.confidence,
+                        talk_time_ms = excluded.talk_time_ms",
+                    params![
+                        meeting_id,
+                        part.speaker_label,
+                        part.display_name,
+                        part.person_id,
+                        part.email,
+                        part.identification_source.as_str(),
+                        part.confidence,
+                        part.talk_time_ms as i64,
+                    ],
+                )?;
+            }
+        }
+        for seg in new_segments {
+            self.insert_transcript_segment(seg)?;
+        }
+        Ok(())
     }
 
     pub fn insert_transcript_segment(&self, seg: &TranscriptSegment) -> Result<()> {
@@ -1455,11 +1888,13 @@ impl StorageEngine {
         drop(conn);
 
         let chat_messages = self.list_chat_messages(&format!("meeting:{meeting_id}"))?;
+        let note_revisions = self.list_meeting_note_revisions(meeting_id)?;
         Ok(Some(MeetingDetail {
             meeting,
             transcript,
             screenshares,
             chat_messages,
+            note_revisions,
         }))
     }
 
@@ -2721,5 +3156,123 @@ mod tests {
         assert!(store.delete_learned_preference("lp_custom_1").unwrap());
         assert!(!store.list_learned_preferences().unwrap().iter().any(|p| p.id == "lp_custom_1"));
     }
+
+    #[test]
+    fn meeting_note_revisions_record_restore_and_cascade_cleanly() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let detail = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+        assert!(
+            detail.note_revisions.len() >= 2,
+            "Demo meeting should start with seeded v1 & v2 revisions"
+        );
+        assert_eq!(detail.note_revisions[0].version_number, 2);
+        assert_eq!(detail.note_revisions[1].version_number, 1);
+        assert_eq!(detail.note_revisions[0].provider_model, "anthropic:claude-sonnet-4-20250514");
+        assert_eq!(detail.note_revisions[1].provider_model, "local_hybrid_synthesizer");
+
+        // Recording a new AI rewrite creates v3
+        let rev3 = store
+            .record_meeting_note_revision(
+                "mtg_arch_sync",
+                "### Kompakte Fassung\n- Fokus auf MCP < 10ms [01:44]",
+                "Kompakte Fassung",
+                "architecture",
+                "antigravity_cli:gemini-3.8-flash-high",
+                "rewrite",
+                Some("Kürze auf die 3 wichtigsten Fakten"),
+            )
+            .unwrap()
+            .expect("v3 should be created");
+        assert_eq!(rev3.version_number, 3);
+        assert_eq!(rev3.provider_model, "antigravity_cli:gemini-3.8-flash-high");
+
+        // Restoring v1 updates active enhanced_markdown AND creates non-destructive v4 restore revision
+        let v1_id = detail.note_revisions[1].id.clone();
+        let v1_md = detail.note_revisions[1].enhanced_markdown.clone();
+        let restored = store
+            .restore_meeting_note_revision("mtg_arch_sync", &v1_id)
+            .unwrap()
+            .expect("restore should return updated detail");
+        assert_eq!(restored.meeting.enhanced_markdown, v1_md);
+        assert_eq!(restored.note_revisions.len(), 4);
+        assert_eq!(restored.note_revisions[0].version_number, 4);
+        assert_eq!(restored.note_revisions[0].trigger_kind, "restore");
+        assert_eq!(
+            restored.note_revisions[0].trigger_note.as_deref(),
+            Some("Wiederhergestellt aus v1")
+        );
+
+        // Replacing system transcript segments preserves Mic (SELF) segments & updates system speakers
+        let new_sys_segs = vec![
+            TranscriptSegment {
+                id: "seg_diar_1".into(),
+                meeting_id: "mtg_arch_sync".into(),
+                speaker_label: "SPK_1".into(),
+                speaker_name: "Sprecher 1".into(),
+                person_id: None,
+                channel: AudioChannel::System,
+                start_ms: 1000,
+                end_ms: 5000,
+                text: "Hallo Holger, wie geht es dir?".into(),
+                confidence: 0.96,
+            },
+            TranscriptSegment {
+                id: "seg_diar_2".into(),
+                meeting_id: "mtg_arch_sync".into(),
+                speaker_label: "SPK_2".into(),
+                speaker_name: "Sprecher 2".into(),
+                person_id: None,
+                channel: AudioChannel::System,
+                start_ms: 5200,
+                end_ms: 9500,
+                text: "Wunderschönen guten Tag lieber Thomas!".into(),
+                confidence: 0.96,
+            },
+        ];
+        let new_remote_parts = vec![
+            MeetingParticipant {
+                speaker_label: "SPK_1".into(),
+                display_name: "Sprecher 1".into(),
+                person_id: None,
+                email: None,
+                is_self: false,
+                identification_source: IdentificationSource::UnidentifiedCluster,
+                confidence: 0.92,
+                talk_time_ms: 4000,
+            },
+            MeetingParticipant {
+                speaker_label: "SPK_2".into(),
+                display_name: "Sprecher 2".into(),
+                person_id: None,
+                email: None,
+                is_self: false,
+                identification_source: IdentificationSource::UnidentifiedCluster,
+                confidence: 0.92,
+                talk_time_ms: 4300,
+            },
+        ];
+        store
+            .replace_system_transcript_segments("mtg_arch_sync", &new_sys_segs, &new_remote_parts)
+            .unwrap();
+        let after_diar = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+        let sys_segs: Vec<_> = after_diar
+            .transcript
+            .iter()
+            .filter(|s| s.channel == AudioChannel::System)
+            .collect();
+        let mic_segs: Vec<_> = after_diar
+            .transcript
+            .iter()
+            .filter(|s| s.channel == AudioChannel::Microphone)
+            .collect();
+        assert_eq!(sys_segs.len(), 2);
+        assert!(!mic_segs.is_empty(), "SELF mic segments must be preserved");
+        assert!(after_diar.meeting.participants.iter().any(|p| p.speaker_label == "SPK_2"));
+
+        // Deleting meeting cascades note revisions cleanly
+        assert!(store.delete_meeting("mtg_arch_sync").unwrap());
+        assert!(store.list_meeting_note_revisions("mtg_arch_sync").unwrap().is_empty());
+    }
 }
+
 

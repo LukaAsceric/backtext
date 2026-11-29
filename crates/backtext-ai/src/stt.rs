@@ -214,6 +214,235 @@ pub fn push_or_stitch_whisper_segment(
     });
 }
 
+fn is_sentence_abbreviation(prefix: &str) -> bool {
+    let last_token = prefix
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches(|c: char| matches!(c, '(' | '"' | '\'' | '„' | '«'))
+        .to_lowercase();
+    if last_token.is_empty() {
+        return false;
+    }
+    const ABBREVS: &[&str] = &[
+        "z.b.", "d.h.", "u.a.", "bzw.", "ca.", "dr.", "prof.", "mr.", "mrs.", "ms.", "nr.",
+        "mio.", "mrd.", "etc.", "vs.", "bspw.", "inkl.", "exkl.", "ggf.", "evtl.", "usw.",
+        "v.a.", "u.a.m.", "st.", "jan.", "feb.", "apr.", "aug.", "sep.", "okt.", "nov.", "dez.",
+    ];
+    if ABBREVS.contains(&last_token.as_str()) {
+        return true;
+    }
+    // Single-letter initials like "J." or ordinal numbers like "1." / "20."
+    let without_dot = last_token.trim_end_matches('.');
+    without_dot.chars().count() == 1
+        || (!without_dot.is_empty() && without_dot.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Splits a multi-sentence transcript string into natural sentence turns while preserving
+/// abbreviations (`z.B.`, `Dr.`, `1.`) and decimal numbers (`3.5`).
+fn split_text_into_sentences(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let mut raw_parts: Vec<String> = Vec::new();
+    let mut start_byte = 0usize;
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (_, ch) = chars[i];
+        if matches!(ch, '.' | '!' | '?' | '…') {
+            // Consume consecutive end punctuation like "?!" or "..."
+            let mut end_i = i;
+            while end_i + 1 < chars.len() && matches!(chars[end_i + 1].1, '.' | '!' | '?' | '…') {
+                end_i += 1;
+            }
+            let after_punct_byte = if end_i + 1 < chars.len() {
+                chars[end_i + 1].0
+            } else {
+                trimmed.len()
+            };
+            // Check if followed by whitespace (not decimal 3.5 or domain foo.com)
+            let followed_by_space = end_i + 1 < chars.len() && chars[end_i + 1].1.is_whitespace();
+            if followed_by_space {
+                let candidate = trimmed[start_byte..after_punct_byte].trim();
+                let is_abbrev = ch == '.' && is_sentence_abbreviation(candidate);
+                if !is_abbrev && !candidate.is_empty() {
+                    raw_parts.push(candidate.to_string());
+                    // Advance past whitespace
+                    let mut next_i = end_i + 1;
+                    while next_i < chars.len() && chars[next_i].1.is_whitespace() {
+                        next_i += 1;
+                    }
+                    start_byte = if next_i < chars.len() {
+                        chars[next_i].0
+                    } else {
+                        trimmed.len()
+                    };
+                    i = next_i;
+                    continue;
+                }
+            }
+            i = end_i + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    if start_byte < trimmed.len() {
+        let tail = trimmed[start_byte..].trim();
+        if !tail.is_empty() {
+            raw_parts.push(tail.to_string());
+        }
+    }
+
+    if raw_parts.len() <= 1 {
+        return raw_parts;
+    }
+
+    // Merge tiny trailing non-question/non-exclamation fragments (< 10 chars) if preceded by '.'
+    let mut merged: Vec<String> = Vec::with_capacity(raw_parts.len());
+    for part in raw_parts {
+        if let Some(prev) = merged.last_mut() {
+            let prev_is_q_or_bang = prev.ends_with('?') || prev.ends_with('!');
+            if !prev_is_q_or_bang && part.chars().count() < 10 {
+                prev.push(' ');
+                prev.push_str(&part);
+                continue;
+            }
+        }
+        merged.push(part);
+    }
+    merged
+}
+
+/// Splits multi-sentence Whisper utterances (`>= 2.6s`) into per-sentence utterances with
+/// proportional timestamps so speaker turns inside a single Whisper segment never average two
+/// distinct voices into a single voiceprint. Consecutive same-speaker utterances are seamlessly
+/// re-coalesced downstream after speaker attribution / neural diarization.
+pub fn split_utterances_into_sentences(utts: Vec<TranscribedUtterance>) -> Vec<TranscribedUtterance> {
+    let mut result = Vec::with_capacity(utts.len());
+    for utt in utts {
+        let dur_ms = utt.end_ms.saturating_sub(utt.start_ms);
+        if utt.speaker_hint.is_some() || dur_ms < 2_600 {
+            result.push(utt);
+            continue;
+        }
+        let sentences = split_text_into_sentences(&utt.text);
+        if sentences.len() <= 1 {
+            result.push(utt);
+            continue;
+        }
+        let total_weight: usize = sentences
+            .iter()
+            .map(|s| s.chars().filter(|c| !c.is_whitespace()).count().max(4))
+            .sum();
+        let mut cursor_ms = utt.start_ms;
+        for (idx, sent) in sentences.iter().enumerate() {
+            if is_whisper_hallucination(sent) {
+                continue;
+            }
+            let w = sent.chars().filter(|c| !c.is_whitespace()).count().max(4);
+            let sub_end = if idx + 1 == sentences.len() {
+                utt.end_ms
+            } else {
+                let slice_ms = (dur_ms as u128 * w as u128 / total_weight.max(1) as u128) as u64;
+                (cursor_ms + slice_ms.max(450)).min(utt.end_ms)
+            };
+            result.push(TranscribedUtterance {
+                start_ms: cursor_ms,
+                end_ms: sub_end.max(cursor_ms + 300),
+                text: sent.clone(),
+                speaker_hint: None,
+                confidence: utt.confidence,
+            });
+            cursor_ms = sub_end;
+        }
+    }
+    result
+}
+
+/// Splits a Whisper `verbose_json` segment using its `words` array (when present) at sentence
+/// punctuation (`.`, `?`, `!`) or inter-word silence pauses `>= 480ms`.
+fn split_whisper_segment_with_words(
+    seg: &serde_json::Value,
+    out: &mut Vec<TranscribedUtterance>,
+) -> bool {
+    let Some(words) = seg["words"].as_array() else {
+        return false;
+    };
+    if words.len() < 2 {
+        return false;
+    }
+
+    let mut cur_text = String::new();
+    let mut cur_start: Option<u64> = None;
+    let mut cur_end: u64 = 0;
+    let mut emitted_any = false;
+
+    let flush = |out: &mut Vec<TranscribedUtterance>,
+                 cur_text: &mut String,
+                 cur_start: &mut Option<u64>,
+                 cur_end: u64,
+                 emitted: &mut bool| {
+        if let Some(st) = cur_start.take() {
+            if !cur_text.trim().is_empty() {
+                push_or_stitch_whisper_segment(out, cur_text, st, cur_end.max(st + 350), 0.94);
+                *emitted = true;
+            }
+        }
+        cur_text.clear();
+    };
+
+    for w in words {
+        let tok = w["word"]
+            .as_str()
+            .or_else(|| w["text"].as_str())
+            .unwrap_or("");
+        if tok.trim().is_empty() {
+            continue;
+        }
+        let w_start = (w["start"]
+            .as_f64()
+            .or_else(|| w["t_dtw"].as_f64())
+            .unwrap_or(0.0)
+            * 1000.0) as u64;
+        let w_end = (w["end"].as_f64().unwrap_or(w_start as f64 / 1000.0 + 0.25) * 1000.0) as u64;
+
+        // Flush on clear inter-word pause >= 480ms (likely speaker handover or breath pause)
+        if cur_start.is_some()
+            && w_start.saturating_sub(cur_end) >= 480
+            && cur_text.split_whitespace().count() >= 2
+        {
+            flush(out, &mut cur_text, &mut cur_start, cur_end, &mut emitted_any);
+        }
+
+        if cur_start.is_none() {
+            cur_start = Some(w_start);
+        }
+        if !cur_text.is_empty() && !tok.starts_with(char::is_whitespace) {
+            let first = tok.chars().next();
+            if !matches!(first, Some(',' | '.' | '!' | '?' | ';' | ':' | '…')) {
+                cur_text.push(' ');
+            }
+        }
+        cur_text.push_str(tok);
+        cur_end = cur_end.max(w_end);
+
+        let trimmed = cur_text.trim();
+        let ends_sentence = trimmed.ends_with(['.', '!', '?', '…']);
+        if ends_sentence
+            && !(trimmed.ends_with('.') && is_sentence_abbreviation(trimmed))
+            && trimmed.split_whitespace().count() >= 2
+        {
+            flush(out, &mut cur_text, &mut cur_start, cur_end, &mut emitted_any);
+        }
+    }
+    flush(out, &mut cur_text, &mut cur_start, cur_end, &mut emitted_any);
+    emitted_any
+}
+
 pub fn models_directory() -> PathBuf {
     if let Ok(p) = std::env::var("BACKTEXT_MODELS_DIR") {
         return PathBuf::from(p);
@@ -670,6 +899,7 @@ async fn transcribe_via_whisper_server(
         .part("file", file_part)
         .text("temperature", "0.0")
         .text("temperature_inc", "0.2")
+        .text("split_on_word", "true")
         .text("response_format", "verbose_json")
         .text("prompt", vocabulary_prompt.to_string());
     if language != "auto" {
@@ -691,6 +921,9 @@ async fn transcribe_via_whisper_server(
             if seg["no_speech_prob"].as_f64().unwrap_or(0.0) > 0.72 {
                 continue;
             }
+            if split_whisper_segment_with_words(seg, &mut out) {
+                continue;
+            }
             let raw_text = seg["text"].as_str().unwrap_or("");
             let start_ms = (seg["start"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
             let end_ms = (seg["end"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
@@ -699,7 +932,7 @@ async fn transcribe_via_whisper_server(
     } else if let Some(text) = v["text"].as_str() {
         push_or_stitch_whisper_segment(&mut out, text, 0, 4000, 0.93);
     }
-    Ok(out)
+    Ok(split_utterances_into_sentences(out))
 }
 
 async fn transcribe_local_whisper_cli(
@@ -749,7 +982,7 @@ async fn transcribe_local_whisper_cli(
             push_or_stitch_whisper_segment(&mut out, raw_text, start_ms, end_ms, 0.94);
         }
     }
-    Ok(out)
+    Ok(split_utterances_into_sentences(out))
 }
 
 async fn transcribe_deepgram(
@@ -849,7 +1082,7 @@ async fn transcribe_openai_compatible(
     } else if let Some(text) = v["text"].as_str() {
         push_or_stitch_whisper_segment(&mut out, text, 0, 5000, 0.92);
     }
-    Ok(out)
+    Ok(split_utterances_into_sentences(out))
 }
 
 #[cfg(test)]
@@ -896,5 +1129,28 @@ mod tests {
         push_or_stitch_whisper_segment(&mut out2, ", kannst du auch glaube ich laden .", 0, 2000, 0.94);
         assert_eq!(out2.len(), 1);
         assert_eq!(out2[0].text, "kannst du auch glaube ich laden.");
+    }
+
+    #[test]
+    fn sentence_splitter_separates_two_speaker_podcast_turns_and_preserves_abbreviations() {
+        let chunk = vec![TranscribedUtterance {
+            start_ms: 0,
+            end_ms: 11_000,
+            text: "Hallo, wie geht es dir, Holger? Einen wunderschönen guten Tag, lieber Thomas. Wir sprechen heute z.B. über 3.5 Prozent Zinsen.".into(),
+            speaker_hint: None,
+            confidence: 0.94,
+        }];
+        let split = split_utterances_into_sentences(chunk);
+        assert_eq!(split.len(), 3, "Expected 3 clean sentences: {split:?}");
+        assert_eq!(split[0].text, "Hallo, wie geht es dir, Holger?");
+        assert_eq!(split[1].text, "Einen wunderschönen guten Tag, lieber Thomas.");
+        assert_eq!(
+            split[2].text,
+            "Wir sprechen heute z.B. über 3.5 Prozent Zinsen."
+        );
+        assert_eq!(split[0].start_ms, 0);
+        assert!(split[0].end_ms <= split[1].start_ms);
+        assert!(split[1].end_ms <= split[2].start_ms);
+        assert_eq!(split[2].end_ms, 11_000);
     }
 }
