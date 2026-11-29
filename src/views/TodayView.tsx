@@ -371,7 +371,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         onClick={() => onStartScheduledMeeting(m.id)}
                       >
                         <Mic size={13} />
-                        {t(lang, 'startBotFree')}
+                        {m.transcript_count > 0 ? t(lang, 'resumeRecording') : t(lang, 'startBotFree')}
                       </button>
                     )}
                     <button

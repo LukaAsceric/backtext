@@ -1620,14 +1620,36 @@ impl StorageEngine {
         new_segments: &[TranscriptSegment],
         remote_participants: &[MeetingParticipant],
     ) -> Result<()> {
+        self.replace_system_transcript_segments_from(
+            meeting_id,
+            0,
+            new_segments,
+            remote_participants,
+        )
+    }
+
+    /// Replaces only system-audio transcript segments starting at or after `from_start_ms`
+    /// (`from_start_ms == 0` replaces the whole recording; `from_start_ms > 0` preserves every
+    /// segment and participant from earlier recording sessions when resuming a meeting!).
+    /// Recalculates exact cumulative `talk_time_ms` per speaker across the entire meeting.
+    pub fn replace_system_transcript_segments_from(
+        &self,
+        meeting_id: &str,
+        from_start_ms: u64,
+        new_segments: &[TranscriptSegment],
+        remote_participants: &[MeetingParticipant],
+    ) -> Result<()> {
         {
             let conn = self.conn.lock();
             let old_ids: Vec<String> = {
                 let mut stmt = conn.prepare(
-                    "SELECT id FROM transcript_segments WHERE meeting_id = ?1 AND channel = 'system'",
+                    "SELECT id FROM transcript_segments
+                     WHERE meeting_id = ?1 AND channel = 'system' AND start_ms >= ?2",
                 )?;
                 let rows = stmt
-                    .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
+                    .query_map(params![meeting_id, from_start_ms as i64], |r| {
+                        r.get::<_, String>(0)
+                    })?
                     .filter_map(|r| r.ok())
                     .collect();
                 rows
@@ -1638,17 +1660,21 @@ impl StorageEngine {
                 let _ = conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id]);
             }
             conn.execute(
-                "DELETE FROM transcript_segments WHERE meeting_id = ?1 AND channel = 'system'",
-                params![meeting_id],
+                "DELETE FROM transcript_segments
+                 WHERE meeting_id = ?1 AND channel = 'system' AND start_ms >= ?2",
+                params![meeting_id, from_start_ms as i64],
             )?;
-            // Remove stale auto-clustered remote participants so final speaker counts are exact
-            conn.execute(
-                "DELETE FROM meeting_participants
-                 WHERE meeting_id = ?1
-                   AND is_self = 0
-                   AND identification_source NOT IN ('manual', 'calendar_prior')",
-                params![meeting_id],
-            )?;
+            // Only remove stale auto-clustered participants on a fresh (from_start_ms == 0) pass.
+            // When resuming an existing meeting, preserve all prior-session participants cleanly!
+            if from_start_ms == 0 {
+                conn.execute(
+                    "DELETE FROM meeting_participants
+                     WHERE meeting_id = ?1
+                       AND is_self = 0
+                       AND identification_source NOT IN ('manual', 'calendar_prior')",
+                    params![meeting_id],
+                )?;
+            }
             for part in remote_participants {
                 if part.is_self {
                     continue;
@@ -1659,12 +1685,25 @@ impl StorageEngine {
                         is_self, identification_source, confidence, talk_time_ms
                      ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)
                      ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET
-                        display_name = excluded.display_name,
+                        display_name = CASE
+                            WHEN meeting_participants.identification_source IN ('manual', 'voiceprint', 'calendar_prior')
+                                 AND excluded.identification_source = 'unidentified_cluster'
+                            THEN meeting_participants.display_name
+                            ELSE excluded.display_name
+                        END,
                         person_id = COALESCE(excluded.person_id, meeting_participants.person_id),
                         email = COALESCE(excluded.email, meeting_participants.email),
-                        identification_source = excluded.identification_source,
-                        confidence = excluded.confidence,
-                        talk_time_ms = excluded.talk_time_ms",
+                        identification_source = CASE
+                            WHEN meeting_participants.identification_source IN ('manual', 'voiceprint', 'calendar_prior')
+                                 AND excluded.identification_source = 'unidentified_cluster'
+                            THEN meeting_participants.identification_source
+                            ELSE excluded.identification_source
+                        END,
+                        confidence = MAX(meeting_participants.confidence, excluded.confidence),
+                        talk_time_ms = CASE
+                            WHEN ?9 > 0 THEN meeting_participants.talk_time_ms + excluded.talk_time_ms
+                            ELSE excluded.talk_time_ms
+                        END",
                     params![
                         meeting_id,
                         part.speaker_label,
@@ -1674,12 +1713,29 @@ impl StorageEngine {
                         part.identification_source.as_str(),
                         part.confidence,
                         part.talk_time_ms as i64,
+                        from_start_ms as i64,
                     ],
                 )?;
             }
         }
         for seg in new_segments {
             self.insert_transcript_segment(seg)?;
+        }
+        // Recalculate exact cumulative talk_time_ms from all persisted segments for this meeting
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE meeting_participants
+                 SET talk_time_ms = COALESCE(
+                     (SELECT SUM(MAX(0, ts.end_ms - ts.start_ms))
+                      FROM transcript_segments ts
+                      WHERE ts.meeting_id = meeting_participants.meeting_id
+                        AND ts.speaker_label = meeting_participants.speaker_label),
+                     talk_time_ms
+                 )
+                 WHERE meeting_id = ?1",
+                params![meeting_id],
+            )?;
         }
         Ok(())
     }

@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.2.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.2.1 .dmg & .app.zip
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift & whisper.cpp
@@ -268,18 +268,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.2.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.2.1 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.2.0_macos_arm64.dmg
+            dist-macos/backtext_1.2.1_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.2.0_macos_arm64.app.zip
+            dist-macos/backtext_1.2.1_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -287,14 +287,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.2.0
+          name: backtext-macos-apple-silicon-arm64-v1.2.1
           path: |
-            dist-macos/backtext_1.2.0_macos_arm64.dmg
-            dist-macos/backtext_1.2.0_macos_arm64.app.zip
+            dist-macos/backtext_1.2.1_macos_arm64.dmg
+            dist-macos/backtext_1.2.1_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.2.0
+    name: Publish GitHub Release v1.2.1
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -302,37 +302,36 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.2.0
+          name: backtext-macos-apple-silicon-arm64-v1.2.1
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.2.0
+      - name: Publish / Update GitHub Release v1.2.1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.2.0 — KI-Notizen-Revisionen & Neuronale CoreML-Sprechertrennung (`speakrs`) (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.2.1 — Nahtloses „Aufnahme fortsetzen“ ohne Überschreiben (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Verbessert in v1.2.0' \
-            '- **KI-Notizen-Revisionen (Versionshistorie):** Jede KI-Synthese, jedes `/rewrite`, jede manuelle Bearbeitung und jede Wiederherstellung wird dauerhaft in SQLCipher versioniert (`v1`, `v2`, …) — inklusive **genauem Zeitstempel**, **verwendetem KI-Provider & Modell** (z. B. `Anthropic · claude-sonnet-4`, `Antigravity · gemini-3.8-flash-high`, `Lokale Offline-Synthese`) und **Auslöser/Template**. Im Tab **KI-Notizen** lassen sich alle früheren Fassungen direkt über **Verlauf (N)** als Vorschau öffnen und mit 1 Klick verlustfrei wiederherstellen.' \
-            '- **Neuronale Sprechertrennung auf Apple Silicon (`speakrs` CoreML):** Bundelt `speakrs` v0.8.1 (pyannote community-1 + WeSpeaker ResNet34 + PLDA + VBx nativ auf CoreML, ohne Python) für eine automatische, aufnahmeweite Sprechererkennung direkt nach dem Beenden der Aufnahme. Trennt jetzt auch zwei ähnlich klingende Stimmen im System-Audio (z. B. Podcasts oder Calls ohne Kamera) zuverlässig — inkl. automatischem Pure-Rust-CMVN-Fallback bei Offline-Nutzung.' \
-            '- **Satzgenaue Whisper-Segmentierung:** Mehrere Sätze und Sprecherwechsel innerhalb eines einzelnen Whisper-Chunks werden vor der Stimmzuordnung sauber anhand von Wortpausen und Satzgrenzen getrennt (bei gleichzeitigem Erhalt nahtloser Absätze für denselben Sprecher).' \
+            '### Neu & Verbessert in v1.2.1' \
+            '- **„Aufnahme fortsetzen“ für bereits transkribierte Meetings:** Sobald ein Meeting bereits Transkript-Segmente enthält, zeigt der Aufnahme-Button klar **„Aufnahme fortsetzen“** statt „Aufnahme starten“ (für noch nicht aufgenommene Termine bleibt es bei **„Aufnahme starten“**).' \
+            '- **Verlustfreies Anhängen statt Überschreiben:** Beim Fortsetzen bleiben der ursprüngliche Meeting-Startzeitpunkt, alle bisherigen Transkript-Segmente, Folien und verifizierten Sprechernamen vollständig erhalten. Neue Segmente und die Live-Laufzeitanzeige setzen chronologisch direkt hinter dem bisherigen Ende fort; die anschließende neuronale `speakrs`-Sprechertrennung aktualisiert gezielt nur den neu aufgenommenen Abschnitt und erzeugt bei der neuen KI-Zusammenfassung sauber eine neue Revision in **KI-Notizen-Revisionen**.' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.2.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.2.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.2.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.2.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.2.0_macos_arm64.dmg \
-              dist-macos/backtext_1.2.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.2.1 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.2.1_macos_arm64.dmg`** installieren.')
+          if gh release view v1.2.1 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.2.1 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.2.1_macos_arm64.dmg \
+              dist-macos/backtext_1.2.1_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.2.0 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.2.1 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.2.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.2.0_macos_arm64.dmg \
-              dist-macos/backtext_1.2.0_macos_arm64.app.zip \
+            gh release create v1.2.1 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.2.1_macos_arm64.dmg \
+              dist-macos/backtext_1.2.1_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.2.0 — AI Notes Revision History & Apple CoreML Neural Speaker Diarization" \
+              --title "backtext v1.2.1 — Seamless Resume Recording Without Overwriting" \
               --notes "$NOTES"
           fi
 

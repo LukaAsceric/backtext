@@ -294,6 +294,17 @@ impl SpeakerAttributionSession {
         self.chunk_tag_to_cluster.clear();
     }
 
+    /// Seeds cumulative talk times from prior recording sessions when resuming an existing meeting.
+    pub fn seed_existing_talk_times(&mut self, participants: &[MeetingParticipant]) {
+        for p in participants {
+            let entry = self
+                .talk_time_by_label
+                .entry(p.speaker_label.clone())
+                .or_insert(0);
+            *entry = (*entry).max(p.talk_time_ms);
+        }
+    }
+
     fn remote_calendar_attendees(&self) -> Vec<&(String, String)> {
         let self_low = self.self_name.trim().to_lowercase();
         self.calendar_attendees

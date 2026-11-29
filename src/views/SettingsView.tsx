@@ -1849,7 +1849,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Download size={15} />
                 System & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.2.0'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.2.1'}</span>
             </h2>
 
             <label

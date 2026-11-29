@@ -54,6 +54,7 @@ struct LiveMeetingRuntime {
     screenshare_dedup: ScreenShareDeduplicator,
     sim_step: usize,
     started_at: chrono::DateTime<Utc>,
+    session_offset_ms: u64,
     elapsed_ms: u64,
     recent_system_texts: Vec<String>,
     last_system_tail: String,
@@ -82,6 +83,7 @@ impl LiveMeetingRuntime {
             screenshare_dedup: ScreenShareDeduplicator::default(),
             sim_step: 0,
             started_at,
+            session_offset_ms: 0,
             elapsed_ms: 0,
             recent_system_texts: Vec::new(),
             last_system_tail: String::new(),
@@ -406,11 +408,42 @@ impl AppController {
             .unwrap_or_else(|| "general".into());
         let now = Utc::now();
 
+        let mut resume_offset_ms = 0u64;
+        let mut prior_system_tail = String::new();
+        let mut prior_mic_tail = String::new();
+
         let mut meeting = if let Some(ref mid) = existing_meeting_id {
             if let Some(detail) = self.storage.get_meeting_detail(mid)? {
+                let has_prior_transcript = !detail.transcript.is_empty();
+                if let Some(max_end_ms) = detail.transcript.iter().map(|s| s.end_ms).max() {
+                    if max_end_ms > 0 {
+                        resume_offset_ms = max_end_ms.saturating_add(1_500);
+                    }
+                }
+                if let Some(last_sys) = detail
+                    .transcript
+                    .iter()
+                    .rev()
+                    .find(|s| s.channel == AudioChannel::System)
+                {
+                    append_rolling_tail(&mut prior_system_tail, &last_sys.text);
+                }
+                if let Some(last_mic) = detail
+                    .transcript
+                    .iter()
+                    .rev()
+                    .find(|s| s.channel == AudioChannel::Microphone)
+                {
+                    append_rolling_tail(&mut prior_mic_tail, &last_mic.text);
+                }
                 let mut m = detail.meeting;
                 m.status = MeetingStatus::Live;
-                m.started_at = now;
+                m.ended_at = None;
+                // Only update started_at when recording a scheduled/empty meeting for the first time;
+                // when resuming an already-transcribed meeting, preserve its original start timestamp.
+                if !has_prior_transcript {
+                    m.started_at = now;
+                }
                 m
             } else {
                 anyhow::bail!("Meeting '{mid}' not found");
@@ -471,10 +504,16 @@ impl AppController {
 
         self.storage.save_meeting(&meeting)?;
 
+        // Only treat genuine calendar/email attendees as calendar priors so anonymous prior-session
+        // clusters (`Sprecher 1`) never force 1:1 clustering on a resumed multi-speaker recording.
         let cal_attendees: Vec<(String, String)> = meeting
             .participants
             .iter()
-            .filter(|p| !p.is_self)
+            .filter(|p| {
+                !p.is_self
+                    && (p.identification_source == IdentificationSource::CalendarPrior
+                        || p.email.is_some())
+            })
             .map(|p| {
                 (
                     p.display_name.clone(),
@@ -483,10 +522,14 @@ impl AppController {
             })
             .collect();
 
-        self.live_sessions.lock().insert(
-            meeting.id.clone(),
-            LiveMeetingRuntime::new(&meeting.id, &profile.display_name, cal_attendees, now),
-        );
+        let mut rt = LiveMeetingRuntime::new(&meeting.id, &profile.display_name, cal_attendees, now);
+        rt.session_offset_ms = resume_offset_ms;
+        rt.elapsed_ms = resume_offset_ms;
+        rt.last_system_tail = prior_system_tail;
+        rt.last_mic_tail = prior_mic_tail;
+        rt.attribution.seed_existing_talk_times(&meeting.participants);
+
+        self.live_sessions.lock().insert(meeting.id.clone(), rt);
 
         let status = CaptureStatus::RecordingMeeting {
             meeting_id: meeting.id.clone(),
@@ -547,8 +590,17 @@ impl AppController {
 
         let ctrl = self.clone();
         let mid = meeting_id.to_string();
+        let session_offset_secs = self
+            .live_sessions
+            .lock()
+            .get(meeting_id)
+            .map(|r| r.session_offset_ms / 1000)
+            .unwrap_or(0);
         rt.spawn(async move {
-            let rec_dir = ctrl.meeting_recordings_dir(&mid);
+            // Isolate each recording/resume session in its own subdir so WAV chunk files never collide
+            let rec_dir = ctrl
+                .meeting_recordings_dir(&mid)
+                .join(format!("session_{}", Utc::now().timestamp_millis()));
             let _ = std::fs::create_dir_all(&rec_dir);
             let chunk_secs = ctrl
                 .storage
@@ -569,7 +621,7 @@ impl AppController {
                         system_level: 0.0,
                         mic_active: false,
                         system_active: false,
-                        elapsed_secs: 0,
+                        elapsed_secs: session_offset_secs,
                         stt_ready: false,
                         stt_status: "Audio-Aufnahme konnte nicht gestartet werden".into(),
                         warning: Some(err.to_string()),
@@ -623,7 +675,7 @@ impl AppController {
                                     system_level: system_rms,
                                     mic_active,
                                     system_active,
-                                    elapsed_secs,
+                                    elapsed_secs: elapsed_secs.saturating_add(session_offset_secs),
                                     stt_ready: cached_stt.0,
                                     stt_status: cached_stt.1.clone(),
                                     warning: error.or_else(|| last_stt_error.clone()),
@@ -841,9 +893,10 @@ impl AppController {
                         });
                     rt.attribution.begin_audio_chunk();
                     let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
-                    wall_ms
-                        .saturating_sub(chunk_dur_ms)
+                    rt.session_offset_ms
+                        .saturating_add(wall_ms.saturating_sub(chunk_dur_ms))
                         .max(rt.elapsed_ms.saturating_sub(1500))
+                        .max(rt.session_offset_ms)
                 };
 
                 for utt in utterances {
@@ -988,9 +1041,10 @@ impl AppController {
                                 )
                             });
                         let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
-                        wall_ms
-                            .saturating_sub(chunk_dur_ms)
+                        rt.session_offset_ms
+                            .saturating_add(wall_ms.saturating_sub(chunk_dur_ms))
                             .max(rt.elapsed_ms.saturating_sub(1500))
+                            .max(rt.session_offset_ms)
                     };
 
                     for utt in utterances {
@@ -2686,7 +2740,22 @@ fn upsert_participant_vec(list: &mut Vec<MeetingParticipant>, next: MeetingParti
         .iter_mut()
         .find(|p| p.speaker_label == next.speaker_label)
     {
-        *existing = next;
+        let keep_existing_identity = matches!(
+            existing.identification_source,
+            IdentificationSource::Manual
+                | IdentificationSource::Voiceprint
+                | IdentificationSource::CalendarPrior
+                | IdentificationSource::VisualActiveSpeaker
+        ) && next.identification_source == IdentificationSource::UnidentifiedCluster;
+
+        if keep_existing_identity {
+            existing.talk_time_ms = existing.talk_time_ms.max(next.talk_time_ms);
+            existing.confidence = existing.confidence.max(next.confidence);
+        } else {
+            let prev_talk = existing.talk_time_ms;
+            *existing = next;
+            existing.talk_time_ms = existing.talk_time_ms.max(prev_talk);
+        }
     } else {
         list.push(next);
     }
@@ -2961,7 +3030,12 @@ fn finalize_recording_wide_diarization(
         })
         .collect();
 
-    storage.replace_system_transcript_segments(meeting_id, &coalesced, &participants)?;
+    storage.replace_system_transcript_segments_from(
+        meeting_id,
+        rt.session_offset_ms,
+        &coalesced,
+        &participants,
+    )?;
     Ok(num_speakers)
 }
 
@@ -3090,5 +3164,109 @@ mod tests {
         assert!(detail.meeting.participants.iter().any(|p| p.speaker_label == "SPK_1"));
         assert!(detail.meeting.participants.iter().any(|p| p.speaker_label == "SPK_2"));
     }
+
+    #[test]
+    fn resuming_transcribed_meeting_appends_timestamps_and_preserves_prior_transcript() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "bt_resume_test_{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+
+        let before = ctrl
+            .storage
+            .get_meeting_detail("mtg_arch_sync")
+            .unwrap()
+            .unwrap();
+        let original_started_at = before.meeting.started_at;
+        let original_count = before.transcript.len();
+        let original_max_end = before.transcript.iter().map(|s| s.end_ms).max().unwrap();
+        assert!(original_count >= 4 && original_max_end > 0);
+
+        // Resume recording on the already-transcribed meeting
+        let resumed = ctrl
+            .start_live_meeting(Some("mtg_arch_sync".into()), None, None)
+            .unwrap();
+        assert_eq!(resumed.meeting.status, MeetingStatus::Live);
+        assert_eq!(
+            resumed.meeting.started_at, original_started_at,
+            "Resuming must preserve original meeting start timestamp"
+        );
+        assert_eq!(resumed.transcript.len(), original_count);
+
+        // Verify LiveMeetingRuntime anchored session_offset_ms strictly after prior transcript
+        let offset_ms = {
+            let sessions = ctrl.live_sessions.lock();
+            let rt = sessions.get("mtg_arch_sync").unwrap();
+            assert_eq!(rt.session_offset_ms, original_max_end + 1_500);
+            assert_eq!(rt.elapsed_ms, original_max_end + 1_500);
+            rt.session_offset_ms
+        };
+
+        // Simulate a newly recorded segment and post-recording diarization pass on ONLY the resumed part
+        let sr = 16_000u32;
+        let pcm = vec![0.15f32; sr as usize * 3];
+        let vp = extract_acoustic_voiceprint_256(&pcm, sr);
+        let mut rt = ctrl.live_sessions.lock().remove("mtg_arch_sync").unwrap();
+        rt.sys_pcm_full.extend_from_slice(&pcm);
+        rt.raw_system_utterances.push(RawSystemUtterance {
+            audio_start_ms: 0,
+            audio_end_ms: 3_000,
+            wall_start_ms: offset_ms,
+            wall_end_ms: offset_ms + 3_000,
+            text: "Nachtrag nach kurzer Pause: wir verschieben den Rollout auf Montag.".into(),
+            confidence: 0.96,
+            visual_hint: None,
+            voiceprint: vp.clone(),
+        });
+        rt.raw_system_utterances.push(RawSystemUtterance {
+            audio_start_ms: 3_100,
+            audio_end_ms: 6_100,
+            wall_start_ms: offset_ms + 3_100,
+            wall_end_ms: offset_ms + 6_100,
+            text: "Einverstanden, das gibt uns noch einen Testtag Puffer.".into(),
+            confidence: 0.96,
+            visual_hint: None,
+            voiceprint: vp,
+        });
+
+        let tmp_rec = std::env::temp_dir().join(format!(
+            "bt_resume_rec_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        finalize_recording_wide_diarization(&ctrl.storage, &tmp_rec, "mtg_arch_sync", rt).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_rec);
+
+        let after = ctrl
+            .storage
+            .get_meeting_detail("mtg_arch_sync")
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.transcript.len() > original_count,
+            "Resumed segments must be appended, not replace prior transcript (before={original_count}, after={})",
+            after.transcript.len()
+        );
+        // First original segment must still be completely untouched
+        assert_eq!(after.transcript[0].id, before.transcript[0].id);
+        assert_eq!(after.transcript[0].text, before.transcript[0].text);
+        // Appended segment must come chronologically after prior transcript
+        let last = after.transcript.last().unwrap();
+        assert!(last.start_ms >= offset_ms);
+        assert!(last.text.contains("Nachtrag") || last.text.contains("Testtag Puffer"));
+        // Verified speaker names from session 1 must NOT be downgraded to "Sprecher 1"
+        let markus = after
+            .meeting
+            .participants
+            .iter()
+            .find(|p| p.speaker_label == "SPK_1")
+            .unwrap();
+        assert_eq!(markus.display_name, "Markus Klein");
+
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(tmp_db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp_db.with_extension("db-shm"));
+    }
 }
+
 

@@ -523,9 +523,18 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const activeRecLevel =
     isLive && recordingLevel && recordingLevel.meeting_id === current?.id ? recordingLevel : null;
 
+  const hasExistingTranscript = Boolean(
+    selectedDetail && (selectedDetail.transcript.length > 0 || (current?.transcript_count ?? 0) > 0),
+  );
+
+  const priorDurationMs = useMemo(
+    () => selectedDetail?.transcript.reduce((max, s) => Math.max(max, s.end_ms), 0) ?? 0,
+    [selectedDetail?.transcript],
+  );
+
   const elapsedDisplay = activeRecLevel
     ? formatDurationMs(activeRecLevel.elapsed_secs * 1000)
-    : '00:00';
+    : formatDurationMs(priorDurationMs);
 
   const toggleSelectedId = (id: string) => {
     setSelectedIds((prev) =>
@@ -1076,19 +1085,25 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   <>
                     <button
                       type="button"
+                      id="start-or-resume-recording-btn"
                       className="btn btn-recording"
-                      style={{ padding: '6px 12px', fontSize: 12.5 }}
+                      style={{ padding: '6px 10px', fontSize: 12.2, whiteSpace: 'nowrap' }}
                       disabled={busy}
-                      onClick={() => onStartScheduledMeeting(current.id)}
+                      onClick={async () => {
+                        await onStartScheduledMeeting(current.id);
+                        if (activeTab === 'enhanced') {
+                          setActiveTab('notes');
+                        }
+                      }}
                     >
                       <Mic size={13} />
-                      {t(lang, 'startBotFree')}
+                      {hasExistingTranscript ? t(lang, 'resumeRecording') : t(lang, 'startBotFree')}
                     </button>
                     <button
                       type="button"
                       id="reenhance-meeting-btn"
                       className="btn"
-                      style={{ padding: '6px 12px', fontSize: 12.5 }}
+                      style={{ padding: '6px 10px', fontSize: 12.2, whiteSpace: 'nowrap' }}
                       disabled={busy}
                       onClick={async () => {
                         await onEnhanceMeeting(current.id);
