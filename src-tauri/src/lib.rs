@@ -82,6 +82,41 @@ fn set_autostart_enabled(
 struct ShortcutBindings {
     hover: parking_lot::Mutex<Option<Shortcut>>,
     voice_typing: parking_lot::Mutex<Option<Shortcut>>,
+    dictation_enter: parking_lot::Mutex<Option<Shortcut>>,
+    dictation_escape: parking_lot::Mutex<Option<Shortcut>>,
+}
+
+/// Temporarily binds global `Enter` (finish & paste) and `Escape` (cancel) ONLY while
+/// system-wide Voice Typing is actively listening (because the floating HUD is non-activating
+/// so keyboard focus stays in Word/Safari/etc.). Immediately unregisters both when dictation stops.
+fn set_dictation_action_shortcuts(app: &tauri::AppHandle, enable: bool) {
+    let Some(bindings) = app.try_state::<ShortcutBindings>() else {
+        return;
+    };
+    let gs = app.global_shortcut();
+    if enable {
+        let enter_sc = Shortcut::new(None, Code::Enter);
+        let esc_sc = Shortcut::new(None, Code::Escape);
+        let mut enter_guard = bindings.dictation_enter.lock();
+        if enter_guard.is_none() {
+            if gs.register(enter_sc).is_ok() {
+                *enter_guard = Some(enter_sc);
+            }
+        }
+        let mut esc_guard = bindings.dictation_escape.lock();
+        if esc_guard.is_none() {
+            if gs.register(esc_sc).is_ok() {
+                *esc_guard = Some(esc_sc);
+            }
+        }
+    } else {
+        if let Some(sc) = bindings.dictation_enter.lock().take() {
+            let _ = gs.unregister(sc);
+        }
+        if let Some(sc) = bindings.dictation_escape.lock().take() {
+            let _ = gs.unregister(sc);
+        }
+    }
 }
 
 fn rebind_global_shortcuts(
@@ -103,6 +138,8 @@ fn rebind_global_shortcuts(
     };
 
     let gs = app.global_shortcut();
+    *bindings.dictation_enter.lock() = None;
+    *bindings.dictation_escape.lock() = None;
     let _ = gs.unregister_all();
 
     gs.register(hover_sc).map_err(|e| {
@@ -321,12 +358,44 @@ pub fn run() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    let is_vt = app
+                    let (is_vt, is_dict_enter, is_dict_escape) = app
                         .try_state::<ShortcutBindings>()
-                        .and_then(|b| *b.voice_typing.lock())
-                        .map(|vt| vt == *shortcut)
-                        .unwrap_or(false);
-                    if is_vt {
+                        .map(|b| {
+                            (
+                                b.voice_typing.lock().map(|sc| sc == *shortcut).unwrap_or(false),
+                                b.dictation_enter
+                                    .lock()
+                                    .map(|sc| sc == *shortcut)
+                                    .unwrap_or(false),
+                                b.dictation_escape
+                                    .lock()
+                                    .map(|sc| sc == *shortcut)
+                                    .unwrap_or(false),
+                            )
+                        })
+                        .unwrap_or((false, false, false));
+
+                    if is_dict_enter {
+                        set_dictation_action_shortcuts(app, false);
+                        if let Some(ctrl_state) = app.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = ctrl.stop_dictation().await {
+                                    tracing::warn!("Voice typing Enter finish failed: {err}");
+                                }
+                            });
+                        }
+                    } else if is_dict_escape {
+                        set_dictation_action_shortcuts(app, false);
+                        if let Some(ctrl_state) = app.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = ctrl.cancel_dictation().await {
+                                    tracing::warn!("Voice typing Escape cancel failed: {err}");
+                                }
+                            });
+                        }
+                    } else if is_vt {
                         if let Some(ctrl_state) = app.try_state::<AppController>() {
                             let ctrl = ctrl_state.inner().clone();
                             tauri::async_runtime::spawn(async move {
@@ -355,7 +424,7 @@ pub fn run() {
             }
 
             // Clicking a native macOS notification brings backtext (NOT Script Editor!) to the front
-            // and opens the associated meeting briefing directly.
+            // and opens the associated meeting briefing or settings update view directly.
             let handle_for_notif = app.handle().clone();
             let _ = app.notification().on_action(move |performed| {
                 if let Some(win) = handle_for_notif.get_webview_window("main") {
@@ -363,15 +432,20 @@ pub fn run() {
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
-                if let Some(meeting_id) = performed
-                    .notification()
-                    .and_then(|n| n.extra().get("meeting_id"))
-                    .and_then(|v| v.as_str())
-                {
-                    let _ = handle_for_notif.emit(
-                        "backtext://open-meeting",
-                        serde_json::json!({ "meeting_id": meeting_id }),
-                    );
+                if let Some(notif) = performed.notification() {
+                    if let Some(meeting_id) = notif.extra().get("meeting_id").and_then(|v| v.as_str()) {
+                        let _ = handle_for_notif.emit(
+                            "backtext://open-meeting",
+                            serde_json::json!({ "meeting_id": meeting_id }),
+                        );
+                    } else if let Some(route) =
+                        notif.extra().get("open_route").and_then(|v| v.as_str())
+                    {
+                        let _ = handle_for_notif.emit(
+                            "backtext://open-route",
+                            serde_json::json!({ "route": route }),
+                        );
+                    }
                 }
             });
 
@@ -429,6 +503,8 @@ pub fn run() {
                                     .body(body);
                                 if let Some(ref mid) = meeting_id {
                                     builder = builder.extra("meeting_id", mid.clone());
+                                } else if title.starts_with("Update verfügbar") {
+                                    builder = builder.extra("open_route", "settings:system");
                                 }
                                 if let Err(err) = builder.show() {
                                     tracing::warn!("Native notification failed: {err}");
@@ -443,6 +519,7 @@ pub fn run() {
                             } = ev
                             {
                                 if mode == "system" {
+                                    set_dictation_action_shortcuts(&app_handle_for_events, active);
                                     let next_gen = hud_gen.fetch_add(1, Ordering::SeqCst) + 1;
                                     if let Some(hud) =
                                         app_handle_for_events.get_webview_window("dictation")

@@ -657,6 +657,8 @@ pub struct AiProviderSettings {
     pub deepgram_api_key_set: bool,
     #[serde(default)]
     pub groq_api_key_set: bool,
+    #[serde(default)]
+    pub notify_on_updates: bool,
 }
 
 fn default_whisper_model_id() -> String {
@@ -740,6 +742,7 @@ impl Default for AiProviderSettings {
             primalabs_api_key_set: false,
             deepgram_api_key_set: false,
             groq_api_key_set: false,
+            notify_on_updates: false,
         }
     }
 }
@@ -801,6 +804,12 @@ pub struct DaemonTelemetry {
     pub whisper_server_detected: bool,
     #[serde(default)]
     pub persistent_signing_ready: bool,
+    #[serde(default)]
+    pub claude_cli_detected: bool,
+    #[serde(default)]
+    pub codex_cli_detected: bool,
+    #[serde(default)]
+    pub gemini_cli_detected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

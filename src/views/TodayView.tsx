@@ -9,7 +9,6 @@ import {
   ShieldCheck,
   RefreshCw,
   Trash2,
-  Lock,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -150,17 +149,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <ShieldCheck size={12} />
               {telemetry.loop_running
                 ? lang === 'de'
-                  ? `Hintergrund-Daemon aktiv (${telemetry.ticks_processed} Ticks)`
-                  : `Background Daemon Active (${telemetry.ticks_processed} ticks)`
-                : 'Daemon bereit'}
-            </span>
-            <span className="pill pill-neutral">
-              <Lock size={11} />
-              {telemetry.db_encrypted ? 'SQLCipher AES-256' : 'SQLite WAL'} · {telemetry.keychain_backend}
+                  ? 'Kontext-Sensor aktiv'
+                  : 'Context Sensor Active'
+                : lang === 'de'
+                  ? 'Bereit'
+                  : 'Ready'}
             </span>
             {telemetry.last_window_app && (
               <span className="mono-ts">
-                {lang === 'de' ? 'Zuletzt beobachtet:' : 'Last observed:'} {telemetry.last_window_app}
+                {lang === 'de' ? 'Zuletzt gesehen:' : 'Last seen:'} {telemetry.last_window_app}
               </span>
             )}
           </div>

@@ -69,6 +69,20 @@ export function subscribeOpenMeeting(handler: (meetingId: string) => void): () =
   };
 }
 
+export function subscribeOpenRoute(handler: (route: string) => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let unlistenFn: (() => void) | null = null;
+  listen<{ route?: string }>('backtext://open-route', (event) => {
+    const route = event.payload?.route;
+    if (route) handler(route);
+  }).then((unlisten) => {
+    unlistenFn = unlisten;
+  });
+  return () => {
+    unlistenFn?.();
+  };
+}
+
 export async function setNativeAutostart(enabled: boolean): Promise<boolean> {
   if (isTauriRuntime()) {
     return await invoke<boolean>('set_autostart_enabled', { enabled });

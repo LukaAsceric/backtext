@@ -2,8 +2,8 @@ pub mod providers;
 pub mod stt;
 
 pub use providers::{
-    compute_embedding_256, list_ollama_models, list_provider_models, test_provider_connection,
-    ProviderTestResult,
+    compute_embedding_256, detect_subscription_cli_path, list_ollama_models, list_provider_models,
+    test_provider_connection, ProviderTestResult,
 };
 pub use stt::{
     detect_whisper_cli_path, detect_whisper_server_path, download_whisper_model,

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { EyeOff, X, Monitor } from 'lucide-react';
+import { EyeOff, X } from 'lucide-react';
 import type { ChatMessage, ContextSnapshot, Language, Recipe } from '../types';
 import { hideNativeHoverOverlay, subscribeHoverShown } from '../lib/ipc';
 import { RecipeChatBar } from './RecipeChatBar';
@@ -31,7 +31,6 @@ export const HoverModal: React.FC<HoverModalProps> = ({
 }) => {
   const [focusSignal, setFocusSignal] = useState(0);
 
-  // Always auto-focus the Hover chat input whenever the modal opens, window gains focus, or Tauri reveals the hover overlay
   useEffect(() => {
     if (open || standaloneWindow) {
       setFocusSignal((n) => n + 1);
@@ -61,47 +60,44 @@ export const HoverModal: React.FC<HoverModalProps> = ({
 
   const dialog = (
     <div
-      className="hover-dialog"
-      style={standaloneWindow ? { width: '100%', height: '100vh', borderRadius: 0 } : undefined}
+      className={`hover-dialog hover-dialog-minimal ${standaloneWindow ? 'standalone' : ''}`}
+      id="hover-assistant-dialog"
     >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <strong>backtext Hover</strong>
-          <span className="pill pill-sage" title="NSWindowSharingNone aktiv">
-            <EyeOff size={11} />
-            {lang === 'de' ? 'Unsichtbar bei Screen-Sharing' : 'Hidden from Screen Share'}
+      <div className="hover-minimal-topbar">
+        <div className="hover-minimal-brand">
+          <span
+            className="hover-stealth-dot"
+            title={
+              lang === 'de'
+                ? 'Unsichtbar bei Screen-Sharing (NSWindowSharingNone)'
+                : 'Hidden from Screen Sharing'
+            }
+          >
+            <EyeOff size={12} />
           </span>
+          <span>backtext</span>
+          {frontSnapshot?.app_name && (
+            <span className="hover-minimal-context-title">
+              · {frontSnapshot.app_name}
+              {frontSnapshot.window_title ? ` — ${frontSnapshot.window_title.slice(0, 42)}` : ''}
+            </span>
+          )}
         </div>
-        <button type="button" className="mini-btn" onClick={handleDismiss}>
-          <X size={13} /> ESC
+        <button
+          type="button"
+          className="hover-close-btn"
+          onClick={handleDismiss}
+          title="ESC"
+          aria-label="Close"
+        >
+          <X size={13} />
         </button>
       </div>
-
-      {frontSnapshot && (
-        <div
-          style={{
-            padding: '8px 11px',
-            borderRadius: 6,
-            background: 'var(--bg-surface-subtle)',
-            border: '1px solid var(--border-subtle)',
-            fontSize: 12.2,
-            color: 'var(--text-secondary)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-          }}
-        >
-          <Monitor size={13} />
-          <span>
-            <strong>Front-App-Kontext aktiv:</strong> {frontSnapshot.app_name} —{' '}
-            {frontSnapshot.window_title}
-          </span>
-        </div>
-      )}
 
       <RecipeChatBar
         lang={lang}
         scopeFilter="all"
+        minimalHover
         autoFocus
         focusSignal={focusSignal}
         recipes={recipes}

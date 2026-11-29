@@ -27,6 +27,77 @@ pub struct StreamCompletionOutcome {
 pub const PRIMALABS_BASE_URL: &str = "https://api.primalabs.ai/v1";
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
+/// Builds a macOS GUI-safe PATH that includes Homebrew, user local bins, npm/volta/bun, and nvm Node versions
+/// so subscription CLIs (`claude`, `codex`, `gemini`) and `#!/usr/bin/env node` shebangs work when launched from Finder.
+pub fn augmented_cli_path_env() -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    let home = std::env::var("HOME").unwrap_or_default();
+
+    for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+        dirs.push(fixed.to_string());
+    }
+    if !home.is_empty() {
+        for rel in [
+            ".local/bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".bun/bin",
+            ".cargo/bin",
+            ".asdf/shims",
+            ".fnm/current/bin",
+            "bin",
+        ] {
+            dirs.push(format!("{home}/{rel}"));
+        }
+        // Scan ~/.nvm/versions/node/*/bin (newest version first)
+        let nvm_dir = std::path::PathBuf::from(&home).join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+            let mut versions: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path().join("bin")))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            versions.reverse();
+            for p in versions {
+                dirs.push(p.display().to_string());
+            }
+        }
+    }
+    if let Ok(existing) = std::env::var("PATH") {
+        for part in existing.split(':') {
+            if !part.is_empty() {
+                dirs.push(part.to_string());
+            }
+        }
+    }
+    for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        dirs.push(sys.to_string());
+    }
+
+    let mut unique: Vec<String> = Vec::new();
+    for d in dirs {
+        if !unique.contains(&d) {
+            unique.push(d);
+        }
+    }
+    unique.join(":")
+}
+
+/// Locates an installed subscription CLI binary (`claude`, `codex`, or `gemini`) across standard macOS paths.
+pub fn detect_subscription_cli_path(binary_name: &str) -> Option<std::path::PathBuf> {
+    let name = binary_name.trim();
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return None;
+    }
+    for dir in augmented_cli_path_env().split(':') {
+        let candidate = std::path::PathBuf::from(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
         "anthropic" => "claude-sonnet-4-20250514",
@@ -34,6 +105,9 @@ pub fn default_model_for_provider(provider: &str) -> &'static str {
         "gemini" => "gemini-2.5-flash",
         "openrouter" => "anthropic/claude-sonnet-4",
         "primalabs" => "primalabs-ai/DeepSeek-V4.1-Flash-1017",
+        "claude_cli" => "sonnet",
+        "codex_cli" => "gpt-5.3-codex",
+        "gemini_cli" => "gemini-2.5-pro",
         "local_ollama" | "ollama" => "qwen3:8b",
         _ => "claude-sonnet-4-20250514",
     }
@@ -317,8 +391,29 @@ pub async fn list_provider_models(
             }
             Vec::new()
         }
+        "claude_cli" => vec![
+            "sonnet".to_string(),
+            "opus".to_string(),
+            "haiku".to_string(),
+            "claude-sonnet-4-5".to_string(),
+            "claude-opus-4-1".to_string(),
+            "claude-haiku-4-5".to_string(),
+        ],
+        "codex_cli" => vec![
+            "gpt-5.3-codex".to_string(),
+            "gpt-5.2-codex".to_string(),
+            "gpt-5.1-codex-mini".to_string(),
+            "gpt-5".to_string(),
+            "o4-mini".to_string(),
+        ],
+        "gemini_cli" => vec![
+            "gemini-2.5-pro".to_string(),
+            "gemini-2.5-flash".to_string(),
+            "gemini-2.5-flash-lite".to_string(),
+            "gemini-3-pro-preview".to_string(),
+        ],
         _ => {
-            // `hybrid_auto`: aggregate ONLY from providers that actually have configured API keys or local Ollama
+            // `hybrid_auto`: aggregate ONLY from providers that actually have configured API keys, detected CLIs, or local Ollama
             let mut combined = Vec::new();
             for (key_name, prov) in [
                 (KEY_ANTHROPIC, "anthropic"),
@@ -330,6 +425,19 @@ pub async fn list_provider_models(
                 if vault.has_secret(key_name) {
                     let list = Box::pin(list_provider_models(http, prov, settings, vault)).await;
                     for id in list {
+                        if !combined.contains(&id) {
+                            combined.push(id);
+                        }
+                    }
+                }
+            }
+            for (bin, prov) in [
+                ("claude", "claude_cli"),
+                ("codex", "codex_cli"),
+                ("gemini", "gemini_cli"),
+            ] {
+                if detect_subscription_cli_path(bin).is_some() {
+                    for id in Box::pin(list_provider_models(http, prov, settings, vault)).await {
                         if !combined.contains(&id) {
                             combined.push(id);
                         }
@@ -460,12 +568,27 @@ fn select_model_for_provider<'a>(provider: &str, settings: &'a AiProviderSetting
             configured
         }
         "primalabs" if configured.starts_with("primalabs-ai/") => configured,
+        "claude_cli"
+            if configured.starts_with("claude")
+                || matches!(configured, "sonnet" | "opus" | "haiku") =>
+        {
+            configured
+        }
+        "codex_cli"
+            if configured.contains("codex")
+                || configured.starts_with("gpt-5")
+                || configured.starts_with("o4") =>
+        {
+            configured
+        }
+        "gemini_cli" if configured.starts_with("gemini") => configured,
         _ => default_model_for_provider(provider),
     }
 }
 
 /// Streams a completion across Anthropic Claude, OpenRouter, PrimaLabs, OpenAI, Google Gemini,
-/// or Local Ollama, emitting real-time `ChatStreamDelta` events over the `EventBus`.
+/// Subscription CLIs (`claude`, `codex`, `gemini`), or Local Ollama, emitting real-time
+/// `ChatStreamDelta` events over the `EventBus`.
 pub async fn stream_completion(
     http: &reqwest::Client,
     settings: &AiProviderSettings,
@@ -480,6 +603,9 @@ pub async fn stream_completion(
         "primalabs" => vec!["primalabs"],
         "openai" => vec!["openai"],
         "gemini" => vec!["gemini"],
+        "claude_cli" => vec!["claude_cli"],
+        "codex_cli" => vec!["codex_cli"],
+        "gemini_cli" => vec!["gemini_cli"],
         "local_ollama" => vec!["ollama"],
         _ => vec![
             "anthropic",
@@ -487,6 +613,9 @@ pub async fn stream_completion(
             "primalabs",
             "openai",
             "gemini",
+            "claude_cli",
+            "codex_cli",
+            "gemini_cli",
             "ollama",
         ], // hybrid_auto
     };
@@ -641,6 +770,53 @@ pub async fn stream_completion(
                 }
                 None => {}
             },
+            "claude_cli" | "codex_cli" | "gemini_cli" => {
+                let (bin, label, login_cmd) = match provider {
+                    "claude_cli" => ("claude", "Claude Abo-CLI", "claude login"),
+                    "codex_cli" => ("codex", "ChatGPT / Codex CLI", "codex login"),
+                    _ => ("gemini", "Gemini / Antigravity CLI", "gemini"),
+                };
+                match detect_subscription_cli_path(bin) {
+                    Some(bin_path) => {
+                        let model = select_model_for_provider(provider, settings);
+                        match stream_subscription_cli(
+                            provider,
+                            &bin_path,
+                            model,
+                            system_prompt,
+                            user_prompt,
+                            stream_ctx,
+                        )
+                        .await
+                        {
+                            Ok(text) if !text.trim().is_empty() => {
+                                return StreamCompletionOutcome {
+                                    result: Some((text, format!("{provider}:{model}"))),
+                                    last_error: None,
+                                };
+                            }
+                            Ok(_) => {
+                                if explicit_mode {
+                                    last_error = Some(format!("{label} lieferte eine leere Antwort."));
+                                }
+                            }
+                            Err(e) => {
+                                if explicit_mode {
+                                    last_error = Some(format!(
+                                        "{label} ({model}): {e} (Login prüfen via `{login_cmd}` im Terminal)"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    None if explicit_mode => {
+                        last_error = Some(format!(
+                            "{label} (`{bin}`) wurde lokal nicht gefunden. Bitte installieren & per `{login_cmd}` anmelden."
+                        ));
+                    }
+                    None => {}
+                }
+            }
             "ollama" => {
                 let model = select_model_for_provider("ollama", settings);
                 match stream_ollama(
@@ -916,6 +1092,179 @@ async fn stream_ollama(
     Ok(full)
 }
 
+async fn stream_subscription_cli(
+    provider: &str,
+    bin_path: &std::path::Path,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let combined_prompt = if system_prompt.trim().is_empty() {
+        user_prompt.to_string()
+    } else {
+        format!("<system_instructions>\n{system_prompt}\n</system_instructions>\n\n{user_prompt}")
+    };
+
+    let mut cmd = tokio::process::Command::new(bin_path);
+    cmd.env("PATH", augmented_cli_path_env());
+    cmd.env("NO_COLOR", "1");
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+
+    let codex_out_file = if provider == "codex_cli" {
+        Some(
+            std::env::temp_dir()
+                .join(format!("backtext_codex_{}.txt", uuid::Uuid::new_v4().simple())),
+        )
+    } else {
+        None
+    };
+
+    match provider {
+        "claude_cli" => {
+            cmd.env_remove("CLAUDECODE");
+            cmd.arg("-p").arg("--output-format").arg("text");
+            if !model.trim().is_empty() && model != "default" {
+                cmd.arg("--model").arg(model.trim());
+            }
+        }
+        "codex_cli" => {
+            cmd.arg("exec")
+                .arg("--skip-git-repo-check")
+                .arg("--sandbox")
+                .arg("read-only")
+                .arg("--color")
+                .arg("never");
+            if let Some(ref out_path) = codex_out_file {
+                cmd.arg("-o").arg(out_path);
+            }
+            if !model.trim().is_empty() && model != "default" {
+                cmd.arg("-m").arg(model.trim());
+            }
+            cmd.arg("-");
+        }
+        _ => {
+            // gemini_cli
+            if !model.trim().is_empty() && model != "default" {
+                cmd.arg("-m").arg(model.trim());
+            }
+            cmd.arg("-p")
+                .arg("Beantworte die obige Anfrage direkt und präzise ohne Rückfragen.");
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(combined_prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("stdout unavailable"))?;
+    let mut stderr = child.stderr.take();
+
+    let run_fut = async {
+        let mut collected = String::new();
+        let mut buf = [0u8; 2048];
+        let stream_live = provider != "codex_cli";
+
+        loop {
+            let n = stdout.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+            collected.push_str(&chunk);
+            if stream_live && !chunk.is_empty() {
+                emit_delta(stream_ctx, &chunk, false);
+            }
+        }
+
+        let status = child.wait().await?;
+        let mut err_buf = String::new();
+        if let Some(ref mut err_stream) = stderr {
+            let _ = err_stream.read_to_string(&mut err_buf).await;
+        }
+
+        if let Some(ref out_path) = codex_out_file {
+            let file_text = tokio::fs::read_to_string(out_path).await.unwrap_or_default();
+            let _ = tokio::fs::remove_file(out_path).await;
+            if !file_text.trim().is_empty() {
+                emit_delta(stream_ctx, file_text.trim(), false);
+                emit_delta(stream_ctx, "", true);
+                return Ok(file_text.trim().to_string());
+            }
+        }
+
+        if !status.success() && collected.trim().is_empty() {
+            let snippet: String = err_buf.trim().chars().take(220).collect();
+            if snippet.is_empty() {
+                bail!("CLI beendet mit Status {status}");
+            }
+            bail!("{snippet}");
+        }
+
+        let trimmed = collected.trim().to_string();
+        if !stream_live && !trimmed.is_empty() {
+            emit_delta(stream_ctx, &trimmed, false);
+        }
+        emit_delta(stream_ctx, "", true);
+        Ok(trimmed)
+    };
+
+    match tokio::time::timeout(Duration::from_secs(120), run_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            if let Some(ref out_path) = codex_out_file {
+                let _ = std::fs::remove_file(out_path);
+            }
+            bail!("Zeitüberschreitung nach 120 Sekunden.")
+        }
+    }
+}
+
+async fn test_subscription_cli_connection(
+    binary_name: &str,
+    label: &str,
+    install_hint: &str,
+    login_cmd: &str,
+) -> Result<String> {
+    let Some(bin_path) = detect_subscription_cli_path(binary_name) else {
+        bail!("{label} (`{binary_name}`) nicht gefunden. Installation: `{install_hint}` · Login: `{login_cmd}`");
+    };
+    let out = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::process::Command::new(&bin_path)
+            .env("PATH", augmented_cli_path_env())
+            .arg("--version")
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{label} (`{binary_name}`) antwortet nicht (--version Timeout)."))??;
+
+    let ver_raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let ver = if ver_raw.is_empty() {
+        String::from_utf8_lossy(&out.stderr).trim().to_string()
+    } else {
+        ver_raw
+    };
+    let ver_line = ver.lines().next().unwrap_or("installiert").trim();
+    if out.status.success() {
+        Ok(format!(
+            "{label} erkannt ({ver_line}). Abo-Login via `{login_cmd}`."
+        ))
+    } else {
+        bail!("{label} gefunden ({}), aber `--version` schlug fehl: {ver_line}", bin_path.display())
+    }
+}
+
 pub async fn test_provider_connection(
     http: &reqwest::Client,
     provider: &str,
@@ -924,6 +1273,33 @@ pub async fn test_provider_connection(
 ) -> ProviderTestResult {
     let start = std::time::Instant::now();
     let res: Result<String> = match provider {
+        "claude_cli" => {
+            test_subscription_cli_connection(
+                "claude",
+                "Claude Abo-CLI",
+                "npm i -g @anthropic-ai/claude-code",
+                "claude login",
+            )
+            .await
+        }
+        "codex_cli" => {
+            test_subscription_cli_connection(
+                "codex",
+                "ChatGPT / Codex CLI",
+                "npm i -g @openai/codex",
+                "codex login",
+            )
+            .await
+        }
+        "gemini_cli" => {
+            test_subscription_cli_connection(
+                "gemini",
+                "Gemini / Antigravity CLI",
+                "npm i -g @google/gemini-cli",
+                "gemini",
+            )
+            .await
+        }
         "ollama" => {
             let models = list_ollama_models(http, &settings.ollama_url).await;
             if models.is_empty() {
@@ -1128,6 +1504,18 @@ mod tests {
             "primalabs-ai/Kimi-K3.1-Pro"
         );
 
+        cfg.llm_provider = "claude_cli".into();
+        cfg.llm_model = "opus".into();
+        assert_eq!(select_model_for_provider("claude_cli", &cfg), "opus");
+
+        cfg.llm_provider = "codex_cli".into();
+        cfg.llm_model = "gpt-5.3-codex".into();
+        assert_eq!(select_model_for_provider("codex_cli", &cfg), "gpt-5.3-codex");
+
+        cfg.llm_provider = "gemini_cli".into();
+        cfg.llm_model = "gemini-2.5-pro".into();
+        assert_eq!(select_model_for_provider("gemini_cli", &cfg), "gemini-2.5-pro");
+
         cfg.llm_provider = "hybrid_auto".into();
         cfg.llm_model = "claude-sonnet-4-20250514".into();
         assert_eq!(
@@ -1137,6 +1525,10 @@ mod tests {
         assert_eq!(
             select_model_for_provider("openrouter", &cfg),
             "anthropic/claude-sonnet-4"
+        );
+        assert_eq!(
+            select_model_for_provider("codex_cli", &cfg),
+            "gpt-5.3-codex"
         );
     }
 

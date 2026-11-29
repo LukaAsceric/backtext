@@ -23,7 +23,6 @@ import type {
   ChatScope,
   DictationEntry,
   Language,
-  McpAuditEntry,
   McpGovernancePolicy,
   Meeting,
   MeetingDetail,
@@ -56,6 +55,7 @@ import {
   setNativeVoiceTypingShortcut,
   subscribeBacktextEvents,
   subscribeOpenMeeting,
+  subscribeOpenRoute,
 } from './lib/ipc';
 import { t } from './lib/i18n';
 import { TodayView } from './views/TodayView';
@@ -64,7 +64,7 @@ import { ContextTimelineView } from './views/ContextTimelineView';
 import { PeopleAndProjectsView } from './views/PeopleAndProjectsView';
 import { RecipesStudioView } from './views/RecipesStudioView';
 import { PersonalizationView } from './views/PersonalizationView';
-import { SettingsView } from './views/SettingsView';
+import { SettingsView, type SettingsTab } from './views/SettingsView';
 import { HoverModal } from './components/HoverModal';
 import { DictationHud } from './components/DictationHud';
 
@@ -94,6 +94,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('today');
   const [recipesInitialTab, setRecipesInitialTab] = useState<'recipes' | 'templates'>('recipes');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
   const [navCollapsed, setNavCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 1080 : false,
   );
@@ -421,6 +422,23 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         }
       } catch {
         setActiveNav('meetings');
+      }
+    });
+  }, [isHoverStandalone]);
+
+  // Clicking an update notification jumps straight to Settings -> System & Updates with live Release Notes
+  useEffect(() => {
+    if (isHoverStandalone) return;
+    return subscribeOpenRoute(async (route) => {
+      if (route === 'settings:system') {
+        setSettingsInitialTab('system');
+        setActiveNav('settings');
+        try {
+          const info = await callRpc<UpdateCheckResult>('check_for_updates');
+          setUpdateInfo(info);
+        } catch {
+          // ignore network errors
+        }
       }
     });
   }, [isHoverStandalone]);
@@ -1244,12 +1262,27 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
               setData((prev) => (prev ? { ...prev, learned_preferences } : prev));
             }}
+            onAddLearnedPref={async (category, factText) => {
+              const learned_preferences = await callRpc<LearnedPreference[]>(
+                'add_learned_preference',
+                { category, factText },
+              );
+              setData((prev) => (prev ? { ...prev, learned_preferences } : prev));
+            }}
+            onDeleteLearnedPref={async (id) => {
+              const learned_preferences = await callRpc<LearnedPreference[]>(
+                'delete_learned_preference',
+                { id },
+              );
+              setData((prev) => (prev ? { ...prev, learned_preferences } : prev));
+            }}
           />
         )}
 
         {activeNav === 'settings' && (
           <SettingsView
             lang={lang}
+            initialTab={settingsInitialTab}
             profile={data.profile}
             permissions={data.permissions}
             telemetry={data.telemetry}
@@ -1393,17 +1426,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               const saved = await callRpc<McpGovernancePolicy>('save_mcp_policy', { policy });
               setData((prev) => (prev ? { ...prev, mcp_policy: saved } : prev));
             }}
-            onInvokeMcpInspector={async (toolName, args) => {
-              const res = await callRpc<{ result: unknown; audit_logs: McpAuditEntry[] }>(
-                'invoke_mcp_inspector',
-                { toolName, arguments: args, clientName: 'backtext-ui-inspector' },
-              );
-              setData((prev) =>
-                prev ? { ...prev, mcp_audit_logs: res.audit_logs } : prev,
-              );
-              await refreshBootstrap();
-              return res;
-            }}
             onTogglePrivacyRule={async (id, isEnabled) => {
               const rules = await callRpc<PrivacyRule[]>('toggle_privacy_rule', { id, isEnabled });
               setData((prev) => (prev ? { ...prev, privacy_rules: rules } : prev));
@@ -1424,8 +1446,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         )}
       </main>
 
-      {/* Floating Bottom Voice Typing Preview Card (in-app chat dictation or Web fallback; macOS system mode uses native Design B HUD) */}
+      {/* Floating Bottom Voice Typing Preview Card (Web fallback for system mode only; chat dictation streams directly into the chat input!) */}
       {voiceTypingState &&
+        voiceTypingState.mode !== 'chat' &&
         (voiceTypingState.active || voiceTypingState.status) &&
         !(isTauriRuntime() && voiceTypingState.mode === 'system') && (
           <div

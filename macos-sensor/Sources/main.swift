@@ -322,18 +322,34 @@ func axStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
 
 func collectAXText(_ el: AXUIElement, depth: Int, maxDepth: Int, buffer: inout [String], seenChars: inout Int, secureDetected: inout Bool) {
     if depth > maxDepth || seenChars > 3800 { return }
-    if let role = axStringAttr(el, kAXRoleAttribute) {
-        if role == "AXSecureTextField" {
-            secureDetected = true
-            return
-        }
+    let role = axStringAttr(el, kAXRoleAttribute) ?? ""
+    if role == "AXSecureTextField" {
+        secureDetected = true
+        return
     }
-    for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
-        if let txt = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           txt.count >= 2 && txt.count <= 800 {
-            if buffer.last != txt {
-                buffer.append(txt)
-                seenChars += txt.count
+    // Skip noisy window chrome (menu bars, toolbars, scrollbars, rulers) so real page/document
+    // content is extracted and Apple Vision OCR can activate on canvas/Electron apps.
+    if role == "AXMenuBar"
+        || role == "AXMenuBarItem"
+        || role == "AXMenu"
+        || role == "AXToolbar"
+        || role == "AXScrollBar"
+        || role == "AXSplitter"
+        || role == "AXGrowArea"
+        || role == "AXRuler"
+    {
+        return
+    }
+
+    let isChromeButton = (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton") && depth <= 3
+    if !isChromeButton {
+        for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let txt = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               txt.count >= 2 && txt.count <= 800 {
+                if buffer.last != txt {
+                    buffer.append(txt)
+                    seenChars += txt.count
+                }
             }
         }
     }

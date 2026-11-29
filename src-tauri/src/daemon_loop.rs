@@ -19,6 +19,7 @@ pub fn spawn_background_daemon(controller: AppController) {
         let mut accepted_since_compact: u32 = 0;
         let mut last_clip_hash: Option<String> = None;
         let mut notified_meeting_ids: HashSet<String> = HashSet::new();
+        let mut last_notified_update_version: Option<String> = None;
         let mut tick_count: u64 = 0;
 
         controller.update_telemetry(|t| {
@@ -41,6 +42,44 @@ pub fn spawn_background_daemon(controller: AppController) {
                         controller
                             .events
                             .publish(BacktextEvent::CalendarSynced { imported_count: imported });
+                    }
+                }
+            }
+
+            // Automatically delete expired unrecorded calendar meetings (~15 min grace after end)
+            if tick_count == 3 || tick_count % 15 == 0 {
+                if let Ok(pruned) = controller.storage.prune_expired_unrecorded_calendar_meetings(15) {
+                    if !pruned.is_empty() {
+                        controller
+                            .events
+                            .publish(BacktextEvent::CalendarSynced { imported_count: 0 });
+                    }
+                }
+            }
+
+            // Opt-in background update notification (once ~32s after launch, then every ~6 hours)
+            if tick_count == 8 || tick_count % 5_400 == 0 {
+                let wants_notify = controller
+                    .storage
+                    .get_ai_settings()
+                    .map(|s| s.notify_on_updates)
+                    .unwrap_or(false);
+                if wants_notify {
+                    if let Ok(info) = controller.check_for_updates().await {
+                        if info.update_available
+                            && last_notified_update_version.as_deref()
+                                != Some(info.latest_version.as_str())
+                        {
+                            last_notified_update_version = Some(info.latest_version.clone());
+                            controller.events.publish(
+                                BacktextEvent::NativeNotificationRequested {
+                                    title: format!("Update verfügbar: backtext v{}", info.latest_version),
+                                    body: "Klicke hier, um die Änderungen anzusehen und das Update direkt zu installieren."
+                                        .to_string(),
+                                    meeting_id: None,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -103,18 +142,21 @@ pub fn spawn_background_daemon(controller: AppController) {
                         focus_dwell_ms = 4_000;
                     }
 
-                    // Only trigger heavy Vision OCR fallback when NOT in a live meeting (screenshare capture handles slides during meetings)
+                    // Trigger Vision OCR fallback on sparse AX windows (e.g. Electron/Browser/PDF canvases)
+                    // after 8s dwell and every 60s on sustained focus, never competing with live meeting capture.
                     let mut visible_text = obs.visible_text.clone();
                     let mut extraction_method = obs.extraction_method;
                     let mut dhash_u64 = obs.dhash_u64;
 
-                    if !is_recording_meeting
-                        && visible_text.chars().count() < 40
+                    let should_run_ocr = !is_recording_meeting
+                        && visible_text.chars().count() < 120
                         && perms.screen_capture_granted
                         && !obs.is_private_browsing
                         && !obs.is_secure_field_focused
-                        && (focus_dwell_ms == 4_000 || focus_dwell_ms == 8_000)
-                    {
+                        && (focus_dwell_ms == 8_000
+                            || (focus_dwell_ms >= 60_000 && focus_dwell_ms % 60_000 == 0));
+
+                    if should_run_ocr {
                         if let Ok(shot) = controller.sensors.capture_window_screenshot_ocr(false).await {
                             if shot.ok && !shot.ocr_text.trim().is_empty() {
                                 visible_text = shot.ocr_text;

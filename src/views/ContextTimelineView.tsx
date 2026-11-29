@@ -271,8 +271,11 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
                 <div>
                   <strong>{s.app_name}</strong> — <span>{s.window_title}</span>
                 </div>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span className="pill pill-neutral">{s.extraction_method}</span>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span className={`pill ${s.extraction_method === 'vision_ocr' ? 'pill-sage' : 'pill-neutral'}`}>
+                    {s.extraction_method === 'vision_ocr' ? 'Vision OCR' : 'AX Fenstertext'}
+                  </span>
+                  <span className="mono-ts">{Math.max(4, Math.round(s.dwell_ms / 1000))}s</span>
                   <span className="pill pill-sage">Score {Math.round(s.relevance_score * 100)}%</span>
                   {s.redacted_secrets_count > 0 && (
                     <span className="pill pill-ochre">

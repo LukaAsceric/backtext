@@ -1,9 +1,9 @@
 use anyhow::Result;
 use backtext_ai::{
-    detect_whisper_cli_path, detect_whisper_server_path, download_whisper_model,
-    list_ollama_models, list_provider_models, list_whisper_models, stop_whisper_server,
-    stt_readiness_status, test_provider_connection, transcribe_wav_file, EnhancedMeetingResult,
-    HybridAiEngine,
+    detect_subscription_cli_path, detect_whisper_cli_path, detect_whisper_server_path,
+    download_whisper_model, list_ollama_models, list_provider_models, list_whisper_models,
+    stop_whisper_server, stt_readiness_status, test_provider_connection, transcribe_wav_file,
+    EnhancedMeetingResult, HybridAiEngine,
 };
 use backtext_context::{
     compact_snapshots_to_episode, evaluate_clipboard_capture, evaluate_context_candidate,
@@ -223,6 +223,9 @@ impl AppController {
             whisper_cli_detected: detect_whisper_cli_path().is_some(),
             whisper_server_detected: detect_whisper_server_path().is_some(),
             persistent_signing_ready: crate::updater::is_persistent_signing_ready(),
+            claude_cli_detected: detect_subscription_cli_path("claude").is_some(),
+            codex_cli_detected: detect_subscription_cli_path("codex").is_some(),
+            gemini_cli_detected: detect_subscription_cli_path("gemini").is_some(),
         };
 
         Ok(Self {
@@ -260,6 +263,9 @@ impl AppController {
         guard.whisper_cli_detected = detect_whisper_cli_path().is_some();
         guard.whisper_server_detected = detect_whisper_server_path().is_some();
         guard.persistent_signing_ready = crate::updater::is_persistent_signing_ready();
+        guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
+        guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
+        guard.gemini_cli_detected = detect_subscription_cli_path("gemini").is_some();
         guard.clone()
     }
 
@@ -1570,6 +1576,7 @@ impl AppController {
                 imported += 1;
             }
         }
+        let _ = self.storage.prune_expired_unrecorded_calendar_meetings(15);
         Ok(imported)
     }
 
@@ -1669,8 +1676,7 @@ impl AppController {
             latest_version: current,
             update_available: false,
             release_url: "https://github.com/LukaAsceric/backtext/releases".into(),
-            release_notes: "Kein neueres Release gefunden (oder GitHub-Repo noch nicht öffentlich)."
-                .into(),
+            release_notes: "Aktuell keine Verbindung zu GitHub Releases möglich.".into(),
             download_url: None,
             asset_name: None,
         })
@@ -2472,6 +2478,51 @@ impl AppController {
                 Ok(serde_json::to_value(
                     self.storage.list_learned_preferences()?,
                 )?)
+            }
+            "add_learned_preference" => {
+                let category = args
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Arbeitsweise")
+                    .trim();
+                let fact_text = args
+                    .get("factText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !fact_text.is_empty() {
+                    self.storage.upsert_learned_preference(&LearnedPreference {
+                        id: format!("lp_{}", uuid::Uuid::new_v4().simple()),
+                        category: if category.is_empty() {
+                            "Arbeitsweise".to_string()
+                        } else {
+                            category.to_string()
+                        },
+                        fact_text: fact_text.to_string(),
+                        confidence: 1.0,
+                        source_ref: Some("Manuell".to_string()),
+                        is_active: true,
+                        created_at: Utc::now(),
+                    })?;
+                }
+                Ok(serde_json::to_value(
+                    self.storage.list_learned_preferences()?,
+                )?)
+            }
+            "delete_learned_preference" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                self.storage.delete_learned_preference(id)?;
+                Ok(serde_json::to_value(
+                    self.storage.list_learned_preferences()?,
+                )?)
+            }
+            "prune_expired_calendar_meetings" => {
+                let grace = args.get("graceMinutes").and_then(|v| v.as_i64()).unwrap_or(15);
+                let pruned = self.storage.prune_expired_unrecorded_calendar_meetings(grace)?;
+                Ok(serde_json::json!({
+                    "pruned": pruned,
+                    "meetings": self.storage.list_meetings()?
+                }))
             }
             "toggle_privacy_rule" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");

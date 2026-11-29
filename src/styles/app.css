@@ -2713,6 +2713,493 @@ html.hud-window #root {
   50% { opacity: 0.18; }
 }
 
+/* =========================================================================
+   v1.0.0 Polish Styles: Expandable Chat, Minimal Hover Assistant,
+   Master-Detail Recipes/Templates, Guided Voiceprint & Release Notes Box
+   ========================================================================= */
+
+.chat-thread-scroll.expanded {
+  max-height: 64vh;
+  min-height: 40vh;
+}
+
+.granola-canvas:has(.chat-panel-expanded) .granola-body {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.granola-canvas:has(.chat-panel-expanded) .granola-doc-header {
+  padding-top: 14px;
+  padding-bottom: 6px;
+}
+
+.chat-panel-compact {
+  flex-shrink: 0;
+  min-height: 0;
+}
+
+.chat-panel-compact.chat-panel-expanded {
+  flex: 0 1 66%;
+  max-height: calc(100% - 132px);
+  min-height: 0;
+  overflow: hidden;
+  box-shadow: 0 -8px 28px hsla(220, 20%, 8%, 0.14);
+}
+
+.chat-panel-compact.chat-panel-expanded .chat-thread-scroll.compact.expanded {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+
+.chat-user-recipe-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.4px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.chat-user-recipe-name {
+  color: var(--text-secondary);
+  font-size: 12.8px;
+}
+
+.chat-composer.is-dictating {
+  border-color: hsla(14, 65%, 52%, 0.65);
+  box-shadow: 0 0 0 3px var(--accent-terracotta-soft);
+}
+
+/* Serene Minimal Hover Assistant (inspired by dark floating composer) */
+.hover-dialog-minimal {
+  width: min(640px, 92vw);
+  padding: 12px 14px 14px;
+  border-radius: 22px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 22px 54px hsla(220, 30%, 5%, 0.34), 0 0 0 1px hsla(220, 20%, 100%, 0.04) inset;
+  gap: 10px;
+}
+
+[data-theme='dark'] .hover-dialog-minimal {
+  background: #171820;
+  border-color: rgba(255, 255, 255, 0.11);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
+}
+
+.hover-dialog-minimal.standalone {
+  width: 100%;
+  height: 100vh;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+
+.hover-minimal-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 4px;
+}
+
+.hover-minimal-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.hover-stealth-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-sage);
+  flex-shrink: 0;
+}
+
+.hover-minimal-context-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  opacity: 0.85;
+}
+
+.hover-close-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.hover-close-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.chat-panel-hover {
+  gap: 10px;
+}
+
+.chat-thread-scroll.hover-thread {
+  max-height: 48vh;
+  padding: 2px 4px 4px;
+}
+
+.hover-composer-box {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 14px 12px 18px;
+  border-radius: 18px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+[data-theme='dark'] .hover-composer-box {
+  background: #1f202a;
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.hover-composer-box:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 3px hsla(34, 65%, 52%, 0.12);
+}
+
+.hover-composer-box.is-dictating {
+  border-color: hsla(14, 65%, 52%, 0.65);
+  box-shadow: 0 0 0 3px var(--accent-terracotta-soft);
+}
+
+.hover-composer-input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 15.5px;
+  line-height: 1.45;
+  outline: none;
+  padding: 2px 0;
+}
+
+.hover-composer-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.hover-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hover-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hover-ghost-icon {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.hover-ghost-icon:hover,
+.hover-ghost-icon.active {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.hover-ghost-icon.recording {
+  background: var(--accent-terracotta-soft);
+  color: var(--accent-terracotta);
+}
+
+.hover-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hover-dictation-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.hover-send-circle {
+  appearance: none;
+  border: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  background: hsla(36, 46%, 44%, 0.42);
+  color: hsla(40, 20%, 95%, 0.72);
+  transition: background var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
+}
+
+.hover-send-circle.ready {
+  background: #8f7041;
+  color: #151412;
+}
+
+[data-theme='light'] .hover-send-circle.ready {
+  background: var(--accent-sage);
+  color: #ffffff;
+}
+
+.hover-send-circle:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.08);
+}
+
+.hover-send-circle:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* Master-Detail Recipes & Templates Studio */
+.studio-master-detail {
+  display: grid;
+  grid-template-columns: 330px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.studio-list-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+
+.studio-list-toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.studio-search-box {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+}
+
+.studio-search-box:focus-within {
+  border-color: var(--accent-sage);
+}
+
+.studio-search-box input {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.studio-scope-pills {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.studio-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 62vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.studio-list-item {
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.studio-list-item:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+}
+
+.studio-list-item.active {
+  background: var(--accent-sage-soft);
+  border-color: var(--accent-sage);
+}
+
+.studio-list-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.studio-list-item-title {
+  font-size: 13.2px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.studio-list-item-desc {
+  font-size: 11.8px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-editor-pane {
+  position: sticky;
+  top: 16px;
+}
+
+/* Guided Voiceprint Calibration */
+.voiceprint-guide-box {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.voiceprint-guide-box.recording {
+  border-color: hsla(14, 65%, 52%, 0.55);
+  background: var(--accent-terracotta-soft);
+}
+
+.voiceprint-guide-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.2px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.voiceprint-sample-quote {
+  margin: 0;
+  padding: 9px 12px;
+  border-left: 3px solid var(--accent-sage);
+  background: var(--bg-surface);
+  border-radius: 0 6px 6px 0;
+  font-size: 13.4px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  font-style: italic;
+}
+
+.voiceprint-guide-box.recording .voiceprint-sample-quote {
+  border-left-color: var(--accent-terracotta);
+}
+
+.voiceprint-progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.voiceprint-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-terracotta);
+  transition: width 320ms ease;
+}
+
+/* In-App Auto-Updater Full Release Notes Box */
+.updater-release-notes-box {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.updater-release-notes-header {
+  padding: 7px 11px;
+  font-size: 11.8px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-surface-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.updater-release-notes-body {
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
 /* Half-screen MacBook layout (560px–1080px): KEEP horizontal shell + full-height editor! */
 @media (max-width: 1080px) {
   .workspace-main {
@@ -2722,8 +3209,12 @@ html.hud-window #root {
     padding: 0;
   }
   .two-col-grid,
-  .meetings-layout {
+  .meetings-layout,
+  .studio-master-detail {
     grid-template-columns: 1fr;
+  }
+  .studio-editor-pane {
+    position: static;
   }
   .granola-topbar {
     padding: 10px 14px;

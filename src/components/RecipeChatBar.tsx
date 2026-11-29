@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Send,
+  ArrowUp,
   Sparkles,
   BookOpen,
   ChevronDown,
@@ -14,9 +15,18 @@ import {
   X,
   FolderOpen,
   Loader2,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
-import type { ChatMessage, DictationEntry, Language, Recipe, TranscriptSegment } from '../types';
-import { callRpc } from '../lib/ipc';
+import type {
+  ChatMessage,
+  DictationEntry,
+  Language,
+  Recipe,
+  TranscriptSegment,
+  VoiceTypingStatePayload,
+} from '../types';
+import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
 import { t } from '../lib/i18n';
 import { FormattedMarkdown } from './FormattedMarkdown';
 
@@ -26,6 +36,8 @@ interface RecipeChatBarProps {
   scopeFilter?: 'single_meeting' | 'all';
   scopeChip?: { label: string; onClear: () => void } | null;
   compact?: boolean;
+  minimalHover?: boolean;
+  hoverContextSlot?: React.ReactNode;
   autoFocus?: boolean;
   focusSignal?: number;
   recipes: Recipe[];
@@ -45,6 +57,8 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   scopeFilter = 'all',
   scopeChip = null,
   compact = false,
+  minimalHover = false,
+  hoverContextSlot,
   autoFocus = false,
   focusSignal = 0,
   recipes,
@@ -62,20 +76,28 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   const [showSlash, setShowSlash] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [appliedId, setAppliedId] = useState<string | null>(null);
   const [dictating, setDictating] = useState(false);
   const [dictationBusy, setDictationBusy] = useState(false);
+  const [dictationStatus, setDictationStatus] = useState<string | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<{ text: string; slug?: string } | null>(null);
   const [thinkingSecs, setThinkingSecs] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const preDictationDraftRef = useRef<string>('');
+  const dictatingRef = useRef<boolean>(false);
 
   const isWaitingForAi = busy || Boolean(pendingPrompt);
   const hasHistory =
     messages.length > 0 ||
     Boolean(streamingText && streamingText.length > 0) ||
     isWaitingForAi;
+
+  useEffect(() => {
+    dictatingRef.current = dictating;
+  }, [dictating]);
 
   useEffect(() => {
     if (autoFocus || focusSignal > 0) {
@@ -107,7 +129,130 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages.length, streamingText, drawerOpen, isWaitingForAi, pendingPrompt]);
+  }, [messages.length, streamingText, drawerOpen, expanded, isWaitingForAi, pendingPrompt]);
+
+  // Direct inline chat dictation streaming — inserts live preview & final text straight into the chat input (no separate popup)
+  useEffect(() => {
+    const unsub = subscribeBacktextEvents((ev) => {
+      if (ev.event !== 'voice_typing_state_changed') return;
+      const p = ev.payload as VoiceTypingStatePayload;
+      if (p.mode !== 'chat') return;
+
+      if (p.active) {
+        setDictating(true);
+        setDictationBusy(false);
+        setDictationStatus(p.status || null);
+        if (p.text && p.text.trim()) {
+          const base = preDictationDraftRef.current.trim();
+          setInput(base ? `${base} ${p.text.trim()}` : p.text.trim());
+        }
+        return;
+      }
+
+      if (p.status === 'Abgebrochen') {
+        setDictating(false);
+        setDictationBusy(false);
+        setDictationStatus(null);
+        setInput(preDictationDraftRef.current);
+        return;
+      }
+
+      if (p.status.includes('Transkribiert & bereinigt')) {
+        setDictating(false);
+        setDictationBusy(true);
+        setDictationStatus(p.status);
+        return;
+      }
+
+      setDictating(false);
+      setDictationBusy(false);
+      setDictationStatus(null);
+      if (p.text && p.text.trim()) {
+        const base = preDictationDraftRef.current.trim();
+        setInput(base ? `${base} ${p.text.trim()}` : p.text.trim());
+        window.requestAnimationFrame(() => inputRef.current?.focus());
+      }
+    });
+    return unsub;
+  }, []);
+
+  const handleToggleChatMic = useCallback(async () => {
+    if (dictationBusy) return;
+    if (!dictatingRef.current) {
+      preDictationDraftRef.current = input;
+      setDictationBusy(true);
+      try {
+        const res = await callRpc<{ active: boolean; entry?: DictationEntry }>('toggle_voice_typing', {
+          mode: 'chat',
+        });
+        setDictating(res.active);
+        if (res.active) {
+          setDictationStatus(lang === 'de' ? 'Hört zu · Enter übernimmt' : 'Listening · Enter to insert');
+          window.requestAnimationFrame(() => inputRef.current?.focus());
+        } else if (res.entry?.cleaned_text) {
+          const base = preDictationDraftRef.current.trim();
+          setInput(base ? `${base} ${res.entry.cleaned_text}` : res.entry.cleaned_text);
+          window.requestAnimationFrame(() => inputRef.current?.focus());
+        }
+      } catch {
+        setDictating(false);
+        setDictationStatus(null);
+      } finally {
+        setDictationBusy(false);
+      }
+    } else {
+      setDictationBusy(true);
+      setDictationStatus(lang === 'de' ? 'Transkribiert…' : 'Transcribing…');
+      try {
+        const res = await callRpc<{ active: boolean; entry?: DictationEntry }>('toggle_voice_typing', {
+          mode: 'chat',
+        });
+        setDictating(res.active);
+        setDictationStatus(null);
+        if (!res.active && res.entry?.cleaned_text) {
+          const base = preDictationDraftRef.current.trim();
+          setInput(base ? `${base} ${res.entry.cleaned_text}` : res.entry.cleaned_text);
+          window.requestAnimationFrame(() => inputRef.current?.focus());
+        }
+      } catch {
+        setDictating(false);
+        setDictationStatus(null);
+      } finally {
+        setDictationBusy(false);
+      }
+    }
+  }, [dictationBusy, input, lang]);
+
+  const handleCancelChatMic = useCallback(async () => {
+    setDictating(false);
+    setDictationBusy(false);
+    setDictationStatus(null);
+    setInput(preDictationDraftRef.current);
+    try {
+      await callRpc('cancel_dictation');
+    } catch {
+      // ignore
+    }
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  }, []);
+
+  // Capture Enter (stop & insert) and Escape (cancel) anywhere in window while chat voice dictation is active
+  useEffect(() => {
+    if (!dictating) return;
+    const onGlobalDictKey = (e: KeyboardEvent) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleToggleChatMic();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleCancelChatMic();
+      }
+    };
+    window.addEventListener('keydown', onGlobalDictKey, true);
+    return () => window.removeEventListener('keydown', onGlobalDictKey, true);
+  }, [dictating, handleToggleChatMic, handleCancelChatMic]);
 
   const availableRecipes = useMemo(() => {
     const base =
@@ -126,7 +271,6 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
     );
   }, [recipes, scopeFilter, input]);
 
-  // Keep selected index valid when filtered list changes
   useEffect(() => {
     setSelectedIdx(0);
   }, [input, availableRecipes.length, showSlash]);
@@ -162,6 +306,10 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (dictating) {
+      await handleToggleChatMic();
+      return;
+    }
     if (!input.trim() || busy) return;
     if (isSlashMenuVisible && input.startsWith('/') && !input.includes(' ')) {
       const exact = availableRecipes.find(
@@ -197,29 +345,21 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
     window.setTimeout(() => setAppliedId((prev) => (prev === msg.id ? null : prev)), 1800);
   };
 
-  const handleToggleChatMic = async () => {
-    if (dictationBusy) return;
-    setDictationBusy(true);
-    try {
-      const res = await callRpc<{ active: boolean; entry?: DictationEntry }>('toggle_voice_typing', {
-        mode: 'chat',
-      });
-      setDictating(res.active);
-      if (!res.active && res.entry?.cleaned_text) {
-        setInput((prev) => {
-          const base = prev.trim();
-          return base ? `${base} ${res.entry!.cleaned_text}` : res.entry!.cleaned_text;
-        });
-        window.requestAnimationFrame(() => inputRef.current?.focus());
-      }
-    } catch {
-      setDictating(false);
-    } finally {
-      setDictationBusy(false);
-    }
-  };
-
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (dictating) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        void handleToggleChatMic();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleCancelChatMic();
+        return;
+      }
+    }
+
     if (isSlashMenuVisible) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -261,19 +401,91 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
     }
   };
 
+  // Deduplicate user recipe bubble so `/follow-up-email` is never shown twice
+  const renderUserPromptBody = (rawText: string, recipeSlug?: string | null) => {
+    const cleanSlug = recipeSlug?.trim() || null;
+    if (!cleanSlug) {
+      return (
+        <FormattedMarkdown
+          text={rawText}
+          transcript={transcript}
+          onJumpToTranscript={onJumpToTranscript}
+        />
+      );
+    }
+    const trimmed = rawText.trim();
+    const extraArgs = trimmed.toLowerCase().startsWith(cleanSlug.toLowerCase())
+      ? trimmed.slice(cleanSlug.length).trim()
+      : trimmed;
+    const matchedRecipe = recipes.find((r) => r.slug.toLowerCase() === cleanSlug.toLowerCase());
+    const friendlyName = matchedRecipe
+      ? lang === 'de'
+        ? matchedRecipe.name_de
+        : matchedRecipe.name_en
+      : null;
+
+    return (
+      <div className="chat-user-recipe-line">
+        <span className="recipe-slug">{cleanSlug}</span>
+        {extraArgs ? (
+          <span>{extraArgs}</span>
+        ) : friendlyName ? (
+          <span className="chat-user-recipe-name">{friendlyName}</span>
+        ) : null}
+      </div>
+    );
+  };
+
   const showMessages = compact ? hasHistory && drawerOpen : hasHistory;
 
   return (
-    <div className={compact ? 'chat-panel chat-panel-compact' : 'chat-panel'}>
-      {!compact && (
+    <div
+      className={
+        minimalHover
+          ? 'chat-panel chat-panel-hover'
+          : compact
+            ? `chat-panel chat-panel-compact ${expanded && drawerOpen ? 'chat-panel-expanded' : ''}`
+            : 'chat-panel'
+      }
+    >
+      {!compact && !minimalHover && (
         <div className="section-heading" style={{ marginBottom: 2 }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
             <Sparkles size={15} style={{ color: 'var(--accent-sage)' }} />
             {lang === 'de'
-              ? 'KI-Assistent & Granola-Recipes (/ + Tab)'
-              : 'AI Assistant & Granola Recipes (/ + Tab)'}
+              ? 'KI-Assistent & Recipes (/ + Tab)'
+              : 'AI Assistant & Recipes (/ + Tab)'}
           </span>
-          <span className="mono-ts">{recipes.length} Recipes</span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <span className="mono-ts">{recipes.length} Recipes</span>
+            {hasHistory && (
+              <button
+                type="button"
+                id="toggle-chat-expand-btn"
+                className="mini-btn"
+                onClick={() => setExpanded((prev) => !prev)}
+                title={
+                  expanded
+                    ? lang === 'de'
+                      ? 'Chat verkleinern'
+                      : 'Collapse chat height'
+                    : lang === 'de'
+                      ? 'Chat vergrößern'
+                      : 'Expand chat height'
+                }
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                {expanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+                {expanded
+                  ? lang === 'de'
+                    ? 'Kleiner'
+                    : 'Compact'
+                  : lang === 'de'
+                    ? 'Vergrößern'
+                    : 'Expand'}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -297,7 +509,12 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
       )}
 
       {showMessages && (
-        <div ref={scrollRef} className={`chat-thread-scroll ${compact ? 'compact' : ''}`}>
+        <div
+          ref={scrollRef}
+          className={`chat-thread-scroll ${compact ? 'compact' : ''} ${expanded ? 'expanded' : ''} ${
+            minimalHover ? 'hover-thread' : ''
+          }`}
+        >
           {messages.map((msg) => {
             const isUser = msg.role === 'user';
             return (
@@ -315,7 +532,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                           : 'You'
                         : 'backtext AI'}
                     </span>
-                    {msg.recipe_slug && (
+                    {!isUser && msg.recipe_slug && (
                       <span className="recipe-slug">{msg.recipe_slug}</span>
                     )}
                   </span>
@@ -361,11 +578,15 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                     )}
                   </div>
                 </div>
-                <FormattedMarkdown
-                  text={msg.content}
-                  transcript={transcript}
-                  onJumpToTranscript={onJumpToTranscript}
-                />
+                {isUser ? (
+                  renderUserPromptBody(msg.content, msg.recipe_slug)
+                ) : (
+                  <FormattedMarkdown
+                    text={msg.content}
+                    transcript={transcript}
+                    onJumpToTranscript={onJumpToTranscript}
+                  />
+                )}
                 {msg.sources && msg.sources.length > 0 && (
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
                     {msg.sources.map((src, idx) => {
@@ -408,12 +629,9 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                 <div className="chat-bubble-header">
                   <span className="chat-bubble-author">
                     <span>{lang === 'de' ? 'Du' : 'You'}</span>
-                    {pendingPrompt.slug && (
-                      <span className="recipe-slug">{pendingPrompt.slug}</span>
-                    )}
                   </span>
                 </div>
-                <FormattedMarkdown text={pendingPrompt.text} />
+                {renderUserPromptBody(pendingPrompt.text, pendingPrompt.slug)}
               </div>
             )}
           {streamingText && streamingText.length > 0 ? (
@@ -469,47 +687,83 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
         </div>
       )}
 
-      {/* Quick Recipe Pills Strip + Compact History Toggle */}
-      <div className="chat-quick-strip">
-        <div className="recipe-chips-row">
-          {quickChips.map((rec) => (
-            <button
-              key={rec.id}
-              type="button"
-              className="recipe-chip"
-              disabled={isWaitingForAi}
-              onClick={() => handleSelectRecipe(rec)}
-              title={lang === 'de' ? rec.description_de : rec.description_en}
-            >
-              <span className="recipe-slug">{rec.slug}</span>
-              <span>{lang === 'de' ? rec.name_de : rec.name_en}</span>
-            </button>
-          ))}
+      {/* Quick Recipe Pills Strip + Compact History & Expand Toggles (hidden in sleek minimal Hover mode) */}
+      {!minimalHover && (
+        <div className="chat-quick-strip">
+          <div className="recipe-chips-row">
+            {quickChips.map((rec) => (
+              <button
+                key={rec.id}
+                type="button"
+                className="recipe-chip"
+                disabled={isWaitingForAi}
+                onClick={() => handleSelectRecipe(rec)}
+                title={lang === 'de' ? rec.description_de : rec.description_en}
+              >
+                <span className="recipe-slug">{rec.slug}</span>
+                <span>{lang === 'de' ? rec.name_de : rec.name_en}</span>
+              </button>
+            ))}
+          </div>
+
+          {compact && hasHistory && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+              <button
+                type="button"
+                id="toggle-chat-expand-btn"
+                className={`mini-btn ${expanded && drawerOpen ? 'active-choice' : ''}`}
+                onClick={() => {
+                  if (!drawerOpen) {
+                    setDrawerOpen(true);
+                    setExpanded(true);
+                  } else {
+                    setExpanded((prev) => !prev);
+                  }
+                }}
+                title={
+                  expanded && drawerOpen
+                    ? lang === 'de'
+                      ? 'Chat verkleinern'
+                      : 'Compact chat'
+                    : lang === 'de'
+                      ? 'Chat vergrößern'
+                      : 'Expand chat'
+                }
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                {expanded && drawerOpen ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+                {expanded && drawerOpen
+                  ? lang === 'de'
+                    ? 'Kleiner'
+                    : 'Compact'
+                  : lang === 'de'
+                    ? 'Größer'
+                    : 'Expand'}
+              </button>
+              <button
+                type="button"
+                className={`mini-btn ${isWaitingForAi ? 'active-choice' : ''}`}
+                onClick={() => setDrawerOpen((prev) => !prev)}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                {isWaitingForAi ? (
+                  <>
+                    <Loader2 size={11} className="spin-icon" />
+                    {lang === 'de' ? 'Verarbeitet…' : 'Thinking…'}
+                  </>
+                ) : (
+                  <>
+                    {drawerOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                    Chat ({messages.length})
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </div>
+      )}
 
-        {compact && hasHistory && (
-          <button
-            type="button"
-            className={`mini-btn ${isWaitingForAi ? 'active-choice' : ''}`}
-            onClick={() => setDrawerOpen((prev) => !prev)}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
-          >
-            {isWaitingForAi ? (
-              <>
-                <Loader2 size={11} className="spin-icon" />
-                {lang === 'de' ? 'Verarbeitet…' : 'Thinking…'}
-              </>
-            ) : (
-              <>
-                {drawerOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-                Chat ({messages.length})
-              </>
-            )}
-          </button>
-        )}
-      </div>
-
-      {/* Elevated Pill Chat Composer with Slash Menu, Tab Autocomplete & Voice Dictation Mic */}
+      {/* Composer with Slash Menu, Tab Autocomplete & Direct Inline Voice Dictation */}
       <form className="chat-input-wrap" onSubmit={handleSubmit}>
         {isSlashMenuVisible && (
           <div className="slash-menu" role="listbox" aria-label="Recipes">
@@ -559,88 +813,229 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
           </div>
         )}
 
-        <div className={`chat-composer ${isWaitingForAi ? 'is-busy' : ''}`}>
-          <button
-            type="button"
-            id="toggle-slash-recipes-btn"
-            className={`composer-slash-btn ${isSlashMenuVisible ? 'active' : ''}`}
-            disabled={isWaitingForAi}
-            title={lang === 'de' ? 'Recipes öffnen (/ tippen, Tab zum Vervollständigen)' : 'Open Recipes (type /, Tab to complete)'}
-            onClick={() => {
-              setShowSlash((prev) => !prev);
-              inputRef.current?.focus();
-            }}
+        {minimalHover ? (
+          <div
+            className={`hover-composer-box ${isWaitingForAi ? 'is-busy' : ''} ${
+              dictating ? 'is-dictating' : ''
+            }`}
           >
-            <Slash size={13} />
-          </button>
-
-          <input
-            ref={inputRef}
-            id="recipe-chat-input"
-            className="composer-input"
-            value={input}
-            onChange={(e) => {
-              const v = e.target.value;
-              setInput(v);
-              if (v.startsWith('/') && !v.includes(' ')) {
-                setShowSlash(true);
-              } else if (!v.startsWith('/')) {
-                setShowSlash(false);
-              }
-            }}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              isWaitingForAi
-                ? lang === 'de'
-                  ? 'KI verarbeitet deine Anfrage…'
-                  : 'AI is processing your request…'
-                : dictating
+            <input
+              ref={inputRef}
+              id="recipe-chat-input"
+              className="hover-composer-input"
+              value={input}
+              onChange={(e) => {
+                const v = e.target.value;
+                setInput(v);
+                if (v.startsWith('/') && !v.includes(' ')) {
+                  setShowSlash(true);
+                } else if (!v.startsWith('/')) {
+                  setShowSlash(false);
+                }
+              }}
+              onKeyDown={handleKeyDown}
+              placeholder={
+                isWaitingForAi
                   ? lang === 'de'
-                    ? 'Diktat läuft — erneut auf Mikrofon klicken zum Einfügen…'
-                    : 'Listening — click mic again to insert…'
-                  : scopeChip
+                    ? 'KI verarbeitet deine Anfrage…'
+                    : 'AI is processing…'
+                  : dictating
                     ? lang === 'de'
-                      ? `Frage über „${scopeChip.label}“ stellen…`
-                      : `Ask across "${scopeChip.label}"…`
-                    : compact
+                      ? 'Sprich jetzt — Enter zum Übernehmen, Esc zum Abbrechen…'
+                      : 'Speak now — Enter to insert, Esc to cancel…'
+                    : lang === 'de'
+                      ? 'Frag backtext etwas…'
+                      : 'Ask backtext anything…'
+              }
+              disabled={isWaitingForAi}
+              autoComplete="off"
+            />
+
+            <div className="hover-composer-toolbar">
+              <div className="hover-composer-actions">
+                <button
+                  type="button"
+                  id="toggle-slash-recipes-btn"
+                  className={`hover-ghost-icon ${isSlashMenuVisible ? 'active' : ''}`}
+                  disabled={isWaitingForAi}
+                  title={lang === 'de' ? 'Recipes (/)' : 'Recipes (/)'}
+                  onClick={() => {
+                    setShowSlash((prev) => !prev);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <Slash size={15} />
+                </button>
+
+                <button
+                  type="button"
+                  id="chat-voice-mic-btn"
+                  className={`hover-ghost-icon ${dictating ? 'recording' : ''}`}
+                  disabled={isWaitingForAi || dictationBusy}
+                  onClick={() => void handleToggleChatMic()}
+                  title={
+                    dictating
                       ? lang === 'de'
-                        ? 'Frage zum Meeting, /rewrite zum Umschreiben oder / Recipe…'
-                        : 'Ask about this meeting, /rewrite to edit notes, or / Recipe…'
-                      : t(lang, 'chatPlaceholder')
-            }
-            disabled={isWaitingForAi}
-            autoComplete="off"
-          />
+                        ? 'Diktat beenden & übernehmen (Enter)'
+                        : 'Stop & insert (Enter)'
+                      : lang === 'de'
+                        ? 'Direkt in Eingabefeld diktieren'
+                        : 'Dictate directly into input'
+                  }
+                >
+                  {dictating ? <Square size={13} /> : <Mic size={15} />}
+                </button>
 
-          <button
-            type="button"
-            id="chat-voice-mic-btn"
-            className={`composer-mic-btn ${dictating ? 'active' : ''}`}
-            disabled={isWaitingForAi || dictationBusy}
-            onClick={handleToggleChatMic}
-            title={
-              dictating
-                ? lang === 'de'
-                  ? 'Diktat beenden & Text einfügen'
-                  : 'Stop dictation & insert text'
-                : lang === 'de'
-                  ? 'Per Sprache diktieren (Voice Typing)'
-                  : 'Dictate prompt with Voice Typing'
-            }
-          >
-            {dictating ? <Square size={12} /> : <Mic size={14} />}
-          </button>
+                {dictating && (
+                  <span className="hover-dictation-hint" id="chat-inline-dictation-badge">
+                    <span className="status-dot recording" />
+                    {lang === 'de' ? 'Enter übernimmt · Esc bricht ab' : 'Enter inserts · Esc cancels'}
+                  </span>
+                )}
+                {!dictating && dictationStatus && (
+                  <span className="hover-dictation-hint">{dictationStatus}</span>
+                )}
+                {!dictating && !dictationStatus && hoverContextSlot}
+              </div>
 
-          <button
-            type="submit"
-            id="recipe-chat-submit"
-            className={`composer-send-btn ${isWaitingForAi ? 'busy' : ''}`}
-            disabled={isWaitingForAi || !input.trim()}
-            title={isWaitingForAi ? (lang === 'de' ? 'Verarbeitet…' : 'Processing…') : t(lang, 'send')}
+              <button
+                type="submit"
+                id="recipe-chat-submit"
+                className={`hover-send-circle ${isWaitingForAi ? 'busy' : ''} ${
+                  dictating || input.trim() ? 'ready' : ''
+                }`}
+                disabled={isWaitingForAi || (!dictating && !input.trim())}
+                title={
+                  dictating
+                    ? lang === 'de'
+                      ? 'Diktat übernehmen (Enter)'
+                      : 'Finish dictation (Enter)'
+                    : t(lang, 'send')
+                }
+              >
+                {isWaitingForAi ? (
+                  <Loader2 size={15} className="spin-icon" />
+                ) : (
+                  <ArrowUp size={16} strokeWidth={2.2} />
+                )}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div
+            className={`chat-composer ${isWaitingForAi ? 'is-busy' : ''} ${
+              dictating ? 'is-dictating' : ''
+            }`}
           >
-            {isWaitingForAi ? <Loader2 size={14} className="spin-icon" /> : <Send size={14} />}
-          </button>
-        </div>
+            <button
+              type="button"
+              id="toggle-slash-recipes-btn"
+              className={`composer-slash-btn ${isSlashMenuVisible ? 'active' : ''}`}
+              disabled={isWaitingForAi}
+              title={
+                lang === 'de'
+                  ? 'Recipes öffnen (/ tippen, Tab zum Vervollständigen)'
+                  : 'Open Recipes (type /, Tab to complete)'
+              }
+              onClick={() => {
+                setShowSlash((prev) => !prev);
+                inputRef.current?.focus();
+              }}
+            >
+              <Slash size={13} />
+            </button>
+
+            <input
+              ref={inputRef}
+              id="recipe-chat-input"
+              className="composer-input"
+              value={input}
+              onChange={(e) => {
+                const v = e.target.value;
+                setInput(v);
+                if (v.startsWith('/') && !v.includes(' ')) {
+                  setShowSlash(true);
+                } else if (!v.startsWith('/')) {
+                  setShowSlash(false);
+                }
+              }}
+              onKeyDown={handleKeyDown}
+              placeholder={
+                isWaitingForAi
+                  ? lang === 'de'
+                    ? 'KI verarbeitet deine Anfrage…'
+                    : 'AI is processing your request…'
+                  : dictating
+                    ? lang === 'de'
+                      ? 'Diktat aktiv — Enter übernimmt Text, Esc bricht ab…'
+                      : 'Listening — Enter inserts text, Esc cancels…'
+                    : dictationStatus
+                      ? dictationStatus
+                      : scopeChip
+                        ? lang === 'de'
+                          ? `Frage über „${scopeChip.label}“ stellen…`
+                          : `Ask across "${scopeChip.label}"…`
+                        : compact
+                          ? lang === 'de'
+                            ? 'Frage zum Meeting, /rewrite zum Umschreiben oder / Recipe…'
+                            : 'Ask about this meeting, /rewrite to edit notes, or / Recipe…'
+                          : t(lang, 'chatPlaceholder')
+              }
+              disabled={isWaitingForAi}
+              autoComplete="off"
+            />
+
+            {dictating && (
+              <span
+                id="chat-inline-dictation-badge"
+                className="pill pill-terracotta"
+                style={{ fontSize: 10.8, padding: '2px 7px', flexShrink: 0 }}
+              >
+                <span className="status-dot recording" />
+                {lang === 'de' ? 'Enter ↵' : 'Enter ↵'}
+              </span>
+            )}
+
+            <button
+              type="button"
+              id="chat-voice-mic-btn"
+              className={`composer-mic-btn ${dictating ? 'active' : ''}`}
+              disabled={isWaitingForAi || dictationBusy}
+              onClick={() => void handleToggleChatMic()}
+              title={
+                dictating
+                  ? lang === 'de'
+                    ? 'Diktat beenden & Text übernehmen (Enter)'
+                    : 'Stop dictation & insert text (Enter)'
+                  : lang === 'de'
+                    ? 'Direkt in Chat diktieren'
+                    : 'Dictate directly into chat'
+              }
+            >
+              {dictating ? <Square size={12} /> : <Mic size={14} />}
+            </button>
+
+            <button
+              type="submit"
+              id="recipe-chat-submit"
+              className={`composer-send-btn ${isWaitingForAi ? 'busy' : ''}`}
+              disabled={isWaitingForAi || (!dictating && !input.trim())}
+              title={
+                dictating
+                  ? lang === 'de'
+                    ? 'Diktat übernehmen (Enter)'
+                    : 'Insert dictation (Enter)'
+                  : isWaitingForAi
+                    ? lang === 'de'
+                      ? 'Verarbeitet…'
+                      : 'Processing…'
+                    : t(lang, 'send')
+              }
+            >
+              {isWaitingForAi ? <Loader2 size={14} className="spin-icon" /> : <Send size={14} />}
+            </button>
+          </div>
+        )}
       </form>
     </div>
   );

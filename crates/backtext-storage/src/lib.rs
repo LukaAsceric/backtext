@@ -655,6 +655,15 @@ impl StorageEngine {
         Ok(())
     }
 
+    pub fn delete_learned_preference(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let affected = conn.execute(
+            "DELETE FROM learned_preferences WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(affected > 0)
+    }
+
     // -------------------------------------------------------------------------
     // People & Speaker Voiceprints
     // -------------------------------------------------------------------------
@@ -2011,6 +2020,7 @@ impl StorageEngine {
             "DELETE FROM context_episodes WHERE id IN ('ep_mcp_spec', 'ep_recipes_design')",
             "DELETE FROM context_snapshots WHERE id IN ('snap_1', 'snap_2')",
             "DELETE FROM clipboard_items WHERE id IN ('clip_1', 'clip_2')",
+            "DELETE FROM learned_preferences WHERE id IN ('lp_1', 'lp_2', 'lp_3')",
             "DELETE FROM memory_fts WHERE doc_id LIKE 'meeting:mtg_%' OR doc_id LIKE 'transcript:seg_%' OR doc_id LIKE 'screenshare:frame_%' OR doc_id LIKE 'episode:ep_%' OR doc_id LIKE 'snapshot:snap_%' OR doc_id LIKE 'clipboard:clip_%'",
             "DELETE FROM memory_vectors WHERE doc_id LIKE 'meeting:mtg_%' OR doc_id LIKE 'transcript:seg_%' OR doc_id LIKE 'screenshare:frame_%' OR doc_id LIKE 'episode:ep_%' OR doc_id LIKE 'snapshot:snap_%' OR doc_id LIKE 'clipboard:clip_%'",
         ] {
@@ -2154,6 +2164,40 @@ impl StorageEngine {
         };
         self.save_meeting(&meeting)?;
         Ok(true)
+    }
+
+    /// Automatically removes past calendar-synced `Scheduled` meetings where no recording,
+    /// screenshare, manual user notes, or AI summary were ever created.
+    /// Meetings with any user notes or transcript are always preserved.
+    pub fn prune_expired_unrecorded_calendar_meetings(&self, grace_minutes: i64) -> Result<Vec<String>> {
+        let cutoff = Utc::now() - chrono::Duration::minutes(grace_minutes.max(0));
+        let meetings = self.list_meetings()?;
+        let mut removed = Vec::new();
+        for m in meetings {
+            if m.status != MeetingStatus::Scheduled {
+                continue;
+            }
+            if m.calendar_event_id.is_none() {
+                continue;
+            }
+            let effective_end = m
+                .ended_at
+                .unwrap_or_else(|| m.started_at + chrono::Duration::minutes(60));
+            if effective_end > cutoff {
+                continue;
+            }
+            if m.transcript_count > 0
+                || m.screenshare_count > 0
+                || !m.raw_user_notes.trim().is_empty()
+                || !m.enhanced_markdown.trim().is_empty()
+            {
+                continue;
+            }
+            if self.delete_meeting(&m.id)? {
+                removed.push(m.id);
+            }
+        }
+        Ok(removed)
     }
 
     // -------------------------------------------------------------------------
@@ -2430,7 +2474,7 @@ impl StorageEngine {
         let mut stmt = conn.prepare(
             "SELECT id, client_name, transport, tool_name, query_summary,
                     items_returned, duration_ms, allowed, created_at
-             FROM mcp_audit_logs ORDER BY created_at DESC LIMIT ?1",
+             FROM mcp_audit_logs ORDER BY created_at DESC, rowid DESC LIMIT ?1",
         )?;
         let rows = stmt
             .query_map(params![limit as i64], |row| {
@@ -2601,6 +2645,81 @@ mod tests {
         let hist = store.list_dictation_history(10).unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].cleaned_text, "Test mit backtext.");
+    }
+
+    #[test]
+    fn expired_unrecorded_calendar_meetings_are_pruned_while_noted_and_future_stay() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        // 1. Past calendar event with NO recording and NO notes -> MUST be pruned
+        store
+            .upsert_calendar_event_meeting(
+                "evt_past_empty",
+                "Past Unrecorded Sync",
+                now - chrono::Duration::hours(3),
+                Some(now - chrono::Duration::hours(2)),
+                "Zoom (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        // 2. Past calendar event WITH user notes -> MUST be preserved
+        store
+            .upsert_calendar_event_meeting(
+                "evt_past_noted",
+                "Past Noted Sync",
+                now - chrono::Duration::hours(3),
+                Some(now - chrono::Duration::hours(2)),
+                "Google Meet (Kalender)",
+                &[],
+            )
+            .unwrap();
+        let noted_id = store
+            .list_meetings()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.calendar_event_id.as_deref() == Some("evt_past_noted"))
+            .unwrap()
+            .id;
+        store
+            .update_meeting_user_notes(&noted_id, "- Wichtige eigene Notiz")
+            .unwrap();
+
+        // 3. Future calendar event -> MUST be preserved
+        store
+            .upsert_calendar_event_meeting(
+                "evt_future",
+                "Upcoming Sync",
+                now + chrono::Duration::hours(2),
+                Some(now + chrono::Duration::hours(3)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        let pruned = store.prune_expired_unrecorded_calendar_meetings(15).unwrap();
+        assert_eq!(pruned.len(), 1, "Only the empty past calendar meeting should be pruned");
+
+        let remaining = store.list_meetings().unwrap();
+        assert!(!remaining.iter().any(|m| m.calendar_event_id.as_deref() == Some("evt_past_empty")));
+        assert!(remaining.iter().any(|m| m.calendar_event_id.as_deref() == Some("evt_past_noted")));
+        assert!(remaining.iter().any(|m| m.calendar_event_id.as_deref() == Some("evt_future")));
+
+        // Verify learned preference deletion & demo cleanup
+        let pref = LearnedPreference {
+            id: "lp_custom_1".into(),
+            category: "Stil".into(),
+            fact_text: "Immer konkrete Next Steps am Ende nennen.".into(),
+            confidence: 1.0,
+            source_ref: Some("Manuell".into()),
+            is_active: true,
+            created_at: now,
+        };
+        store.upsert_learned_preference(&pref).unwrap();
+        assert!(store.list_learned_preferences().unwrap().iter().any(|p| p.id == "lp_custom_1"));
+        assert!(store.delete_learned_preference("lp_custom_1").unwrap());
+        assert!(!store.list_learned_preferences().unwrap().iter().any(|p| p.id == "lp_custom_1"));
     }
 }
 
