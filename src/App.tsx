@@ -21,6 +21,7 @@ import type {
   CaptureStatus,
   ChatMessage,
   ChatScope,
+  DaemonTelemetry,
   DictationEntry,
   GranolaImportFile,
   GranolaImportResult,
@@ -32,6 +33,7 @@ import type {
   MeetingParticipant,
   MeetingTemplate,
   MemorySearchHit,
+  NeuralVoiceprintModelStatus,
   PermissionStatus,
   Person,
   PrivacyRule,
@@ -1303,6 +1305,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           <PersonalizationView
             lang={lang}
             profile={data.profile}
+            telemetry={data.telemetry}
             vocabulary={data.vocabulary}
             learnedPreferences={data.learned_preferences}
             onSaveProfile={async (profile: UserProfile) => {
@@ -1311,7 +1314,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onEnrollSelfVoiceprint={async () => {
               const saved = await callRpc<UserProfile>('enroll_self_voiceprint', { durationSecs: 5 });
-              setData((prev) => (prev ? { ...prev, profile: saved } : prev));
+              const telemetry = await callRpc<DaemonTelemetry>('get_daemon_telemetry');
+              setData((prev) => (prev ? { ...prev, profile: saved, telemetry } : prev));
             }}
             onAddVocabulary={async (term, phoneticHint, category, projectTag) => {
               const vocabulary = await callRpc<VocabularyEntry[]>('upsert_vocabulary', {
@@ -1408,6 +1412,15 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                     }
                   : prev,
               );
+            }}
+            onDownloadNeuralVoiceprintModels={async () => {
+              const status = await callRpc<NeuralVoiceprintModelStatus>(
+                'download_neural_voiceprint_models',
+                {},
+              );
+              const telemetry = await callRpc<DaemonTelemetry>('get_daemon_telemetry');
+              setData((prev) => (prev ? { ...prev, telemetry } : prev));
+              return status;
             }}
             onSetGlobalShortcut={async (shortcut) => {
               const display = await setNativeGlobalShortcut(shortcut);

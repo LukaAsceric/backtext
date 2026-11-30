@@ -34,11 +34,21 @@ export interface DaemonTelemetry {
   whisper_cli_detected: boolean;
   whisper_server_detected: boolean;
   speakrs_detected?: boolean;
+  neural_voiceprints_ready?: boolean;
+  neural_voiceprint_backend?: string;
   persistent_signing_ready: boolean;
   claude_cli_detected?: boolean;
   codex_cli_detected?: boolean;
   antigravity_cli_detected?: boolean;
   local_granola_cache_detected?: boolean;
+}
+
+export interface NeuralVoiceprintModelStatus {
+  installed: boolean;
+  backend: string;
+  model_name: string;
+  cache_dir: string;
+  size_mb: number;
 }
 
 export interface CalendarFeedConfig {
@@ -97,6 +107,7 @@ export interface UserProfile {
   tone_instructions: string;
   active_projects: string[];
   has_self_voiceprint: boolean;
+  self_voiceprint_model?: 'wespeaker_v2' | 'dsp_v1' | string;
   auto_record_meetings: boolean;
   consent_reminder_enabled: boolean;
   retention_days: number;
@@ -131,6 +142,7 @@ export interface Person {
   role_notes: string;
   voiceprint_samples: number;
   voiceprint_confidence: number;
+  voiceprint_model?: 'wespeaker_v2' | 'dsp_v1' | string;
   meeting_count: number;
   open_commitments: string[];
   last_seen_at: string | null;

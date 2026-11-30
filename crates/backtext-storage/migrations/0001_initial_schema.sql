@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS user_profile (
     tone_instructions TEXT NOT NULL,
     active_projects_json TEXT NOT NULL DEFAULT '[]',
     self_voiceprint_blob BLOB,
+    self_voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1',
     auto_record_meetings INTEGER NOT NULL DEFAULT 1,
     consent_reminder_enabled INTEGER NOT NULL DEFAULT 1,
     retention_days INTEGER NOT NULL DEFAULT 90,
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS persons (
     company TEXT,
     role_notes TEXT NOT NULL DEFAULT '',
     voiceprint_blob BLOB,
+    voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1',
     voiceprint_samples INTEGER NOT NULL DEFAULT 0,
     voiceprint_confidence REAL NOT NULL DEFAULT 0.0,
     open_commitments_json TEXT NOT NULL DEFAULT '[]',
@@ -83,6 +85,7 @@ CREATE TABLE IF NOT EXISTS meeting_participants (
     confidence REAL NOT NULL DEFAULT 0.0,
     talk_time_ms INTEGER NOT NULL DEFAULT 0,
     voiceprint_blob BLOB,
+    voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1',
     PRIMARY KEY (meeting_id, speaker_label)
 );
 

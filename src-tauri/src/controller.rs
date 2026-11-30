@@ -13,10 +13,13 @@ use backtext_context::{
 use backtext_core::*;
 use backtext_mcp::{McpClientConfigSnippets, McpServer};
 use backtext_meeting::{
-    assign_windows_to_turns, detect_speakrs_binary_path, extract_acoustic_voiceprint_256,
-    extract_voiceprint_for_window, extract_voiceprint_from_wav, read_wav_and_spans,
-    recluster_windows_session_normalized, run_speakrs_diarization, suppress_speaker_echo_in_mic,
-    write_wav_pcm16, DiarizationWindow, ScreenShareDeduplicator, SpeakerAttributionSession,
+    are_neural_voiceprint_models_cached, assign_windows_to_turns_with_ids,
+    extract_best_voiceprint_256, extract_best_voiceprint_for_window,
+    extract_best_voiceprint_from_wav, neural_voiceprint_model_status,
+    preferred_neural_backend_label, read_wav_and_spans, recluster_windows_session_normalized,
+    run_inprocess_neural_diarization, run_speakrs_diarization, suppress_speaker_echo_in_mic,
+    warm_neural_embedding_model, write_wav_pcm16, DiarizationWindow, ScreenShareDeduplicator,
+    SpeakerAttributionSession,
 };
 use backtext_platform::{
     default_platform_sensors, fetch_and_parse_ics_url, DictationCaptureSession,
@@ -49,6 +52,7 @@ struct RawSystemUtterance {
     confidence: f32,
     visual_hint: Option<String>,
     voiceprint: Vec<f32>,
+    voiceprint_model: String,
 }
 
 struct LiveMeetingRuntime {
@@ -279,7 +283,9 @@ impl AppController {
             demo_data_present: demo_present,
             whisper_cli_detected: detect_whisper_cli_path().is_some(),
             whisper_server_detected: detect_whisper_server_path().is_some(),
-            speakrs_detected: detect_speakrs_binary_path().is_some(),
+            speakrs_detected: true,
+            neural_voiceprints_ready: are_neural_voiceprint_models_cached(),
+            neural_voiceprint_backend: preferred_neural_backend_label().to_string(),
             persistent_signing_ready: crate::updater::is_persistent_signing_ready(),
             claude_cli_detected: detect_subscription_cli_path("claude").is_some(),
             codex_cli_detected: detect_subscription_cli_path("codex").is_some(),
@@ -321,7 +327,9 @@ impl AppController {
         guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
         guard.whisper_cli_detected = detect_whisper_cli_path().is_some();
         guard.whisper_server_detected = detect_whisper_server_path().is_some();
-        guard.speakrs_detected = detect_speakrs_binary_path().is_some();
+        guard.speakrs_detected = true;
+        guard.neural_voiceprints_ready = are_neural_voiceprint_models_cached();
+        guard.neural_voiceprint_backend = preferred_neural_backend_label().to_string();
         guard.persistent_signing_ready = crate::updater::is_persistent_signing_ready();
         guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
         guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
@@ -873,7 +881,7 @@ impl AppController {
             };
 
             if !spans.is_empty() {
-                let chunk_vp = extract_acoustic_voiceprint_256(samples, *sr);
+                let (chunk_vp, chunk_vp_model) = extract_best_voiceprint_256(samples, *sr, false);
                 let sys_prompt = build_rolling_stt_prompt(&vocab_prompt, &sys_tail_snapshot);
                 let utterances = transcribe_wav_file(
                     self.ai.http_client(),
@@ -909,9 +917,14 @@ impl AppController {
                     if !utt.text.trim().is_empty() {
                         system_utterance_texts.push(utt.text.clone());
                     }
-                    let seg_vp =
-                        extract_voiceprint_for_window(samples, *sr, utt.start_ms, utt.end_ms)
-                            .unwrap_or_else(|| chunk_vp.clone());
+                    let (seg_vp, seg_vp_model) = extract_best_voiceprint_for_window(
+                        samples,
+                        *sr,
+                        utt.start_ms,
+                        utt.end_ms,
+                        false,
+                    )
+                    .unwrap_or_else(|| (chunk_vp.clone(), chunk_vp_model));
 
                     let mut sessions = self.live_sessions.lock();
                     let rt = sessions
@@ -950,22 +963,24 @@ impl AppController {
                             confidence: utt.confidence,
                             visual_hint: visual_speaker_hint.clone(),
                             voiceprint: seg_vp.clone(),
+                            voiceprint_model: seg_vp_model.to_string(),
                         });
                     }
 
                     let hint = utt.speaker_hint.as_deref().or(visual_speaker_hint.as_deref());
-                    let (seg, participant) = rt.attribution.attribute_segment(
+                    let (seg, participant) = rt.attribution.attribute_segment_with_model(
                         &self.storage,
                         AudioChannel::System,
                         start_ms,
                         end_ms,
                         &utt.text,
                         &seg_vp,
+                        seg_vp_model,
                         hint,
                     )?;
                     let cluster_centroid = rt
                         .attribution
-                        .cluster_centroid_for_label(&participant.speaker_label);
+                        .cluster_centroid_with_model_for_label(&participant.speaker_label);
                     let (final_seg, is_update) = coalesce_or_commit(rt, seg);
                     drop(sessions);
 
@@ -981,11 +996,12 @@ impl AppController {
                     if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
                         upsert_participant_vec(&mut detail.meeting.participants, participant.clone());
                         self.storage.save_meeting(&detail.meeting)?;
-                        if let Some(ref cent) = cluster_centroid {
-                            let _ = self.storage.save_meeting_participant_voiceprint(
+                        if let Some((ref cent, ref cent_model)) = cluster_centroid {
+                            let _ = self.storage.save_meeting_participant_voiceprint_with_model(
                                 meeting_id,
                                 &participant.speaker_label,
                                 cent,
+                                cent_model,
                             );
                         }
                         self.events.publish(BacktextEvent::ParticipantUpdated {
@@ -1026,7 +1042,8 @@ impl AppController {
                     };
 
                 if should_transcribe_mic {
-                    let chunk_vp = extract_acoustic_voiceprint_256(&effective_samples, sr);
+                    let (chunk_vp, chunk_vp_model) =
+                        extract_best_voiceprint_256(&effective_samples, sr, false);
                     let mic_prompt = build_rolling_stt_prompt(&vocab_prompt, &mic_tail_snapshot);
                     let utterances = transcribe_wav_file(
                         self.ai.http_client(),
@@ -1068,13 +1085,14 @@ impl AppController {
                         if is_echo_duplicate_of_system(&utt.text, &system_utterance_texts) {
                             continue;
                         }
-                        let seg_vp = extract_voiceprint_for_window(
+                        let (seg_vp, seg_vp_model) = extract_best_voiceprint_for_window(
                             &effective_samples,
                             sr,
                             utt.start_ms,
                             utt.end_ms,
+                            false,
                         )
-                        .unwrap_or_else(|| chunk_vp.clone());
+                        .unwrap_or_else(|| (chunk_vp.clone(), chunk_vp_model));
 
                         let mut sessions = self.live_sessions.lock();
                         let rt = sessions
@@ -1094,13 +1112,14 @@ impl AppController {
                         rt.elapsed_ms = rt.elapsed_ms.max(end_ms);
 
                         let hint = utt.speaker_hint.as_deref().or(visual_speaker_hint.as_deref());
-                        let (seg, participant) = rt.attribution.attribute_segment(
+                        let (seg, participant) = rt.attribution.attribute_segment_with_model(
                             &self.storage,
                             AudioChannel::Microphone,
                             start_ms,
                             end_ms,
                             &utt.text,
                             &seg_vp,
+                            seg_vp_model,
                             hint,
                         )?;
                         let (final_seg, is_update) = coalesce_or_commit(rt, seg);
@@ -1624,6 +1643,9 @@ impl AppController {
                     finalize_recording_wide_diarization(&storage_clone, &rec_dir, &mid, rt)
                 })
                 .await;
+                let tel = self.get_telemetry();
+                self.events
+                    .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
             }
         }
 
@@ -1727,7 +1749,8 @@ impl AppController {
     }
 
     /// Records real microphone audio (5s on macOS / synthetic fallback on Linux), extracts a
-    /// genuine 256-dim acoustic MFCC/pitch voiceprint, and stores it in `user_profile`.
+    /// genuine 256-dim neural WeSpeaker ResNet34 voiceprint (downloading the CoreML/CPU model
+    /// automatically if needed, with DSP fallback offline), and stores it in `user_profile`.
     pub async fn calibrate_real_voiceprint(&self, duration_secs: u64) -> Result<UserProfile> {
         let wav_path = std::env::temp_dir().join(format!(
             "backtext_self_vp_{}.wav",
@@ -1740,11 +1763,26 @@ impl AppController {
             .unwrap_or(false);
 
         if recorded && wav_path.exists() {
-            if let Ok((embedding, _spans)) = extract_voiceprint_from_wav(&wav_path) {
-                let _ = std::fs::remove_file(&wav_path);
+            let wav_for_extract = wav_path.clone();
+            let allow_download = !cfg!(test);
+            let extracted = tokio::task::spawn_blocking(move || {
+                extract_best_voiceprint_from_wav(&wav_for_extract, allow_download)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+            let _ = std::fs::remove_file(&wav_path);
+
+            if let Some((embedding, model)) = extracted {
                 let norm_sq: f32 = embedding.iter().map(|x| x * x).sum();
                 if norm_sq > 0.1 {
-                    return self.storage.save_self_voiceprint_embedding(&embedding);
+                    let saved = self
+                        .storage
+                        .save_self_voiceprint_embedding_with_model(&embedding, model)?;
+                    let tel = self.get_telemetry();
+                    self.events
+                        .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+                    return Ok(saved);
                 }
             }
         }
@@ -2265,14 +2303,16 @@ impl AppController {
                     let sessions = self.live_sessions.lock();
                     sessions
                         .get(mid)
-                        .and_then(|rt| rt.attribution.cluster_centroid_for_label(label))
+                        .and_then(|rt| rt.attribution.cluster_centroid_with_model_for_label(label))
                 };
-                let person = self.storage.assign_speaker_identity(
+                let person = self.storage.assign_speaker_identity_with_model(
                     mid,
                     label,
                     name,
                     email,
-                    live_vp.as_deref(),
+                    live_vp
+                        .as_ref()
+                        .map(|(vec, model)| (vec.as_slice(), model.as_str())),
                 )?;
                 {
                     let mut sessions = self.live_sessions.lock();
@@ -2371,6 +2411,10 @@ impl AppController {
                         .as_ref()
                         .map(|p| p.voiceprint_confidence)
                         .unwrap_or(0.0),
+                    voiceprint_model: existing
+                        .as_ref()
+                        .map(|p| p.voiceprint_model.clone())
+                        .unwrap_or_else(default_voiceprint_model),
                     meeting_count: existing.as_ref().map(|p| p.meeting_count).unwrap_or(0),
                     open_commitments: existing
                         .as_ref()
@@ -2477,6 +2521,22 @@ impl AppController {
                 Ok(serde_json::to_value(
                     self.calibrate_real_voiceprint(secs).await?,
                 )?)
+            }
+            "get_neural_voiceprint_status" => {
+                Ok(serde_json::to_value(neural_voiceprint_model_status())?)
+            }
+            "download_neural_voiceprint_models" => {
+                let status = tokio::task::spawn_blocking(|| warm_neural_embedding_model(true))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Neural model download task panicked: {e}"))??;
+                let tel = self.update_telemetry(|t| {
+                    t.speakrs_detected = true;
+                    t.neural_voiceprints_ready = status.installed;
+                    t.neural_voiceprint_backend = status.backend.clone();
+                });
+                self.events
+                    .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+                Ok(serde_json::to_value(status)?)
             }
             "set_api_key" => {
                 let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("");
@@ -3015,25 +3075,45 @@ fn finalize_recording_wide_diarization(
         })
         .collect();
 
-    // Try bundled native neural diarizer (`speakrs` CoreML/CPU) over the full recording first
-    let _ = std::fs::create_dir_all(rec_dir);
-    let full_wav = rec_dir.join("system_full.wav");
+    // 1. Primary: Native in-process `speakrs` v0.8.1 (CoreML on macOS, native Rust CPU elsewhere)
+    //    Produces BOTH exact speaker turns AND genuine 256-dim WeSpeaker ResNet34 neural centroids!
     let mut used_neural = false;
-    let neural_assignments: Option<Vec<usize>> =
+    let mut neural_centroids: HashMap<usize, Vec<f32>> = HashMap::new();
+    let mut neural_assignments: Option<Vec<usize>> = None;
+
+    if let Ok(diar_out) =
+        run_inprocess_neural_diarization(&rt.sys_pcm_full, rt.sys_sample_rate, !cfg!(test))
+    {
+        if !diar_out.turns.is_empty() {
+            let (assigned, ordered_raw_ids) =
+                assign_windows_to_turns_with_ids(&windows, &diar_out.turns);
+            for (spk_idx, raw_id) in ordered_raw_ids.iter().enumerate() {
+                if let Some(cent) = diar_out.centroids.get(raw_id) {
+                    neural_centroids.insert(spk_idx, cent.clone());
+                }
+            }
+            used_neural = true;
+            neural_assignments = Some(assigned);
+        }
+    }
+
+    // 2. Secondary: external `speakrs` CLI fallback if present and in-process was unavailable
+    if neural_assignments.is_none() {
+        let _ = std::fs::create_dir_all(rec_dir);
+        let full_wav = rec_dir.join("system_full.wav");
         if write_wav_pcm16(&full_wav, rt.sys_sample_rate, &rt.sys_pcm_full).is_ok() {
             let res = run_speakrs_diarization(&full_wav);
             // Privacy: remove full temporary audio immediately after diarization completes
             let _ = std::fs::remove_file(&full_wav);
-            match res {
-                Ok(turns) if !turns.is_empty() => {
+            if let Ok(turns) = res {
+                if !turns.is_empty() {
                     used_neural = true;
-                    Some(assign_windows_to_turns(&windows, &turns))
+                    neural_assignments =
+                        Some(assign_windows_to_turns_with_ids(&windows, &turns).0);
                 }
-                _ => None,
             }
-        } else {
-            None
-        };
+        }
+    }
 
     let speaker_indices: Vec<usize> = if let Some(assigned) = neural_assignments {
         assigned
@@ -3072,7 +3152,7 @@ fn finalize_recording_wide_diarization(
         source: IdentificationSource,
         confidence: f32,
         talk_time_ms: u64,
-        centroid: Option<Vec<f32>>,
+        centroid: Option<(Vec<f32>, String)>,
     }
 
     let mut resolved: Vec<ResolvedSpeaker> = Vec::with_capacity(num_speakers);
@@ -3080,8 +3160,10 @@ fn finalize_recording_wide_diarization(
     let mut used_self = false;
 
     for spk_idx in 0..num_speakers {
-        let mut centroid = vec![0.0f32; EMBEDDING_DIM];
-        let mut weight_sum = 0.0f32;
+        let mut neural_sum = vec![0.0f32; EMBEDDING_DIM];
+        let mut neural_weight = 0.0f32;
+        let mut dsp_sum = vec![0.0f32; EMBEDDING_DIM];
+        let mut dsp_weight = 0.0f32;
         let mut visual_votes: HashMap<String, usize> = HashMap::new();
         let mut talk_ms = 0u64;
 
@@ -3095,9 +3177,17 @@ fn finalize_recording_wide_diarization(
                 let norm_sq: f32 = utt.voiceprint.iter().map(|x| x * x).sum();
                 if norm_sq > 0.05 {
                     let w = (dur as f32 / 1000.0).clamp(0.5, 10.0);
-                    weight_sum += w;
-                    for (c, &v) in centroid.iter_mut().zip(utt.voiceprint.iter()) {
-                        *c += v * w;
+                    if normalize_voiceprint_model(&utt.voiceprint_model) == VOICEPRINT_MODEL_NEURAL
+                    {
+                        neural_weight += w;
+                        for (c, &v) in neural_sum.iter_mut().zip(utt.voiceprint.iter()) {
+                            *c += v * w;
+                        }
+                    } else {
+                        dsp_weight += w;
+                        for (c, &v) in dsp_sum.iter_mut().zip(utt.voiceprint.iter()) {
+                            *c += v * w;
+                        }
                     }
                 }
             }
@@ -3109,9 +3199,22 @@ fn finalize_recording_wide_diarization(
             }
         }
 
-        if weight_sum > 0.0 {
-            l2_normalize(&mut centroid);
-        }
+        // Priority 1: Genuine WeSpeaker ResNet34 neural centroid directly from `speakrs` DiarizationResult!
+        // Priority 2: Aggregated per-utterance WeSpeaker neural embeddings.
+        // Priority 3: Aggregated per-utterance DSP embeddings (offline fallback).
+        let best_centroid: Option<(Vec<f32>, &'static str)> =
+            if let Some(mut nc) = neural_centroids.remove(&spk_idx) {
+                l2_normalize(&mut nc);
+                Some((nc, VOICEPRINT_MODEL_NEURAL))
+            } else if neural_weight > 0.0 {
+                l2_normalize(&mut neural_sum);
+                Some((neural_sum, VOICEPRINT_MODEL_NEURAL))
+            } else if dsp_weight > 0.0 {
+                l2_normalize(&mut dsp_sum);
+                Some((dsp_sum, VOICEPRINT_MODEL_DSP))
+            } else {
+                None
+            };
 
         let mut spk = ResolvedSpeaker {
             label: format!("SPK_{}", spk_idx + 1),
@@ -3120,23 +3223,35 @@ fn finalize_recording_wide_diarization(
             email: None,
             is_self: false,
             source: IdentificationSource::UnidentifiedCluster,
-            confidence: if used_neural { 0.92 } else { 0.80 },
+            confidence: if used_neural { 0.94 } else { 0.80 },
             talk_time_ms: talk_ms,
-            centroid: if weight_sum > 0.0 {
-                Some(centroid.clone())
-            } else {
-                None
-            },
+            centroid: best_centroid
+                .as_ref()
+                .map(|(v, m)| (v.clone(), (*m).to_string())),
         };
 
-        // 1. Automatically match saved voiceprints (enrolled persons + calibrated self profile)
-        if weight_sum > 0.0 {
+        // 1. Automatically match saved voiceprints strictly within matching model space
+        if let Some((ref centroid, centroid_model)) = best_centroid {
+            let is_neural = centroid_model == VOICEPRINT_MODEL_NEURAL;
+            let person_thresh = if is_neural { 0.52 } else { 0.68 };
+            let self_thresh = if is_neural { 0.56 } else { 0.73 };
+            let reinforce_thresh = if is_neural { 0.68 } else { 0.80 };
+
             let person_hit = storage
-                .match_voiceprint_excluding(&centroid, &cal_emails, &used_person_ids, 0.68)
+                .match_voiceprint_for_model(
+                    centroid,
+                    centroid_model,
+                    &cal_emails,
+                    &used_person_ids,
+                    person_thresh,
+                )
                 .ok()
                 .flatten();
             let self_hit = if !used_self {
-                storage.match_self_voiceprint(&centroid, 0.73).ok().flatten()
+                storage
+                    .match_self_voiceprint_for_model(centroid, centroid_model, self_thresh)
+                    .ok()
+                    .flatten()
             } else {
                 None
             };
@@ -3152,20 +3267,23 @@ fn finalize_recording_wide_diarization(
                 }
                 (Some((person, p_sim)), _) => {
                     used_person_ids.push(person.id.clone());
-                    // Slowly reinforce the known person's voiceprint with this clean multi-utterance centroid
-                    if p_sim >= 0.80 {
+                    // Slowly reinforce the known person's voiceprint within the exact same model space
+                    if p_sim >= reinforce_thresh {
                         if let Ok(vps) = storage.list_person_voiceprints() {
-                            if let Some((_, old_vp)) =
-                                vps.into_iter().find(|(p, _)| p.id == person.id)
-                            {
+                            if let Some((_, old_vp)) = vps.into_iter().find(|(p, _)| {
+                                p.id == person.id
+                                    && normalize_voiceprint_model(&p.voiceprint_model)
+                                        == centroid_model
+                            }) {
                                 let updated = update_voiceprint_centroid(
                                     &old_vp,
                                     person.voiceprint_samples.max(1),
-                                    &centroid,
+                                    centroid,
                                 );
-                                let _ = storage.save_person_voiceprint(
+                                let _ = storage.save_person_voiceprint_with_model(
                                     &person.id,
                                     &updated,
+                                    centroid_model,
                                     person.voiceprint_samples + 1,
                                     p_sim.max(person.voiceprint_confidence),
                                 );
@@ -3257,9 +3375,13 @@ fn finalize_recording_wide_diarization(
         coalesced.push(seg);
     }
 
-    let centroids_to_save: Vec<(String, Vec<f32>)> = resolved
+    let centroids_to_save: Vec<(String, Vec<f32>, String)> = resolved
         .iter()
-        .filter_map(|s| s.centroid.as_ref().map(|c| (s.label.clone(), c.clone())))
+        .filter_map(|s| {
+            s.centroid
+                .as_ref()
+                .map(|(c, m)| (s.label.clone(), c.clone(), m.clone()))
+        })
         .collect();
 
     let participants: Vec<MeetingParticipant> = resolved
@@ -3283,10 +3405,12 @@ fn finalize_recording_wide_diarization(
         &participants,
     )?;
 
-    // Persist every speaker cluster's acoustic centroid so renaming any speaker after the call
-    // immediately enrolls their genuine voiceprint for future automatic recognition!
-    for (label, cent) in centroids_to_save {
-        let _ = storage.save_meeting_participant_voiceprint(meeting_id, &label, &cent);
+    // Persist every speaker cluster's voiceprint centroid (with its model tag!) so renaming any
+    // speaker after a single meeting immediately enrolls their genuine WeSpeaker neural voiceprint!
+    for (label, cent, model) in centroids_to_save {
+        let _ = storage.save_meeting_participant_voiceprint_with_model(
+            meeting_id, &label, &cent, &model,
+        );
     }
 
     Ok(num_speakers)
@@ -3388,7 +3512,7 @@ mod tests {
         for (txt, f0, f1, f2, seed) in turns {
             let pcm = synth(f0, f1, f2, seed);
             let dur_ms = (pcm.len() as u64 * 1000) / sr as u64;
-            let vp = extract_acoustic_voiceprint_256(&pcm, sr);
+            let vp = backtext_meeting::extract_acoustic_voiceprint_256(&pcm, sr);
             rt.sys_pcm_full.extend_from_slice(&pcm);
             rt.raw_system_utterances.push(RawSystemUtterance {
                 audio_start_ms: cursor_ms,
@@ -3399,6 +3523,7 @@ mod tests {
                 confidence: 0.95,
                 visual_hint: None,
                 voiceprint: vp,
+                voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
             });
             cursor_ms += dur_ms;
         }
@@ -3459,7 +3584,7 @@ mod tests {
         // Simulate a newly recorded segment and post-recording diarization pass on ONLY the resumed part
         let sr = 16_000u32;
         let pcm = vec![0.15f32; sr as usize * 3];
-        let vp = extract_acoustic_voiceprint_256(&pcm, sr);
+        let vp = backtext_meeting::extract_acoustic_voiceprint_256(&pcm, sr);
         let mut rt = ctrl.live_sessions.lock().remove("mtg_arch_sync").unwrap();
         rt.sys_pcm_full.extend_from_slice(&pcm);
         rt.raw_system_utterances.push(RawSystemUtterance {
@@ -3471,6 +3596,7 @@ mod tests {
             confidence: 0.96,
             visual_hint: None,
             voiceprint: vp.clone(),
+            voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
         });
         rt.raw_system_utterances.push(RawSystemUtterance {
             audio_start_ms: 3_100,
@@ -3481,6 +3607,7 @@ mod tests {
             confidence: 0.96,
             visual_hint: None,
             voiceprint: vp,
+            voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
         });
 
         let tmp_rec = std::env::temp_dir().join(format!(

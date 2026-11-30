@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.3.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.4.0 .dmg & .app.zip
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift & whisper.cpp
@@ -149,60 +149,29 @@ jobs:
           ./macos-sensor/build/whisper-cli --help | head -n 5
           ./macos-sensor/build/whisper-server --help | head -n 5
 
-      - name: Cache Bundled Apple Silicon CoreML Diarizer (speakrs v0.8.1)
-        id: cache-speakrs
-        uses: actions/cache@v4
-        with:
-          path: macos-sensor/build/speakrs
-          key: speakrs-arm64-v0.8.1
-
-      - name: Download & Verify Apple Silicon CoreML Diarizer (speakrs v0.8.1, Apache-2.0)
-        if: steps.cache-speakrs.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p macos-sensor/build /tmp/speakrs-dl
-          curl -fsSL "https://github.com/avencera/speakrs/releases/download/v0.8.1/speakrs-v0.8.1-aarch64-apple-darwin.tar.gz" \
-            -o /tmp/speakrs-dl/speakrs.tar.gz
-          echo "1f0a81d4a122eb019efb15c02e6f94ab5f71f5b6819909dd1cdd2f0374898eef  /tmp/speakrs-dl/speakrs.tar.gz" | shasum -a 256 -c -
-          tar -xzf /tmp/speakrs-dl/speakrs.tar.gz -C /tmp/speakrs-dl
-          SPEAKRS_EXTRACTED=$(find /tmp/speakrs-dl -type f -name speakrs | head -n 1)
-          test -n "$SPEAKRS_EXTRACTED"
-          cp "$SPEAKRS_EXTRACTED" macos-sensor/build/speakrs
-          chmod 755 macos-sensor/build/speakrs
-          rm -rf /tmp/speakrs-dl
-
-      - name: Verify Bundled CoreML speakrs binary
-        run: |
-          chmod 755 macos-sensor/build/speakrs
-          file macos-sensor/build/speakrs
-          ./macos-sensor/build/speakrs --version
-          ./macos-sensor/build/speakrs diarize --help | head -n 12
-
-      - name: Build Apple Silicon (arm64) backtext-mcp & Tauri .app bundle
+      - name: Build Apple Silicon (arm64) backtext-mcp & Tauri .app bundle (incl. in-process CoreML WeSpeaker ResNet34)
         run: |
           cargo build --release --target aarch64-apple-darwin -p backtext-mcp --bin backtext-mcp
           pnpm tauri build --target aarch64-apple-darwin --bundles app
 
-      - name: Bundle macOS Helpers + Metal whisper-server + CoreML speakrs, Deep Sign & Smoke-Test on Apple Silicon
+      - name: Bundle macOS Helpers + Metal whisper-server, Deep Sign & Smoke-Test on Apple Silicon
         run: |
           APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
           MCP_BIN="target/aarch64-apple-darwin/release/backtext-mcp"
           SENSOR_BIN="macos-sensor/build/backtext-macos-sensor"
           WHISPER_BIN="macos-sensor/build/whisper-cli"
           WHISPER_SRV="macos-sensor/build/whisper-server"
-          SPEAKRS_BIN="macos-sensor/build/speakrs"
 
           cp "$MCP_BIN" "$APP_DIR/Contents/MacOS/backtext-mcp"
           cp "$SENSOR_BIN" "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           cp "$WHISPER_BIN" "$APP_DIR/Contents/MacOS/whisper-cli"
           cp "$WHISPER_SRV" "$APP_DIR/Contents/MacOS/whisper-server"
-          cp "$SPEAKRS_BIN" "$APP_DIR/Contents/MacOS/speakrs"
           chmod 755 \
             "$APP_DIR/Contents/MacOS/backtext-desktop" \
             "$APP_DIR/Contents/MacOS/backtext-mcp" \
             "$APP_DIR/Contents/MacOS/backtext-macos-sensor" \
             "$APP_DIR/Contents/MacOS/whisper-cli" \
-            "$APP_DIR/Contents/MacOS/whisper-server" \
-            "$APP_DIR/Contents/MacOS/speakrs"
+            "$APP_DIR/Contents/MacOS/whisper-server"
 
           echo "=== Verifying arm64 Mach-O architectures ==="
           file "$APP_DIR/Contents/MacOS/backtext-desktop"
@@ -210,19 +179,17 @@ jobs:
           file "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           file "$APP_DIR/Contents/MacOS/whisper-cli"
           file "$APP_DIR/Contents/MacOS/whisper-server"
-          file "$APP_DIR/Contents/MacOS/speakrs"
 
           echo "=== Applying deep ad-hoc code signature for Apple Silicon AMFI ==="
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-mcp"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-cli"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-server"
-          codesign --force --sign - "$APP_DIR/Contents/MacOS/speakrs"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
           codesign --force --deep --sign - "$APP_DIR"
           codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal whisper-server & CoreML speakrs on arm64 ==="
+          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal whisper-server & in-process CoreML WeSpeaker on arm64 ==="
           CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" &
           APP_PID=$!
           HEALTH_OK=0
@@ -235,7 +202,8 @@ jobs:
               echo "$TEL" | grep -q '"whisper_cli_detected":true'
               echo "$TEL" | grep -q '"whisper_server_detected":true'
               echo "$TEL" | grep -q '"speakrs_detected":true'
-              echo "macOS arm64 startup + SQLCipher + Metal whisper-server + CoreML speakrs smoke-test PASSED!"
+              echo "$TEL" | grep -q '"neural_voiceprint_backend":"Apple CoreML (WeSpeaker ResNet34)"'
+              echo "macOS arm64 startup + SQLCipher + Metal whisper-server + in-process CoreML WeSpeaker smoke-test PASSED!"
               HEALTH_OK=1
               break
             fi
@@ -268,18 +236,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.3.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.4.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.3.0_macos_arm64.dmg
+            dist-macos/backtext_1.4.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.3.0_macos_arm64.app.zip
+            dist-macos/backtext_1.4.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -287,14 +255,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.3.0
+          name: backtext-macos-apple-silicon-arm64-v1.4.0
           path: |
-            dist-macos/backtext_1.3.0_macos_arm64.dmg
-            dist-macos/backtext_1.3.0_macos_arm64.app.zip
+            dist-macos/backtext_1.4.0_macos_arm64.dmg
+            dist-macos/backtext_1.4.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.3.0
+    name: Publish GitHub Release v1.4.0
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -302,37 +270,39 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.3.0
+          name: backtext-macos-apple-silicon-arm64-v1.4.0
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.3.0
+      - name: Publish / Update GitHub Release v1.4.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.3.0 — Auto-Voiceprint-Matching, Littlebird-Style Privacy Shield & Granola-Import (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.4.0 — Neuronale Speaker-Embeddings (WeSpeaker ResNet34 · Apple CoreML) (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Verbessert in v1.3.0' \
-            '- **Automatisches Voiceprint-Matching bei jedem neuen Sprecher:** Sobald während der Aufnahme oder nach der neuronalen Sprechertrennung ein neuer Sprecher erkannt wird (und nochmals, sobald sich sein Multi-Satz-Stimmzentroid stabilisiert), prüft backtext automatisch alle gelernten Stimmprofile (inkl. eigenem kalibrierten Stimmprofil) und benennt den Sprecher rückwirkend im Transkript. Zudem wird beim manuellen Umbenennen eines Sprechers ab sofort dessen echter akustischer Stimm-Fingerprint dauerhaft gelernt.' \
-            '- **Eigene Privacy-Shield-Einstellungsseite im Littlebird-Stil:** Ausgelagert aus *MCP & Datenschutz* in den eigenen Reiter **Einstellungen → Privacy Shield** (neben dem aufgeräumten **MCP Server**). Mit Modus-Auswahl (*Alle Apps, mit Ausnahmen* vs. *Nur ausgewählte Apps*), globalem Schalter **Passwörter & Kartendaten verbergen** (inkl. API-Keys, Einmalcodes & IBANs), Reitern für **Apps**, **Websites** und **Fenstertitel**, Live-Suche, *Alle / Eingeschlossen / Ausgeschlossen*-Filter und direkter Erkennung installierter macOS-Apps sowie besuchter Domains.' \
-            '- **Granola-Export-Importer:** Importiert bestehende Granola-Meetings direkt über den Import-Button in der Meetings-Leiste oder unter **Einstellungen → Meetings & Kalender** — unterstützt offizielle Granola-CSV-Exporte, JSON & lokalen `cache-v3.json` (inkl. ProseMirror-zu-Markdown), Markdown-Dateien mit YAML-Frontmatter, ZIP-Archive sowie 1-Klick-Erkennung des lokalen Granola-Caches auf macOS inkl. automatischer Duplikat-Erkennung, Ordner-, Teilnehmer- und Such-Indexierung.' \
+            '### Neu & Verbessert in v1.4.0' \
+            '- **Echte neuronale Speaker-Embeddings (WeSpeaker ResNet34 · 256-dim via Apple CoreML):** Direkt in backtext integriert (über `speakrs` v0.8.1 ohne Python und ohne ONNX Runtime). Erkennt Stimmen zuverlässig über verschiedene Mikrofone, Räume und Call-Qualitäten hinweg — schon nach **einer einzigen 5–10 Sekunden Aufnahme** oder einmaligem Umbenennen nach einem Meeting.' \
+            '- **In-Process CoreML Diarisierung + echte neuronale Sprecher-Zentroide:** Beim Beenden der Aufnahme liefert die integrierte CoreML-Pipeline (`CoreMlSegmentationBatch::Single` für niedrigen RAM-Verbrauch) sowohl exakte Sprecherwechsel als auch den echten 256-dim WeSpeaker-Stimmzentroid jedes Sprechers direkt im Prozess — das separate 6-MB-CLI-Binary entfällt komplett.' \
+            '- **Saubere Trennung & nahtloses Upgrade bestehender Stimmprofile:** Neuronale (`wespeaker_v2`) und ältere akustische (`dsp_v1`) Stimmprofile werden streng getrennt verglichen (mit kalibrierten Cosine-Schwellwerten & Margin-Guard). Bestehende Kontakte werden beim nächsten Zuordnen automatisch und verlustfrei auf **Neural (WeSpeaker)** aktualisiert; im Dossier und unter Personalisierung zeigt ein klares Badge den Profiltyp.' \
+            '- **1-Klick-Modellverwaltung in Einstellungen → Lokale Modelle:** Zeigt den Status des WeSpeaker-CoreML-Modells an und erlaubt das Vorabladen per Klick (oder automatisch beim ersten Kalibrieren / Meeting-Stopp).' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.3.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.3.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.3.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.3.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.3.0_macos_arm64.dmg \
-              dist-macos/backtext_1.3.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.4.0 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.4.0_macos_arm64.dmg`** installieren.')
+          if gh release view v1.4.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.4.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.4.0_macos_arm64.dmg \
+              dist-macos/backtext_1.4.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.3.0 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.4.0 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.3.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.3.0_macos_arm64.dmg \
-              dist-macos/backtext_1.3.0_macos_arm64.app.zip \
+            gh release create v1.4.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.4.0_macos_arm64.dmg \
+              dist-macos/backtext_1.4.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.3.0 — Auto Voiceprint Matching, Privacy Shield & Granola Import" \
+              --title "backtext v1.4.0 — Neuronale Speaker-Embeddings (WeSpeaker ResNet34 · CoreML)" \
               --notes "$NOTES"
           fi
+
 

@@ -51,6 +51,22 @@ impl Default for CaptureStatus {
     }
 }
 
+/// Legacy pure-Rust MFCC + pitch acoustic voiceprint embedding space (256-dim).
+pub const VOICEPRINT_MODEL_DSP: &str = "dsp_v1";
+/// Genuine neural WeSpeaker ResNet34 speaker embedding space (256-dim, CoreML / native CPU).
+pub const VOICEPRINT_MODEL_NEURAL: &str = "wespeaker_v2";
+
+pub fn default_voiceprint_model() -> String {
+    VOICEPRINT_MODEL_DSP.to_string()
+}
+
+pub fn normalize_voiceprint_model(model: &str) -> &'static str {
+    match model.trim() {
+        VOICEPRINT_MODEL_NEURAL => VOICEPRINT_MODEL_NEURAL,
+        _ => VOICEPRINT_MODEL_DSP,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     pub id: String,
@@ -64,6 +80,8 @@ pub struct UserProfile {
     pub tone_instructions: String,
     pub active_projects: Vec<String>,
     pub has_self_voiceprint: bool,
+    #[serde(default = "default_voiceprint_model")]
+    pub self_voiceprint_model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_voiceprint: Option<Vec<f32>>,
     pub auto_record_meetings: bool,
@@ -126,6 +144,7 @@ impl Default for UserProfile {
             tone_instructions: "Keine Floskeln. Hebe konkrete Entscheidungen, Risiken, Zahlen und Verantwortlichkeiten klar hervor.".to_string(),
             active_projects: vec!["backtext".to_string(), "AI Agent Workflows".to_string()],
             has_self_voiceprint: false,
+            self_voiceprint_model: default_voiceprint_model(),
             self_voiceprint: None,
             auto_record_meetings: true,
             consent_reminder_enabled: true,
@@ -166,6 +185,8 @@ pub struct Person {
     pub role_notes: String,
     pub voiceprint_samples: u32,
     pub voiceprint_confidence: f32,
+    #[serde(default = "default_voiceprint_model")]
+    pub voiceprint_model: String,
     pub meeting_count: u32,
     pub open_commitments: Vec<String>,
     pub last_seen_at: Option<DateTime<Utc>>,
@@ -907,6 +928,10 @@ pub struct DaemonTelemetry {
     #[serde(default)]
     pub speakrs_detected: bool,
     #[serde(default)]
+    pub neural_voiceprints_ready: bool,
+    #[serde(default)]
+    pub neural_voiceprint_backend: String,
+    #[serde(default)]
     pub persistent_signing_ready: bool,
     #[serde(default)]
     pub claude_cli_detected: bool,
@@ -916,6 +941,15 @@ pub struct DaemonTelemetry {
     pub antigravity_cli_detected: bool,
     #[serde(default)]
     pub local_granola_cache_detected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralVoiceprintModelStatus {
+    pub installed: bool,
+    pub backend: String,
+    pub model_name: String,
+    pub cache_dir: String,
+    pub size_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

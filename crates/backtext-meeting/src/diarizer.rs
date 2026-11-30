@@ -166,17 +166,28 @@ pub fn run_speakrs_diarization(wav_path: &Path) -> Result<Vec<DiarizationTurn>> 
     invoke_speakrs_mode(&bin, &cache_dir, wav_path, "cpu")
 }
 
-/// Aligns fine-grained utterance windows `[audio_start_ms, audio_end_ms]` to RTTM speaker turns.
+/// Aligns fine-grained utterance windows `[audio_start_ms, audio_end_ms]` to RTTM/neural speaker turns.
 /// Returns 0-based speaker indices ordered by first appearance (`0` = first speaker, `1` = second, …).
 pub fn assign_windows_to_turns(
     windows: &[DiarizationWindow],
     turns: &[DiarizationTurn],
 ) -> Vec<usize> {
+    assign_windows_to_turns_with_ids(windows, turns).0
+}
+
+/// Aligns fine-grained utterance windows to speaker turns and returns BOTH:
+/// 1. 0-based chronological speaker indices (`0`, `1`, …), and
+/// 2. The ordered raw `speakrs` speaker IDs (`idx -> "SPEAKER_XX"`) so neural `SpeakerCentroid`
+///    vectors from `DiarizationResult::speaker_centroids()` attach 1:1 to each final speaker cluster.
+pub fn assign_windows_to_turns_with_ids(
+    windows: &[DiarizationWindow],
+    turns: &[DiarizationTurn],
+) -> (Vec<usize>, Vec<String>) {
     if windows.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if turns.is_empty() {
-        return vec![0; windows.len()];
+        return (vec![0; windows.len()], vec!["SPEAKER_00".to_string()]);
     }
 
     let mut raw_ids: Vec<Option<String>> = Vec::with_capacity(windows.len());
@@ -246,14 +257,21 @@ pub fn assign_windows_to_turns(
 
     // Renumber speakers cleanly by chronological first appearance (0, 1, 2, …)
     let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut ordered_raw_ids: Vec<String> = Vec::new();
     let mut out = Vec::with_capacity(windows.len());
     for maybe_id in raw_ids {
         let key = maybe_id.unwrap_or_else(|| "SPEAKER_00".to_string());
-        let next_id = id_to_idx.len();
-        let idx = *id_to_idx.entry(key).or_insert(next_id);
+        let idx = if let Some(&existing) = id_to_idx.get(&key) {
+            existing
+        } else {
+            let next_id = ordered_raw_ids.len();
+            id_to_idx.insert(key.clone(), next_id);
+            ordered_raw_ids.push(key);
+            next_id
+        };
         out.push(idx);
     }
-    out
+    (out, ordered_raw_ids)
 }
 
 /// Computes the 1st principal component direction of centered embeddings via power iteration.

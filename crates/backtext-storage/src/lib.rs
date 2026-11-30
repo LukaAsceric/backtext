@@ -158,6 +158,19 @@ impl StorageEngine {
             "ALTER TABLE meeting_participants ADD COLUMN voiceprint_blob BLOB",
             [],
         );
+        // Idempotent v1.4.0 column migrations separating legacy DSP (`dsp_v1`) from neural WeSpeaker (`wespeaker_v2`) embeddings
+        let _ = conn.execute(
+            "ALTER TABLE user_profile ADD COLUMN self_voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE persons ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+            [],
+        );
 
         let engine = Self {
             db_path,
@@ -178,6 +191,18 @@ impl StorageEngine {
         );
         let _ = conn.execute(
             "ALTER TABLE meeting_participants ADD COLUMN voiceprint_blob BLOB",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE user_profile ADD COLUMN self_voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE persons ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
             [],
         );
         let engine = Self {
@@ -519,16 +544,21 @@ impl StorageEngine {
             .query_row(
                 "SELECT id, display_name, email, role, organization, ui_language,
                         preferred_output_language, writing_style, tone_instructions,
-                        active_projects_json, self_voiceprint_blob, auto_record_meetings,
-                        consent_reminder_enabled, retention_days, meeting_content_width, updated_at
+                        active_projects_json, self_voiceprint_blob, self_voiceprint_model,
+                        auto_record_meetings, consent_reminder_enabled, retention_days,
+                        meeting_content_width, updated_at
                  FROM user_profile LIMIT 1",
                 [],
                 |row| {
                     let projects_str: String = row.get(9)?;
                     let vp_blob: Option<Vec<u8>> = row.get(10)?;
                     let vp = vp_blob.map(|b| decode_f32_vec(&b));
+                    let vp_model_raw: String = row
+                        .get::<_, Option<String>>(11)?
+                        .unwrap_or_else(default_voiceprint_model);
+                    let vp_model = normalize_voiceprint_model(&vp_model_raw).to_string();
                     let width_raw: String = row
-                        .get::<_, Option<String>>(14)?
+                        .get::<_, Option<String>>(15)?
                         .unwrap_or_else(|| "standard".to_string());
                     let width = match width_raw.as_str() {
                         "wide" | "full" => width_raw,
@@ -546,12 +576,13 @@ impl StorageEngine {
                         tone_instructions: row.get(8)?,
                         active_projects: serde_json::from_str(&projects_str).unwrap_or_default(),
                         has_self_voiceprint: vp.as_ref().map(|v| !v.is_empty()).unwrap_or(false),
+                        self_voiceprint_model: vp_model,
                         self_voiceprint: vp,
-                        auto_record_meetings: row.get::<_, i64>(11)? != 0,
-                        consent_reminder_enabled: row.get::<_, i64>(12)? != 0,
-                        retention_days: row.get::<_, u32>(13)?,
+                        auto_record_meetings: row.get::<_, i64>(12)? != 0,
+                        consent_reminder_enabled: row.get::<_, i64>(13)? != 0,
+                        retention_days: row.get::<_, u32>(14)?,
                         meeting_content_width: width,
-                        updated_at: parse_dt(&row.get::<_, String>(15)?),
+                        updated_at: parse_dt(&row.get::<_, String>(16)?),
                     })
                 },
             )
@@ -562,6 +593,7 @@ impl StorageEngine {
     pub fn save_user_profile(&self, profile: &UserProfile) -> Result<()> {
         let projects_json = serde_json::to_string(&profile.active_projects)?;
         let vp_blob = profile.self_voiceprint.as_ref().map(|v| encode_f32_vec(v));
+        let vp_model = normalize_voiceprint_model(&profile.self_voiceprint_model);
         let width = match profile.meeting_content_width.as_str() {
             "wide" | "full" => profile.meeting_content_width.as_str(),
             _ => "standard",
@@ -572,9 +604,10 @@ impl StorageEngine {
             "INSERT INTO user_profile (
                 id, display_name, email, role, organization, ui_language,
                 preferred_output_language, writing_style, tone_instructions,
-                active_projects_json, self_voiceprint_blob, auto_record_meetings,
-                consent_reminder_enabled, retention_days, meeting_content_width, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                active_projects_json, self_voiceprint_blob, self_voiceprint_model,
+                auto_record_meetings, consent_reminder_enabled, retention_days,
+                meeting_content_width, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 display_name = excluded.display_name,
                 email = excluded.email,
@@ -586,6 +619,10 @@ impl StorageEngine {
                 tone_instructions = excluded.tone_instructions,
                 active_projects_json = excluded.active_projects_json,
                 self_voiceprint_blob = COALESCE(excluded.self_voiceprint_blob, user_profile.self_voiceprint_blob),
+                self_voiceprint_model = CASE
+                    WHEN excluded.self_voiceprint_blob IS NOT NULL THEN excluded.self_voiceprint_model
+                    ELSE user_profile.self_voiceprint_model
+                END,
                 auto_record_meetings = excluded.auto_record_meetings,
                 consent_reminder_enabled = excluded.consent_reminder_enabled,
                 retention_days = excluded.retention_days,
@@ -603,6 +640,7 @@ impl StorageEngine {
                 profile.tone_instructions,
                 projects_json,
                 vp_blob,
+                vp_model,
                 profile.auto_record_meetings as i64,
                 profile.consent_reminder_enabled as i64,
                 profile.retention_days,
@@ -617,6 +655,7 @@ impl StorageEngine {
         let mut profile = self.get_user_profile()?;
         let embedding = embed_text_local_256(&format!("self_voiceprint::{}::{}", profile.display_name, sample_phrase));
         profile.self_voiceprint = Some(embedding);
+        profile.self_voiceprint_model = VOICEPRINT_MODEL_DSP.to_string();
         profile.has_self_voiceprint = true;
         self.save_user_profile(&profile)?;
         self.get_user_profile()
@@ -741,16 +780,20 @@ impl StorageEngine {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT p.id, p.full_name, p.email, p.company, p.role_notes,
-                    p.voiceprint_samples, p.voiceprint_confidence, p.open_commitments_json, p.last_seen_at,
+                    p.voiceprint_samples, p.voiceprint_confidence, p.voiceprint_model,
+                    p.open_commitments_json, p.last_seen_at,
                     (SELECT COUNT(*) FROM meeting_participants mp WHERE mp.person_id = p.id) as mtg_cnt
              FROM persons p
              ORDER BY COALESCE(p.last_seen_at, '') DESC, p.full_name ASC",
         )?;
         let items = stmt
             .query_map([], |row| {
-                let commits_json: String = row.get(7)?;
-                let last_str: Option<String> = row.get(8)?;
-                let db_cnt: u32 = row.get(9)?;
+                let model_raw: String = row
+                    .get::<_, Option<String>>(7)?
+                    .unwrap_or_else(default_voiceprint_model);
+                let commits_json: String = row.get(8)?;
+                let last_str: Option<String> = row.get(9)?;
+                let db_cnt: u32 = row.get(10)?;
                 Ok(Person {
                     id: row.get(0)?,
                     full_name: row.get(1)?,
@@ -759,6 +802,7 @@ impl StorageEngine {
                     role_notes: row.get(4)?,
                     voiceprint_samples: row.get(5)?,
                     voiceprint_confidence: row.get(6)?,
+                    voiceprint_model: normalize_voiceprint_model(&model_raw).to_string(),
                     meeting_count: db_cnt.max(1),
                     open_commitments: serde_json::from_str(&commits_json).unwrap_or_default(),
                     last_seen_at: last_str.map(|s| parse_dt(&s)),
@@ -771,10 +815,11 @@ impl StorageEngine {
     pub fn upsert_person(&self, person: &Person) -> Result<()> {
         let commits_json = serde_json::to_string(&person.open_commitments)?;
         let last_seen = person.last_seen_at.map(|dt| dt.to_rfc3339());
+        let model = normalize_voiceprint_model(&person.voiceprint_model);
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO persons (id, full_name, email, company, role_notes, voiceprint_samples, voiceprint_confidence, open_commitments_json, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO persons (id, full_name, email, company, role_notes, voiceprint_model, voiceprint_samples, voiceprint_confidence, open_commitments_json, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 full_name = excluded.full_name,
                 email = COALESCE(excluded.email, persons.email),
@@ -788,6 +833,7 @@ impl StorageEngine {
                 person.email,
                 person.company,
                 person.role_notes,
+                model,
                 person.voiceprint_samples,
                 person.voiceprint_confidence,
                 commits_json,
@@ -804,11 +850,31 @@ impl StorageEngine {
         samples: u32,
         confidence: f32,
     ) -> Result<()> {
-        let blob = encode_f32_vec(embedding);
+        self.save_person_voiceprint_with_model(
+            person_id,
+            embedding,
+            VOICEPRINT_MODEL_DSP,
+            samples,
+            confidence,
+        )
+    }
+
+    pub fn save_person_voiceprint_with_model(
+        &self,
+        person_id: &str,
+        embedding: &[f32],
+        model: &str,
+        samples: u32,
+        confidence: f32,
+    ) -> Result<()> {
+        let mut normalized = embedding.to_vec();
+        l2_normalize(&mut normalized);
+        let blob = encode_f32_vec(&normalized);
+        let model = normalize_voiceprint_model(model);
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE persons SET voiceprint_blob = ?2, voiceprint_samples = ?3, voiceprint_confidence = ?4 WHERE id = ?1",
-            params![person_id, blob, samples, confidence],
+            "UPDATE persons SET voiceprint_blob = ?2, voiceprint_model = ?3, voiceprint_samples = ?4, voiceprint_confidence = ?5 WHERE id = ?1",
+            params![person_id, blob, model, samples, confidence],
         )?;
         Ok(())
     }
@@ -816,14 +882,17 @@ impl StorageEngine {
     pub fn list_person_voiceprints(&self) -> Result<Vec<(Person, Vec<f32>)>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, full_name, email, company, role_notes, voiceprint_samples, voiceprint_confidence, open_commitments_json, last_seen_at, voiceprint_blob
+            "SELECT id, full_name, email, company, role_notes, voiceprint_samples, voiceprint_confidence, voiceprint_model, open_commitments_json, last_seen_at, voiceprint_blob
              FROM persons WHERE voiceprint_blob IS NOT NULL",
         )?;
         let rows = stmt
             .query_map([], |row| {
-                let commits_json: String = row.get(7)?;
-                let last_str: Option<String> = row.get(8)?;
-                let blob: Vec<u8> = row.get(9)?;
+                let model_raw: String = row
+                    .get::<_, Option<String>>(7)?
+                    .unwrap_or_else(default_voiceprint_model);
+                let commits_json: String = row.get(8)?;
+                let last_str: Option<String> = row.get(9)?;
+                let blob: Vec<u8> = row.get(10)?;
                 let person = Person {
                     id: row.get(0)?,
                     full_name: row.get(1)?,
@@ -832,6 +901,7 @@ impl StorageEngine {
                     role_notes: row.get(4)?,
                     voiceprint_samples: row.get(5)?,
                     voiceprint_confidence: row.get(6)?,
+                    voiceprint_model: normalize_voiceprint_model(&model_raw).to_string(),
                     meeting_count: 1,
                     open_commitments: serde_json::from_str(&commits_json).unwrap_or_default(),
                     last_seen_at: last_str.map(|s| parse_dt(&s)),
@@ -848,6 +918,21 @@ impl StorageEngine {
         speaker_label: &str,
         embedding: &[f32],
     ) -> Result<()> {
+        self.save_meeting_participant_voiceprint_with_model(
+            meeting_id,
+            speaker_label,
+            embedding,
+            VOICEPRINT_MODEL_DSP,
+        )
+    }
+
+    pub fn save_meeting_participant_voiceprint_with_model(
+        &self,
+        meeting_id: &str,
+        speaker_label: &str,
+        embedding: &[f32],
+        model: &str,
+    ) -> Result<()> {
         let norm_sq: f32 = embedding.iter().map(|x| x * x).sum();
         if embedding.is_empty() || norm_sq <= 0.05 {
             return Ok(());
@@ -855,11 +940,12 @@ impl StorageEngine {
         let mut normalized = embedding.to_vec();
         l2_normalize(&mut normalized);
         let blob = encode_f32_vec(&normalized);
+        let model = normalize_voiceprint_model(model);
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE meeting_participants SET voiceprint_blob = ?3
+            "UPDATE meeting_participants SET voiceprint_blob = ?3, voiceprint_model = ?4
              WHERE meeting_id = ?1 AND speaker_label = ?2",
-            params![meeting_id, speaker_label, blob],
+            params![meeting_id, speaker_label, blob, model],
         )?;
         Ok(())
     }
@@ -869,20 +955,34 @@ impl StorageEngine {
         meeting_id: &str,
         speaker_label: &str,
     ) -> Result<Option<Vec<f32>>> {
+        Ok(self
+            .get_meeting_participant_voiceprint_with_model(meeting_id, speaker_label)?
+            .map(|(v, _)| v))
+    }
+
+    pub fn get_meeting_participant_voiceprint_with_model(
+        &self,
+        meeting_id: &str,
+        speaker_label: &str,
+    ) -> Result<Option<(Vec<f32>, String)>> {
         let conn = self.conn.lock();
-        let blob_opt: Option<Option<Vec<u8>>> = conn
+        let row_opt: Option<(Option<Vec<u8>>, Option<String>)> = conn
             .query_row(
-                "SELECT voiceprint_blob FROM meeting_participants
+                "SELECT voiceprint_blob, voiceprint_model FROM meeting_participants
                  WHERE meeting_id = ?1 AND speaker_label = ?2",
                 params![meeting_id, speaker_label],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(Some(blob)) = blob_opt {
+        if let Some((Some(blob), model_opt)) = row_opt {
             let vec = decode_f32_vec(&blob);
             let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
             if norm_sq > 0.05 {
-                return Ok(Some(vec));
+                let model = normalize_voiceprint_model(
+                    model_opt.as_deref().unwrap_or(VOICEPRINT_MODEL_DSP),
+                )
+                .to_string();
+                return Ok(Some((vec, model)));
             }
         }
         Ok(None)
@@ -905,27 +1005,39 @@ impl StorageEngine {
     ) -> Result<()> {
         let conn = self.conn.lock();
         if old_label != new_label {
-            // Merge into existing target participant row if present, preserving talk time & acoustic centroid
-            let existing_target: Option<(i64, Option<Vec<u8>>)> = conn
+            // Merge into existing target participant row if present, preserving talk time & best voiceprint
+            let existing_target: Option<(i64, Option<Vec<u8>>, Option<String>)> = conn
                 .query_row(
-                    "SELECT talk_time_ms, voiceprint_blob FROM meeting_participants
+                    "SELECT talk_time_ms, voiceprint_blob, voiceprint_model FROM meeting_participants
                      WHERE meeting_id = ?1 AND speaker_label = ?2",
                     params![meeting_id, new_label],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let old_row: Option<(i64, Option<Vec<u8>>)> = conn
+            let old_row: Option<(i64, Option<Vec<u8>>, Option<String>)> = conn
                 .query_row(
-                    "SELECT talk_time_ms, voiceprint_blob FROM meeting_participants
+                    "SELECT talk_time_ms, voiceprint_blob, voiceprint_model FROM meeting_participants
                      WHERE meeting_id = ?1 AND speaker_label = ?2",
                     params![meeting_id, old_label],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
 
-            if let Some((target_talk, target_vp)) = existing_target {
-                let (old_talk, old_vp) = old_row.unwrap_or((0, None));
-                let merged_vp = target_vp.or(old_vp);
+            if let Some((target_talk, target_vp, target_model)) = existing_target {
+                let (old_talk, old_vp, old_model) = old_row.unwrap_or((0, None, None));
+                let target_is_neural = target_vp.is_some()
+                    && target_model.as_deref() == Some(VOICEPRINT_MODEL_NEURAL);
+                let old_is_neural = old_vp.is_some()
+                    && old_model.as_deref() == Some(VOICEPRINT_MODEL_NEURAL);
+                let (merged_vp, merged_model) = if target_is_neural {
+                    (target_vp, target_model)
+                } else if old_is_neural {
+                    (old_vp, old_model)
+                } else if target_vp.is_some() {
+                    (target_vp, target_model)
+                } else {
+                    (old_vp, old_model)
+                };
                 conn.execute(
                     "UPDATE meeting_participants
                      SET display_name = ?3,
@@ -935,7 +1047,8 @@ impl StorageEngine {
                          identification_source = ?7,
                          confidence = MAX(confidence, ?8),
                          talk_time_ms = ?9,
-                         voiceprint_blob = COALESCE(?10, voiceprint_blob)
+                         voiceprint_blob = COALESCE(?10, voiceprint_blob),
+                         voiceprint_model = COALESCE(?11, voiceprint_model)
                      WHERE meeting_id = ?1 AND speaker_label = ?2",
                     params![
                         meeting_id,
@@ -948,6 +1061,7 @@ impl StorageEngine {
                         confidence,
                         target_talk + old_talk,
                         merged_vp,
+                        merged_model,
                     ],
                 )?;
                 conn.execute(
@@ -1010,20 +1124,35 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Checks whether a probe embedding matches the user's own calibrated `self_voiceprint`.
+    /// Checks whether a legacy DSP probe embedding matches the user's calibrated `self_voiceprint`.
     pub fn match_self_voiceprint(
         &self,
         sample_embedding: &[f32],
+        threshold: f32,
+    ) -> Result<Option<(String, f32)>> {
+        self.match_self_voiceprint_for_model(sample_embedding, VOICEPRINT_MODEL_DSP, threshold)
+    }
+
+    /// Checks whether a probe embedding matches the user's calibrated `self_voiceprint`
+    /// strictly within the same embedding model space (`wespeaker_v2` vs `dsp_v1`).
+    pub fn match_self_voiceprint_for_model(
+        &self,
+        sample_embedding: &[f32],
+        model: &str,
         threshold: f32,
     ) -> Result<Option<(String, f32)>> {
         let probe_norm: f32 = sample_embedding.iter().map(|x| x * x).sum();
         if sample_embedding.is_empty() || probe_norm <= 0.05 {
             return Ok(None);
         }
+        let target_model = normalize_voiceprint_model(model);
         let profile = self.get_user_profile()?;
+        if normalize_voiceprint_model(&profile.self_voiceprint_model) != target_model {
+            return Ok(None);
+        }
         if let Some(ref self_vp) = profile.self_voiceprint {
             let vp_norm: f32 = self_vp.iter().map(|x| x * x).sum();
-            if vp_norm > 0.05 {
+            if vp_norm > 0.05 && self_vp.len() == sample_embedding.len() {
                 let sim = cosine_similarity(sample_embedding, self_vp);
                 if sim >= threshold {
                     return Ok(Some((profile.display_name, sim)));
@@ -1039,15 +1168,40 @@ impl StorageEngine {
         calendar_emails: &[String],
         threshold: f32,
     ) -> Result<Option<(Person, f32)>> {
-        self.match_voiceprint_excluding(sample_embedding, calendar_emails, &[], threshold)
+        self.match_voiceprint_for_model(
+            sample_embedding,
+            VOICEPRINT_MODEL_DSP,
+            calendar_emails,
+            &[],
+            threshold,
+        )
     }
 
-    /// Matches an acoustic embedding against all enrolled Person voiceprints (optionally excluding
-    /// person IDs already assigned to other speakers in the same meeting), enforcing a margin
-    /// guard against ambiguous runner-up matches.
+    /// Matches a legacy DSP acoustic embedding against enrolled Person voiceprints.
     pub fn match_voiceprint_excluding(
         &self,
         sample_embedding: &[f32],
+        calendar_emails: &[String],
+        excluded_person_ids: &[String],
+        threshold: f32,
+    ) -> Result<Option<(Person, f32)>> {
+        self.match_voiceprint_for_model(
+            sample_embedding,
+            VOICEPRINT_MODEL_DSP,
+            calendar_emails,
+            excluded_person_ids,
+            threshold,
+        )
+    }
+
+    /// Matches an embedding strictly against enrolled Person voiceprints from the SAME model
+    /// family (`wespeaker_v2` neural embeddings OR `dsp_v1` legacy DSP embeddings), enforcing
+    /// model-calibrated calendar priors and runner-up margin guards so neural and DSP spaces
+    /// never cross-contaminate.
+    pub fn match_voiceprint_for_model(
+        &self,
+        sample_embedding: &[f32],
+        model: &str,
         calendar_emails: &[String],
         excluded_person_ids: &[String],
         threshold: f32,
@@ -1056,12 +1210,24 @@ impl StorageEngine {
         if sample_embedding.is_empty() || probe_norm <= 0.05 {
             return Ok(None);
         }
+        let target_model = normalize_voiceprint_model(model);
+        let is_neural = target_model == VOICEPRINT_MODEL_NEURAL;
+        let cal_boost = if is_neural { 0.04_f32 } else { 0.05_f32 };
+        let high_conf_bypass = if is_neural { 0.72_f32 } else { 0.84_f32 };
+        let min_margin = if is_neural { 0.06_f32 } else { 0.035_f32 };
+
         let candidates = self.list_person_voiceprints()?;
         let mut best: Option<(Person, f32)> = None;
         let mut second_best_sim: f32 = -1.0;
 
         for (person, vp) in candidates {
+            if normalize_voiceprint_model(&person.voiceprint_model) != target_model {
+                continue;
+            }
             if excluded_person_ids.iter().any(|id| id == &person.id) {
+                continue;
+            }
+            if vp.len() != sample_embedding.len() {
                 continue;
             }
             let vp_norm: f32 = vp.iter().map(|x| x * x).sum();
@@ -1069,13 +1235,13 @@ impl StorageEngine {
                 continue;
             }
             let mut sim = cosine_similarity(sample_embedding, &vp);
-            // Calendar attendee prior boost (+0.05) when person is invited to the call
+            // Calendar attendee prior boost when person is invited to the call
             if let Some(ref email) = person.email {
                 if calendar_emails
                     .iter()
                     .any(|ce| ce.eq_ignore_ascii_case(email))
                 {
-                    sim = (sim + 0.05).min(0.99);
+                    sim = (sim + cal_boost).min(0.99);
                 }
             }
             if best.as_ref().map(|(_, b)| sim > *b).unwrap_or(true) {
@@ -1092,8 +1258,8 @@ impl StorageEngine {
             if best_sim >= threshold {
                 // Guard against ambiguous near-ties between two different enrolled profiles
                 let clear_margin = second_best_sim < 0.0
-                    || best_sim >= 0.84
-                    || (best_sim - second_best_sim) >= 0.035;
+                    || best_sim >= high_conf_bypass
+                    || (best_sim - second_best_sim) >= min_margin;
                 if clear_margin {
                     return Ok(Some((person, best_sim)));
                 }
@@ -1103,7 +1269,7 @@ impl StorageEngine {
     }
 
     /// Renames a speaker cluster across a meeting, links or creates the Person record,
-    /// and updates the person's learned acoustic voiceprint centroid whenever real audio exists.
+    /// and updates the person's learned voiceprint centroid whenever real audio exists.
     pub fn assign_speaker_identity(
         &self,
         meeting_id: &str,
@@ -1112,13 +1278,33 @@ impl StorageEngine {
         person_email: Option<&str>,
         sample_embedding: Option<&[f32]>,
     ) -> Result<Person> {
-        // Resolve real acoustic embedding from explicit argument or persisted meeting participant centroid
+        self.assign_speaker_identity_with_model(
+            meeting_id,
+            speaker_label,
+            person_name,
+            person_email,
+            sample_embedding.map(|v| (v, VOICEPRINT_MODEL_DSP)),
+        )
+    }
+
+    /// Model-aware speaker identity assignment:
+    /// - Same model (`wespeaker_v2` + `wespeaker_v2` or `dsp_v1` + `dsp_v1`): merges centroid cleanly.
+    /// - Legacy `dsp_v1` upgraded by neural `wespeaker_v2`: cleanly replaces DSP vector with neural vector.
+    /// - Existing neural `wespeaker_v2` never downgraded by a fallback `dsp_v1` vector.
+    pub fn assign_speaker_identity_with_model(
+        &self,
+        meeting_id: &str,
+        speaker_label: &str,
+        person_name: &str,
+        person_email: Option<&str>,
+        sample_embedding: Option<(&[f32], &str)>,
+    ) -> Result<Person> {
         let explicit_valid = sample_embedding
-            .filter(|s| s.iter().map(|x| x * x).sum::<f32>() > 0.05)
-            .map(|s| s.to_vec());
+            .filter(|(s, _)| s.iter().map(|x| x * x).sum::<f32>() > 0.05)
+            .map(|(s, m)| (s.to_vec(), normalize_voiceprint_model(m).to_string()));
         let resolved_embedding = match explicit_valid {
-            Some(v) => Some(v),
-            None => self.get_meeting_participant_voiceprint(meeting_id, speaker_label)?,
+            Some(pair) => Some(pair),
+            None => self.get_meeting_participant_voiceprint_with_model(meeting_id, speaker_label)?,
         };
 
         let existing = self
@@ -1142,6 +1328,10 @@ impl StorageEngine {
                 role_notes: "Aus Meeting-Sprecher-Zuordnung gelernt.".into(),
                 voiceprint_samples: 0,
                 voiceprint_confidence: 0.0,
+                voiceprint_model: resolved_embedding
+                    .as_ref()
+                    .map(|(_, m)| m.clone())
+                    .unwrap_or_else(default_voiceprint_model),
                 meeting_count: 1,
                 open_commitments: vec![],
                 last_seen_at: Some(Utc::now()),
@@ -1150,24 +1340,65 @@ impl StorageEngine {
             p
         };
 
-        // Only update learned voiceprint centroid with genuine acoustic audio embeddings
-        // (never overwrite or seed with fake text-hashed vectors!).
-        if let Some(new_vec) = resolved_embedding {
+        // Only update learned voiceprint centroid with genuine audio embeddings
+        // and NEVER average vectors from incompatible model spaces (`dsp_v1` vs `wespeaker_v2`).
+        if let Some((new_vec, incoming_model)) = resolved_embedding {
+            let incoming_norm = normalize_voiceprint_model(&incoming_model);
             let current_vp = self
                 .list_person_voiceprints()?
                 .into_iter()
-                .find(|(p, _)| p.id == person.id)
-                .map(|(_, v)| v);
+                .find(|(p, _)| p.id == person.id);
 
-            let (merged_vp, new_count) = match current_vp {
-                Some(old) => (
-                    update_voiceprint_centroid(&old, person.voiceprint_samples.max(1), &new_vec),
-                    person.voiceprint_samples + 1,
-                ),
-                None => (new_vec, 1),
-            };
-            let conf = (0.82 + (new_count as f32 * 0.02)).min(0.98);
-            self.save_person_voiceprint(&person.id, &merged_vp, new_count, conf)?;
+            match current_vp {
+                Some((existing_p, old_vec)) => {
+                    let existing_norm = normalize_voiceprint_model(&existing_p.voiceprint_model);
+                    if existing_norm == incoming_norm {
+                        let merged = update_voiceprint_centroid(
+                            &old_vec,
+                            existing_p.voiceprint_samples.max(1),
+                            &new_vec,
+                        );
+                        let new_count = existing_p.voiceprint_samples + 1;
+                        let base_conf = if incoming_norm == VOICEPRINT_MODEL_NEURAL {
+                            0.90
+                        } else {
+                            0.82
+                        };
+                        let conf = (base_conf + (new_count as f32 * 0.015)).min(0.99);
+                        self.save_person_voiceprint_with_model(
+                            &person.id,
+                            &merged,
+                            incoming_norm,
+                            new_count,
+                            conf,
+                        )?;
+                    } else if incoming_norm == VOICEPRINT_MODEL_NEURAL {
+                        // Cleanly upgrade legacy DSP profile to superior neural WeSpeaker ResNet34!
+                        self.save_person_voiceprint_with_model(
+                            &person.id,
+                            &new_vec,
+                            VOICEPRINT_MODEL_NEURAL,
+                            1,
+                            0.91,
+                        )?;
+                    }
+                    // else: person already has neural `wespeaker_v2`, ignore legacy `dsp_v1` fallback
+                }
+                None => {
+                    let init_conf = if incoming_norm == VOICEPRINT_MODEL_NEURAL {
+                        0.91
+                    } else {
+                        0.84
+                    };
+                    self.save_person_voiceprint_with_model(
+                        &person.id,
+                        &new_vec,
+                        incoming_norm,
+                        1,
+                        init_conf,
+                    )?;
+                }
+            }
         }
 
         {
@@ -1262,6 +1493,7 @@ impl StorageEngine {
                 role_notes: "Manuell als Meeting-Teilnehmer hinzugefügt.".into(),
                 voiceprint_samples: 0,
                 voiceprint_confidence: 0.0,
+                voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
                 meeting_count: 1,
                 open_commitments: vec![],
                 last_seen_at: Some(Utc::now()),
@@ -2790,10 +3022,19 @@ impl StorageEngine {
     }
 
     pub fn save_self_voiceprint_embedding(&self, embedding: &[f32]) -> Result<UserProfile> {
+        self.save_self_voiceprint_embedding_with_model(embedding, VOICEPRINT_MODEL_DSP)
+    }
+
+    pub fn save_self_voiceprint_embedding_with_model(
+        &self,
+        embedding: &[f32],
+        model: &str,
+    ) -> Result<UserProfile> {
         let mut profile = self.get_user_profile()?;
         let mut normalized = embedding.to_vec();
         l2_normalize(&mut normalized);
         profile.self_voiceprint = Some(normalized);
+        profile.self_voiceprint_model = normalize_voiceprint_model(model).to_string();
         profile.has_self_voiceprint = true;
         self.save_user_profile(&profile)?;
         self.get_user_profile()
@@ -3664,6 +3905,134 @@ mod tests {
         assert!(store.delete_meeting("mtg_arch_sync").unwrap());
         assert!(store.list_meeting_note_revisions("mtg_arch_sync").unwrap().is_empty());
     }
+
+    #[test]
+    fn neural_and_dsp_voiceprint_spaces_stay_isolated_and_upgrade_cleanly() {
+        let store = StorageEngine::open_in_memory().unwrap();
+
+        // Seeded Anna Weber starts with legacy `dsp_v1` voiceprint
+        let anna = store
+            .list_persons()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "per_anna")
+            .unwrap();
+        assert_eq!(anna.voiceprint_model, VOICEPRINT_MODEL_DSP);
+        assert!(anna.voiceprint_samples > 1);
+
+        let anna_dsp_vec = store
+            .list_person_voiceprints()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.id == "per_anna")
+            .unwrap()
+            .1;
+
+        // 1. Strict isolation: querying with `wespeaker_v2` MUST NOT match Anna's legacy `dsp_v1` vector
+        //    even when passing the EXACT SAME raw vector!
+        let cross_hit = store
+            .match_voiceprint_for_model(&anna_dsp_vec, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.50)
+            .unwrap();
+        assert!(
+            cross_hit.is_none(),
+            "Neural probe must NEVER match a legacy dsp_v1 voiceprint"
+        );
+
+        // 2. Self voiceprint isolation & preservation across profile text edits
+        let mut self_neural = vec![0.0f32; EMBEDDING_DIM];
+        self_neural[3] = 0.8;
+        self_neural[11] = 0.6;
+        l2_normalize(&mut self_neural);
+        let prof_after = store
+            .save_self_voiceprint_embedding_with_model(&self_neural, VOICEPRINT_MODEL_NEURAL)
+            .unwrap();
+        assert_eq!(prof_after.self_voiceprint_model, VOICEPRINT_MODEL_NEURAL);
+        assert!(
+            store
+                .match_self_voiceprint_for_model(&self_neural, VOICEPRINT_MODEL_DSP, 0.50)
+                .unwrap()
+                .is_none(),
+            "DSP probe must NEVER match a neural self voiceprint"
+        );
+        assert!(
+            store
+                .match_self_voiceprint_for_model(&self_neural, VOICEPRINT_MODEL_NEURAL, 0.60)
+                .unwrap()
+                .is_some()
+        );
+
+        // Simulate frontend `save_user_profile` edit where `self_voiceprint` is omitted (None)
+        let mut edited_prof = store.get_user_profile().unwrap();
+        edited_prof.self_voiceprint = None;
+        edited_prof.self_voiceprint_model = VOICEPRINT_MODEL_DSP.to_string(); // stale default from old client
+        edited_prof.role = "Principal Engineer".to_string();
+        store.save_user_profile(&edited_prof).unwrap();
+        let reloaded_prof = store.get_user_profile().unwrap();
+        assert_eq!(
+            reloaded_prof.self_voiceprint_model, VOICEPRINT_MODEL_NEURAL,
+            "Regular profile edits without new audio must preserve self_voiceprint_model"
+        );
+
+        // 3. Clean DSP -> Neural upgrade via persisted meeting participant neural centroid
+        let mut anna_neural = vec![0.0f32; EMBEDDING_DIM];
+        anna_neural[20] = 0.7;
+        anna_neural[42] = 0.7;
+        l2_normalize(&mut anna_neural);
+        store
+            .save_meeting_participant_voiceprint_with_model(
+                "mtg_arch_sync",
+                "SPK_2",
+                &anna_neural,
+                VOICEPRINT_MODEL_NEURAL,
+            )
+            .unwrap();
+
+        let upgraded = store
+            .assign_speaker_identity_with_model(
+                "mtg_arch_sync",
+                "SPK_2",
+                "Anna Weber",
+                Some("anna.weber@nordlicht.io"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(upgraded.voiceprint_model, VOICEPRINT_MODEL_NEURAL);
+        assert_eq!(
+            upgraded.voiceprint_samples, 1,
+            "Upgrading DSP -> Neural must replace rather than average incompatible vector spaces"
+        );
+        assert!(upgraded.voiceprint_confidence >= 0.90);
+
+        // 4. Existing Neural profile MUST NOT be downgraded if a fallback DSP vector arrives later
+        let after_dsp_fallback = store
+            .assign_speaker_identity_with_model(
+                "mtg_arch_sync",
+                "SPK_2",
+                "Anna Weber",
+                Some("anna.weber@nordlicht.io"),
+                Some((&anna_dsp_vec, VOICEPRINT_MODEL_DSP)),
+            )
+            .unwrap();
+        assert_eq!(
+            after_dsp_fallback.voiceprint_model, VOICEPRINT_MODEL_NEURAL,
+            "Fallback DSP vector must never downgrade an enrolled neural voiceprint"
+        );
+        assert_eq!(after_dsp_fallback.voiceprint_samples, 1);
+
+        // 5. Neural matching works at calibrated 0.58 threshold & enforces 0.06 runner-up margin guard
+        let mut probe_anna = anna_neural.clone();
+        probe_anna[99] = 1.15; // pushes cosine similarity to ~0.65 (typical cross-mic WeSpeaker score)
+        l2_normalize(&mut probe_anna);
+        let sim_check = cosine_similarity(&probe_anna, &anna_neural);
+        assert!(sim_check > 0.58 && sim_check < 0.72, "sim={sim_check:.3}");
+
+        let matched = store
+            .match_voiceprint_for_model(&probe_anna, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.58)
+            .unwrap()
+            .expect("Neural WeSpeaker probe at ~0.65 must match Anna");
+        assert_eq!(matched.0.id, "per_anna");
+    }
 }
+
 
 

@@ -30,6 +30,7 @@ import type {
   McpAuditEntry,
   McpClientConfigSnippets,
   McpGovernancePolicy,
+  NeuralVoiceprintModelStatus,
   PermissionStatus,
   PrivacyShieldState,
   ProviderTestResult,
@@ -70,6 +71,7 @@ interface SettingsViewProps {
   onTestProvider: (provider: string) => Promise<ProviderTestResult>;
   onFetchProviderModels: (provider: string) => Promise<string[]>;
   onDownloadWhisperModel: (modelId: string) => Promise<void>;
+  onDownloadNeuralVoiceprintModels: () => Promise<NeuralVoiceprintModelStatus>;
   onSetGlobalShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingShortcut: (shortcut: string) => Promise<string>;
   onToggleVoiceTyping: () => Promise<void>;
@@ -255,6 +257,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onTestProvider,
   onFetchProviderModels,
   onDownloadWhisperModel,
+  onDownloadNeuralVoiceprintModels,
   onSetGlobalShortcut,
   onSetVoiceTypingShortcut,
   onToggleVoiceTyping,
@@ -306,6 +309,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [fetchingModels, setFetchingModels] = useState(false);
 
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+  const [downloadingNeuralVp, setDownloadingNeuralVp] = useState(false);
+  const [neuralVpFeedback, setNeuralVpFeedback] = useState<{ ok: boolean; msg: string } | null>(
+    null,
+  );
   const [shortcutDraft, setShortcutDraft] = useState(aiSettings.hover_shortcut || 'Alt+Space');
   const [shortcutFeedback, setShortcutFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [vtShortcutDraft, setVtShortcutDraft] = useState(
@@ -1151,25 +1158,93 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div
               id="settings-diarization-status"
               className="transcript-row"
-              style={{ marginTop: 2, gap: 4, background: 'var(--bg-surface-subtle)' }}
+              style={{ marginTop: 2, gap: 8, background: 'var(--bg-surface-subtle)' }}
             >
-              <div className="transcript-meta">
+              <div className="transcript-meta" style={{ flexWrap: 'wrap', gap: 8 }}>
                 <strong style={{ fontSize: 12.8 }}>
-                  {lang === 'de' ? 'Sprechertrennung (speakrs)' : 'Speaker Diarization (speakrs)'}
+                  {lang === 'de'
+                    ? 'Neuronale Stimmprofile (WeSpeaker ResNet34)'
+                    : 'Neural Voiceprints (WeSpeaker ResNet34)'}
                 </strong>
-                <span className={`pill ${telemetry.speakrs_detected ? 'pill-sage' : 'pill-neutral'}`}>
-                  {telemetry.speakrs_detected
-                    ? 'Apple CoreML bereit'
-                    : lang === 'de'
-                      ? 'Lokaler Fallback aktiv'
-                      : 'Local Fallback Active'}
-                </span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span
+                    id="neural-voiceprint-status-pill"
+                    className={`pill ${
+                      telemetry.neural_voiceprints_ready ? 'pill-sage' : 'pill-ochre'
+                    }`}
+                  >
+                    {telemetry.neural_voiceprints_ready
+                      ? telemetry.neural_voiceprint_backend ||
+                        (lang === 'de' ? 'Apple CoreML bereit' : 'Apple CoreML ready')
+                      : lang === 'de'
+                        ? 'Nicht geladen'
+                        : 'Not downloaded'}
+                  </span>
+                  {!telemetry.neural_voiceprints_ready && (
+                    <button
+                      type="button"
+                      id="download-neural-voiceprint-btn"
+                      className="mini-btn"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      disabled={downloadingNeuralVp}
+                      onClick={async () => {
+                        setDownloadingNeuralVp(true);
+                        setNeuralVpFeedback(null);
+                        try {
+                          const st = await onDownloadNeuralVoiceprintModels();
+                          setNeuralVpFeedback({
+                            ok: st.installed,
+                            msg:
+                              lang === 'de'
+                                ? `Bereit (${st.backend}${st.size_mb > 0 ? ` · ${st.size_mb} MB` : ''})`
+                                : `Ready (${st.backend}${st.size_mb > 0 ? ` · ${st.size_mb} MB` : ''})`,
+                          });
+                        } catch (err) {
+                          setNeuralVpFeedback({
+                            ok: false,
+                            msg:
+                              err instanceof Error
+                                ? err.message
+                                : lang === 'de'
+                                  ? 'Download fehlgeschlagen'
+                                  : 'Download failed',
+                          });
+                        } finally {
+                          setDownloadingNeuralVp(false);
+                        }
+                      }}
+                    >
+                      <Download size={12} />
+                      <span>
+                        {downloadingNeuralVp
+                          ? lang === 'de'
+                            ? 'Lädt…'
+                            : 'Downloading…'
+                          : lang === 'de'
+                            ? 'Modell laden'
+                            : 'Download'}
+                      </span>
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
                 {lang === 'de'
-                  ? 'Trennt mehrere Stimmen im System-Audio automatisch beim Beenden der Aufnahme.'
-                  : 'Separates multiple voices in system audio automatically when recording stops.'}
+                  ? '256-dim neuronale Speaker-Embeddings (CoreML) für Sprechertrennung & automatische Wiedererkennung ab 1 Aufnahme.'
+                  : '256-dim neural speaker embeddings (CoreML) for diarization & automatic voice recognition from 1 clip.'}
               </div>
+              {neuralVpFeedback && (
+                <div
+                  className="mono-ts"
+                  style={{
+                    color: neuralVpFeedback.ok
+                      ? 'var(--accent-sage)'
+                      : 'var(--accent-terracotta)',
+                  }}
+                >
+                  {neuralVpFeedback.msg}
+                </div>
+              )}
             </div>
           </section>
 
@@ -1935,7 +2010,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Download size={15} />
                 System & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.3.0'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.4.0'}</span>
             </h2>
 
             <label

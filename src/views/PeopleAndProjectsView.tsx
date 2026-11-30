@@ -599,11 +599,31 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
                       </span>
                     )}
                     <span
-                      className={`pill ${selectedPerson.voiceprint_samples > 0 ? 'pill-sage' : 'pill-neutral'}`}
+                      id="person-voiceprint-badge"
+                      className={`pill ${
+                        selectedPerson.voiceprint_samples > 0
+                          ? selectedPerson.voiceprint_model === 'wespeaker_v2'
+                            ? 'pill-sage'
+                            : 'pill-ochre'
+                          : 'pill-neutral'
+                      }`}
+                      title={
+                        selectedPerson.voiceprint_samples > 0
+                          ? selectedPerson.voiceprint_model === 'wespeaker_v2'
+                            ? lang === 'de'
+                              ? 'Neuronales WeSpeaker ResNet34 Stimmprofil (256-dim)'
+                              : 'Neural WeSpeaker ResNet34 voiceprint (256-dim)'
+                            : lang === 'de'
+                              ? 'Älteres akustisches Profil — wird beim nächsten Zuordnen automatisch auf Neural (WeSpeaker) aktualisiert'
+                              : 'Legacy acoustic profile — upgrades automatically to Neural (WeSpeaker) on next speaker assignment'
+                          : undefined
+                      }
                     >
                       <AudioWaveform size={11} />
                       {selectedPerson.voiceprint_samples > 0
-                        ? `${Math.round(selectedPerson.voiceprint_confidence * 100)}% (${selectedPerson.voiceprint_samples} Samples)`
+                        ? selectedPerson.voiceprint_model === 'wespeaker_v2'
+                          ? `Neural · ${Math.round(selectedPerson.voiceprint_confidence * 100)}% (${selectedPerson.voiceprint_samples})`
+                          : `${lang === 'de' ? 'Akustisch (Legacy)' : 'Acoustic (Legacy)'} · ${Math.round(selectedPerson.voiceprint_confidence * 100)}%`
                         : lang === 'de'
                           ? 'Kein Stimmprofil'
                           : 'No voiceprint'}

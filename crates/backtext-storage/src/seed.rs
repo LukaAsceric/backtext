@@ -3,6 +3,7 @@ use backtext_core::{
     ContextEpisode, ContextSnapshot, ExtractionMethod, IdentificationSource, LearnedPreference,
     Meeting, MeetingFolder, MeetingParticipant, MeetingStatus, MeetingTemplate, Person,
     PrivacyRule, Recipe, RecipeScope, ScreenShareFrame, TranscriptSegment, VocabularyEntry,
+    VOICEPRINT_MODEL_DSP,
 };
 use chrono::{Duration, Utc};
 
@@ -480,6 +481,7 @@ pub fn initial_demo_dataset() -> SeedDataset {
                 role_notes: "Staff Product Designerin — verantwortet das Desktop-Onboarding, Menüleisten-Flows und Privacy-UX.".into(),
                 voiceprint_samples: 14,
                 voiceprint_confidence: 0.94,
+                voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
                 meeting_count: 6,
                 open_commitments: vec![
                     "Finales Tray-Popover-Prototyping bis Donnerstag liefern".into(),
@@ -498,6 +500,7 @@ pub fn initial_demo_dataset() -> SeedDataset {
                 role_notes: "Systems Engineer (macOS Audio & Rust) — berät zu ScreenCaptureKit, CoreAudio und Energieverbrauch.".into(),
                 voiceprint_samples: 9,
                 voiceprint_confidence: 0.91,
+                voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
                 meeting_count: 4,
                 open_commitments: vec![
                     "Benchmark für Apple Vision OCR vs. AXUIElement auf M3 Air teilen".into(),
@@ -515,6 +518,7 @@ pub fn initial_demo_dataset() -> SeedDataset {
                 role_notes: "AI Agent Lead — testet die MCP-Integration in Cursor und Claude Desktop im Alltag.".into(),
                 voiceprint_samples: 5,
                 voiceprint_confidence: 0.87,
+                voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
                 meeting_count: 3,
                 open_commitments: vec![
                     "Feedback zur Token-Größe von get_live_context nach 3 Tagen Nutzung senden".into(),

@@ -89,8 +89,8 @@ flowchart LR
 
 ## Installation auf macOS (Apple Silicon M1–M5)
 
-1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_1.3.0_macos_arm64.dmg`** herunter.
-2. Ziehe **`backtext.app`** in deinen `/Applications`-Ordner (`backtext-mcp`, `backtext-macos-sensor`, `whisper-cli`, `whisper-server` und `speakrs` sind bereits vollständig im Bundle integriert).
+1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_1.4.0_macos_arm64.dmg`** herunter.
+2. Ziehe **`backtext.app`** in deinen `/Applications`-Ordner (`backtext-mcp`, `backtext-macos-sensor`, `whisper-cli`, `whisper-server` sowie native In-Process-CoreML-WeSpeaker-Embeddings sind bereits vollständig integriert).
 3. Entferne vor dem allerersten Start einmalig das macOS-Quarantäne-Attribut (oder starte die enthaltene `.command`-Hilfsdatei im DMG):
    ```bash
    xattr -cr /Applications/backtext.app && open /Applications/backtext.app

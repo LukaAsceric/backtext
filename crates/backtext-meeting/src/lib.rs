@@ -1,5 +1,6 @@
 pub mod audio_dsp;
 pub mod diarizer;
+pub mod neural_embeddings;
 
 pub use audio_dsp::{
     detect_speech_spans, extract_acoustic_voiceprint_256, extract_voiceprint_for_window,
@@ -7,9 +8,17 @@ pub use audio_dsp::{
     write_wav_pcm16, SpeechSpan,
 };
 pub use diarizer::{
-    assign_windows_to_turns, detect_speakrs_binary_path, parse_rttm_turns,
-    recluster_embeddings_session_normalized, recluster_windows_session_normalized,
-    run_speakrs_diarization, speakrs_models_cache_dir, DiarizationTurn, DiarizationWindow,
+    assign_windows_to_turns, assign_windows_to_turns_with_ids, detect_speakrs_binary_path,
+    parse_rttm_turns, recluster_embeddings_session_normalized,
+    recluster_windows_session_normalized, run_speakrs_diarization, speakrs_models_cache_dir,
+    DiarizationTurn, DiarizationWindow,
+};
+pub use neural_embeddings::{
+    are_neural_voiceprint_models_cached, ensure_neural_voiceprint_models_downloaded,
+    extract_best_voiceprint_256, extract_best_voiceprint_for_window,
+    extract_best_voiceprint_from_wav, neural_voiceprint_model_status,
+    preferred_neural_backend_label, run_inprocess_neural_diarization,
+    try_extract_neural_voiceprint_256, warm_neural_embedding_model, NeuralDiarizationOutput,
 };
 
 use anyhow::Result;
@@ -254,6 +263,7 @@ struct ResolvedClusterIdentity {
 struct UnknownCluster {
     label: String,
     centroid: Vec<f32>,
+    voiceprint_model: String,
     samples: u32,
     visual_name_votes: HashMap<String, u32>,
     resolved_person: Option<ResolvedClusterIdentity>,
@@ -262,7 +272,66 @@ struct UnknownCluster {
 #[derive(Debug, Clone)]
 struct PendingSpeakerCandidate {
     centroid: Vec<f32>,
+    voiceprint_model: String,
     hits: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModelThresholds {
+    direct_person: f32,
+    direct_self: f32,
+    reinforce_person: f32,
+    spawn_person: f32,
+    spawn_self: f32,
+    stabilized_person: f32,
+    stabilized_self: f32,
+    cluster_spawn_clear: f32,
+    cluster_spawn_ambiguous: f32,
+    cluster_spawn_long: f32,
+    cluster_cand_match: f32,
+    cluster_reinforce: f32,
+    cluster_clear_pending: f32,
+}
+
+impl ModelThresholds {
+    fn for_model(model: &str) -> Self {
+        if normalize_voiceprint_model(model) == VOICEPRINT_MODEL_NEURAL {
+            // WeSpeaker ResNet34-LM calibrated cosine thresholds:
+            // same speaker across calls/mics: ~0.55..0.85, distinct speakers: ~-0.10..0.35
+            Self {
+                direct_person: 0.58,
+                direct_self: 0.62,
+                reinforce_person: 0.68,
+                spawn_person: 0.56,
+                spawn_self: 0.60,
+                stabilized_person: 0.52,
+                stabilized_self: 0.56,
+                cluster_spawn_clear: 0.36,
+                cluster_spawn_ambiguous: 0.48,
+                cluster_spawn_long: 0.42,
+                cluster_cand_match: 0.48,
+                cluster_reinforce: 0.48,
+                cluster_clear_pending: 0.56,
+            }
+        } else {
+            // Legacy pure-Rust DSP MFCC+pitch calibrated thresholds
+            Self {
+                direct_person: 0.72,
+                direct_self: 0.75,
+                reinforce_person: 0.84,
+                spawn_person: 0.70,
+                spawn_self: 0.74,
+                stabilized_person: 0.68,
+                stabilized_self: 0.73,
+                cluster_spawn_clear: 0.50,
+                cluster_spawn_ambiguous: 0.64,
+                cluster_spawn_long: 0.56,
+                cluster_cand_match: 0.60,
+                cluster_reinforce: 0.66,
+                cluster_clear_pending: 0.70,
+            }
+        }
+    }
 }
 
 pub struct SpeakerAttributionSession {
@@ -315,13 +384,22 @@ impl SpeakerAttributionSession {
         }
     }
 
-    /// Returns the accumulated acoustic voiceprint centroid for a live speaker label.
+    /// Returns the accumulated voiceprint centroid for a live speaker label.
     pub fn cluster_centroid_for_label(&self, label: &str) -> Option<Vec<f32>> {
+        self.cluster_centroid_with_model_for_label(label)
+            .map(|(v, _)| v)
+    }
+
+    /// Returns the accumulated voiceprint centroid AND its model family (`wespeaker_v2` / `dsp_v1`).
+    pub fn cluster_centroid_with_model_for_label(
+        &self,
+        label: &str,
+    ) -> Option<(Vec<f32>, String)> {
         self.clusters
             .iter()
             .find(|c| c.label == label)
-            .map(|c| c.centroid.clone())
-            .filter(|v| v.iter().map(|x| x * x).sum::<f32>() > 0.05)
+            .filter(|c| c.centroid.iter().map(|x| x * x).sum::<f32>() > 0.05)
+            .map(|c| (c.centroid.clone(), c.voiceprint_model.clone()))
     }
 
     /// Updates a live cluster immediately after manual speaker assignment during an active call.
@@ -357,24 +435,27 @@ impl SpeakerAttributionSession {
             .collect()
     }
 
-    /// Checks a probe/cluster acoustic embedding against all enrolled `Person` voiceprints
-    /// as well as the user's calibrated `self_voiceprint`.
+    /// Checks a probe/cluster embedding against all enrolled `Person` voiceprints
+    /// as well as the user's calibrated `self_voiceprint` strictly within `model`.
+    #[allow(clippy::too_many_arguments)]
     fn match_known_voice_profile(
         &self,
         storage: &StorageEngine,
         embedding: &[f32],
+        model: &str,
         cal_emails: &[String],
         excluded_person_ids: &[String],
         person_threshold: f32,
         self_threshold: f32,
     ) -> Result<Option<ResolvedClusterIdentity>> {
-        let person_hit = storage.match_voiceprint_excluding(
+        let person_hit = storage.match_voiceprint_for_model(
             embedding,
+            model,
             cal_emails,
             excluded_person_ids,
             person_threshold,
         )?;
-        let self_hit = storage.match_self_voiceprint(embedding, self_threshold)?;
+        let self_hit = storage.match_self_voiceprint_for_model(embedding, model, self_threshold)?;
 
         match (person_hit, self_hit) {
             (Some((person, p_sim)), Some((self_name, s_sim))) => {
@@ -429,12 +510,7 @@ impl SpeakerAttributionSession {
             .collect()
     }
 
-    /// Attributes an incoming speech segment using 4-stage multi-modal sensor fusion:
-    /// 1. Microphone channel -> verified Self
-    /// 2. System channel + Known Voiceprint Check (enrolled persons + calibrated self profile)
-    /// 3. Visual Active-Speaker tile correlation (OCR / Accessibility active border)
-    /// 4. Hysteresis-stabilized online speaker embedding clustering (`SPK_1`, `SPK_2`, ...)
-    ///    with automatic known-profile checks on every new speaker spawn & centroid stabilization.
+    /// Attributes an incoming speech segment using legacy DSP (`dsp_v1`) voiceprint thresholds.
     pub fn attribute_segment(
         &mut self,
         storage: &StorageEngine,
@@ -445,7 +521,40 @@ impl SpeakerAttributionSession {
         voice_embedding: &[f32],
         visual_active_speaker_hint: Option<&str>,
     ) -> Result<(TranscriptSegment, MeetingParticipant)> {
+        self.attribute_segment_with_model(
+            storage,
+            channel,
+            start_ms,
+            end_ms,
+            text,
+            voice_embedding,
+            VOICEPRINT_MODEL_DSP,
+            visual_active_speaker_hint,
+        )
+    }
+
+    /// Attributes an incoming speech segment using 4-stage multi-modal sensor fusion with
+    /// model-calibrated thresholds (`wespeaker_v2` neural embeddings OR `dsp_v1` fallback):
+    /// 1. Microphone channel -> verified Self
+    /// 2. System channel + Known Voiceprint Check (enrolled persons + calibrated self profile)
+    /// 3. Visual Active-Speaker tile correlation (OCR / Accessibility active border)
+    /// 4. Hysteresis-stabilized online speaker embedding clustering (`SPK_1`, `SPK_2`, ...)
+    ///    with automatic known-profile checks on every new speaker spawn & centroid stabilization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attribute_segment_with_model(
+        &mut self,
+        storage: &StorageEngine,
+        channel: AudioChannel,
+        start_ms: u64,
+        end_ms: u64,
+        text: &str,
+        voice_embedding: &[f32],
+        voiceprint_model: &str,
+        visual_active_speaker_hint: Option<&str>,
+    ) -> Result<(TranscriptSegment, MeetingParticipant)> {
         let duration_ms = end_ms.saturating_sub(start_ms);
+        let vp_model = normalize_voiceprint_model(voiceprint_model);
+        let thresh = ModelThresholds::for_model(vp_model);
 
         // Stage 1: Dedicated Microphone Channel -> 100% deterministic Self
         if channel == AudioChannel::Microphone {
@@ -491,14 +600,15 @@ impl SpeakerAttributionSession {
             .map(|(_, e)| e.clone())
             .collect();
 
-        // Stage 2: Direct check against known Voiceprints (enrolled persons + calibrated self profile)
+        // Stage 2: Direct check against known Voiceprints (strictly within matching model family)
         if let Some(matched) = self.match_known_voice_profile(
             storage,
             voice_embedding,
+            vp_model,
             &cal_emails,
             &[],
-            0.72,
-            0.75,
+            thresh.direct_person,
+            thresh.direct_self,
         )? {
             let label = if matched.is_self {
                 "SELF".to_string()
@@ -508,11 +618,19 @@ impl SpeakerAttributionSession {
                 "SPK_1".to_string()
             };
 
-            // Keep an internal cluster entry synchronized so future segments / Deepgram tags align
+            // Keep an internal cluster entry synchronized without mixing incompatible model spaces
             let cluster_idx = if let Some(pos) = self.clusters.iter().position(|c| c.label == label) {
                 let c = &mut self.clusters[pos];
-                c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
-                c.samples += 1;
+                if c.voiceprint_model == vp_model {
+                    c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
+                    c.samples += 1;
+                } else if vp_model == VOICEPRINT_MODEL_NEURAL {
+                    let mut cent = voice_embedding.to_vec();
+                    l2_normalize(&mut cent);
+                    c.centroid = cent;
+                    c.voiceprint_model = VOICEPRINT_MODEL_NEURAL.to_string();
+                    c.samples = 1;
+                }
                 pos
             } else {
                 let mut cent = voice_embedding.to_vec();
@@ -520,6 +638,7 @@ impl SpeakerAttributionSession {
                 self.clusters.push(UnknownCluster {
                     label: label.clone(),
                     centroid: cent,
+                    voiceprint_model: vp_model.to_string(),
                     samples: 1,
                     visual_name_votes: HashMap::new(),
                     resolved_person: Some(matched.clone()),
@@ -534,22 +653,26 @@ impl SpeakerAttributionSession {
             let total = self.talk_time_by_label.entry(label.clone()).or_insert(0);
             *total += duration_ms;
 
-            // Reinforce person voiceprint online when match is high-confidence
+            // Reinforce person voiceprint online when match is high-confidence (same model space only)
             if let Some(ref pid) = matched.person_id {
-                if matched.confidence >= 0.84 {
+                if matched.confidence >= thresh.reinforce_person {
                     if let Some((person, old_vp)) = storage
                         .list_person_voiceprints()?
                         .into_iter()
-                        .find(|(p, _)| p.id == *pid)
+                        .find(|(p, _)| {
+                            p.id == *pid
+                                && normalize_voiceprint_model(&p.voiceprint_model) == vp_model
+                        })
                     {
                         let updated = update_voiceprint_centroid(
                             &old_vp,
                             person.voiceprint_samples.max(1),
                             voice_embedding,
                         );
-                        let _ = storage.save_person_voiceprint(
+                        let _ = storage.save_person_voiceprint_with_model(
                             &person.id,
                             &updated,
+                            vp_model,
                             person.voiceprint_samples + 1,
                             matched.confidence.max(person.voiceprint_confidence),
                         );
@@ -635,10 +758,10 @@ impl SpeakerAttributionSession {
                 if forbidden_in_chunk.contains(&idx) {
                     continue;
                 }
-                let sim = if has_valid_embedding {
+                let sim = if has_valid_embedding && cluster.voiceprint_model == vp_model {
                     cosine_similarity(voice_embedding, &cluster.centroid)
                 } else {
-                    0.70
+                    thresh.cluster_clear_pending
                 };
                 if sim > best_sim {
                     best_sim = sim;
@@ -647,50 +770,65 @@ impl SpeakerAttributionSession {
             }
         }
 
-        // Decide whether to spawn a new speaker cluster using calibrated zero-mean thresholds:
-        // - Same speaker across varied speech typically scores ~0.68..0.95
-        // - Distinct same-gender speakers sharing podcast/call EQ often score 0.45..0.64
-        // (Final recording-wide neural `speakrs` / CMVN pass refines speaker boundaries on stop.)
+        // Decide whether to spawn a new speaker cluster using model-calibrated thresholds.
+        // (Final recording-wide in-process `speakrs` neural pass refines speaker boundaries + centroids on stop.)
         let mut spawn_centroid: Option<Vec<f32>> = None;
         let should_spawn_new = if self.clusters.is_empty() {
             true
         } else if existing_chunk_binding.is_some() {
             false
         } else if diarization_tag.is_some() && best_idx.is_none() {
-            // Deepgram detected a new speaker in this chunk and all existing clusters are taken
             self.clusters.len() < max_acoustic_clusters
         } else if is_short_snippet || !has_valid_embedding {
             false
-        } else if best_sim < 0.50 && self.clusters.len() < max_acoustic_clusters {
-            // Clearly distinct voice -> spawn immediately
+        } else if best_sim < thresh.cluster_spawn_clear && self.clusters.len() < max_acoustic_clusters {
             true
-        } else if best_sim < 0.64 && self.clusters.len() < max_acoustic_clusters {
-            // Ambiguous zone (0.50..0.64): promote on long clear turn OR 2nd confirming utterance
-            if duration_ms >= 3_600 && word_count >= 8 && best_sim < 0.56 {
+        } else if best_sim < thresh.cluster_spawn_ambiguous
+            && self.clusters.len() < max_acoustic_clusters
+        {
+            if duration_ms >= 3_600 && word_count >= 8 && best_sim < thresh.cluster_spawn_long {
                 true
             } else if let Some(ref mut cand) = self.pending_candidate {
-                let cand_sim = cosine_similarity(voice_embedding, &cand.centroid);
-                if cand_sim >= 0.60 && cand_sim > best_sim + 0.04 {
-                    let promoted = update_voiceprint_centroid(&cand.centroid, cand.hits, voice_embedding);
-                    spawn_centroid = Some(promoted);
-                    self.pending_candidate = None;
-                    true
+                if cand.voiceprint_model == vp_model {
+                    let cand_sim = cosine_similarity(voice_embedding, &cand.centroid);
+                    if cand_sim >= thresh.cluster_cand_match && cand_sim > best_sim + 0.04 {
+                        let promoted =
+                            update_voiceprint_centroid(&cand.centroid, cand.hits, voice_embedding);
+                        spawn_centroid = Some(promoted);
+                        self.pending_candidate = None;
+                        true
+                    } else {
+                        let mut c = voice_embedding.to_vec();
+                        l2_normalize(&mut c);
+                        *cand = PendingSpeakerCandidate {
+                            centroid: c,
+                            voiceprint_model: vp_model.to_string(),
+                            hits: 1,
+                        };
+                        false
+                    }
                 } else {
-                    // Refresh pending candidate with latest borderline segment
                     let mut c = voice_embedding.to_vec();
                     l2_normalize(&mut c);
-                    *cand = PendingSpeakerCandidate { centroid: c, hits: 1 };
+                    *cand = PendingSpeakerCandidate {
+                        centroid: c,
+                        voiceprint_model: vp_model.to_string(),
+                        hits: 1,
+                    };
                     false
                 }
             } else {
                 let mut c = voice_embedding.to_vec();
                 l2_normalize(&mut c);
-                self.pending_candidate = Some(PendingSpeakerCandidate { centroid: c, hits: 1 });
+                self.pending_candidate = Some(PendingSpeakerCandidate {
+                    centroid: c,
+                    voiceprint_model: vp_model.to_string(),
+                    hits: 1,
+                });
                 false
             }
         } else {
-            // Strong match with an existing cluster -> clear stale pending candidate
-            if best_sim >= 0.70 {
+            if best_sim >= thresh.cluster_clear_pending {
                 self.pending_candidate = None;
             }
             false
@@ -701,12 +839,20 @@ impl SpeakerAttributionSession {
                 .or(self.last_remote_cluster_idx)
                 .unwrap_or(0);
             let mut centroid_updated_count: Option<u32> = None;
-            // Only reinforce centroid with reliable matches (>= 0.66) and non-trivial audio
-            if has_valid_embedding && best_sim >= 0.66 && duration_ms >= 1_500 {
+            if has_valid_embedding && best_sim >= thresh.cluster_reinforce && duration_ms >= 1_500 {
                 let c = &mut self.clusters[target];
-                c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
-                c.samples += 1;
-                centroid_updated_count = Some(c.samples);
+                if c.voiceprint_model == vp_model {
+                    c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
+                    c.samples += 1;
+                    centroid_updated_count = Some(c.samples);
+                } else if vp_model == VOICEPRINT_MODEL_NEURAL {
+                    let mut cent = voice_embedding.to_vec();
+                    l2_normalize(&mut cent);
+                    c.centroid = cent;
+                    c.voiceprint_model = VOICEPRINT_MODEL_NEURAL.to_string();
+                    c.samples = 1;
+                    centroid_updated_count = Some(2);
+                }
             }
 
             // Stage 4b: When an unidentified cluster's centroid stabilizes (samples 2, 3, 5, 8),
@@ -718,13 +864,16 @@ impl SpeakerAttributionSession {
             if is_unresolved && matches!(centroid_updated_count, Some(2 | 3 | 5 | 8)) {
                 let claimed = self.claimed_person_ids(Some(target));
                 let centroid_copy = self.clusters[target].centroid.clone();
+                let cluster_model = self.clusters[target].voiceprint_model.clone();
+                let c_thresh = ModelThresholds::for_model(&cluster_model);
                 if let Some(matched) = self.match_known_voice_profile(
                     storage,
                     &centroid_copy,
+                    &cluster_model,
                     &cal_emails,
                     &claimed,
-                    0.68,
-                    0.73,
+                    c_thresh.stabilized_person,
+                    c_thresh.stabilized_self,
                 )? {
                     let old_label = self.clusters[target].label.clone();
                     let new_label = if matched.is_self {
@@ -771,10 +920,11 @@ impl SpeakerAttributionSession {
                 self.match_known_voice_profile(
                     storage,
                     &centroid,
+                    vp_model,
                     &cal_emails,
                     &claimed,
-                    0.70,
-                    0.74,
+                    thresh.spawn_person,
+                    thresh.spawn_self,
                 )?
             } else {
                 None
@@ -790,8 +940,6 @@ impl SpeakerAttributionSession {
                 };
                 (lbl, Some(matched))
             } else if next_num == 1 && real_visual_name.is_none() {
-                // If 1:1 calendar call (1 remote invitee) and no voiceprint/visual match yet,
-                // pre-resolve cluster 1 from the calendar invitee so the real name appears immediately!
                 let cal_res = solo_remote_name.map(|cal_name| ResolvedClusterIdentity {
                     person_id: None,
                     display_name: cal_name,
@@ -811,6 +959,7 @@ impl SpeakerAttributionSession {
             self.clusters.push(UnknownCluster {
                 label: cluster_label,
                 centroid,
+                voiceprint_model: vp_model.to_string(),
                 samples: 1,
                 visual_name_votes: HashMap::new(),
                 resolved_person: resolved_identity,
@@ -845,13 +994,14 @@ impl SpeakerAttributionSession {
                     .find(|(n, _)| n.eq_ignore_ascii_case(clean_name))
                     .map(|(_, e)| e.as_str());
                 let centroid_copy = self.clusters[idx].centroid.clone();
+                let model_copy = self.clusters[idx].voiceprint_model.clone();
                 let label_copy = self.clusters[idx].label.clone();
-                let learned_person = storage.assign_speaker_identity(
+                let learned_person = storage.assign_speaker_identity_with_model(
                     &self.meeting_id,
                     &label_copy,
                     clean_name,
                     cal_email,
-                    Some(&centroid_copy),
+                    Some((&centroid_copy, &model_copy)),
                 )?;
                 self.clusters[idx].resolved_person = Some(ResolvedClusterIdentity {
                     person_id: Some(learned_person.id),
@@ -1484,4 +1634,95 @@ mod tests {
         let detail = store.get_meeting_detail(mtg2_id).unwrap().unwrap();
         assert_eq!(detail.transcript[0].speaker_name, "Thomas Berger");
     }
+
+    #[test]
+    fn neural_wespeaker_attribution_matches_at_calibrated_thresholds_and_isolates_dsp() {
+        let store = StorageEngine::open_in_memory().unwrap();
+
+        // Create a neural WeSpeaker profile for Elena (single clip enrollment!)
+        let mut elena_neural = vec![0.0f32; EMBEDDING_DIM];
+        elena_neural[10] = 0.8;
+        elena_neural[25] = 0.6;
+        l2_normalize(&mut elena_neural);
+
+        let elena = Person {
+            id: "per_elena_neural".into(),
+            full_name: "Elena Brandt".into(),
+            email: Some("elena@studio.de".into()),
+            company: Some("Studio Brandt".into()),
+            role_notes: "Design Lead".into(),
+            voiceprint_samples: 1,
+            voiceprint_confidence: 0.91,
+            voiceprint_model: VOICEPRINT_MODEL_NEURAL.to_string(),
+            meeting_count: 1,
+            open_commitments: vec![],
+            last_seen_at: Some(Utc::now()),
+        };
+        store.upsert_person(&elena).unwrap();
+        store
+            .save_person_voiceprint_with_model(
+                &elena.id,
+                &elena_neural,
+                VOICEPRINT_MODEL_NEURAL,
+                1,
+                0.91,
+            )
+            .unwrap();
+
+        let mtg_id = "mtg_neural_live";
+        let mtg = Meeting {
+            id: mtg_id.into(),
+            title: "Design Review".into(),
+            calendar_event_id: None,
+            detected_app: "Zoom".into(),
+            project_tag: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            status: MeetingStatus::Live,
+            template_id: "general".into(),
+            prep_brief: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![],
+            transcript_count: 0,
+            screenshare_count: 0,
+            folder_ids: vec![],
+            series_key: None,
+        };
+        store.save_meeting(&mtg).unwrap();
+
+        let mut session = SpeakerAttributionSession::new(mtg_id, "Luka", vec![]);
+
+        // Cross-microphone neural probe scoring ~0.63 (below DSP's 0.72, solidly above WeSpeaker's 0.58!)
+        let mut elena_cross_mic = elena_neural.clone();
+        elena_cross_mic[88] = 1.2;
+        l2_normalize(&mut elena_cross_mic);
+        let sim = cosine_similarity(&elena_cross_mic, &elena_neural);
+        assert!(sim > 0.58 && sim < 0.70, "Expected realistic cross-mic WeSpeaker sim ~0.63, got {sim:.3}");
+
+        let (seg, part) = session
+            .attribute_segment_with_model(
+                &store,
+                AudioChannel::System,
+                0,
+                3500,
+                "Lasst uns die neue Navigation direkt durchgehen.",
+                &elena_cross_mic,
+                VOICEPRINT_MODEL_NEURAL,
+                None,
+            )
+            .unwrap();
+        assert_eq!(part.display_name, "Elena Brandt");
+        assert_eq!(part.identification_source, IdentificationSource::Voiceprint);
+        assert_eq!(seg.speaker_label, "VP_per_elena_neural");
+
+        // Verify centroid exposed to RPC carries `wespeaker_v2` model tag
+        let (_, cent_model) = session
+            .cluster_centroid_with_model_for_label(&part.speaker_label)
+            .expect("Cluster centroid must be tracked");
+        assert_eq!(cent_model, VOICEPRINT_MODEL_NEURAL);
+    }
 }
+

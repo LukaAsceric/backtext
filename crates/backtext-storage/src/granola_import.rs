@@ -307,6 +307,7 @@ impl StorageEngine {
                         role_notes: "Aus Granola-Export importiert.".to_string(),
                         voiceprint_samples: 0,
                         voiceprint_confidence: 0.0,
+                        voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
                         meeting_count: 1,
                         open_commitments: vec![],
                         last_seen_at: Some(item.started_at),

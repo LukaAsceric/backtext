@@ -12,6 +12,7 @@ import {
   Search,
 } from 'lucide-react';
 import type {
+  DaemonTelemetry,
   Language,
   LearnedPreference,
   UserProfile,
@@ -22,6 +23,7 @@ import { t } from '../lib/i18n';
 interface PersonalizationViewProps {
   lang: Language;
   profile: UserProfile;
+  telemetry?: DaemonTelemetry;
   vocabulary: VocabularyEntry[];
   learnedPreferences: LearnedPreference[];
   onSaveProfile: (profile: UserProfile) => Promise<void>;
@@ -67,6 +69,7 @@ const TONE_PRESETS = [
 export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
   lang,
   profile,
+  telemetry,
   vocabulary,
   learnedPreferences,
   onSaveProfile,
@@ -351,16 +354,32 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
             <div className="section-heading" style={{ marginBottom: 0 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                 <Mic size={15} />
-                {lang === 'de' ? 'Eigenes Stimmprofil (Sprechererkennung)' : 'Acoustic Self-Voiceprint'}
+                {lang === 'de' ? 'Eigenes Stimmprofil (Sprechererkennung)' : 'Neural Self-Voiceprint'}
               </span>
-              <span className={`pill ${profile.has_self_voiceprint ? 'pill-sage' : 'pill-ochre'}`}>
-                {profile.has_self_voiceprint
-                  ? lang === 'de'
-                    ? 'Kalibriert'
-                    : 'Calibrated'
-                  : lang === 'de'
-                    ? 'Nicht kalibriert'
-                    : 'Not calibrated'}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {profile.has_self_voiceprint && (
+                  <span
+                    id="self-voiceprint-model-pill"
+                    className={`pill ${
+                      profile.self_voiceprint_model === 'wespeaker_v2' ? 'pill-sage' : 'pill-ochre'
+                    }`}
+                  >
+                    {profile.self_voiceprint_model === 'wespeaker_v2'
+                      ? 'Neural (WeSpeaker)'
+                      : lang === 'de'
+                        ? 'Akustisch (Legacy)'
+                        : 'Acoustic (Legacy)'}
+                  </span>
+                )}
+                <span className={`pill ${profile.has_self_voiceprint ? 'pill-sage' : 'pill-ochre'}`}>
+                  {profile.has_self_voiceprint
+                    ? lang === 'de'
+                      ? 'Kalibriert'
+                      : 'Calibrated'
+                    : lang === 'de'
+                      ? 'Nicht kalibriert'
+                      : 'Not calibrated'}
+                </span>
               </span>
             </div>
 
@@ -379,9 +398,13 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
                       ? lang === 'de'
                         ? `Aufnahme läuft — bitte jetzt laut vorlesen (${calibrationSecsLeft}s)`
                         : `Recording — please read aloud now (${calibrationSecsLeft}s)`
-                      : lang === 'de'
-                        ? 'Starte die 5-Sekunden-Aufnahme und lies diesen Satz in normaler Lautstärke vor:'
-                        : 'Start the 5-second recording and read this sentence aloud at normal volume:'}
+                      : profile.has_self_voiceprint && profile.self_voiceprint_model !== 'wespeaker_v2'
+                        ? lang === 'de'
+                          ? 'Einmal kurz neu kalibrieren (5s), um auf das neuronale WeSpeaker-Profil umzustellen:'
+                          : 'Recalibrate once (5s) to upgrade to a neural WeSpeaker voiceprint:'
+                        : lang === 'de'
+                          ? 'Eine einzige 5-Sekunden-Aufnahme genügt für ein neuronales WeSpeaker-Stimmprofil:'
+                          : 'A single 5-second recording builds your neural WeSpeaker voiceprint:'}
                   </span>
                 </div>
                 <blockquote className="voiceprint-sample-quote" id="voiceprint-sample-quote">
@@ -429,6 +452,14 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
                         ? '5s Kalibrierung starten'
                         : 'Start 5s Calibration'}
                 </button>
+
+                {telemetry && !telemetry.neural_voiceprints_ready && !calibrating && (
+                  <span className="mono-ts" style={{ color: 'var(--text-muted)', fontSize: 11, textAlign: 'center' }}>
+                    {lang === 'de'
+                      ? 'Lädt WeSpeaker-Modell automatisch'
+                      : 'Auto-downloads WeSpeaker model'}
+                  </span>
+                )}
 
                 {calibrationDone && (
                   <span className="pill pill-sage" id="voiceprint-calibrated-toast">
