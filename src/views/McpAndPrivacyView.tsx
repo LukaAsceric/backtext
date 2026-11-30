@@ -1,11 +1,10 @@
 import React, { useState } from 'react';
-import { Copy, Check, Shield, Terminal, Plus, Trash2, Activity } from 'lucide-react';
+import { Copy, Check, Shield, Terminal, Activity } from 'lucide-react';
 import type {
   Language,
   McpAuditEntry,
   McpClientConfigSnippets,
   McpGovernancePolicy,
-  PrivacyRule,
 } from '../types';
 
 interface McpAndPrivacyViewProps {
@@ -14,11 +13,7 @@ interface McpAndPrivacyViewProps {
   policy: McpGovernancePolicy;
   snippets: McpClientConfigSnippets;
   auditLogs: McpAuditEntry[];
-  privacyRules: PrivacyRule[];
   onSavePolicy: (policy: McpGovernancePolicy) => Promise<void>;
-  onTogglePrivacyRule: (id: string, isEnabled: boolean) => Promise<void>;
-  onAddPrivacyRule: (kind: string, pattern: string, description: string) => Promise<void>;
-  onDeletePrivacyRule: (id: string) => Promise<void>;
 }
 
 export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
@@ -27,16 +22,9 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
   policy,
   snippets,
   auditLogs,
-  privacyRules,
   onSavePolicy,
-  onTogglePrivacyRule,
-  onAddPrivacyRule,
-  onDeletePrivacyRule,
 }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [ruleKind, setRuleKind] = useState('app_bundle');
-  const [rulePattern, setRulePattern] = useState('');
-  const [ruleDesc, setRuleDesc] = useState('');
 
   const copyText = (key: string, val: string) => {
     navigator.clipboard?.writeText(val).catch(() => {});
@@ -50,7 +38,7 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
         <header className="page-header">
           <div>
             <h1 className="page-title">
-              {lang === 'de' ? 'MCP & Datenschutz' : 'MCP & Privacy'}
+              {lang === 'de' ? 'MCP Server' : 'MCP Server'}
             </h1>
           </div>
         </header>
@@ -155,7 +143,7 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
         </section>
       </div>
 
-      {/* Real-time MCP Audit Log (Live Tool Inspector removed per user preference) */}
+      {/* Real-time MCP Audit Log */}
       <section className="surface-sheet" id="mcp-audit-log-section">
         <div className="section-heading">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -209,93 +197,6 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
             </tbody>
           </table>
         )}
-      </section>
-
-      {/* Privacy Blocklist Rules */}
-      <section className="surface-sheet">
-        <h2 className="section-heading">
-          <span>
-            {lang === 'de'
-              ? 'Privacy Shield: Ausgeschlossene Apps, Domains & Fenster'
-              : 'Privacy Shield: Excluded Apps, Domains & Windows'}
-          </span>
-        </h2>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
-          {privacyRules.map((rule) => (
-            <div
-              key={rule.id}
-              className="transcript-row"
-              style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
-            >
-              <div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <span className="pill pill-neutral">{rule.kind}</span>
-                  <code style={{ fontFamily: 'var(--font-mono)', fontSize: 12.5 }}>{rule.pattern}</code>
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 3 }}>
-                  {rule.description}
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <input
-                  type="checkbox"
-                  checked={rule.is_enabled}
-                  onChange={(e) => onTogglePrivacyRule(rule.id, e.target.checked)}
-                />
-                {!rule.is_builtin && (
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    onClick={() => onDeletePrivacyRule(rule.id)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (!rulePattern.trim()) return;
-            await onAddPrivacyRule(ruleKind, rulePattern, ruleDesc || 'Eigene Ausschlussregel');
-            setRulePattern('');
-            setRuleDesc('');
-          }}
-          style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
-        >
-          <select
-            className="select-field"
-            style={{ width: 170 }}
-            value={ruleKind}
-            onChange={(e) => setRuleKind(e.target.value)}
-          >
-            <option value="app_bundle">App / Bundle-ID</option>
-            <option value="domain_pattern">Domain / URL</option>
-            <option value="window_title">Fenstertitel</option>
-          </select>
-          <input
-            className="input-field"
-            style={{ flex: 1, minWidth: 200 }}
-            value={rulePattern}
-            onChange={(e) => setRulePattern(e.target.value)}
-            placeholder="z. B. com.apple.Terminal oder *internal-admin*"
-          />
-          <input
-            className="input-field"
-            style={{ flex: 1, minWidth: 200 }}
-            value={ruleDesc}
-            onChange={(e) => setRuleDesc(e.target.value)}
-            placeholder="Beschreibung"
-          />
-          <button type="submit" className="btn">
-            <Plus size={14} />
-            Regel hinzufügen
-          </button>
-        </form>
       </section>
     </div>
   );

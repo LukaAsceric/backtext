@@ -1,3 +1,4 @@
+pub mod granola_import;
 pub mod secrets;
 pub mod seed;
 
@@ -52,6 +53,29 @@ fn sanitize_fts_query(raw: &str) -> String {
         .map(|t| format!("\"{}\"*", t.replace('"', "")))
         .collect();
     tokens.join(" OR ")
+}
+
+/// Extracts a clean lowercase hostname (without scheme, path, port, wildcards, or `www.`) from a URL or domain pattern.
+pub fn normalize_domain_from_url(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(idx) = s.find("://") {
+        s = s[idx + 3..].to_string();
+    }
+    if let Some(idx) = s.find(['/', '?', '#']) {
+        s.truncate(idx);
+    }
+    if let Some(idx) = s.find(':') {
+        s.truncate(idx);
+    }
+    let cleaned = s.trim_matches(|c: char| c == '*' || c == '.' || c.is_whitespace());
+    let cleaned = cleaned.strip_prefix("www.").unwrap_or(cleaned);
+    if cleaned.len() < 3 || !cleaned.contains('.') || cleaned.contains(' ') {
+        return None;
+    }
+    Some(cleaned.to_string())
 }
 
 fn file_is_plaintext_sqlite(path: &Path) -> bool {
@@ -129,6 +153,11 @@ impl StorageEngine {
             "ALTER TABLE user_profile ADD COLUMN meeting_content_width TEXT NOT NULL DEFAULT 'standard'",
             [],
         );
+        // Idempotent v1.3.0 column migration for speaker cluster acoustic voiceprints
+        let _ = conn.execute(
+            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_blob BLOB",
+            [],
+        );
 
         let engine = Self {
             db_path,
@@ -145,6 +174,10 @@ impl StorageEngine {
         conn.execute_batch(SCHEMA_SQL)?;
         let _ = conn.execute(
             "ALTER TABLE user_profile ADD COLUMN meeting_content_width TEXT NOT NULL DEFAULT 'standard'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_blob BLOB",
             [],
         );
         let engine = Self {
@@ -809,15 +842,232 @@ impl StorageEngine {
         Ok(rows)
     }
 
+    pub fn save_meeting_participant_voiceprint(
+        &self,
+        meeting_id: &str,
+        speaker_label: &str,
+        embedding: &[f32],
+    ) -> Result<()> {
+        let norm_sq: f32 = embedding.iter().map(|x| x * x).sum();
+        if embedding.is_empty() || norm_sq <= 0.05 {
+            return Ok(());
+        }
+        let mut normalized = embedding.to_vec();
+        l2_normalize(&mut normalized);
+        let blob = encode_f32_vec(&normalized);
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE meeting_participants SET voiceprint_blob = ?3
+             WHERE meeting_id = ?1 AND speaker_label = ?2",
+            params![meeting_id, speaker_label, blob],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_meeting_participant_voiceprint(
+        &self,
+        meeting_id: &str,
+        speaker_label: &str,
+    ) -> Result<Option<Vec<f32>>> {
+        let conn = self.conn.lock();
+        let blob_opt: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT voiceprint_blob FROM meeting_participants
+                 WHERE meeting_id = ?1 AND speaker_label = ?2",
+                params![meeting_id, speaker_label],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(Some(blob)) = blob_opt {
+            let vec = decode_f32_vec(&blob);
+            let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
+            if norm_sq > 0.05 {
+                return Ok(Some(vec));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Retroactively promotes an unidentified cluster (e.g. `SPK_1`) across all segments
+    /// and participant metadata once its stabilized acoustic centroid matches a known voiceprint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_meeting_speaker_cluster(
+        &self,
+        meeting_id: &str,
+        old_label: &str,
+        new_label: &str,
+        display_name: &str,
+        person_id: Option<&str>,
+        email: Option<&str>,
+        is_self: bool,
+        source: IdentificationSource,
+        confidence: f32,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        if old_label != new_label {
+            // Merge into existing target participant row if present, preserving talk time & acoustic centroid
+            let existing_target: Option<(i64, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT talk_time_ms, voiceprint_blob FROM meeting_participants
+                     WHERE meeting_id = ?1 AND speaker_label = ?2",
+                    params![meeting_id, new_label],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let old_row: Option<(i64, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT talk_time_ms, voiceprint_blob FROM meeting_participants
+                     WHERE meeting_id = ?1 AND speaker_label = ?2",
+                    params![meeting_id, old_label],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            if let Some((target_talk, target_vp)) = existing_target {
+                let (old_talk, old_vp) = old_row.unwrap_or((0, None));
+                let merged_vp = target_vp.or(old_vp);
+                conn.execute(
+                    "UPDATE meeting_participants
+                     SET display_name = ?3,
+                         person_id = COALESCE(?4, person_id),
+                         email = COALESCE(?5, email),
+                         is_self = ?6,
+                         identification_source = ?7,
+                         confidence = MAX(confidence, ?8),
+                         talk_time_ms = ?9,
+                         voiceprint_blob = COALESCE(?10, voiceprint_blob)
+                     WHERE meeting_id = ?1 AND speaker_label = ?2",
+                    params![
+                        meeting_id,
+                        new_label,
+                        display_name,
+                        person_id,
+                        email,
+                        is_self as i64,
+                        source.as_str(),
+                        confidence,
+                        target_talk + old_talk,
+                        merged_vp,
+                    ],
+                )?;
+                conn.execute(
+                    "DELETE FROM meeting_participants WHERE meeting_id = ?1 AND speaker_label = ?2",
+                    params![meeting_id, old_label],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE meeting_participants
+                     SET speaker_label = ?3,
+                         display_name = ?4,
+                         person_id = COALESCE(?5, person_id),
+                         email = COALESCE(?6, email),
+                         is_self = ?7,
+                         identification_source = ?8,
+                         confidence = MAX(confidence, ?9)
+                     WHERE meeting_id = ?1 AND speaker_label = ?2",
+                    params![
+                        meeting_id,
+                        old_label,
+                        new_label,
+                        display_name,
+                        person_id,
+                        email,
+                        is_self as i64,
+                        source.as_str(),
+                        confidence,
+                    ],
+                )?;
+            }
+        } else {
+            conn.execute(
+                "UPDATE meeting_participants
+                 SET display_name = ?3,
+                     person_id = COALESCE(?4, person_id),
+                     email = COALESCE(?5, email),
+                     is_self = ?6,
+                     identification_source = ?7,
+                     confidence = MAX(confidence, ?8)
+                 WHERE meeting_id = ?1 AND speaker_label = ?2",
+                params![
+                    meeting_id,
+                    old_label,
+                    display_name,
+                    person_id,
+                    email,
+                    is_self as i64,
+                    source.as_str(),
+                    confidence,
+                ],
+            )?;
+        }
+
+        conn.execute(
+            "UPDATE transcript_segments
+             SET speaker_label = ?3, speaker_name = ?4, person_id = COALESCE(?5, person_id)
+             WHERE meeting_id = ?1 AND speaker_label = ?2",
+            params![meeting_id, old_label, new_label, display_name, person_id],
+        )?;
+        Ok(())
+    }
+
+    /// Checks whether a probe embedding matches the user's own calibrated `self_voiceprint`.
+    pub fn match_self_voiceprint(
+        &self,
+        sample_embedding: &[f32],
+        threshold: f32,
+    ) -> Result<Option<(String, f32)>> {
+        let probe_norm: f32 = sample_embedding.iter().map(|x| x * x).sum();
+        if sample_embedding.is_empty() || probe_norm <= 0.05 {
+            return Ok(None);
+        }
+        let profile = self.get_user_profile()?;
+        if let Some(ref self_vp) = profile.self_voiceprint {
+            let vp_norm: f32 = self_vp.iter().map(|x| x * x).sum();
+            if vp_norm > 0.05 {
+                let sim = cosine_similarity(sample_embedding, self_vp);
+                if sim >= threshold {
+                    return Ok(Some((profile.display_name, sim)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn match_voiceprint(
         &self,
         sample_embedding: &[f32],
         calendar_emails: &[String],
         threshold: f32,
     ) -> Result<Option<(Person, f32)>> {
+        self.match_voiceprint_excluding(sample_embedding, calendar_emails, &[], threshold)
+    }
+
+    /// Matches an acoustic embedding against all enrolled Person voiceprints (optionally excluding
+    /// person IDs already assigned to other speakers in the same meeting), enforcing a margin
+    /// guard against ambiguous runner-up matches.
+    pub fn match_voiceprint_excluding(
+        &self,
+        sample_embedding: &[f32],
+        calendar_emails: &[String],
+        excluded_person_ids: &[String],
+        threshold: f32,
+    ) -> Result<Option<(Person, f32)>> {
+        let probe_norm: f32 = sample_embedding.iter().map(|x| x * x).sum();
+        if sample_embedding.is_empty() || probe_norm <= 0.05 {
+            return Ok(None);
+        }
         let candidates = self.list_person_voiceprints()?;
         let mut best: Option<(Person, f32)> = None;
+        let mut second_best_sim: f32 = -1.0;
+
         for (person, vp) in candidates {
+            if excluded_person_ids.iter().any(|id| id == &person.id) {
+                continue;
+            }
+            let vp_norm: f32 = vp.iter().map(|x| x * x).sum();
+            if vp_norm <= 0.05 {
+                continue;
+            }
             let mut sim = cosine_similarity(sample_embedding, &vp);
             // Calendar attendee prior boost (+0.05) when person is invited to the call
             if let Some(ref email) = person.email {
@@ -828,17 +1078,32 @@ impl StorageEngine {
                     sim = (sim + 0.05).min(0.99);
                 }
             }
-            if sim >= threshold {
-                if best.as_ref().map(|(_, b)| sim > *b).unwrap_or(true) {
-                    best = Some((person, sim));
+            if best.as_ref().map(|(_, b)| sim > *b).unwrap_or(true) {
+                if let Some((_, prev_best)) = best {
+                    second_best_sim = second_best_sim.max(prev_best);
+                }
+                best = Some((person, sim));
+            } else {
+                second_best_sim = second_best_sim.max(sim);
+            }
+        }
+
+        if let Some((person, best_sim)) = best {
+            if best_sim >= threshold {
+                // Guard against ambiguous near-ties between two different enrolled profiles
+                let clear_margin = second_best_sim < 0.0
+                    || best_sim >= 0.84
+                    || (best_sim - second_best_sim) >= 0.035;
+                if clear_margin {
+                    return Ok(Some((person, best_sim)));
                 }
             }
         }
-        Ok(best)
+        Ok(None)
     }
 
     /// Renames a speaker cluster across a meeting, links or creates the Person record,
-    /// and updates the person's learned voiceprint centroid.
+    /// and updates the person's learned acoustic voiceprint centroid whenever real audio exists.
     pub fn assign_speaker_identity(
         &self,
         meeting_id: &str,
@@ -847,6 +1112,15 @@ impl StorageEngine {
         person_email: Option<&str>,
         sample_embedding: Option<&[f32]>,
     ) -> Result<Person> {
+        // Resolve real acoustic embedding from explicit argument or persisted meeting participant centroid
+        let explicit_valid = sample_embedding
+            .filter(|s| s.iter().map(|x| x * x).sum::<f32>() > 0.05)
+            .map(|s| s.to_vec());
+        let resolved_embedding = match explicit_valid {
+            Some(v) => Some(v),
+            None => self.get_meeting_participant_voiceprint(meeting_id, speaker_label)?,
+        };
+
         let existing = self
             .list_persons()?
             .into_iter()
@@ -866,8 +1140,8 @@ impl StorageEngine {
                 email: person_email.map(|s| s.to_string()),
                 company: None,
                 role_notes: "Aus Meeting-Sprecher-Zuordnung gelernt.".into(),
-                voiceprint_samples: 1,
-                voiceprint_confidence: 0.88,
+                voiceprint_samples: 0,
+                voiceprint_confidence: 0.0,
                 meeting_count: 1,
                 open_commitments: vec![],
                 last_seen_at: Some(Utc::now()),
@@ -876,26 +1150,25 @@ impl StorageEngine {
             p
         };
 
-        // Update learned voiceprint centroid
-        let new_vec = sample_embedding
-            .map(|s| s.to_vec())
-            .unwrap_or_else(|| embed_text_local_256(&format!("voiceprint::{}", person.full_name)));
+        // Only update learned voiceprint centroid with genuine acoustic audio embeddings
+        // (never overwrite or seed with fake text-hashed vectors!).
+        if let Some(new_vec) = resolved_embedding {
+            let current_vp = self
+                .list_person_voiceprints()?
+                .into_iter()
+                .find(|(p, _)| p.id == person.id)
+                .map(|(_, v)| v);
 
-        let current_vp = self
-            .list_person_voiceprints()?
-            .into_iter()
-            .find(|(p, _)| p.id == person.id)
-            .map(|(_, v)| v);
-
-        let (merged_vp, new_count) = match current_vp {
-            Some(old) => (
-                update_voiceprint_centroid(&old, person.voiceprint_samples, &new_vec),
-                person.voiceprint_samples + 1,
-            ),
-            None => (new_vec, 1),
-        };
-        let conf = (0.82 + (new_count as f32 * 0.02)).min(0.98);
-        self.save_person_voiceprint(&person.id, &merged_vp, new_count, conf)?;
+            let (merged_vp, new_count) = match current_vp {
+                Some(old) => (
+                    update_voiceprint_centroid(&old, person.voiceprint_samples.max(1), &new_vec),
+                    person.voiceprint_samples + 1,
+                ),
+                None => (new_vec, 1),
+            };
+            let conf = (0.82 + (new_count as f32 * 0.02)).min(0.98);
+            self.save_person_voiceprint(&person.id, &merged_vp, new_count, conf)?;
+        }
 
         {
             let conn = self.conn.lock();
@@ -2393,6 +2666,68 @@ impl StorageEngine {
             params![id],
         )?;
         Ok(())
+    }
+
+    pub fn get_privacy_shield_settings(&self) -> Result<PrivacyShieldSettings> {
+        let conn = self.conn.lock();
+        let opt: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'privacy_shield_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(opt
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn save_privacy_shield_settings(&self, settings: &PrivacyShieldSettings) -> Result<()> {
+        let val = serde_json::to_string(settings)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('privacy_shield_settings', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![val, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns distinct `(app_name, app_bundle_id)` pairs and distinct normalized website domains
+    /// previously observed in ambient context snapshots.
+    pub fn list_seen_context_apps_and_domains(&self) -> Result<(Vec<(String, String)>, Vec<String>)> {
+        let conn = self.conn.lock();
+        let mut apps: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT app_name, app_bundle_id FROM context_snapshots
+                 WHERE TRIM(app_name) != '' ORDER BY app_name ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok());
+            apps.extend(rows);
+        }
+        let mut domains: Vec<String> = Vec::new();
+        let mut seen_dom: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT browser_url FROM context_snapshots
+                 WHERE browser_url IS NOT NULL AND TRIM(browser_url) != ''",
+            )?;
+            let urls = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok());
+            for raw in urls {
+                if let Some(host) = normalize_domain_from_url(&raw) {
+                    if seen_dom.insert(host.clone()) {
+                        domains.push(host);
+                    }
+                }
+            }
+        }
+        domains.sort();
+        Ok((apps, domains))
     }
 
     pub fn get_mcp_policy(&self) -> Result<McpGovernancePolicy> {

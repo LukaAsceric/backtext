@@ -6,8 +6,9 @@ use backtext_ai::{
     EnhancedMeetingResult, HybridAiEngine,
 };
 use backtext_context::{
-    compact_snapshots_to_episode, evaluate_clipboard_capture, evaluate_context_candidate,
-    preview_filter_on_sample, FilterDecision, RawContextCandidate, ScrubberPreview,
+    compact_snapshots_to_episode, evaluate_clipboard_capture_with_shield,
+    evaluate_context_candidate_with_shield, preview_filter_on_sample_with_shield, FilterDecision,
+    RawContextCandidate, ScrubberPreview,
 };
 use backtext_core::*;
 use backtext_mcp::{McpClientConfigSnippets, McpServer};
@@ -21,6 +22,7 @@ use backtext_platform::{
     default_platform_sensors, fetch_and_parse_ics_url, DictationCaptureSession,
     DictationPreviewEvent, DualAudioStreamEvent, PermissionStatus, PlatformSensors,
 };
+use backtext_storage::granola_import::detect_local_granola_cache_path;
 use backtext_storage::secrets::{
     KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_GROQ, KEY_OPENAI, KEY_OPENROUTER, KEY_PRIMALABS,
 };
@@ -187,6 +189,7 @@ pub struct BootstrapPayload {
     pub persons: Vec<Person>,
     pub recipes: Vec<Recipe>,
     pub privacy_rules: Vec<PrivacyRule>,
+    pub privacy_shield: PrivacyShieldState,
     pub vocabulary: Vec<VocabularyEntry>,
     pub learned_preferences: Vec<LearnedPreference>,
     pub calendar_feeds: Vec<CalendarFeedConfig>,
@@ -281,6 +284,7 @@ impl AppController {
             claude_cli_detected: detect_subscription_cli_path("claude").is_some(),
             codex_cli_detected: detect_subscription_cli_path("codex").is_some(),
             antigravity_cli_detected: detect_subscription_cli_path("agy").is_some(),
+            local_granola_cache_detected: detect_local_granola_cache_path().is_some(),
         };
 
         Ok(Self {
@@ -322,6 +326,7 @@ impl AppController {
         guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
         guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
         guard.antigravity_cli_detected = detect_subscription_cli_path("agy").is_some();
+        guard.local_granola_cache_detected = detect_local_granola_cache_path().is_some();
         guard.clone()
     }
 
@@ -349,6 +354,7 @@ impl AppController {
             persons: self.storage.list_persons()?,
             recipes: self.storage.list_recipes()?,
             privacy_rules: self.storage.list_privacy_rules()?,
+            privacy_shield: crate::privacy_shield::build_privacy_shield_state(&self.storage)?,
             vocabulary: self.storage.list_vocabulary()?,
             learned_preferences: self.storage.list_learned_preferences()?,
             calendar_feeds: self.storage.list_calendar_feeds()?,
@@ -957,6 +963,9 @@ impl AppController {
                         &seg_vp,
                         hint,
                     )?;
+                    let cluster_centroid = rt
+                        .attribution
+                        .cluster_centroid_for_label(&participant.speaker_label);
                     let (final_seg, is_update) = coalesce_or_commit(rt, seg);
                     drop(sessions);
 
@@ -972,6 +981,13 @@ impl AppController {
                     if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
                         upsert_participant_vec(&mut detail.meeting.participants, participant.clone());
                         self.storage.save_meeting(&detail.meeting)?;
+                        if let Some(ref cent) = cluster_centroid {
+                            let _ = self.storage.save_meeting_participant_voiceprint(
+                                meeting_id,
+                                &participant.speaker_label,
+                                cent,
+                            );
+                        }
                         self.events.publish(BacktextEvent::ParticipantUpdated {
                             meeting_id: meeting_id.to_string(),
                             participant,
@@ -1861,7 +1877,15 @@ impl AppController {
             is_secure_field_focused: false,
         };
 
-        let decision = evaluate_context_candidate(candidate, prev.as_ref(), &rules, &profile, &vocab);
+        let shield = self.storage.get_privacy_shield_settings()?;
+        let decision = evaluate_context_candidate_with_shield(
+            candidate,
+            prev.as_ref(),
+            &rules,
+            &shield,
+            &profile,
+            &vocab,
+        );
         if let FilterDecision::Accepted { ref snapshot } = decision {
             self.storage.insert_context_snapshot(snapshot)?;
             let recent = self.storage.list_recent_snapshots(4)?;
@@ -1877,12 +1901,13 @@ impl AppController {
                 .into_iter()
                 .next()
                 .map(|c| c.content_hash);
-            if let Some(item) = evaluate_clipboard_capture(
+            if let Some(item) = evaluate_clipboard_capture_with_shield(
                 &app_name,
                 &clip,
                 false,
                 prev_hash.as_deref(),
                 &rules,
+                &shield,
                 &profile,
                 &vocab,
             ) {
@@ -1901,14 +1926,16 @@ impl AppController {
         raw_text: &str,
     ) -> Result<ScrubberPreview> {
         let rules = self.storage.list_privacy_rules()?;
+        let shield = self.storage.get_privacy_shield_settings()?;
         let profile = self.storage.get_user_profile()?;
         let vocab = self.storage.list_vocabulary()?;
-        Ok(preview_filter_on_sample(
+        Ok(preview_filter_on_sample_with_shield(
             app_name,
             window_title,
             browser_url,
             raw_text,
             &rules,
+            &shield,
             &profile,
             &vocab,
         ))
@@ -2234,9 +2261,30 @@ impl AppController {
                 let label = args.get("speakerLabel").and_then(|v| v.as_str()).unwrap_or("");
                 let name = args.get("personName").and_then(|v| v.as_str()).unwrap_or("");
                 let email = args.get("email").and_then(|v| v.as_str());
-                let _person = self
-                    .storage
-                    .assign_speaker_identity(mid, label, name, email, None)?;
+                let live_vp = {
+                    let sessions = self.live_sessions.lock();
+                    sessions
+                        .get(mid)
+                        .and_then(|rt| rt.attribution.cluster_centroid_for_label(label))
+                };
+                let person = self.storage.assign_speaker_identity(
+                    mid,
+                    label,
+                    name,
+                    email,
+                    live_vp.as_deref(),
+                )?;
+                {
+                    let mut sessions = self.live_sessions.lock();
+                    if let Some(rt) = sessions.get_mut(mid) {
+                        rt.attribution.mark_cluster_resolved(
+                            label,
+                            Some(person.id.clone()),
+                            person.full_name.clone(),
+                            person.email.clone(),
+                        );
+                    }
+                }
                 Ok(serde_json::to_value(self.storage.get_meeting_detail(mid)?)?)
             }
             "add_meeting_participant" => {
@@ -2696,6 +2744,142 @@ impl AppController {
                 self.storage.delete_privacy_rule(id)?;
                 Ok(serde_json::to_value(self.storage.list_privacy_rules()?)?)
             }
+            "get_privacy_shield_state" => Ok(serde_json::to_value(
+                crate::privacy_shield::build_privacy_shield_state(&self.storage)?,
+            )?),
+            "save_privacy_shield_settings" => {
+                let mut current = self.storage.get_privacy_shield_settings()?;
+                if let Some(mode) = args.get("captureMode").and_then(|v| v.as_str()) {
+                    current.capture_mode = if mode == "only_included" {
+                        "only_included".to_string()
+                    } else {
+                        "all_except_excluded".to_string()
+                    };
+                }
+                if let Some(scrub) = args.get("scrubSecretsEnabled").and_then(|v| v.as_bool()) {
+                    current.scrub_secrets_enabled = scrub;
+                }
+                self.storage.save_privacy_shield_settings(&current)?;
+                let shield = crate::privacy_shield::build_privacy_shield_state(&self.storage)?;
+                Ok(serde_json::json!({
+                    "privacy_shield": shield,
+                    "privacy_rules": self.storage.list_privacy_rules()?
+                }))
+            }
+            "set_privacy_app_included" => {
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let bundle_id = args.get("bundleId").and_then(|v| v.as_str()).unwrap_or("");
+                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(true);
+                let shield = crate::privacy_shield::set_privacy_app_included(
+                    &self.storage,
+                    name,
+                    bundle_id,
+                    included,
+                )?;
+                Ok(serde_json::json!({
+                    "privacy_shield": shield,
+                    "privacy_rules": self.storage.list_privacy_rules()?
+                }))
+            }
+            "set_privacy_website_included" => {
+                let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(true);
+                let shield = crate::privacy_shield::set_privacy_website_included(
+                    &self.storage,
+                    domain,
+                    included,
+                )?;
+                Ok(serde_json::json!({
+                    "privacy_shield": shield,
+                    "privacy_rules": self.storage.list_privacy_rules()?
+                }))
+            }
+            "add_privacy_app" => {
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let bundle_id = args.get("bundleId").and_then(|v| v.as_str());
+                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
+                let shield = crate::privacy_shield::add_privacy_app(
+                    &self.storage,
+                    name,
+                    bundle_id,
+                    included,
+                )?;
+                Ok(serde_json::json!({
+                    "privacy_shield": shield,
+                    "privacy_rules": self.storage.list_privacy_rules()?
+                }))
+            }
+            "add_privacy_website" => {
+                let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
+                let shield = crate::privacy_shield::add_privacy_website(
+                    &self.storage,
+                    domain,
+                    included,
+                )?;
+                Ok(serde_json::json!({
+                    "privacy_shield": shield,
+                    "privacy_rules": self.storage.list_privacy_rules()?
+                }))
+            }
+            "remove_privacy_custom_item" => {
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("app");
+                let rule_id = args.get("ruleId").and_then(|v| v.as_str());
+                let identifier = args.get("identifier").and_then(|v| v.as_str()).unwrap_or("");
+                let shield = crate::privacy_shield::remove_privacy_custom_item(
+                    &self.storage,
+                    kind,
+                    rule_id,
+                    identifier,
+                )?;
+                Ok(serde_json::json!({
+                    "privacy_shield": shield,
+                    "privacy_rules": self.storage.list_privacy_rules()?
+                }))
+            }
+            "import_granola_files" => {
+                let files: Vec<GranolaImportFile> =
+                    serde_json::from_value(args.get("files").cloned().unwrap_or(serde_json::json!([])))?;
+                let target_folder_id = args
+                    .get("targetFolderId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let result = self.storage.import_granola_files(&files, target_folder_id)?;
+                Ok(serde_json::json!({
+                    "result": result,
+                    "meetings": self.storage.list_meetings()?,
+                    "folders": self.storage.list_meeting_folders()?,
+                    "persons": self.storage.list_persons()?
+                }))
+            }
+            "import_local_granola_cache" => {
+                let Some(cache_path) = detect_local_granola_cache_path() else {
+                    anyhow::bail!(
+                        "Kein lokaler Granola-Cache unter ~/Library/Application Support/Granola gefunden."
+                    );
+                };
+                let content = std::fs::read_to_string(&cache_path)?;
+                let target_folder_id = args
+                    .get("targetFolderId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let file = GranolaImportFile {
+                    name: cache_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("cache-v3.json")
+                        .to_string(),
+                    content_utf8: Some(content),
+                    content_base64: None,
+                };
+                let result = self.storage.import_granola_files(&[file], target_folder_id)?;
+                Ok(serde_json::json!({
+                    "result": result,
+                    "meetings": self.storage.list_meetings()?,
+                    "folders": self.storage.list_meeting_folders()?,
+                    "persons": self.storage.list_persons()?
+                }))
+            }
             "save_mcp_policy" => {
                 let pol: McpGovernancePolicy =
                     serde_json::from_value(args.get("policy").cloned().unwrap_or_default())?;
@@ -2884,13 +3068,16 @@ fn finalize_recording_wide_diarization(
         display_name: String,
         person_id: Option<String>,
         email: Option<String>,
+        is_self: bool,
         source: IdentificationSource,
         confidence: f32,
         talk_time_ms: u64,
+        centroid: Option<Vec<f32>>,
     }
 
     let mut resolved: Vec<ResolvedSpeaker> = Vec::with_capacity(num_speakers);
-    let mut used_person_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut used_person_ids: Vec<String> = Vec::new();
+    let mut used_self = false;
 
     for spk_idx in 0..num_speakers {
         let mut centroid = vec![0.0f32; EMBEDDING_DIM];
@@ -2931,28 +3118,81 @@ fn finalize_recording_wide_diarization(
             display_name: format!("Sprecher {}", spk_idx + 1),
             person_id: None,
             email: None,
+            is_self: false,
             source: IdentificationSource::UnidentifiedCluster,
             confidence: if used_neural { 0.92 } else { 0.80 },
             talk_time_ms: talk_ms,
+            centroid: if weight_sum > 0.0 {
+                Some(centroid.clone())
+            } else {
+                None
+            },
         };
 
-        // 1. Match saved voiceprints (avoid assigning the exact same Person to two distinct speakers)
+        // 1. Automatically match saved voiceprints (enrolled persons + calibrated self profile)
         if weight_sum > 0.0 {
-            if let Ok(Some((person, sim))) = storage.match_voiceprint(&centroid, &cal_emails, 0.78) {
-                if !used_person_ids.contains(&person.id) {
-                    used_person_ids.insert(person.id.clone());
+            let person_hit = storage
+                .match_voiceprint_excluding(&centroid, &cal_emails, &used_person_ids, 0.68)
+                .ok()
+                .flatten();
+            let self_hit = if !used_self {
+                storage.match_self_voiceprint(&centroid, 0.73).ok().flatten()
+            } else {
+                None
+            };
+
+            match (person_hit, self_hit) {
+                (Some((_person, p_sim)), Some((self_name, s_sim))) if s_sim > p_sim + 0.02 => {
+                    used_self = true;
+                    spk.label = "SELF".to_string();
+                    spk.display_name = format!("{self_name} (Ich)");
+                    spk.is_self = true;
+                    spk.source = IdentificationSource::Voiceprint;
+                    spk.confidence = s_sim;
+                }
+                (Some((person, p_sim)), _) => {
+                    used_person_ids.push(person.id.clone());
+                    // Slowly reinforce the known person's voiceprint with this clean multi-utterance centroid
+                    if p_sim >= 0.80 {
+                        if let Ok(vps) = storage.list_person_voiceprints() {
+                            if let Some((_, old_vp)) =
+                                vps.into_iter().find(|(p, _)| p.id == person.id)
+                            {
+                                let updated = update_voiceprint_centroid(
+                                    &old_vp,
+                                    person.voiceprint_samples.max(1),
+                                    &centroid,
+                                );
+                                let _ = storage.save_person_voiceprint(
+                                    &person.id,
+                                    &updated,
+                                    person.voiceprint_samples + 1,
+                                    p_sim.max(person.voiceprint_confidence),
+                                );
+                            }
+                        }
+                    }
                     spk.label = format!("VP_{}", person.id);
                     spk.display_name = person.full_name;
                     spk.person_id = Some(person.id);
                     spk.email = person.email;
                     spk.source = IdentificationSource::Voiceprint;
-                    spk.confidence = sim;
+                    spk.confidence = p_sim;
                 }
+                (None, Some((self_name, s_sim))) => {
+                    used_self = true;
+                    spk.label = "SELF".to_string();
+                    spk.display_name = format!("{self_name} (Ich)");
+                    spk.is_self = true;
+                    spk.source = IdentificationSource::Voiceprint;
+                    spk.confidence = s_sim;
+                }
+                (None, None) => {}
             }
         }
 
         // 2. Fall back to dominant visual active-speaker tile if available
-        if spk.person_id.is_none() {
+        if spk.person_id.is_none() && !spk.is_self {
             if let Some((best_visual, &votes)) = visual_votes.iter().max_by_key(|(_, &v)| v) {
                 if votes >= 2 {
                     spk.display_name = best_visual.clone();
@@ -2964,6 +3204,7 @@ fn finalize_recording_wide_diarization(
 
         // 3. Solo 1:1 calendar prior if exactly 1 remote speaker & 1 calendar invitee
         if spk.person_id.is_none()
+            && !spk.is_self
             && spk.source == IdentificationSource::UnidentifiedCluster
             && num_speakers == 1
             && rt.calendar_attendees.len() == 1
@@ -3016,6 +3257,11 @@ fn finalize_recording_wide_diarization(
         coalesced.push(seg);
     }
 
+    let centroids_to_save: Vec<(String, Vec<f32>)> = resolved
+        .iter()
+        .filter_map(|s| s.centroid.as_ref().map(|c| (s.label.clone(), c.clone())))
+        .collect();
+
     let participants: Vec<MeetingParticipant> = resolved
         .into_iter()
         .map(|s| MeetingParticipant {
@@ -3023,7 +3269,7 @@ fn finalize_recording_wide_diarization(
             display_name: s.display_name,
             person_id: s.person_id,
             email: s.email,
-            is_self: false,
+            is_self: s.is_self,
             identification_source: s.source,
             confidence: s.confidence,
             talk_time_ms: s.talk_time_ms,
@@ -3036,6 +3282,13 @@ fn finalize_recording_wide_diarization(
         &coalesced,
         &participants,
     )?;
+
+    // Persist every speaker cluster's acoustic centroid so renaming any speaker after the call
+    // immediately enrolls their genuine voiceprint for future automatic recognition!
+    for (label, cent) in centroids_to_save {
+        let _ = storage.save_meeting_participant_voiceprint(meeting_id, &label, &cent);
+    }
+
     Ok(num_speakers)
 }
 

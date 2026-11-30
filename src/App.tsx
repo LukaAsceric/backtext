@@ -22,6 +22,8 @@ import type {
   ChatMessage,
   ChatScope,
   DictationEntry,
+  GranolaImportFile,
+  GranolaImportResult,
   Language,
   McpGovernancePolicy,
   Meeting,
@@ -33,6 +35,7 @@ import type {
   PermissionStatus,
   Person,
   PrivacyRule,
+  PrivacyShieldState,
   ProviderTestResult,
   Recipe,
   RecordingAudioLevel,
@@ -68,6 +71,7 @@ import { PersonalizationView } from './views/PersonalizationView';
 import { SettingsView, type SettingsTab } from './views/SettingsView';
 import { HoverModal } from './components/HoverModal';
 import { DictationHud } from './components/DictationHud';
+import { GranolaImportModal } from './components/GranolaImportModal';
 
 type NavKey =
   | 'today'
@@ -96,6 +100,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [activeNav, setActiveNav] = useState<NavKey>('today');
   const [recipesInitialTab, setRecipesInitialTab] = useState<'recipes' | 'templates'>('recipes');
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
+  const [granolaImportOpen, setGranolaImportOpen] = useState(false);
   const [navCollapsed, setNavCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 1080 : false,
   );
@@ -1174,6 +1179,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
             }}
             onOpenSettings={() => setActiveNav('settings')}
+            onOpenGranolaImport={() => setGranolaImportOpen(true)}
           />
         )}
 
@@ -1362,7 +1368,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             mcpPolicy={data.mcp_policy}
             mcpSnippets={data.mcp_snippets}
             mcpAuditLogs={data.mcp_audit_logs}
-            privacyRules={data.privacy_rules}
+            privacyShield={data.privacy_shield}
             onSaveProfile={async (profile: UserProfile) => {
               const saved = await callRpc<UserProfile>('save_user_profile', { profile });
               setData((prev) => (prev ? { ...prev, profile: saved } : prev));
@@ -1448,6 +1454,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await callRpc('sync_calendars');
               await refreshBootstrap();
             }}
+            onOpenGranolaImport={() => setGranolaImportOpen(true)}
             onToggleAutostart={async (enabled) => {
               const active = await setNativeAutostart(enabled);
               setData((prev) =>
@@ -1491,9 +1498,102 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               const saved = await callRpc<McpGovernancePolicy>('save_mcp_policy', { policy });
               setData((prev) => (prev ? { ...prev, mcp_policy: saved } : prev));
             }}
+            onUpdatePrivacyShieldSettings={async (patch) => {
+              const resp = await callRpc<{
+                privacy_shield: PrivacyShieldState;
+                privacy_rules: PrivacyRule[];
+              }>('save_privacy_shield_settings', patch);
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      privacy_shield: resp.privacy_shield,
+                      privacy_rules: resp.privacy_rules,
+                    }
+                  : prev,
+              );
+            }}
+            onTogglePrivacyApp={async (name, bundleId, included) => {
+              const resp = await callRpc<{
+                privacy_shield: PrivacyShieldState;
+                privacy_rules: PrivacyRule[];
+              }>('set_privacy_app_included', { name, bundleId, included });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      privacy_shield: resp.privacy_shield,
+                      privacy_rules: resp.privacy_rules,
+                    }
+                  : prev,
+              );
+            }}
+            onTogglePrivacyWebsite={async (domain, included) => {
+              const resp = await callRpc<{
+                privacy_shield: PrivacyShieldState;
+                privacy_rules: PrivacyRule[];
+              }>('set_privacy_website_included', { domain, included });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      privacy_shield: resp.privacy_shield,
+                      privacy_rules: resp.privacy_rules,
+                    }
+                  : prev,
+              );
+            }}
+            onAddPrivacyApp={async (name, bundleId, included) => {
+              const resp = await callRpc<{
+                privacy_shield: PrivacyShieldState;
+                privacy_rules: PrivacyRule[];
+              }>('add_privacy_app', { name, bundleId, included });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      privacy_shield: resp.privacy_shield,
+                      privacy_rules: resp.privacy_rules,
+                    }
+                  : prev,
+              );
+            }}
+            onAddPrivacyWebsite={async (domain, included) => {
+              const resp = await callRpc<{
+                privacy_shield: PrivacyShieldState;
+                privacy_rules: PrivacyRule[];
+              }>('add_privacy_website', { domain, included });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      privacy_shield: resp.privacy_shield,
+                      privacy_rules: resp.privacy_rules,
+                    }
+                  : prev,
+              );
+            }}
+            onRemovePrivacyCustomItem={async (kind, ruleId, identifier) => {
+              const resp = await callRpc<{
+                privacy_shield: PrivacyShieldState;
+                privacy_rules: PrivacyRule[];
+              }>('remove_privacy_custom_item', { kind, ruleId, identifier });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      privacy_shield: resp.privacy_shield,
+                      privacy_rules: resp.privacy_rules,
+                    }
+                  : prev,
+              );
+            }}
             onTogglePrivacyRule={async (id, isEnabled) => {
               const rules = await callRpc<PrivacyRule[]>('toggle_privacy_rule', { id, isEnabled });
-              setData((prev) => (prev ? { ...prev, privacy_rules: rules } : prev));
+              const shield = await callRpc<PrivacyShieldState>('get_privacy_shield_state');
+              setData((prev) =>
+                prev ? { ...prev, privacy_rules: rules, privacy_shield: shield } : prev,
+              );
             }}
             onAddPrivacyRule={async (kind, pattern, description) => {
               const rules = await callRpc<PrivacyRule[]>('upsert_privacy_rule', {
@@ -1501,11 +1601,17 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 pattern,
                 description,
               });
-              setData((prev) => (prev ? { ...prev, privacy_rules: rules } : prev));
+              const shield = await callRpc<PrivacyShieldState>('get_privacy_shield_state');
+              setData((prev) =>
+                prev ? { ...prev, privacy_rules: rules, privacy_shield: shield } : prev,
+              );
             }}
             onDeletePrivacyRule={async (id) => {
               const rules = await callRpc<PrivacyRule[]>('delete_privacy_rule', { id });
-              setData((prev) => (prev ? { ...prev, privacy_rules: rules } : prev));
+              const shield = await callRpc<PrivacyShieldState>('get_privacy_shield_state');
+              setData((prev) =>
+                prev ? { ...prev, privacy_rules: rules, privacy_shield: shield } : prev,
+              );
             }}
           />
         )}
@@ -1581,6 +1687,60 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         busy={busy}
         onClose={() => setHoverOpen(false)}
         onExecute={handleRunGlobalChat}
+      />
+
+      {/* Granola Export Importer Modal (CSV, JSON / cache-v3.json, Markdown, ZIP) */}
+      <GranolaImportModal
+        lang={lang}
+        open={granolaImportOpen}
+        folders={data.folders ?? []}
+        localGranolaCacheDetected={Boolean(data.telemetry.local_granola_cache_detected)}
+        onClose={() => setGranolaImportOpen(false)}
+        onImportFiles={async (files: GranolaImportFile[], targetFolderId: string | null) => {
+          const resp = await callRpc<{
+            result: GranolaImportResult;
+            meetings: Meeting[];
+            folders: MeetingFolder[];
+            persons: Person[];
+          }>('import_granola_files', { files, targetFolderId });
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  meetings: resp.meetings,
+                  folders: resp.folders,
+                  persons: resp.persons,
+                }
+              : prev,
+          );
+          return resp.result;
+        }}
+        onImportLocalCache={async (targetFolderId: string | null) => {
+          const resp = await callRpc<{
+            result: GranolaImportResult;
+            meetings: Meeting[];
+            folders: MeetingFolder[];
+            persons: Person[];
+          }>('import_local_granola_cache', { targetFolderId });
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  meetings: resp.meetings,
+                  folders: resp.folders,
+                  persons: resp.persons,
+                }
+              : prev,
+          );
+          return resp.result;
+        }}
+        onOpenMeeting={async (meetingId: string) => {
+          const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+            meetingId,
+          });
+          setSelectedMeeting(detail);
+          setActiveNav('meetings');
+        }}
       />
     </div>
   );

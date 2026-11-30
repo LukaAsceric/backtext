@@ -1,6 +1,6 @@
 use backtext_core::{
-    ClipboardItem, ContextEpisode, ContextSnapshot, ExtractionMethod, PrivacyRule, UserProfile,
-    VocabularyEntry,
+    ClipboardItem, ContextEpisode, ContextSnapshot, ExtractionMethod, PrivacyRule,
+    PrivacyShieldSettings, UserProfile, VocabularyEntry,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -82,6 +82,10 @@ fn secret_regexes() -> &'static Vec<Regex> {
             Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----").unwrap(),
             // European IBAN
             Regex::new(r"\b[A-Z]{2}\d{2}[ ]?(?:\d{4}[ ]?){3,5}\d{1,4}\b").unwrap(),
+            // Explicit password / secret assignments (e.g. password=..., passwort: ...)
+            Regex::new(r"(?i)\b(?:passwort|password|passwd|secret_key|api_key|access_token)\s*[:=]\s*\S{4,}").unwrap(),
+            // One-time passcodes / 2FA verification codes (e.g. OTP: 482910, Bestätigungscode: 123456)
+            Regex::new(r"(?i)\b(?:otp|2fa|tan|einmalcode|bestätigungscode|verification code|security code)\s*[:=#-]?\s*\d{6,8}\b").unwrap(),
         ]
     })
 }
@@ -108,7 +112,7 @@ fn luhn_valid(digits: &str) -> bool {
     sum % 10 == 0
 }
 
-/// Redacts API keys, tokens, PEM keys, IBANs, and Luhn-verified credit card numbers locally.
+/// Redacts passwords, API keys, OTPs, PEM keys, IBANs, and Luhn-verified credit card numbers locally.
 pub fn scrub_secrets_and_pii(input: &str) -> (String, u32) {
     let mut redacted = 0_u32;
     let mut text = input.to_string();
@@ -155,9 +159,30 @@ fn wildcard_or_list_match(pattern_list: &str, target: &str) -> bool {
     false
 }
 
+fn app_matches_identifier(entry: &str, app_bundle_id: &str, app_name: &str) -> bool {
+    let e = entry.trim().to_lowercase();
+    if e.is_empty() {
+        return false;
+    }
+    let bundle_low = app_bundle_id.trim().to_lowercase();
+    let name_low = app_name.trim().to_lowercase();
+    bundle_low == e
+        || name_low == e
+        || (!bundle_low.is_empty() && bundle_low.contains(&e))
+        || (!name_low.is_empty() && name_low.contains(&e))
+}
+
 pub fn check_privacy_gate(
     candidate: &RawContextCandidate,
     rules: &[PrivacyRule],
+) -> Option<String> {
+    check_privacy_gate_with_shield(candidate, rules, &PrivacyShieldSettings::default())
+}
+
+pub fn check_privacy_gate_with_shield(
+    candidate: &RawContextCandidate,
+    rules: &[PrivacyRule],
+    shield: &PrivacyShieldSettings,
 ) -> Option<String> {
     if candidate.is_private_browsing {
         return Some("Privates / Inkognito-Browserfenster erkannt".into());
@@ -166,6 +191,53 @@ pub fn check_privacy_gate(
         return Some("Sicheres Passwortfeld (AXSecureTextField) fokussiert".into());
     }
 
+    // Window-title rules always apply regardless of capture mode
+    for rule in rules
+        .iter()
+        .filter(|r| r.is_enabled && r.kind == "window_title")
+    {
+        if wildcard_or_list_match(&rule.pattern, &candidate.window_title) {
+            return Some(format!("Blockierter Fenstertitel: {}", rule.description));
+        }
+    }
+
+    if shield.capture_mode == "only_included" {
+        let app_allowed = shield.included_apps.iter().any(|inc| {
+            app_matches_identifier(inc, &candidate.app_bundle_id, &candidate.app_name)
+        });
+        if !app_allowed {
+            return Some(format!(
+                "App „{}“ ist im Modus „Nur ausgewählte Apps“ ausgeschlossen",
+                candidate.app_name
+            ));
+        }
+        if let Some(ref url) = candidate.browser_url {
+            // Respect any explicitly enabled domain block rule
+            for rule in rules
+                .iter()
+                .filter(|r| r.is_enabled && r.kind == "domain_pattern")
+            {
+                if wildcard_or_list_match(&rule.pattern, url) {
+                    return Some(format!("Blockierte Domain-Regel: {}", rule.description));
+                }
+            }
+            // If user configured website allowlist entries, require domain match
+            if !shield.included_domains.is_empty() {
+                let dom_allowed = shield
+                    .included_domains
+                    .iter()
+                    .any(|dom| wildcard_or_list_match(dom, url));
+                if !dom_allowed {
+                    return Some(format!(
+                        "Website ist im Modus „Nur ausgewählte Apps“ ausgeschlossen ({url})"
+                    ));
+                }
+            }
+        }
+        return None;
+    }
+
+    // Default mode: "all_except_excluded" (blocklist)
     for rule in rules.iter().filter(|r| r.is_enabled) {
         match rule.kind.as_str() {
             "app_bundle" => {
@@ -180,11 +252,6 @@ pub fn check_privacy_gate(
                     if wildcard_or_list_match(&rule.pattern, url) {
                         return Some(format!("Blockierte Domain-Regel: {}", rule.description));
                     }
-                }
-            }
-            "window_title" => {
-                if wildcard_or_list_match(&rule.pattern, &candidate.window_title) {
-                    return Some(format!("Blockierter Fenstertitel: {}", rule.description));
                 }
             }
             _ => {}
@@ -301,12 +368,36 @@ pub fn evaluate_context_candidate(
     profile: &UserProfile,
     vocabulary: &[VocabularyEntry],
 ) -> FilterDecision {
+    evaluate_context_candidate_with_shield(
+        candidate,
+        previous,
+        rules,
+        &PrivacyShieldSettings::default(),
+        profile,
+        vocabulary,
+    )
+}
+
+/// Runs the full 3-stage context pipeline honoring Littlebird-style Privacy Shield capture mode
+/// (`all_except_excluded` vs `only_included`) and password/card scrubbing preference.
+pub fn evaluate_context_candidate_with_shield(
+    candidate: RawContextCandidate,
+    previous: Option<&ContextSnapshot>,
+    rules: &[PrivacyRule],
+    shield: &PrivacyShieldSettings,
+    profile: &UserProfile,
+    vocabulary: &[VocabularyEntry],
+) -> FilterDecision {
     // Stage 1: Privacy & Security Gate
-    if let Some(reason) = check_privacy_gate(&candidate, rules) {
+    if let Some(reason) = check_privacy_gate_with_shield(&candidate, rules, shield) {
         return FilterDecision::BlockedByPrivacy { reason };
     }
 
-    let (scrubbed_text, redacted_count) = scrub_secrets_and_pii(&candidate.visible_text);
+    let (scrubbed_text, redacted_count) = if shield.scrub_secrets_enabled {
+        scrub_secrets_and_pii(&candidate.visible_text)
+    } else {
+        (candidate.visible_text.clone(), 0)
+    };
 
     // Stage 2: Noise & Transient Switch Filter
     if candidate.dwell_ms < 3_000 {
@@ -388,6 +479,29 @@ pub fn preview_filter_on_sample(
     profile: &UserProfile,
     vocabulary: &[VocabularyEntry],
 ) -> ScrubberPreview {
+    preview_filter_on_sample_with_shield(
+        app_name,
+        window_title,
+        browser_url,
+        raw_text,
+        rules,
+        &PrivacyShieldSettings::default(),
+        profile,
+        vocabulary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn preview_filter_on_sample_with_shield(
+    app_name: &str,
+    window_title: &str,
+    browser_url: Option<&str>,
+    raw_text: &str,
+    rules: &[PrivacyRule],
+    shield: &PrivacyShieldSettings,
+    profile: &UserProfile,
+    vocabulary: &[VocabularyEntry],
+) -> ScrubberPreview {
     let candidate = RawContextCandidate {
         app_bundle_id: app_name.to_lowercase(),
         app_name: app_name.to_string(),
@@ -400,8 +514,12 @@ pub fn preview_filter_on_sample(
         is_private_browsing: false,
         is_secure_field_focused: false,
     };
-    let block_reason = check_privacy_gate(&candidate, rules);
-    let (scrubbed_text, redacted_secrets_count) = scrub_secrets_and_pii(raw_text);
+    let block_reason = check_privacy_gate_with_shield(&candidate, rules, shield);
+    let (scrubbed_text, redacted_secrets_count) = if shield.scrub_secrets_enabled {
+        scrub_secrets_and_pii(raw_text)
+    } else {
+        (raw_text.to_string(), 0)
+    };
     let (relevance_score, matched_project) = score_relevance_and_project(
         app_name,
         window_title,
@@ -431,16 +549,53 @@ pub fn evaluate_clipboard_capture(
     profile: &UserProfile,
     vocabulary: &[VocabularyEntry],
 ) -> Option<ClipboardItem> {
+    evaluate_clipboard_capture_with_shield(
+        source_app,
+        raw_text,
+        is_concealed,
+        last_hash,
+        rules,
+        &PrivacyShieldSettings::default(),
+        profile,
+        vocabulary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_clipboard_capture_with_shield(
+    source_app: &str,
+    raw_text: &str,
+    is_concealed: bool,
+    last_hash: Option<&str>,
+    rules: &[PrivacyRule],
+    shield: &PrivacyShieldSettings,
+    profile: &UserProfile,
+    vocabulary: &[VocabularyEntry],
+) -> Option<ClipboardItem> {
     if is_concealed || raw_text.trim().len() < 4 {
         return None;
     }
-    for rule in rules.iter().filter(|r| r.is_enabled && r.kind == "app_bundle") {
-        if wildcard_or_list_match(&rule.pattern, source_app) {
+    if shield.capture_mode == "only_included" {
+        let allowed = shield
+            .included_apps
+            .iter()
+            .any(|inc| app_matches_identifier(inc, source_app, source_app));
+        if !allowed {
             return None;
+        }
+    } else {
+        for rule in rules.iter().filter(|r| r.is_enabled && r.kind == "app_bundle") {
+            if wildcard_or_list_match(&rule.pattern, source_app) {
+                return None;
+            }
         }
     }
 
-    let (scrubbed, _) = scrub_secrets_and_pii(raw_text.trim());
+    let (scrubbed, _) = if shield.scrub_secrets_enabled {
+        scrub_secrets_and_pii(raw_text.trim())
+    } else {
+        (raw_text.trim().to_string(), 0)
+    };
     if scrubbed == "[REDACTED_SECRET]" || scrubbed == "[REDACTED_CARD]" {
         return None;
     }
@@ -632,5 +787,87 @@ mod tests {
             &[],
         );
         assert!(matches!(second, FilterDecision::MergedDuplicate { .. }));
+    }
+
+    #[test]
+    fn privacy_shield_allowlist_and_secret_toggle_work() {
+        let profile = UserProfile::default();
+        let shield = PrivacyShieldSettings {
+            capture_mode: "only_included".into(),
+            scrub_secrets_enabled: true,
+            included_apps: vec!["Finder".into(), "com.apple.Safari".into()],
+            included_domains: vec!["linear.app".into()],
+        };
+
+        // Unlisted app (WhatsApp) must be blocked in allowlist mode
+        let blocked_app = evaluate_context_candidate_with_shield(
+            RawContextCandidate {
+                app_bundle_id: "net.whatsapp.WhatsApp".into(),
+                app_name: "WhatsApp".into(),
+                window_title: "Family Chat".into(),
+                browser_url: None,
+                dwell_ms: 9_000,
+                dhash_u64: 0x11223344,
+                visible_text: "Private message discussion about weekend dinner plans".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            None,
+            &[],
+            &shield,
+            &profile,
+            &[],
+        );
+        assert!(matches!(blocked_app, FilterDecision::BlockedByPrivacy { .. }));
+
+        // Included browser on non-included domain is blocked
+        let blocked_site = evaluate_context_candidate_with_shield(
+            RawContextCandidate {
+                app_bundle_id: "com.apple.Safari".into(),
+                app_name: "Safari".into(),
+                window_title: "Private Mail".into(),
+                browser_url: Some("https://mail.google.com/mail/u/0".into()),
+                dwell_ms: 9_000,
+                dhash_u64: 0x22334455,
+                visible_text: "Inbox threads and personal emails".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            None,
+            &[],
+            &shield,
+            &profile,
+            &[],
+        );
+        assert!(matches!(blocked_site, FilterDecision::BlockedByPrivacy { .. }));
+
+        // Included browser on included domain is accepted & OTP/password are scrubbed
+        let allowed = evaluate_context_candidate_with_shield(
+            RawContextCandidate {
+                app_bundle_id: "com.apple.Safari".into(),
+                app_name: "Safari".into(),
+                window_title: "Linear — Roadmap".into(),
+                browser_url: Some("https://linear.app/team/issues".into()),
+                dwell_ms: 9_000,
+                dhash_u64: 0x33445566,
+                visible_text: "Sprint ticket notes password=MySecret123 and OTP: 482910 confirmed".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            None,
+            &[],
+            &shield,
+            &profile,
+            &[],
+        );
+        let FilterDecision::Accepted { snapshot } = allowed else {
+            panic!("Expected allowed browser + domain to be accepted");
+        };
+        assert_eq!(snapshot.redacted_secrets_count, 2);
+        assert!(!snapshot.extracted_text.contains("MySecret123"));
+        assert!(!snapshot.extracted_text.contains("482910"));
     }
 }

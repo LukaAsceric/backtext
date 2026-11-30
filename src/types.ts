@@ -38,6 +38,7 @@ export interface DaemonTelemetry {
   claude_cli_detected?: boolean;
   codex_cli_detected?: boolean;
   antigravity_cli_detected?: boolean;
+  local_granola_cache_detected?: boolean;
 }
 
 export interface CalendarFeedConfig {
@@ -450,6 +451,57 @@ export interface ScrubberPreview {
   matched_project: string | null;
 }
 
+export interface PrivacyShieldSettings {
+  capture_mode: 'all_except_excluded' | 'only_included' | string;
+  scrub_secrets_enabled: boolean;
+  included_apps: string[];
+  included_domains: string[];
+}
+
+export interface PrivacyAppEntry {
+  id: string;
+  name: string;
+  bundle_id: string;
+  category: string;
+  seen_in_context: boolean;
+  included: boolean;
+  is_custom: boolean;
+  rule_id: string | null;
+}
+
+export interface PrivacyWebsiteEntry {
+  id: string;
+  domain: string;
+  description: string;
+  seen_in_context: boolean;
+  included: boolean;
+  is_custom: boolean;
+  rule_id: string | null;
+}
+
+export interface PrivacyShieldState {
+  settings: PrivacyShieldSettings;
+  apps: PrivacyAppEntry[];
+  websites: PrivacyWebsiteEntry[];
+  window_rules: PrivacyRule[];
+}
+
+export interface GranolaImportFile {
+  name: string;
+  content_utf8?: string | null;
+  content_base64?: string | null;
+}
+
+export interface GranolaImportResult {
+  imported_meetings: number;
+  skipped_duplicates: number;
+  imported_segments: number;
+  folders_created: number;
+  persons_linked: number;
+  warnings: string[];
+  imported_meeting_ids: string[];
+}
+
 export interface BootstrapPayload {
   capture_status: CaptureStatus;
   permissions: PermissionStatus;
@@ -465,6 +517,7 @@ export interface BootstrapPayload {
   persons: Person[];
   recipes: Recipe[];
   privacy_rules: PrivacyRule[];
+  privacy_shield: PrivacyShieldState;
   vocabulary: VocabularyEntry[];
   learned_preferences: LearnedPreference[];
   calendar_feeds: CalendarFeedConfig[];

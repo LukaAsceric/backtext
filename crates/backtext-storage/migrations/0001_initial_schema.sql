@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS meeting_participants (
     identification_source TEXT NOT NULL,
     confidence REAL NOT NULL DEFAULT 0.0,
     talk_time_ms INTEGER NOT NULL DEFAULT 0,
+    voiceprint_blob BLOB,
     PRIMARY KEY (meeting_id, speaker_label)
 );
 

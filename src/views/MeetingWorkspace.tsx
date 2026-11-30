@@ -29,6 +29,7 @@ import {
   Maximize2,
   Minimize2,
   RotateCcw,
+  Upload,
 } from 'lucide-react';
 import type {
   ChatScope,
@@ -110,6 +111,7 @@ interface MeetingWorkspaceProps {
   onRemoveParticipant: (meetingId: string, speakerLabel: string) => Promise<void>;
   onRunMeetingChat: (meetingId: string, input: string, recipeSlug?: string) => Promise<void>;
   onOpenSettings: () => void;
+  onOpenGranolaImport?: () => void;
 }
 
 const FOLDER_COLORS = ['#2F6B53', '#B85838', '#B87C2E', '#4F6D8A', '#7A5488'];
@@ -158,6 +160,8 @@ function formatRevisionTrigger(kind: string, lang: Language): string {
       return lang === 'de' ? 'Bearbeitet' : 'Edited';
     case 'restore':
       return lang === 'de' ? 'Wiederhergestellt' : 'Restored';
+    case 'import':
+      return 'Import';
     default:
       return lang === 'de' ? 'KI-Synthese' : 'AI Summary';
   }
@@ -246,6 +250,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onRemoveParticipant,
   onRunMeetingChat,
   onOpenSettings,
+  onOpenGranolaImport,
 }) => {
   const current = selectedDetail?.meeting ?? null;
   const isLive = current?.status === 'live';
@@ -573,6 +578,21 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     onClick={() => setSidebarOpen(false)}
                   >
                     <X size={12} />
+                  </button>
+                )}
+                {onOpenGranolaImport && (
+                  <button
+                    type="button"
+                    id="open-granola-import-btn"
+                    className="mini-btn"
+                    title={
+                      lang === 'de'
+                        ? 'Granola-Export importieren (.csv, .json, .md, .zip)'
+                        : 'Import Granola export (.csv, .json, .md, .zip)'
+                    }
+                    onClick={onOpenGranolaImport}
+                  >
+                    <Upload size={12} />
                   </button>
                 )}
                 <button

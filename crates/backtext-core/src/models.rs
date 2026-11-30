@@ -588,6 +588,92 @@ pub struct PrivacyRule {
     pub is_builtin: bool,
 }
 
+fn default_privacy_capture_mode() -> String {
+    "all_except_excluded".to_string()
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyShieldSettings {
+    /// "all_except_excluded" (blocklist) or "only_included" (allowlist)
+    #[serde(default = "default_privacy_capture_mode")]
+    pub capture_mode: String,
+    /// Redact passwords, API keys, one-time codes, credit cards & IBANs before local storage
+    #[serde(default = "default_true_bool")]
+    pub scrub_secrets_enabled: bool,
+    /// Explicitly included apps (names or bundle IDs), used when capture_mode == "only_included"
+    #[serde(default)]
+    pub included_apps: Vec<String>,
+    /// Explicitly included website domains, used when capture_mode == "only_included"
+    #[serde(default)]
+    pub included_domains: Vec<String>,
+}
+
+impl Default for PrivacyShieldSettings {
+    fn default() -> Self {
+        Self {
+            capture_mode: default_privacy_capture_mode(),
+            scrub_secrets_enabled: true,
+            included_apps: Vec::new(),
+            included_domains: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyAppEntry {
+    pub id: String,
+    pub name: String,
+    pub bundle_id: String,
+    pub category: String,
+    pub seen_in_context: bool,
+    pub included: bool,
+    pub is_custom: bool,
+    pub rule_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyWebsiteEntry {
+    pub id: String,
+    pub domain: String,
+    pub description: String,
+    pub seen_in_context: bool,
+    pub included: bool,
+    pub is_custom: bool,
+    pub rule_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyShieldState {
+    pub settings: PrivacyShieldSettings,
+    pub apps: Vec<PrivacyAppEntry>,
+    pub websites: Vec<PrivacyWebsiteEntry>,
+    pub window_rules: Vec<PrivacyRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GranolaImportFile {
+    pub name: String,
+    #[serde(default)]
+    pub content_utf8: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GranolaImportResult {
+    pub imported_meetings: usize,
+    pub skipped_duplicates: usize,
+    pub imported_segments: usize,
+    pub folders_created: usize,
+    pub persons_linked: usize,
+    pub warnings: Vec<String>,
+    pub imported_meeting_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpGovernancePolicy {
     pub enabled: bool,
@@ -828,6 +914,8 @@ pub struct DaemonTelemetry {
     pub codex_cli_detected: bool,
     #[serde(default, alias = "gemini_cli_detected")]
     pub antigravity_cli_detected: bool,
+    #[serde(default)]
+    pub local_granola_cache_detected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -241,12 +241,22 @@ impl MeetingDetector {
 // =============================================================================
 
 #[derive(Debug, Clone)]
+struct ResolvedClusterIdentity {
+    person_id: Option<String>,
+    display_name: String,
+    email: Option<String>,
+    is_self: bool,
+    source: IdentificationSource,
+    confidence: f32,
+}
+
+#[derive(Debug, Clone)]
 struct UnknownCluster {
     label: String,
     centroid: Vec<f32>,
     samples: u32,
     visual_name_votes: HashMap<String, u32>,
-    resolved_person: Option<(Option<String>, String, IdentificationSource, f32)>,
+    resolved_person: Option<ResolvedClusterIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +315,109 @@ impl SpeakerAttributionSession {
         }
     }
 
+    /// Returns the accumulated acoustic voiceprint centroid for a live speaker label.
+    pub fn cluster_centroid_for_label(&self, label: &str) -> Option<Vec<f32>> {
+        self.clusters
+            .iter()
+            .find(|c| c.label == label)
+            .map(|c| c.centroid.clone())
+            .filter(|v| v.iter().map(|x| x * x).sum::<f32>() > 0.05)
+    }
+
+    /// Updates a live cluster immediately after manual speaker assignment during an active call.
+    pub fn mark_cluster_resolved(
+        &mut self,
+        label: &str,
+        person_id: Option<String>,
+        display_name: String,
+        email: Option<String>,
+    ) {
+        if let Some(c) = self.clusters.iter_mut().find(|c| c.label == label) {
+            c.resolved_person = Some(ResolvedClusterIdentity {
+                person_id,
+                display_name,
+                email,
+                is_self: false,
+                source: IdentificationSource::Manual,
+                confidence: 0.99,
+            });
+        }
+    }
+
+    fn claimed_person_ids(&self, exclude_idx: Option<usize>) -> Vec<String> {
+        self.clusters
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != exclude_idx)
+            .filter_map(|(_, c)| {
+                c.resolved_person
+                    .as_ref()
+                    .and_then(|r| r.person_id.clone())
+            })
+            .collect()
+    }
+
+    /// Checks a probe/cluster acoustic embedding against all enrolled `Person` voiceprints
+    /// as well as the user's calibrated `self_voiceprint`.
+    fn match_known_voice_profile(
+        &self,
+        storage: &StorageEngine,
+        embedding: &[f32],
+        cal_emails: &[String],
+        excluded_person_ids: &[String],
+        person_threshold: f32,
+        self_threshold: f32,
+    ) -> Result<Option<ResolvedClusterIdentity>> {
+        let person_hit = storage.match_voiceprint_excluding(
+            embedding,
+            cal_emails,
+            excluded_person_ids,
+            person_threshold,
+        )?;
+        let self_hit = storage.match_self_voiceprint(embedding, self_threshold)?;
+
+        match (person_hit, self_hit) {
+            (Some((person, p_sim)), Some((self_name, s_sim))) => {
+                if s_sim > p_sim + 0.02 {
+                    Ok(Some(ResolvedClusterIdentity {
+                        person_id: None,
+                        display_name: format!("{self_name} (Ich)"),
+                        email: None,
+                        is_self: true,
+                        source: IdentificationSource::Voiceprint,
+                        confidence: s_sim,
+                    }))
+                } else {
+                    Ok(Some(ResolvedClusterIdentity {
+                        person_id: Some(person.id),
+                        display_name: person.full_name,
+                        email: person.email,
+                        is_self: false,
+                        source: IdentificationSource::Voiceprint,
+                        confidence: p_sim,
+                    }))
+                }
+            }
+            (Some((person, p_sim)), None) => Ok(Some(ResolvedClusterIdentity {
+                person_id: Some(person.id),
+                display_name: person.full_name,
+                email: person.email,
+                is_self: false,
+                source: IdentificationSource::Voiceprint,
+                confidence: p_sim,
+            })),
+            (None, Some((self_name, s_sim))) => Ok(Some(ResolvedClusterIdentity {
+                person_id: None,
+                display_name: format!("{self_name} (Ich)"),
+                email: None,
+                is_self: true,
+                source: IdentificationSource::Voiceprint,
+                confidence: s_sim,
+            })),
+            (None, None) => Ok(None),
+        }
+    }
+
     fn remote_calendar_attendees(&self) -> Vec<&(String, String)> {
         let self_low = self.self_name.trim().to_lowercase();
         self.calendar_attendees
@@ -318,10 +431,10 @@ impl SpeakerAttributionSession {
 
     /// Attributes an incoming speech segment using 4-stage multi-modal sensor fusion:
     /// 1. Microphone channel -> verified Self
-    /// 2. System channel + Voiceprint Cosine Match (boosted by Calendar attendees)
+    /// 2. System channel + Known Voiceprint Check (enrolled persons + calibrated self profile)
     /// 3. Visual Active-Speaker tile correlation (OCR / Accessibility active border)
     /// 4. Hysteresis-stabilized online speaker embedding clustering (`SPK_1`, `SPK_2`, ...)
-    ///    with chunk-scoped Deepgram cannot-link constraints and anti-fragmentation guards.
+    ///    with automatic known-profile checks on every new speaker spawn & centroid stabilization.
     pub fn attribute_segment(
         &mut self,
         storage: &StorageEngine,
@@ -372,57 +485,104 @@ impl SpeakerAttributionSession {
             _ => (None, None),
         };
 
-        // Stage 2: Check known Voiceprints in Storage (with Calendar Email Prior Boost)
         let cal_emails: Vec<String> = self
             .calendar_attendees
             .iter()
             .map(|(_, e)| e.clone())
             .collect();
 
-        if let Some((person, sim)) = storage.match_voiceprint(voice_embedding, &cal_emails, 0.78)? {
-            let label = format!("VP_{}", person.id);
+        // Stage 2: Direct check against known Voiceprints (enrolled persons + calibrated self profile)
+        if let Some(matched) = self.match_known_voice_profile(
+            storage,
+            voice_embedding,
+            &cal_emails,
+            &[],
+            0.72,
+            0.75,
+        )? {
+            let label = if matched.is_self {
+                "SELF".to_string()
+            } else if let Some(ref pid) = matched.person_id {
+                format!("VP_{pid}")
+            } else {
+                "SPK_1".to_string()
+            };
+
+            // Keep an internal cluster entry synchronized so future segments / Deepgram tags align
+            let cluster_idx = if let Some(pos) = self.clusters.iter().position(|c| c.label == label) {
+                let c = &mut self.clusters[pos];
+                c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
+                c.samples += 1;
+                pos
+            } else {
+                let mut cent = voice_embedding.to_vec();
+                l2_normalize(&mut cent);
+                self.clusters.push(UnknownCluster {
+                    label: label.clone(),
+                    centroid: cent,
+                    samples: 1,
+                    visual_name_votes: HashMap::new(),
+                    resolved_person: Some(matched.clone()),
+                });
+                self.clusters.len() - 1
+            };
+            if let Some(tag) = diarization_tag {
+                self.chunk_tag_to_cluster.insert(tag.to_string(), cluster_idx);
+            }
+            self.last_remote_cluster_idx = Some(cluster_idx);
+
             let total = self.talk_time_by_label.entry(label.clone()).or_insert(0);
             *total += duration_ms;
 
-            // Reinforce voiceprint online when high confidence
-            if sim >= 0.86 {
-                let existing = storage
-                    .list_person_voiceprints()?
-                    .into_iter()
-                    .find(|(p, _)| p.id == person.id)
-                    .map(|(_, v)| v);
-                if let Some(old_vp) = existing {
-                    let updated = update_voiceprint_centroid(&old_vp, person.voiceprint_samples, voice_embedding);
-                    let _ = storage.save_person_voiceprint(
-                        &person.id,
-                        &updated,
-                        person.voiceprint_samples + 1,
-                        sim.max(person.voiceprint_confidence),
-                    );
+            // Reinforce person voiceprint online when match is high-confidence
+            if let Some(ref pid) = matched.person_id {
+                if matched.confidence >= 0.84 {
+                    if let Some((person, old_vp)) = storage
+                        .list_person_voiceprints()?
+                        .into_iter()
+                        .find(|(p, _)| p.id == *pid)
+                    {
+                        let updated = update_voiceprint_centroid(
+                            &old_vp,
+                            person.voiceprint_samples.max(1),
+                            voice_embedding,
+                        );
+                        let _ = storage.save_person_voiceprint(
+                            &person.id,
+                            &updated,
+                            person.voiceprint_samples + 1,
+                            matched.confidence.max(person.voiceprint_confidence),
+                        );
+                    }
                 }
             }
 
             let participant = MeetingParticipant {
                 speaker_label: label.clone(),
-                display_name: person.full_name.clone(),
-                person_id: Some(person.id.clone()),
-                email: person.email.clone(),
-                is_self: false,
+                display_name: matched.display_name.clone(),
+                person_id: matched.person_id.clone(),
+                email: matched.email.clone(),
+                is_self: matched.is_self,
                 identification_source: IdentificationSource::Voiceprint,
-                confidence: sim,
+                confidence: matched.confidence,
                 talk_time_ms: *total,
+            };
+            let speaker_name = if matched.is_self {
+                self.self_name.clone()
+            } else {
+                matched.display_name
             };
             let seg = TranscriptSegment {
                 id: format!("seg_{}", uuid::Uuid::new_v4().simple()),
                 meeting_id: self.meeting_id.clone(),
                 speaker_label: label,
-                speaker_name: person.full_name,
-                person_id: Some(person.id),
+                speaker_name,
+                person_id: matched.person_id,
                 channel,
                 start_ms,
                 end_ms,
                 text: text.to_string(),
-                confidence: sim,
+                confidence: matched.confidence,
             };
             return Ok((seg, participant));
         }
@@ -540,11 +700,62 @@ impl SpeakerAttributionSession {
             let target = best_idx
                 .or(self.last_remote_cluster_idx)
                 .unwrap_or(0);
+            let mut centroid_updated_count: Option<u32> = None;
             // Only reinforce centroid with reliable matches (>= 0.66) and non-trivial audio
             if has_valid_embedding && best_sim >= 0.66 && duration_ms >= 1_500 {
                 let c = &mut self.clusters[target];
                 c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
                 c.samples += 1;
+                centroid_updated_count = Some(c.samples);
+            }
+
+            // Stage 4b: When an unidentified cluster's centroid stabilizes (samples 2, 3, 5, 8),
+            // automatically re-check all known voice profiles and retroactively promote the speaker!
+            let is_unresolved = match &self.clusters[target].resolved_person {
+                None => true,
+                Some(r) => r.source == IdentificationSource::CalendarPrior,
+            };
+            if is_unresolved && matches!(centroid_updated_count, Some(2 | 3 | 5 | 8)) {
+                let claimed = self.claimed_person_ids(Some(target));
+                let centroid_copy = self.clusters[target].centroid.clone();
+                if let Some(matched) = self.match_known_voice_profile(
+                    storage,
+                    &centroid_copy,
+                    &cal_emails,
+                    &claimed,
+                    0.68,
+                    0.73,
+                )? {
+                    let old_label = self.clusters[target].label.clone();
+                    let new_label = if matched.is_self {
+                        "SELF".to_string()
+                    } else if let Some(ref pid) = matched.person_id {
+                        format!("VP_{pid}")
+                    } else {
+                        old_label.clone()
+                    };
+                    let seg_display = if matched.is_self {
+                        self.self_name.clone()
+                    } else {
+                        matched.display_name.clone()
+                    };
+                    let _ = storage.rename_meeting_speaker_cluster(
+                        &self.meeting_id,
+                        &old_label,
+                        &new_label,
+                        &seg_display,
+                        matched.person_id.as_deref(),
+                        matched.email.as_deref(),
+                        matched.is_self,
+                        IdentificationSource::Voiceprint,
+                        matched.confidence,
+                    );
+                    if let Some(prev_talk) = self.talk_time_by_label.remove(&old_label) {
+                        *self.talk_time_by_label.entry(new_label.clone()).or_insert(0) += prev_talk;
+                    }
+                    self.clusters[target].label = new_label;
+                    self.clusters[target].resolved_person = Some(matched);
+                }
             }
             target
         } else {
@@ -553,27 +764,56 @@ impl SpeakerAttributionSession {
             let mut centroid = spawn_centroid.unwrap_or_else(|| voice_embedding.to_vec());
             l2_normalize(&mut centroid);
 
-            // If this is a 1:1 calendar call (1 remote invitee) and no visual name yet,
-            // pre-resolve cluster 1 from the calendar invitee so the real name appears immediately!
-            let cal_resolved = if next_num == 1 && real_visual_name.is_none() {
-                solo_remote_name.map(|cal_name| {
-                    (
-                        None,
-                        cal_name,
-                        IdentificationSource::CalendarPrior,
-                        0.85,
-                    )
-                })
+            // Stage 4a: Whenever a brand-new speaker is detected, automatically check all
+            // known person voiceprints and the user's calibrated self voiceprint first!
+            let claimed = self.claimed_person_ids(None);
+            let auto_vp_match = if has_valid_embedding {
+                self.match_known_voice_profile(
+                    storage,
+                    &centroid,
+                    &cal_emails,
+                    &claimed,
+                    0.70,
+                    0.74,
+                )?
             } else {
                 None
             };
 
+            let (cluster_label, resolved_identity) = if let Some(matched) = auto_vp_match {
+                let lbl = if matched.is_self {
+                    "SELF".to_string()
+                } else if let Some(ref pid) = matched.person_id {
+                    format!("VP_{pid}")
+                } else {
+                    format!("SPK_{next_num}")
+                };
+                (lbl, Some(matched))
+            } else if next_num == 1 && real_visual_name.is_none() {
+                // If 1:1 calendar call (1 remote invitee) and no voiceprint/visual match yet,
+                // pre-resolve cluster 1 from the calendar invitee so the real name appears immediately!
+                let cal_res = solo_remote_name.map(|cal_name| ResolvedClusterIdentity {
+                    person_id: None,
+                    display_name: cal_name,
+                    email: self
+                        .remote_calendar_attendees()
+                        .first()
+                        .map(|(_, e)| e.clone()),
+                    is_self: false,
+                    source: IdentificationSource::CalendarPrior,
+                    confidence: 0.85,
+                });
+                (format!("SPK_{next_num}"), cal_res)
+            } else {
+                (format!("SPK_{next_num}"), None)
+            };
+
             self.clusters.push(UnknownCluster {
-                label: format!("SPK_{next_num}"),
+                label: cluster_label,
                 centroid,
                 samples: 1,
                 visual_name_votes: HashMap::new(),
-                resolved_person: cal_resolved,
+                resolved_person: resolved_identity,
             });
             self.clusters.len() - 1
         };
@@ -613,12 +853,14 @@ impl SpeakerAttributionSession {
                     cal_email,
                     Some(&centroid_copy),
                 )?;
-                self.clusters[idx].resolved_person = Some((
-                    Some(learned_person.id),
-                    learned_person.full_name,
-                    IdentificationSource::VisualActiveSpeaker,
-                    0.90,
-                ));
+                self.clusters[idx].resolved_person = Some(ResolvedClusterIdentity {
+                    person_id: Some(learned_person.id),
+                    display_name: learned_person.full_name,
+                    email: learned_person.email,
+                    is_self: false,
+                    source: IdentificationSource::VisualActiveSpeaker,
+                    confidence: 0.90,
+                });
             }
         }
 
@@ -629,22 +871,37 @@ impl SpeakerAttributionSession {
             .or_insert(0);
         *total += duration_ms;
 
-        let (person_id, display_name, source, conf) = match &cluster.resolved_person {
-            Some((pid, name, src, c)) => (pid.clone(), name.clone(), *src, *c),
+        let (person_id, display_name, email, is_self, source, conf) = match &cluster.resolved_person {
+            Some(r) => (
+                r.person_id.clone(),
+                r.display_name.clone(),
+                r.email.clone(),
+                r.is_self,
+                r.source,
+                r.confidence,
+            ),
             None => (
                 None,
                 format!("Sprecher {}", idx + 1),
+                None,
+                false,
                 IdentificationSource::UnidentifiedCluster,
                 0.72,
             ),
         };
 
+        let seg_speaker_name = if is_self {
+            self.self_name.clone()
+        } else {
+            display_name.clone()
+        };
+
         let participant = MeetingParticipant {
             speaker_label: cluster.label.clone(),
-            display_name: display_name.clone(),
+            display_name,
             person_id: person_id.clone(),
-            email: None,
-            is_self: false,
+            email,
+            is_self,
             identification_source: source,
             confidence: conf,
             talk_time_ms: *total,
@@ -653,7 +910,7 @@ impl SpeakerAttributionSession {
             id: format!("seg_{}", uuid::Uuid::new_v4().simple()),
             meeting_id: self.meeting_id.clone(),
             speaker_label: cluster.label.clone(),
-            speaker_name: display_name,
+            speaker_name: seg_speaker_name,
             person_id,
             channel,
             start_ms,
@@ -1087,5 +1344,144 @@ mod tests {
         assert!(!dedup.should_capture_frame(slide_1, 1000)); // starts settle timer
         assert!(dedup.should_capture_frame(slide_1, 2600));  // settled >= 1500ms -> capture!
         assert!(!dedup.should_capture_frame(slide_1 ^ 0b11, 5000)); // only 2 bits diff -> skip!
+    }
+
+    #[test]
+    fn new_speaker_auto_matches_known_voice_profiles_and_promotes_cluster() {
+        let store = StorageEngine::open_in_memory().unwrap();
+
+        // Meeting 1: record an unidentified speaker, persist their acoustic centroid, then rename to "Thomas"
+        let mut thomas_vp = vec![0.0_f32; EMBEDDING_DIM];
+        thomas_vp[0] = 0.85;
+        thomas_vp[1] = 0.45;
+        thomas_vp[2] = 0.25;
+        l2_normalize(&mut thomas_vp);
+
+        let mtg1 = Meeting {
+            id: "mtg_learn_1".into(),
+            title: "Erstgespräch".into(),
+            calendar_event_id: None,
+            detected_app: "Zoom".into(),
+            project_tag: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            status: MeetingStatus::Completed,
+            template_id: "general".into(),
+            prep_brief: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![MeetingParticipant {
+                speaker_label: "SPK_1".into(),
+                display_name: "Sprecher 1".into(),
+                person_id: None,
+                email: None,
+                is_self: false,
+                identification_source: IdentificationSource::UnidentifiedCluster,
+                confidence: 0.78,
+                talk_time_ms: 8000,
+            }],
+            transcript_count: 0,
+            screenshare_count: 0,
+            folder_ids: vec![],
+            series_key: None,
+        };
+        store.save_meeting(&mtg1).unwrap();
+        store
+            .save_meeting_participant_voiceprint("mtg_learn_1", "SPK_1", &thomas_vp)
+            .unwrap();
+
+        // Calling assign_speaker_identity with `None` must automatically load the saved meeting acoustic centroid!
+        let learned = store
+            .assign_speaker_identity(
+                "mtg_learn_1",
+                "SPK_1",
+                "Thomas Berger",
+                Some("thomas@acme.de"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(learned.voiceprint_samples, 1);
+
+        // Meeting 2: brand new meeting with NO calendar invitees and NO visual hints
+        let mtg2_id = "mtg_auto_match_2";
+        let mtg2 = Meeting {
+            id: mtg2_id.into(),
+            title: "Spontaner Call".into(),
+            calendar_event_id: None,
+            detected_app: "Google Meet".into(),
+            project_tag: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            status: MeetingStatus::Live,
+            template_id: "general".into(),
+            prep_brief: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![],
+            transcript_count: 0,
+            screenshare_count: 0,
+            folder_ids: vec![],
+            series_key: None,
+        };
+        store.save_meeting(&mtg2).unwrap();
+
+        let mut session = SpeakerAttributionSession::new(mtg2_id, "Luka", vec![]);
+
+        // Utterance 1 from Thomas (noisy single snippet: sim ~ 0.69 < 0.70 -> spawns SPK_1 initially)
+        let mut noisy_1 = thomas_vp.clone();
+        noisy_1[5] = 0.74;
+        noisy_1[6] = 0.74;
+        l2_normalize(&mut noisy_1);
+        let sim1 = cosine_similarity(&noisy_1, &thomas_vp);
+        assert!(sim1 < 0.70 && sim1 > 0.60, "Expected borderline noisy sim, got {sim1:.3}");
+
+        let (seg1, part1) = session
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                0,
+                3500,
+                "Hallo zusammen, hört ihr mich gut?",
+                &noisy_1,
+                None,
+            )
+            .unwrap();
+        store.insert_transcript_segment(&seg1).unwrap();
+        let mut m2_upd = mtg2.clone();
+        m2_upd.participants.push(part1);
+        store.save_meeting(&m2_upd).unwrap();
+        assert_eq!(seg1.speaker_label, "SPK_1");
+
+        // Utterance 2 from Thomas (individually sim ~ 0.69 < 0.72, sim to SPK_1 ~ 0.74 >= 0.66;
+        // averaging cancels independent noise so centroid hits ~0.74 >= 0.68 -> Stage 4b promotes!)
+        let mut noisy_2b = thomas_vp.clone();
+        noisy_2b[5] = 0.74;
+        noisy_2b[7] = 0.74;
+        l2_normalize(&mut noisy_2b);
+        let sim2 = cosine_similarity(&noisy_2b, &thomas_vp);
+        assert!(sim2 < 0.72 && sim2 > 0.60, "Expected borderline sim2 < 0.72, got {sim2:.3}");
+
+        let (seg2, part2) = session
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                4000,
+                8000,
+                "Ich teile jetzt direkt die aktuellen Kennzahlen für das Quartal.",
+                &noisy_2b,
+                None,
+            )
+            .unwrap();
+        assert_eq!(part2.display_name, "Thomas Berger");
+        assert_eq!(part2.identification_source, IdentificationSource::Voiceprint);
+        assert_eq!(seg2.speaker_name, "Thomas Berger");
+
+        // Verify earlier SPK_1 segment was ALSO retroactively promoted in storage!
+        let detail = store.get_meeting_detail(mtg2_id).unwrap().unwrap();
+        assert_eq!(detail.transcript[0].speaker_name, "Thomas Berger");
     }
 }

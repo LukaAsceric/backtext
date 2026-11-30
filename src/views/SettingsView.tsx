@@ -19,6 +19,7 @@ import {
   SlidersHorizontal,
   Terminal,
   Bell,
+  Upload,
 } from 'lucide-react';
 import type {
   AiProviderSettings,
@@ -30,7 +31,7 @@ import type {
   McpClientConfigSnippets,
   McpGovernancePolicy,
   PermissionStatus,
-  PrivacyRule,
+  PrivacyShieldState,
   ProviderTestResult,
   UpdateCheckResult,
   UpdateInstallProgressPayload,
@@ -38,10 +39,11 @@ import type {
   WhisperModelInfo,
 } from '../types';
 import { McpAndPrivacyView } from './McpAndPrivacyView';
+import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 
-export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'mcp' | 'system';
+export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'privacy' | 'mcp' | 'system';
 
 interface SettingsViewProps {
   lang: Language;
@@ -60,7 +62,7 @@ interface SettingsViewProps {
   mcpPolicy: McpGovernancePolicy;
   mcpSnippets: McpClientConfigSnippets;
   mcpAuditLogs: McpAuditEntry[];
-  privacyRules: PrivacyRule[];
+  privacyShield: PrivacyShieldState;
   onSaveProfile: (profile: UserProfile) => Promise<void>;
   onSaveAiSettings: (settings: AiProviderSettings) => Promise<void>;
   onSetApiKey: (provider: string, apiKey: string) => Promise<void>;
@@ -74,6 +76,7 @@ interface SettingsViewProps {
   onAddCalendarFeed: (name: string, icsUrl: string) => Promise<void>;
   onDeleteCalendarFeed: (id: string) => Promise<void>;
   onSyncCalendars: () => Promise<void>;
+  onOpenGranolaImport: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallUpdate: (downloadUrl: string, assetName?: string | null) => Promise<void>;
@@ -82,6 +85,19 @@ interface SettingsViewProps {
   onRefreshPermissions: () => Promise<void>;
   onClearDemoData: () => Promise<void>;
   onSaveMcpPolicy: (policy: McpGovernancePolicy) => Promise<void>;
+  onUpdatePrivacyShieldSettings: (patch: {
+    captureMode?: 'all_except_excluded' | 'only_included';
+    scrubSecretsEnabled?: boolean;
+  }) => Promise<void>;
+  onTogglePrivacyApp: (name: string, bundleId: string, included: boolean) => Promise<void>;
+  onTogglePrivacyWebsite: (domain: string, included: boolean) => Promise<void>;
+  onAddPrivacyApp: (name: string, bundleId: string, included: boolean) => Promise<void>;
+  onAddPrivacyWebsite: (domain: string, included: boolean) => Promise<void>;
+  onRemovePrivacyCustomItem: (
+    kind: 'app' | 'website',
+    ruleId: string | null,
+    identifier: string,
+  ) => Promise<void>;
   onTogglePrivacyRule: (id: string, isEnabled: boolean) => Promise<void>;
   onAddPrivacyRule: (kind: string, pattern: string, description: string) => Promise<void>;
   onDeletePrivacyRule: (id: string) => Promise<void>;
@@ -231,7 +247,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   mcpPolicy,
   mcpSnippets,
   mcpAuditLogs,
-  privacyRules,
+  privacyShield,
   onSaveProfile,
   onSaveAiSettings,
   onSetApiKey,
@@ -245,6 +261,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onAddCalendarFeed,
   onDeleteCalendarFeed,
   onSyncCalendars,
+  onOpenGranolaImport,
   onToggleAutostart,
   onCheckUpdates,
   onInstallUpdate,
@@ -253,6 +270,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onRefreshPermissions,
   onClearDemoData,
   onSaveMcpPolicy,
+  onUpdatePrivacyShieldSettings,
+  onTogglePrivacyApp,
+  onTogglePrivacyWebsite,
+  onAddPrivacyApp,
+  onAddPrivacyWebsite,
+  onRemovePrivacyCustomItem,
   onTogglePrivacyRule,
   onAddPrivacyRule,
   onDeletePrivacyRule,
@@ -547,11 +570,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
           <button
             type="button"
+            id="settings-tab-privacy"
+            className={`tab-btn ${activeTab === 'privacy' ? 'active' : ''}`}
+            onClick={() => setActiveTab('privacy')}
+          >
+            Privacy Shield
+          </button>
+          <button
+            type="button"
             id="settings-tab-mcp"
             className={`tab-btn ${activeTab === 'mcp' ? 'active' : ''}`}
             onClick={() => setActiveTab('mcp')}
           >
-            {lang === 'de' ? 'MCP & Datenschutz' : 'MCP & Privacy'}
+            MCP Server
           </button>
           <button
             type="button"
@@ -1709,10 +1740,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </form>
           </section>
+
+          <section
+            className="surface-sheet"
+            style={{
+              gridColumn: '1 / -1',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 16,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <h2 className="section-heading" style={{ marginBottom: 0 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <Upload size={15} />
+                  {lang === 'de' ? 'Granola-Export importieren' : 'Import Granola Export'}
+                </span>
+                {telemetry.local_granola_cache_detected && (
+                  <span className="pill pill-sage">
+                    {lang === 'de' ? 'Granola-App erkannt' : 'Granola App Detected'}
+                  </span>
+                )}
+              </h2>
+              <p style={{ margin: 0, fontSize: 12.4, color: 'var(--text-secondary)' }}>
+                {lang === 'de'
+                  ? 'Importiere bestehende Granola-Meetings aus CSV-, Markdown-, JSON-/cache-v3.json- oder ZIP-Exporten inkl. Notizen, Transkripten, Ordnern & Teilnehmern.'
+                  : 'Import existing Granola meetings from CSV, Markdown, JSON/cache-v3.json, or ZIP exports including notes, transcripts, folders, and attendees.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              id="settings-open-granola-import-btn"
+              className="btn btn-primary"
+              onClick={onOpenGranolaImport}
+            >
+              <Upload size={13} />
+              {lang === 'de' ? 'Granola importieren…' : 'Import from Granola…'}
+            </button>
+          </section>
         </div>
       )}
 
-      {/* TAB 5: MCP Server, Agent Governance & Privacy Shield */}
+      {/* TAB 5: Dedicated Littlebird-style Privacy Shield */}
+      {activeTab === 'privacy' && (
+        <PrivacyShieldView
+          lang={lang}
+          state={privacyShield}
+          onUpdateSettings={onUpdatePrivacyShieldSettings}
+          onToggleApp={onTogglePrivacyApp}
+          onToggleWebsite={onTogglePrivacyWebsite}
+          onAddApp={onAddPrivacyApp}
+          onAddWebsite={onAddPrivacyWebsite}
+          onRemoveCustomItem={onRemovePrivacyCustomItem}
+          onToggleWindowRule={onTogglePrivacyRule}
+          onAddWindowRule={(pattern, description) =>
+            onAddPrivacyRule('window_title', pattern, description)
+          }
+          onDeleteWindowRule={onDeletePrivacyRule}
+        />
+      )}
+
+      {/* TAB 6: MCP Server, Agent Governance & Live Audit Log */}
       {activeTab === 'mcp' && (
         <McpAndPrivacyView
           embedded
@@ -1720,11 +1810,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           policy={mcpPolicy}
           snippets={mcpSnippets}
           auditLogs={mcpAuditLogs}
-          privacyRules={privacyRules}
           onSavePolicy={onSaveMcpPolicy}
-          onTogglePrivacyRule={onTogglePrivacyRule}
-          onAddPrivacyRule={onAddPrivacyRule}
-          onDeletePrivacyRule={onDeletePrivacyRule}
         />
       )}
 
@@ -1849,7 +1935,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Download size={15} />
                 System & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.2.1'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.3.0'}</span>
             </h2>
 
             <label

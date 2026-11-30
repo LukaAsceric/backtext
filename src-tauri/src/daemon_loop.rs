@@ -1,7 +1,7 @@
 use crate::controller::AppController;
 use backtext_context::{
-    compact_snapshots_to_episode, evaluate_clipboard_capture, evaluate_context_candidate,
-    FilterDecision, RawContextCandidate,
+    compact_snapshots_to_episode, evaluate_clipboard_capture_with_shield,
+    evaluate_context_candidate_with_shield, FilterDecision, RawContextCandidate,
 };
 use backtext_core::*;
 use backtext_meeting::{DetectorPhase, DetectorTransition, MeetingDetector};
@@ -167,6 +167,10 @@ pub fn spawn_background_daemon(controller: AppController) {
                     }
 
                     let rules = controller.storage.list_privacy_rules().unwrap_or_default();
+                    let shield = controller
+                        .storage
+                        .get_privacy_shield_settings()
+                        .unwrap_or_default();
                     let profile = controller.storage.get_user_profile().unwrap_or_default();
                     let vocab = controller.storage.list_vocabulary().unwrap_or_default();
                     let prev_snap = controller
@@ -188,10 +192,11 @@ pub fn spawn_background_daemon(controller: AppController) {
                         is_secure_field_focused: obs.is_secure_field_focused,
                     };
 
-                    let decision = evaluate_context_candidate(
+                    let decision = evaluate_context_candidate_with_shield(
                         candidate,
                         prev_snap.as_ref(),
                         &rules,
+                        &shield,
                         &profile,
                         &vocab,
                     );
@@ -278,14 +283,19 @@ pub fn spawn_background_daemon(controller: AppController) {
             // 2. Safe Clipboard Monitor (skips ConcealedType / 1Password)
             if let Ok(Some(clip)) = controller.sensors.read_safe_clipboard().await {
                 let rules = controller.storage.list_privacy_rules().unwrap_or_default();
+                let shield = controller
+                    .storage
+                    .get_privacy_shield_settings()
+                    .unwrap_or_default();
                 let profile = controller.storage.get_user_profile().unwrap_or_default();
                 let vocab = controller.storage.list_vocabulary().unwrap_or_default();
-                if let Some(item) = evaluate_clipboard_capture(
+                if let Some(item) = evaluate_clipboard_capture_with_shield(
                     &clip.source_app,
                     &clip.text,
                     clip.is_concealed,
                     last_clip_hash.as_deref(),
                     &rules,
+                    &shield,
                     &profile,
                     &vocab,
                 ) {

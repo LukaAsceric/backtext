@@ -1,6 +1,7 @@
 pub mod controller;
 pub mod daemon_loop;
 pub mod http_server;
+pub mod privacy_shield;
 pub mod updater;
 
 use backtext_core::BacktextEvent;
