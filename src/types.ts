@@ -33,6 +33,7 @@ export interface DaemonTelemetry {
   demo_data_present: boolean;
   whisper_cli_detected: boolean;
   whisper_server_detected: boolean;
+  crispasr_detected?: boolean;
   speakrs_detected?: boolean;
   neural_voiceprints_ready?: boolean;
   neural_voiceprint_backend?: string;
@@ -405,6 +406,9 @@ export interface AiProviderSettings {
   stt_provider: string;
   stt_model: string;
   whisper_model_id: string;
+  nemotron_model_id?: string;
+  openrouter_stt_model?: string;
+  nemotron_post_transcribe?: boolean;
   stt_max_chunk_secs: number;
   stt_language?: 'profile' | 'de' | 'en' | 'auto' | string;
   llm_provider: string;
@@ -534,6 +538,7 @@ export interface BootstrapPayload {
   learned_preferences: LearnedPreference[];
   calendar_feeds: CalendarFeedConfig[];
   whisper_models: WhisperModelInfo[];
+  nemotron_models?: WhisperModelInfo[];
   ollama_models: string[];
   mcp_policy: McpGovernancePolicy;
   mcp_snippets: McpClientConfigSnippets;

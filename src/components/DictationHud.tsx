@@ -5,6 +5,10 @@ import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
 
 function formatSttEngineLabel(provider?: string | null): string {
   switch (provider) {
+    case 'local_nemotron':
+      return 'Nemotron 0.6B';
+    case 'openrouter_nemotron':
+      return 'Nemotron 3.5';
     case 'deepgram':
       return 'Deepgram';
     case 'groq_whisper':

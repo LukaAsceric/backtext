@@ -370,20 +370,21 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           progress_pct: number;
           installed: boolean;
         };
+        const patchModel = (m: WhisperModelInfo) =>
+          m.id === p.model_id
+            ? {
+                ...m,
+                progress_pct: p.progress_pct,
+                installed: p.installed,
+                downloading: !p.installed && p.progress_pct < 100,
+              }
+            : m;
         setData((prev) =>
           prev
             ? {
                 ...prev,
-                whisper_models: prev.whisper_models.map((m) =>
-                  m.id === p.model_id
-                    ? {
-                        ...m,
-                        progress_pct: p.progress_pct,
-                        installed: p.installed,
-                        downloading: !p.installed && p.progress_pct < 100,
-                      }
-                    : m,
-                ),
+                whisper_models: prev.whisper_models.map(patchModel),
+                nemotron_models: (prev.nemotron_models ?? []).map(patchModel),
               }
             : prev,
         );
@@ -1363,6 +1364,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             telemetry={data.telemetry}
             aiSettings={data.ai_settings}
             whisperModels={data.whisper_models}
+            nemotronModels={data.nemotron_models ?? []}
             ollamaModels={data.ollama_models}
             calendarFeeds={data.calendar_feeds}
             dictations={data.dictations ?? []}
@@ -1407,6 +1409,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                   ? {
                       ...prev,
                       whisper_models: prev.whisper_models.map((m) =>
+                        m.id === info.id ? info : m,
+                      ),
+                    }
+                  : prev,
+              );
+            }}
+            onDownloadNemotronModel={async (modelId) => {
+              const info = await callRpc<WhisperModelInfo>('download_nemotron_model', { modelId });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      nemotron_models: (prev.nemotron_models ?? []).map((m) =>
                         m.id === info.id ? info : m,
                       ),
                     }

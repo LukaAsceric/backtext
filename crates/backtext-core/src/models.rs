@@ -741,6 +741,12 @@ pub struct AiProviderSettings {
     pub stt_model: String,
     #[serde(default = "default_whisper_model_id")]
     pub whisper_model_id: String,
+    #[serde(default = "default_nemotron_model_id")]
+    pub nemotron_model_id: String,
+    #[serde(default = "default_openrouter_stt_model")]
+    pub openrouter_stt_model: String,
+    #[serde(default)]
+    pub nemotron_post_transcribe: bool,
     #[serde(default = "default_stt_max_chunk_secs")]
     pub stt_max_chunk_secs: u32,
     #[serde(default = "default_stt_language")]
@@ -786,6 +792,14 @@ pub struct AiProviderSettings {
 
 fn default_whisper_model_id() -> String {
     "ggml-large-v3-turbo-q5_0".to_string()
+}
+
+fn default_nemotron_model_id() -> String {
+    "nemotron-3.5-asr-streaming-0.6b-f16".to_string()
+}
+
+fn default_openrouter_stt_model() -> String {
+    "nvidia/nemotron-3.5-transcribe".to_string()
 }
 
 fn default_stt_max_chunk_secs() -> u32 {
@@ -842,6 +856,9 @@ impl Default for AiProviderSettings {
             stt_provider: "local_whisper".to_string(),
             stt_model: "whisper-large-v3-turbo (Apple Metal)".to_string(),
             whisper_model_id: default_whisper_model_id(),
+            nemotron_model_id: default_nemotron_model_id(),
+            openrouter_stt_model: default_openrouter_stt_model(),
+            nemotron_post_transcribe: false,
             stt_max_chunk_secs: default_stt_max_chunk_secs(),
             stt_language: default_stt_language(),
             default_meeting_template_id: default_meeting_template_id(),
@@ -925,6 +942,8 @@ pub struct DaemonTelemetry {
     pub whisper_cli_detected: bool,
     #[serde(default)]
     pub whisper_server_detected: bool,
+    #[serde(default)]
+    pub crispasr_detected: bool,
     #[serde(default)]
     pub speakrs_detected: bool,
     #[serde(default)]

@@ -1,9 +1,11 @@
 use anyhow::Result;
 use backtext_ai::{
-    detect_subscription_cli_path, detect_whisper_cli_path, detect_whisper_server_path,
-    download_whisper_model, list_ollama_models, list_provider_models, list_whisper_models,
-    stop_whisper_server, stt_readiness_status, test_provider_connection, transcribe_wav_file,
-    EnhancedMeetingResult, HybridAiEngine,
+    detect_crispasr_binary_path, detect_subscription_cli_path, detect_whisper_cli_path,
+    detect_whisper_server_path, download_nemotron_model, download_whisper_model,
+    list_nemotron_models, list_ollama_models, list_provider_models, list_whisper_models,
+    stop_crispasr_server, stop_whisper_server, stt_readiness_status, test_provider_connection,
+    transcribe_pcm_slices_via_openrouter, transcribe_wav_file, EnhancedMeetingResult,
+    HybridAiEngine, TranscribedUtterance,
 };
 use backtext_context::{
     compact_snapshots_to_episode, evaluate_clipboard_capture_with_shield,
@@ -39,7 +41,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Max buffered full-meeting system PCM (~45 min @ 16 kHz ≈ 172 MB f32) for post-recording diarization.
+/// Max buffered full-meeting PCM (~45 min @ 16 kHz ≈ 172 MB f32) for post-recording diarization & Nemotron refinement.
 const MAX_FULL_DIARIZATION_SAMPLES: usize = 16_000 * 60 * 45;
 
 #[derive(Clone)]
@@ -69,6 +71,9 @@ struct LiveMeetingRuntime {
     sys_pcm_full: Vec<f32>,
     sys_sample_rate: u32,
     sys_audio_cursor_ms: u64,
+    mic_pcm_full: Vec<f32>,
+    mic_sample_rate: u32,
+    mic_had_speech: bool,
     raw_system_utterances: Vec<RawSystemUtterance>,
     calendar_attendees: Vec<(String, String)>,
 }
@@ -98,6 +103,9 @@ impl LiveMeetingRuntime {
             sys_pcm_full: Vec::new(),
             sys_sample_rate: 16_000,
             sys_audio_cursor_ms: 0,
+            mic_pcm_full: Vec::new(),
+            mic_sample_rate: 16_000,
+            mic_had_speech: false,
             raw_system_utterances: Vec::new(),
             calendar_attendees,
         }
@@ -198,6 +206,8 @@ pub struct BootstrapPayload {
     pub learned_preferences: Vec<LearnedPreference>,
     pub calendar_feeds: Vec<CalendarFeedConfig>,
     pub whisper_models: Vec<WhisperModelInfo>,
+    #[serde(default)]
+    pub nemotron_models: Vec<WhisperModelInfo>,
     pub ollama_models: Vec<String>,
     pub mcp_policy: McpGovernancePolicy,
     pub mcp_snippets: McpClientConfigSnippets,
@@ -283,6 +293,7 @@ impl AppController {
             demo_data_present: demo_present,
             whisper_cli_detected: detect_whisper_cli_path().is_some(),
             whisper_server_detected: detect_whisper_server_path().is_some(),
+            crispasr_detected: detect_crispasr_binary_path().is_some(),
             speakrs_detected: true,
             neural_voiceprints_ready: are_neural_voiceprint_models_cached(),
             neural_voiceprint_backend: preferred_neural_backend_label().to_string(),
@@ -327,6 +338,7 @@ impl AppController {
         guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
         guard.whisper_cli_detected = detect_whisper_cli_path().is_some();
         guard.whisper_server_detected = detect_whisper_server_path().is_some();
+        guard.crispasr_detected = detect_crispasr_binary_path().is_some();
         guard.speakrs_detected = true;
         guard.neural_voiceprints_ready = are_neural_voiceprint_models_cached();
         guard.neural_voiceprint_backend = preferred_neural_backend_label().to_string();
@@ -367,6 +379,7 @@ impl AppController {
             learned_preferences: self.storage.list_learned_preferences()?,
             calendar_feeds: self.storage.list_calendar_feeds()?,
             whisper_models: list_whisper_models(),
+            nemotron_models: list_nemotron_models(),
             ollama_models,
             mcp_policy: self.storage.get_mcp_policy()?,
             mcp_snippets: self.mcp.client_config_snippets(bin_hint.as_deref())?,
@@ -1015,7 +1028,23 @@ impl AppController {
 
         // 2. Transcribe Microphone channel AFTER Layer 2 Dual-Channel Echo Gate & Layer 3 Post-STT Echo Dedup
         if let Some((mic_path, (sr, mic_samples, mic_spans))) = mic_loaded {
-            if !mic_spans.is_empty() {
+            if mic_spans.is_empty() {
+                if ai_settings.nemotron_post_transcribe && sr > 0 && !mic_samples.is_empty() {
+                    let mut sessions = self.live_sessions.lock();
+                    if let Some(rt) = sessions.get_mut(meeting_id) {
+                        if rt.mic_pcm_full.is_empty() {
+                            rt.mic_sample_rate = sr;
+                        }
+                        if rt.mic_sample_rate == sr
+                            && rt.mic_pcm_full.len() + mic_samples.len()
+                                <= MAX_FULL_DIARIZATION_SAMPLES
+                        {
+                            rt.mic_pcm_full
+                                .resize(rt.mic_pcm_full.len() + mic_samples.len(), 0.0);
+                        }
+                    }
+                }
+            } else {
                 let mut temp_clean_path: Option<PathBuf> = None;
                 let (effective_wav_path, effective_samples, should_transcribe_mic) =
                     if let Some((_, (_, sys_samples, _))) = sys_loaded.as_ref() {
@@ -1040,6 +1069,27 @@ impl AppController {
                     } else {
                         (mic_path.clone(), mic_samples, true)
                     };
+
+                if ai_settings.nemotron_post_transcribe && sr > 0 && !effective_samples.is_empty() {
+                    let mut sessions = self.live_sessions.lock();
+                    if let Some(rt) = sessions.get_mut(meeting_id) {
+                        if rt.mic_pcm_full.is_empty() {
+                            rt.mic_sample_rate = sr;
+                        }
+                        if rt.mic_sample_rate == sr
+                            && rt.mic_pcm_full.len() + effective_samples.len()
+                                <= MAX_FULL_DIARIZATION_SAMPLES
+                        {
+                            if should_transcribe_mic {
+                                rt.mic_pcm_full.extend_from_slice(&effective_samples);
+                                rt.mic_had_speech = true;
+                            } else {
+                                rt.mic_pcm_full
+                                    .resize(rt.mic_pcm_full.len() + effective_samples.len(), 0.0);
+                            }
+                        }
+                    }
+                }
 
                 if should_transcribe_mic {
                     let (chunk_vp, chunk_vp_model) =
@@ -1625,22 +1675,163 @@ impl AppController {
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        // Release warm whisper-server GPU/RAM immediately once live transcription ends
+        // Release warm local Metal STT servers immediately once live transcription ends
         stop_whisper_server().await;
+        stop_crispasr_server().await;
 
         let finished_runtime = self.live_sessions.lock().remove(meeting_id);
 
-        // Recording-wide neural speaker diarization pass (`speakrs` CoreML/CPU -> CMVN fallback)
-        // BEFORE AI summarization so multi-speaker calls & podcasts have exact speaker turns!
-        if let Some(rt) = finished_runtime {
-            if rt.raw_system_utterances.len() >= 2
+        // Optional Post-Recording Studio Pass via OpenRouter `nvidia/nemotron-3.5-transcribe` (30B)
+        // followed by Recording-wide neural speaker diarization (`speakrs` CoreML/CPU -> CMVN fallback)
+        // BEFORE AI summarization so multi-speaker calls & podcasts have studio-grade text + speaker turns!
+        if let Some(mut rt) = finished_runtime {
+            let mut sys_post_refined = false;
+            let ai_settings = self.storage.get_ai_settings().unwrap_or_default();
+            if ai_settings.nemotron_post_transcribe
+                && ai_settings.stt_provider != "openrouter_nemotron"
+                && self.storage.secrets().has_secret(KEY_OPENROUTER)
+            {
+                let profile = self.storage.get_user_profile().unwrap_or_default();
+                let profile_lang = profile.preferred_output_language.as_code().to_string();
+                let vocab = self.storage.list_vocabulary().unwrap_or_default();
+                let attendee_names: Vec<String> = self
+                    .storage
+                    .get_meeting_detail(meeting_id)
+                    .ok()
+                    .flatten()
+                    .map(|d| {
+                        d.meeting
+                            .participants
+                            .into_iter()
+                            .map(|p| p.display_name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let vocab_prompt = build_stt_vocabulary_prompt(&profile, &vocab, &attendee_names);
+
+                if rt.sys_pcm_full.len() >= (rt.sys_sample_rate as usize * 2) {
+                    match transcribe_pcm_slices_via_openrouter(
+                        self.ai.http_client(),
+                        &rt.sys_pcm_full,
+                        rt.sys_sample_rate,
+                        &vocab_prompt,
+                        &profile_lang,
+                        &ai_settings,
+                        self.storage.secrets(),
+                    )
+                    .await
+                    {
+                        Ok(refined) if !refined.is_empty() => {
+                            let sys_pcm = rt.sys_pcm_full.clone();
+                            let sys_sr = rt.sys_sample_rate;
+                            let offset_ms = rt.session_offset_ms;
+                            let prev_raw = rt.raw_system_utterances.clone();
+                            if let Ok(rebuilt) = tokio::task::spawn_blocking(move || {
+                                rebuild_raw_system_utterances_from_post_stt(
+                                    &sys_pcm,
+                                    sys_sr,
+                                    offset_ms,
+                                    &prev_raw,
+                                    refined,
+                                )
+                            })
+                            .await
+                            {
+                                if !rebuilt.is_empty() {
+                                    rt.raw_system_utterances = rebuilt;
+                                    sys_post_refined = true;
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                "Nemotron 3.5 Transcribe post-pass (system) skipped: {e}"
+                            );
+                        }
+                    }
+                }
+
+                if rt.mic_had_speech && rt.mic_pcm_full.len() >= (rt.mic_sample_rate as usize * 2) {
+                    match transcribe_pcm_slices_via_openrouter(
+                        self.ai.http_client(),
+                        &rt.mic_pcm_full,
+                        rt.mic_sample_rate,
+                        &vocab_prompt,
+                        &profile_lang,
+                        &ai_settings,
+                        self.storage.secrets(),
+                    )
+                    .await
+                    {
+                        Ok(refined_mic) if !refined_mic.is_empty() => {
+                            let sys_texts: Vec<String> = rt
+                                .raw_system_utterances
+                                .iter()
+                                .map(|u| u.text.clone())
+                                .collect();
+                            let mut mic_segs: Vec<TranscriptSegment> = Vec::new();
+                            for utt in refined_mic {
+                                if is_echo_duplicate_of_system(&utt.text, &sys_texts) {
+                                    continue;
+                                }
+                                let seg = TranscriptSegment {
+                                    id: format!("seg_{}", uuid::Uuid::new_v4().simple()),
+                                    meeting_id: meeting_id.to_string(),
+                                    speaker_label: "SELF".to_string(),
+                                    speaker_name: profile.display_name.clone(),
+                                    person_id: None,
+                                    channel: AudioChannel::Microphone,
+                                    start_ms: rt.session_offset_ms.saturating_add(utt.start_ms),
+                                    end_ms: rt
+                                        .session_offset_ms
+                                        .saturating_add(utt.end_ms.max(utt.start_ms + 400)),
+                                    text: utt.text,
+                                    confidence: utt.confidence,
+                                };
+                                if let Some(prev) = mic_segs.last_mut() {
+                                    let gap_ms = seg.start_ms.saturating_sub(prev.end_ms);
+                                    let combined_chars =
+                                        prev.text.chars().count() + seg.text.chars().count();
+                                    if gap_ms <= 5_000 && combined_chars <= 420 {
+                                        prev.text = merge_utterance_text(&prev.text, &seg.text);
+                                        prev.end_ms = prev.end_ms.max(seg.end_ms);
+                                        continue;
+                                    }
+                                }
+                                mic_segs.push(seg);
+                            }
+                            if !mic_segs.is_empty() {
+                                let _ = self.storage.replace_mic_transcript_segments_from(
+                                    meeting_id,
+                                    rt.session_offset_ms,
+                                    &mic_segs,
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!("Nemotron 3.5 Transcribe post-pass (mic) skipped: {e}");
+                        }
+                    }
+                }
+            }
+
+            let min_utts = if sys_post_refined { 1 } else { 2 };
+            if rt.raw_system_utterances.len() >= min_utts
                 && rt.sys_pcm_full.len() >= (rt.sys_sample_rate as usize * 2)
             {
                 let storage_clone = self.storage.clone();
                 let rec_dir = self.meeting_recordings_dir(meeting_id);
                 let mid = meeting_id.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
-                    finalize_recording_wide_diarization(&storage_clone, &rec_dir, &mid, rt)
+                    finalize_recording_wide_diarization(
+                        &storage_clone,
+                        &rec_dir,
+                        &mid,
+                        rt,
+                        sys_post_refined,
+                    )
                 })
                 .await;
                 let tel = self.get_telemetry();
@@ -1685,6 +1876,7 @@ impl AppController {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async {
                     stop_whisper_server().await;
+                    stop_crispasr_server().await;
                 });
             }
         }
@@ -2643,6 +2835,16 @@ impl AppController {
                     download_whisper_model(self.ai.http_client(), model_id, &self.events).await?;
                 Ok(serde_json::to_value(info)?)
             }
+            "list_nemotron_models" => Ok(serde_json::to_value(list_nemotron_models())?),
+            "download_nemotron_model" => {
+                let model_id = args
+                    .get("modelId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("nemotron-3.5-asr-streaming-0.6b-f16");
+                let info =
+                    download_nemotron_model(self.ai.http_client(), model_id, &self.events).await?;
+                Ok(serde_json::to_value(info)?)
+            }
             "sync_calendars" => {
                 let imported = self.sync_calendars().await?;
                 Ok(serde_json::json!({
@@ -3056,13 +3258,68 @@ fn is_newer_semver(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// Rebuilds [`RawSystemUtterance`] entries from post-recording OpenRouter Nemotron 3.5 Transcribe
+/// output, re-extracting neural/DSP voiceprint windows over the continuous PCM buffer and carrying
+/// forward overlapping visual active-speaker hints from live capture.
+fn rebuild_raw_system_utterances_from_post_stt(
+    sys_pcm: &[f32],
+    sample_rate: u32,
+    session_offset_ms: u64,
+    prior_raw: &[RawSystemUtterance],
+    refined: Vec<TranscribedUtterance>,
+) -> Vec<RawSystemUtterance> {
+    let mut out = Vec::with_capacity(refined.len());
+    for utt in refined {
+        let text = utt.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let audio_start = utt.start_ms;
+        let audio_end = utt.end_ms.max(audio_start + 350);
+        let (vp, vp_model) =
+            extract_best_voiceprint_for_window(sys_pcm, sample_rate, audio_start, audio_end, false)
+                .unwrap_or_else(|| (Vec::new(), VOICEPRINT_MODEL_DSP));
+
+        // Carry forward visual active-speaker hint from whichever live utterance overlapped most
+        let visual_hint = prior_raw
+            .iter()
+            .filter_map(|p| {
+                let hint = p.visual_hint.as_ref()?;
+                let ov_start = audio_start.max(p.audio_start_ms);
+                let ov_end = audio_end.min(p.audio_end_ms);
+                if ov_end > ov_start {
+                    Some((ov_end - ov_start, hint.clone()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(ov, _)| *ov)
+            .map(|(_, h)| h);
+
+        out.push(RawSystemUtterance {
+            audio_start_ms: audio_start,
+            audio_end_ms: audio_end,
+            wall_start_ms: session_offset_ms.saturating_add(audio_start),
+            wall_end_ms: session_offset_ms.saturating_add(audio_end),
+            text: text.to_string(),
+            confidence: utt.confidence,
+            visual_hint,
+            voiceprint: vp,
+            voiceprint_model: vp_model.to_string(),
+        });
+    }
+    out
+}
+
 fn finalize_recording_wide_diarization(
     storage: &StorageEngine,
     rec_dir: &std::path::Path,
     meeting_id: &str,
     rt: LiveMeetingRuntime,
+    force_rewrite: bool,
 ) -> Result<usize> {
-    if rt.raw_system_utterances.len() < 2 || rt.sys_pcm_full.is_empty() {
+    let min_utts = if force_rewrite { 1 } else { 2 };
+    if rt.raw_system_utterances.len() < min_utts || rt.sys_pcm_full.is_empty() {
         return Ok(0);
     }
 
@@ -3529,7 +3786,8 @@ mod tests {
         }
 
         let tmp_dir = std::env::temp_dir().join(format!("bt_diar_test_{}", uuid::Uuid::new_v4().simple()));
-        let speakers = finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt).unwrap();
+        let speakers =
+            finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt, false).unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         assert_eq!(speakers, 2, "Expected 2 distinct podcast speakers");
@@ -3614,7 +3872,8 @@ mod tests {
             "bt_resume_rec_{}",
             uuid::Uuid::new_v4().simple()
         ));
-        finalize_recording_wide_diarization(&ctrl.storage, &tmp_rec, "mtg_arch_sync", rt).unwrap();
+        finalize_recording_wide_diarization(&ctrl.storage, &tmp_rec, "mtg_arch_sync", rt, false)
+            .unwrap();
         let _ = std::fs::remove_dir_all(&tmp_rec);
 
         let after = ctrl
@@ -3646,6 +3905,113 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_db);
         let _ = std::fs::remove_file(tmp_db.with_extension("db-wal"));
         let _ = std::fs::remove_file(tmp_db.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn post_recording_nemotron_rebuild_preserves_visual_hints_and_commits_refined_text() {
+        let storage = StorageEngine::open_in_memory().unwrap();
+        let meeting_id = "mtg_nemotron_post_test";
+        let now = Utc::now();
+        storage
+            .save_meeting(&Meeting {
+                id: meeting_id.into(),
+                title: "Nemotron Post Test".into(),
+                calendar_event_id: None,
+                detected_app: "Manuelle Aufnahme".into(),
+                project_tag: None,
+                started_at: now,
+                ended_at: None,
+                status: MeetingStatus::Live,
+                template_id: "general".into(),
+                prep_brief: None,
+                raw_user_notes: String::new(),
+                executive_summary: String::new(),
+                enhanced_markdown: String::new(),
+                action_items: vec![],
+                participants: vec![],
+                transcript_count: 0,
+                screenshare_count: 0,
+                folder_ids: vec![],
+                series_key: None,
+            })
+            .unwrap();
+
+        let sr = 16_000u32;
+        let pcm: Vec<f32> = (0..(sr as usize * 3))
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 160.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        let prior_raw = vec![RawSystemUtterance {
+            audio_start_ms: 0,
+            audio_end_ms: 2_900,
+            wall_start_ms: 10_000,
+            wall_end_ms: 12_900,
+            text: "Wir nutzen Wespeeker und Nemotron.".into(),
+            confidence: 0.90,
+            visual_hint: Some("Elena Vance".into()),
+            voiceprint: vec![],
+            voiceprint_model: VOICEPRINT_MODEL_DSP.into(),
+        }];
+
+        let refined = vec![TranscribedUtterance {
+            start_ms: 100,
+            end_ms: 2_800,
+            text: "Wir nutzen WeSpeaker ResNet34 und NVIDIA Nemotron 3.5 Transcribe.".into(),
+            speaker_hint: None,
+            confidence: 0.98,
+        }];
+
+        let rebuilt = rebuild_raw_system_utterances_from_post_stt(
+            &pcm, sr, 10_000, &prior_raw, refined,
+        );
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].wall_start_ms, 10_100);
+        assert_eq!(rebuilt[0].wall_end_ms, 12_800);
+        assert_eq!(rebuilt[0].visual_hint.as_deref(), Some("Elena Vance"));
+        assert!(!rebuilt[0].voiceprint.is_empty());
+
+        let mut rt = LiveMeetingRuntime::new(meeting_id, "Luka", vec![], now);
+        rt.session_offset_ms = 10_000;
+        rt.sys_sample_rate = sr;
+        rt.sys_pcm_full = pcm;
+        rt.raw_system_utterances = rebuilt;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bt_nemotron_post_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let speakers =
+            finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt, true).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(speakers, 1);
+        let detail = storage.get_meeting_detail(meeting_id).unwrap().unwrap();
+        assert_eq!(detail.transcript.len(), 1);
+        assert_eq!(
+            detail.transcript[0].text,
+            "Wir nutzen WeSpeaker ResNet34 und NVIDIA Nemotron 3.5 Transcribe."
+        );
+
+        // Also test mic segment replacement helper preserves system segment untouched
+        let mic_seg = TranscriptSegment {
+            id: "seg_mic_post_1".into(),
+            meeting_id: meeting_id.into(),
+            speaker_label: "SELF".into(),
+            speaker_name: "Luka".into(),
+            person_id: None,
+            channel: AudioChannel::Microphone,
+            start_ms: 13_000,
+            end_ms: 15_000,
+            text: "Perfekt, das übernehme ich direkt für Release 1.5.".into(),
+            confidence: 0.98,
+        };
+        storage
+            .replace_mic_transcript_segments_from(meeting_id, 10_000, &[mic_seg])
+            .unwrap();
+        let after = storage.get_meeting_detail(meeting_id).unwrap().unwrap();
+        assert_eq!(after.transcript.len(), 2);
+        assert_eq!(after.transcript[0].channel, AudioChannel::System);
+        assert_eq!(after.transcript[1].channel, AudioChannel::Microphone);
     }
 }
 

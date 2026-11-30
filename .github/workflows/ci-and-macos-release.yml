@@ -50,10 +50,10 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.4.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.5.0 .dmg & .app.zip
     runs-on: macos-15
     env:
-      # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift & whisper.cpp
+      # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
       # so Cargo never recompiles vendored OpenSSL / SQLCipher twice.
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -149,29 +149,77 @@ jobs:
           ./macos-sensor/build/whisper-cli --help | head -n 5
           ./macos-sensor/build/whisper-server --help | head -n 5
 
+      - name: Cache Self-Contained Apple Silicon Metal crispasr (NVIDIA Nemotron 3.5 ASR 0.6B)
+        id: cache-crispasr
+        uses: actions/cache@v4
+        with:
+          path: macos-sensor/build/crispasr
+          key: crispasr-arm64-metal-dep13-v0.8.55-noc2pa-noopus
+
+      - name: Build Self-Contained Apple Silicon Metal crispasr (Static, Embedded Metal, Zero Extra Dylibs)
+        if: steps.cache-crispasr.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v0.8.55 \
+            https://github.com/CrispStrobe/CrispASR.git /tmp/crispasr
+          cmake -S /tmp/crispasr -B /tmp/crispasr/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_BLAS=ON \
+            -DGGML_BLAS_VENDOR=Apple \
+            -DCRISPASR_C2PA_FETCH=OFF \
+            -DCRISPASR_OPUS=OFF \
+            -DCRISPASR_OPUS_FETCH=OFF \
+            -DCRISPASR_BUILD_TESTS=OFF \
+            -DCRISPASR_BUILD_SERVER=OFF
+          cmake --build /tmp/crispasr/build --target crispasr-cli -j $(sysctl -n hw.logicalcpu)
+          mkdir -p macos-sensor/build
+          cp /tmp/crispasr/build/bin/crispasr macos-sensor/build/crispasr
+          strip -x macos-sensor/build/crispasr || true
+          chmod 755 macos-sensor/build/crispasr
+
+      - name: Verify Bundled Metal crispasr binary (arm64, zero non-system dylibs)
+        run: |
+          chmod 755 macos-sensor/build/crispasr
+          ls -lh macos-sensor/build/crispasr
+          file macos-sensor/build/crispasr
+          otool -L macos-sensor/build/crispasr
+          if otool -L macos-sensor/build/crispasr | tail -n +2 | grep -vE '^\s*(/System/Library/|/usr/lib/)'; then
+            echo "ERROR: crispasr links unexpected non-system dylibs!"
+            exit 1
+          fi
+          ./macos-sensor/build/crispasr --help | head -n 5
+
       - name: Build Apple Silicon (arm64) backtext-mcp & Tauri .app bundle (incl. in-process CoreML WeSpeaker ResNet34)
         run: |
           cargo build --release --target aarch64-apple-darwin -p backtext-mcp --bin backtext-mcp
           pnpm tauri build --target aarch64-apple-darwin --bundles app
 
-      - name: Bundle macOS Helpers + Metal whisper-server, Deep Sign & Smoke-Test on Apple Silicon
+      - name: Bundle macOS Helpers + Metal whisper-server + Metal crispasr, Deep Sign & Smoke-Test on Apple Silicon
         run: |
           APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
           MCP_BIN="target/aarch64-apple-darwin/release/backtext-mcp"
           SENSOR_BIN="macos-sensor/build/backtext-macos-sensor"
           WHISPER_BIN="macos-sensor/build/whisper-cli"
           WHISPER_SRV="macos-sensor/build/whisper-server"
+          CRISPASR_BIN="macos-sensor/build/crispasr"
 
           cp "$MCP_BIN" "$APP_DIR/Contents/MacOS/backtext-mcp"
           cp "$SENSOR_BIN" "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           cp "$WHISPER_BIN" "$APP_DIR/Contents/MacOS/whisper-cli"
           cp "$WHISPER_SRV" "$APP_DIR/Contents/MacOS/whisper-server"
+          cp "$CRISPASR_BIN" "$APP_DIR/Contents/MacOS/crispasr"
           chmod 755 \
             "$APP_DIR/Contents/MacOS/backtext-desktop" \
             "$APP_DIR/Contents/MacOS/backtext-mcp" \
             "$APP_DIR/Contents/MacOS/backtext-macos-sensor" \
             "$APP_DIR/Contents/MacOS/whisper-cli" \
-            "$APP_DIR/Contents/MacOS/whisper-server"
+            "$APP_DIR/Contents/MacOS/whisper-server" \
+            "$APP_DIR/Contents/MacOS/crispasr"
 
           echo "=== Verifying arm64 Mach-O architectures ==="
           file "$APP_DIR/Contents/MacOS/backtext-desktop"
@@ -179,17 +227,19 @@ jobs:
           file "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           file "$APP_DIR/Contents/MacOS/whisper-cli"
           file "$APP_DIR/Contents/MacOS/whisper-server"
+          file "$APP_DIR/Contents/MacOS/crispasr"
 
           echo "=== Applying deep ad-hoc code signature for Apple Silicon AMFI ==="
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-mcp"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-cli"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-server"
+          codesign --force --sign - "$APP_DIR/Contents/MacOS/crispasr"
           codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
           codesign --force --deep --sign - "$APP_DIR"
           codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal whisper-server & in-process CoreML WeSpeaker on arm64 ==="
+          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal whisper-server, Metal crispasr & CoreML WeSpeaker on arm64 ==="
           CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" &
           APP_PID=$!
           HEALTH_OK=0
@@ -201,9 +251,10 @@ jobs:
               echo "Telemetry: $TEL"
               echo "$TEL" | grep -q '"whisper_cli_detected":true'
               echo "$TEL" | grep -q '"whisper_server_detected":true'
+              echo "$TEL" | grep -q '"crispasr_detected":true'
               echo "$TEL" | grep -q '"speakrs_detected":true'
               echo "$TEL" | grep -q '"neural_voiceprint_backend":"Apple CoreML (WeSpeaker ResNet34)"'
-              echo "macOS arm64 startup + SQLCipher + Metal whisper-server + in-process CoreML WeSpeaker smoke-test PASSED!"
+              echo "macOS arm64 startup + SQLCipher + Metal whisper-server + Metal crispasr + CoreML WeSpeaker smoke-test PASSED!"
               HEALTH_OK=1
               break
             fi
@@ -236,18 +287,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.4.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.5.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.4.0_macos_arm64.dmg
+            dist-macos/backtext_1.5.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.4.0_macos_arm64.app.zip
+            dist-macos/backtext_1.5.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -255,14 +306,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.4.0
+          name: backtext-macos-apple-silicon-arm64-v1.5.0
           path: |
-            dist-macos/backtext_1.4.0_macos_arm64.dmg
-            dist-macos/backtext_1.4.0_macos_arm64.app.zip
+            dist-macos/backtext_1.5.0_macos_arm64.dmg
+            dist-macos/backtext_1.5.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.4.0
+    name: Publish GitHub Release v1.5.0
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -270,38 +321,37 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.4.0
+          name: backtext-macos-apple-silicon-arm64-v1.5.0
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.4.0
+      - name: Publish / Update GitHub Release v1.5.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.4.0 — Neuronale Speaker-Embeddings (WeSpeaker ResNet34 · Apple CoreML) (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.5.0 — NVIDIA Nemotron 3.5 Speech (Lokal 0.6B Metal + Cloud 30B via OpenRouter) (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Verbessert in v1.4.0' \
-            '- **Echte neuronale Speaker-Embeddings (WeSpeaker ResNet34 · 256-dim via Apple CoreML):** Direkt in backtext integriert (über `speakrs` v0.8.1 ohne Python und ohne ONNX Runtime). Erkennt Stimmen zuverlässig über verschiedene Mikrofone, Räume und Call-Qualitäten hinweg — schon nach **einer einzigen 5–10 Sekunden Aufnahme** oder einmaligem Umbenennen nach einem Meeting.' \
-            '- **In-Process CoreML Diarisierung + echte neuronale Sprecher-Zentroide:** Beim Beenden der Aufnahme liefert die integrierte CoreML-Pipeline (`CoreMlSegmentationBatch::Single` für niedrigen RAM-Verbrauch) sowohl exakte Sprecherwechsel als auch den echten 256-dim WeSpeaker-Stimmzentroid jedes Sprechers direkt im Prozess — das separate 6-MB-CLI-Binary entfällt komplett.' \
-            '- **Saubere Trennung & nahtloses Upgrade bestehender Stimmprofile:** Neuronale (`wespeaker_v2`) und ältere akustische (`dsp_v1`) Stimmprofile werden streng getrennt verglichen (mit kalibrierten Cosine-Schwellwerten & Margin-Guard). Bestehende Kontakte werden beim nächsten Zuordnen automatisch und verlustfrei auf **Neural (WeSpeaker)** aktualisiert; im Dossier und unter Personalisierung zeigt ein klares Badge den Profiltyp.' \
-            '- **1-Klick-Modellverwaltung in Einstellungen → Lokale Modelle:** Zeigt den Status des WeSpeaker-CoreML-Modells an und erlaubt das Vorabladen per Klick (oder automatisch beim ersten Kalibrieren / Meeting-Stopp).' \
+            '### Neu & Verbessert in v1.5.0' \
+            '- **NVIDIA Nemotron 3.5 Transcribe (30B-A4B MoE) über OpenRouter:** Direkt als Cloud-STT-Provider auswählbar — nutzt deinen bestehenden OpenRouter-Schlüssel (~6 ct/Std., 40 Sprachen inkl. Deutsch & Fachglossar-Prompting, automatischer Minimal-Payload-Fallback bei Provider-Eigenheiten).' \
+            '- **Optionaler Post-Recording Studio-Pass (Hybrid-Workflow):** Live 100 % lokal & verzögerungsfrei transkribieren (Whisper oder lokales Nemotron 0.6B), und nach Aufnahmeende veredelt **NVIDIA Nemotron 3.5 Transcribe (30B)** automatisch die komplette System- & Mikrofonspur inkl. Fachglossar — direkt vor der neuronalen WeSpeaker-CoreML-Sprechertrennung und KI-Zusammenfassung.' \
+            '- **Lokal & Offline — NVIDIA Nemotron 3.5 ASR Streaming 0.6B (Apple Metal):** Fest gebündeltes, statisch gelinktes `crispasr` Apple-Metal-Binary (`v0.8.55`, Zero Extra-Dylibs) mit persistentem Warm-Server, Fachglossar-Hotwords, nativer Interpunktion & Wort-Zeitstempeln. 1-Klick-Download des verifizierten F16-Referenzmodells (~1,23 GB) direkt unter **Einstellungen → Lokale Modelle**.' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.4.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.4.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.4.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.4.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.4.0_macos_arm64.dmg \
-              dist-macos/backtext_1.4.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.5.0 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.5.0_macos_arm64.dmg`** installieren.')
+          if gh release view v1.5.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.5.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.5.0_macos_arm64.dmg \
+              dist-macos/backtext_1.5.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.4.0 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.5.0 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.4.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.4.0_macos_arm64.dmg \
-              dist-macos/backtext_1.4.0_macos_arm64.app.zip \
+            gh release create v1.5.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.5.0_macos_arm64.dmg \
+              dist-macos/backtext_1.5.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.4.0 — Neuronale Speaker-Embeddings (WeSpeaker ResNet34 · CoreML)" \
+              --title "backtext v1.5.0 — NVIDIA Nemotron 3.5 Speech (0.6B Lokal + 30B OpenRouter)" \
               --notes "$NOTES"
           fi
 

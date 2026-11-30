@@ -2245,6 +2245,62 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Replaces Microphone-channel transcript segments from `from_start_ms` onwards (preserving
+    /// System segments and earlier resume sessions) and recalculates cumulative talk time.
+    pub fn replace_mic_transcript_segments_from(
+        &self,
+        meeting_id: &str,
+        from_start_ms: u64,
+        new_segments: &[TranscriptSegment],
+    ) -> Result<()> {
+        {
+            let conn = self.conn.lock();
+            let old_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM transcript_segments
+                     WHERE meeting_id = ?1 AND channel = 'mic' AND start_ms >= ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![meeting_id, from_start_ms as i64], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                rows
+            };
+            for sid in old_ids {
+                let doc_id = format!("transcript:{sid}");
+                let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
+                let _ =
+                    conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id]);
+            }
+            conn.execute(
+                "DELETE FROM transcript_segments
+                 WHERE meeting_id = ?1 AND channel = 'mic' AND start_ms >= ?2",
+                params![meeting_id, from_start_ms as i64],
+            )?;
+        }
+        for seg in new_segments {
+            self.insert_transcript_segment(seg)?;
+        }
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE meeting_participants
+                 SET talk_time_ms = COALESCE(
+                     (SELECT SUM(MAX(0, ts.end_ms - ts.start_ms))
+                      FROM transcript_segments ts
+                      WHERE ts.meeting_id = meeting_participants.meeting_id
+                        AND ts.speaker_label = meeting_participants.speaker_label),
+                     talk_time_ms
+                 )
+                 WHERE meeting_id = ?1",
+                params![meeting_id],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn insert_transcript_segment(&self, seg: &TranscriptSegment) -> Result<()> {
         {
             let conn = self.conn.lock();

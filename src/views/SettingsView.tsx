@@ -54,6 +54,7 @@ interface SettingsViewProps {
   telemetry: DaemonTelemetry;
   aiSettings: AiProviderSettings;
   whisperModels: WhisperModelInfo[];
+  nemotronModels: WhisperModelInfo[];
   ollamaModels: string[];
   calendarFeeds: CalendarFeedConfig[];
   dictations: DictationEntry[];
@@ -71,6 +72,7 @@ interface SettingsViewProps {
   onTestProvider: (provider: string) => Promise<ProviderTestResult>;
   onFetchProviderModels: (provider: string) => Promise<string[]>;
   onDownloadWhisperModel: (modelId: string) => Promise<void>;
+  onDownloadNemotronModel: (modelId: string) => Promise<void>;
   onDownloadNeuralVoiceprintModels: () => Promise<NeuralVoiceprintModelStatus>;
   onSetGlobalShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingShortcut: (shortcut: string) => Promise<string>;
@@ -240,6 +242,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   telemetry,
   aiSettings,
   whisperModels,
+  nemotronModels,
   ollamaModels,
   calendarFeeds,
   dictations,
@@ -257,6 +260,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onTestProvider,
   onFetchProviderModels,
   onDownloadWhisperModel,
+  onDownloadNemotronModel,
   onDownloadNeuralVoiceprintModels,
   onSetGlobalShortcut,
   onSetVoiceTypingShortcut,
@@ -715,7 +719,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   value={aiForm.stt_provider}
                   onChange={(e) => setAiForm({ ...aiForm, stt_provider: e.target.value })}
                 >
-                  <option value="local_whisper">Lokal: Whisper.cpp (Apple Metal)</option>
+                  <option value="local_whisper">Lokal: Whisper.cpp (Metal)</option>
+                  <option value="local_nemotron">Lokal: Nemotron 3.5 0.6B (Metal)</option>
+                  <option value="openrouter_nemotron">
+                    Cloud: Nemotron 3.5 (30B · OpenRouter)
+                  </option>
                   <option value="deepgram">Cloud: Deepgram Nova-3</option>
                   <option value="openai_audio">Cloud: OpenAI Whisper</option>
                   <option value="groq_whisper">Cloud: Groq Whisper</option>
@@ -738,6 +746,91 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </select>
               </label>
             </div>
+
+            {aiForm.stt_provider === 'openrouter_nemotron' ? (
+              <div
+                id="nemotron-openrouter-hint"
+                className="transcript-row"
+                style={{ background: 'var(--bg-surface-subtle)', gap: 4 }}
+              >
+                <div className="transcript-meta" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  <strong style={{ fontSize: 12.4 }}>
+                    {lang === 'de'
+                      ? 'NVIDIA Nemotron 3.5 Transcribe (30B · OpenRouter)'
+                      : 'NVIDIA Nemotron 3.5 Transcribe (30B · OpenRouter)'}
+                  </strong>
+                  <span
+                    className={`pill ${
+                      aiForm.openrouter_api_key_set ? 'pill-sage' : 'pill-ochre'
+                    }`}
+                  >
+                    {aiForm.openrouter_api_key_set
+                      ? lang === 'de'
+                        ? 'OpenRouter bereit'
+                        : 'OpenRouter ready'
+                      : lang === 'de'
+                        ? 'OpenRouter Key fehlt'
+                        : 'OpenRouter key missing'}
+                  </span>
+                </div>
+                <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
+                  {lang === 'de'
+                    ? 'Nutzt deinen bestehenden OpenRouter-Schlüssel (~6 ct/Std., 40 Sprachen inkl. Deutsch & Fachglossar).'
+                    : 'Uses your existing OpenRouter key (~$0.06/hr, 40 languages with custom glossary prompting).'}
+                </div>
+              </div>
+            ) : (
+              <div
+                id="nemotron-post-transcribe-card"
+                className="transcript-row"
+                style={{ background: 'var(--bg-surface-subtle)', gap: 6 }}
+              >
+                <label
+                  htmlFor="nemotron-post-transcribe-toggle"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <input
+                      id="nemotron-post-transcribe-toggle"
+                      type="checkbox"
+                      checked={Boolean(aiForm.nemotron_post_transcribe)}
+                      onChange={(e) =>
+                        setAiForm({ ...aiForm, nemotron_post_transcribe: e.target.checked })
+                      }
+                    />
+                    <strong style={{ fontSize: 12.5 }}>
+                      {lang === 'de'
+                        ? 'Nemotron 3.5 Nachbearbeitung (30B · OpenRouter)'
+                        : 'Nemotron 3.5 Post-Recording Pass (30B · OpenRouter)'}
+                    </strong>
+                  </span>
+                  <span
+                    className={`pill ${
+                      aiForm.openrouter_api_key_set ? 'pill-sage' : 'pill-neutral'
+                    }`}
+                  >
+                    {aiForm.openrouter_api_key_set
+                      ? lang === 'de'
+                        ? 'OpenRouter bereit'
+                        : 'OpenRouter ready'
+                      : lang === 'de'
+                        ? 'OpenRouter Key nötig'
+                        : 'OpenRouter key needed'}
+                  </span>
+                </label>
+                <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
+                  {lang === 'de'
+                    ? 'Live lokal & schnell transkribieren — nach Aufnahmeende veredelt NVIDIA Nemotron 3.5 (30B) das gesamte Audio inkl. Fachglossar vor der Sprechertrennung (~6 ct/Std.).'
+                    : 'Record locally with zero latency, then automatically refine the full audio via NVIDIA Nemotron 3.5 (30B) + glossary before speaker diarization.'}
+                </div>
+              </div>
+            )}
 
             <label style={{ fontSize: 12.5, fontWeight: 600 }}>
               Semantische Embeddings
@@ -1061,7 +1154,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </p>
             )}
             {whisperModels.map((m) => {
-              const isSelected = aiForm.whisper_model_id === m.id;
+              const isSelected =
+                aiForm.stt_provider === 'local_whisper' && aiForm.whisper_model_id === m.id;
               return (
                 <div key={m.id} className="transcript-row">
                   <div className="transcript-meta">
@@ -1248,84 +1342,225 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </section>
 
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Cpu size={15} />
-                Ollama (Lokale LLMs)
-              </span>
-              <span className="mono-ts">{ollamaModels.length} erkannt</span>
-            </h2>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <section
+              id="settings-nemotron-local-card"
+              className="surface-sheet"
+              style={{ display: 'flex', flexDirection: 'column', gap: 11 }}
+            >
+              <h2 className="section-heading">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <Sparkles size={15} />
+                  {lang === 'de'
+                    ? 'NVIDIA Nemotron 3.5 ASR (Lokal)'
+                    : 'NVIDIA Nemotron 3.5 ASR (Local)'}
+                </span>
+                <span
+                  id="crispasr-status-pill"
+                  className={`pill ${telemetry.crispasr_detected ? 'pill-sage' : 'pill-ochre'}`}
+                >
+                  {telemetry.crispasr_detected
+                    ? lang === 'de'
+                      ? 'Apple Metal bereit'
+                      : 'Apple Metal ready'
+                    : lang === 'de'
+                      ? 'crispasr fehlt'
+                      : 'crispasr missing'}
+                </span>
+              </h2>
+              <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
+                {lang === 'de'
+                  ? 'NVIDIAs 0.6B-Streaming-Modell läuft 100 % offline über Apple Metal mit Fachglossar-Hotwords & nativer Interpunktion.'
+                  : "NVIDIA's 0.6B streaming ASR runs 100% offline on Apple Metal with glossary hotword boosting and native punctuation."}
+              </p>
 
-            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-              <label style={{ fontSize: 12.5, fontWeight: 600, flex: 1 }}>
-                Endpoint URL
-                <input
-                  className="input-field"
-                  style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                  value={aiForm.ollama_url}
-                  onChange={(e) => setAiForm({ ...aiForm, ollama_url: e.target.value })}
-                />
-              </label>
-              <button
-                type="button"
-                className="btn"
-                onClick={async () => {
-                  await onSaveAiSettings(aiForm);
-                  const res = await onTestProvider('ollama');
-                  setTestResults({ ...testResults, ollama: res });
-                }}
-              >
-                Testen
-              </button>
-            </div>
-
-            {testResults.ollama && (
-              <div
-                className="mono-ts"
-                style={{ color: testResults.ollama.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)' }}
-              >
-                {testResults.ollama.message}
-              </div>
-            )}
-
-            {ollamaModels.length > 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {ollamaModels.map((m) => (
-                  <div
-                    key={m}
-                    className="transcript-row"
-                    style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
-                  >
-                    <span className="mono-ts" style={{ color: 'var(--text-primary)' }}>
-                      {m}
-                    </span>
-                    <button
-                      type="button"
-                      className={`mini-btn ${
-                        aiForm.llm_provider === 'local_ollama' && aiForm.llm_model === m
-                          ? 'active-choice'
-                          : ''
-                      }`}
-                      onClick={() =>
-                        onSaveAiSettings({
-                          ...aiForm,
-                          llm_provider: 'local_ollama',
-                          llm_model: m,
-                        })
-                      }
+              {nemotronModels.map((m) => {
+                const isSelected =
+                  aiForm.stt_provider === 'local_nemotron' &&
+                  (aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16') === m.id;
+                return (
+                  <div key={m.id} className="transcript-row">
+                    <div
+                      className="transcript-meta"
+                      style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
                     >
-                      Als LLM nutzen
-                    </button>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <strong style={{ fontSize: 13 }}>{m.name}</strong>
+                        <div className="mono-ts">
+                          {m.size_mb} MB · {m.language_support}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+                        {m.installed ? (
+                          isSelected ? (
+                            <span className="pill pill-sage">
+                              <CheckCircle2 size={11} />
+                              Aktiv
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              id="activate-nemotron-local-btn"
+                              className="mini-btn"
+                              onClick={() =>
+                                onSaveAiSettings({
+                                  ...aiForm,
+                                  stt_provider: 'local_nemotron',
+                                  nemotron_model_id: m.id,
+                                })
+                              }
+                            >
+                              Aktivieren
+                            </button>
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            id="download-nemotron-local-btn"
+                            className="btn"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                            disabled={downloadingModelId !== null}
+                            onClick={async () => {
+                              setDownloadingModelId(m.id);
+                              try {
+                                await onDownloadNemotronModel(m.id);
+                                await onSaveAiSettings({
+                                  ...aiForm,
+                                  stt_provider: 'local_nemotron',
+                                  nemotron_model_id: m.id,
+                                });
+                              } finally {
+                                setDownloadingModelId(null);
+                              }
+                            }}
+                          >
+                            <Download size={13} />
+                            <span>
+                              {downloadingModelId === m.id || m.downloading
+                                ? `${m.progress_pct}%…`
+                                : 'Laden'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                ))}
+                );
+              })}
+
+              <div
+                className="transcript-row"
+                style={{ gap: 4, background: 'var(--bg-surface-subtle)' }}
+              >
+                <div className="transcript-meta" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  <strong style={{ fontSize: 12.4 }}>
+                    {lang === 'de'
+                      ? 'Kombi-Tipp: Lokal + 30B Nachbearbeitung'
+                      : 'Hybrid Tip: Local + 30B Post-Pass'}
+                  </strong>
+                  <span
+                    className={`pill ${
+                      aiForm.nemotron_post_transcribe && aiForm.openrouter_api_key_set
+                        ? 'pill-sage'
+                        : 'pill-neutral'
+                    }`}
+                  >
+                    {aiForm.nemotron_post_transcribe && aiForm.openrouter_api_key_set
+                      ? lang === 'de'
+                        ? 'Aktiv'
+                        : 'Enabled'
+                      : lang === 'de'
+                        ? 'Optional unter KI & Zugänge'
+                        : 'Optional in AI & Keys'}
+                  </span>
+                </div>
+                <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
+                  {lang === 'de'
+                    ? 'Aktiviere unter KI & Zugänge die Nemotron 3.5 Transcribe (30B) Nachbearbeitung für Studio-Genauigkeit nach Aufnahmeende.'
+                    : 'Enable the Nemotron 3.5 Transcribe (30B) post-recording pass in AI & Keys for studio-grade accuracy after stopping.'}
+                </div>
               </div>
-            ) : (
-              <div className="transcript-row" style={{ fontSize: 12.3, color: 'var(--text-tertiary)' }}>
-                Kein lokaler Ollama-Server aktiv.
+            </section>
+
+            <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <h2 className="section-heading">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <Cpu size={15} />
+                  Ollama (Lokale LLMs)
+                </span>
+                <span className="mono-ts">{ollamaModels.length} erkannt</span>
+              </h2>
+
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                <label style={{ fontSize: 12.5, fontWeight: 600, flex: 1 }}>
+                  Endpoint URL
+                  <input
+                    className="input-field"
+                    style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                    value={aiForm.ollama_url}
+                    onChange={(e) => setAiForm({ ...aiForm, ollama_url: e.target.value })}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    await onSaveAiSettings(aiForm);
+                    const res = await onTestProvider('ollama');
+                    setTestResults({ ...testResults, ollama: res });
+                  }}
+                >
+                  Testen
+                </button>
               </div>
-            )}
-          </section>
+
+              {testResults.ollama && (
+                <div
+                  className="mono-ts"
+                  style={{ color: testResults.ollama.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)' }}
+                >
+                  {testResults.ollama.message}
+                </div>
+              )}
+
+              {ollamaModels.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {ollamaModels.map((m) => (
+                    <div
+                      key={m}
+                      className="transcript-row"
+                      style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
+                    >
+                      <span className="mono-ts" style={{ color: 'var(--text-primary)' }}>
+                        {m}
+                      </span>
+                      <button
+                        type="button"
+                        className={`mini-btn ${
+                          aiForm.llm_provider === 'local_ollama' && aiForm.llm_model === m
+                            ? 'active-choice'
+                            : ''
+                        }`}
+                        onClick={() =>
+                          onSaveAiSettings({
+                            ...aiForm,
+                            llm_provider: 'local_ollama',
+                            llm_model: m,
+                          })
+                        }
+                      >
+                        Als LLM nutzen
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="transcript-row" style={{ fontSize: 12.3, color: 'var(--text-tertiary)' }}>
+                  Kein lokaler Ollama-Server aktiv.
+                </div>
+              )}
+            </section>
+          </div>
         </div>
       )}
 
@@ -2010,7 +2245,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Download size={15} />
                 System & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.4.0'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.5.0'}</span>
             </h2>
 
             <label
