@@ -1,24 +1,26 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Cpu,
-  KeyRound,
-  Download,
-  Calendar,
-  RefreshCw,
-  CheckCircle2,
-  Sparkles,
-  Trash2,
-  Plus,
-  Command,
-  ShieldCheck,
-  Mic,
-  Square,
-  Pencil,
-  ChevronDown,
-  ChevronRight,
-  SlidersHorizontal,
-  Terminal,
+  AudioLines,
   Bell,
+  Calendar,
+  CheckCircle2,
+  Command,
+  Cpu,
+  Download,
+  Keyboard,
+  KeyRound,
+  Mic,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Settings,
+  Shield,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import type {
@@ -43,6 +45,7 @@ import { McpAndPrivacyView } from './McpAndPrivacyView';
 import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
+import { ShortcutTriggerPicker, type ShortcutPreset } from '../components/ShortcutTriggerPicker';
 
 export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'privacy' | 'mcp' | 'system';
 
@@ -76,6 +79,7 @@ interface SettingsViewProps {
   onDownloadNeuralVoiceprintModels: () => Promise<NeuralVoiceprintModelStatus>;
   onSetGlobalShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingShortcut: (shortcut: string) => Promise<string>;
+  onSetVoiceTypingTriggerMode: (mode: 'toggle' | 'hold') => Promise<'toggle' | 'hold'>;
   onToggleVoiceTyping: () => Promise<void>;
   onAddCalendarFeed: (name: string, icsUrl: string) => Promise<void>;
   onDeleteCalendarFeed: (id: string) => Promise<void>;
@@ -110,7 +114,7 @@ interface SettingsViewProps {
 const KEY_PROVIDERS = [
   {
     id: 'openrouter',
-    label: 'OpenRouter (Multi-Model)',
+    label: 'OpenRouter (Multi-Model & Nemotron 30B)',
     field: 'openrouter_api_key_set',
     placeholder: 'sk-or-v1-…',
   },
@@ -174,7 +178,6 @@ const SUBSCRIPTION_CLIS = [
     label: 'Antigravity Abo',
     cli: 'agy',
     loginCmd: 'agy',
-    installHint: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
     defaultModel: 'default',
     telemetryField: 'antigravity_cli_detected' as const,
   },
@@ -219,20 +222,27 @@ const PROVIDER_PRESET_MODELS: Record<string, string[]> = {
   gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
 };
 
-const SHORTCUT_PRESETS = [
-  { value: 'Alt+Space', label: '⌥ Space (Standard)' },
-  { value: 'CommandOrControl+Shift+Space', label: '⌘⇧ Space' },
-  { value: 'Alt+Shift+Space', label: '⌥⇧ Space' },
-  { value: 'CommandOrControl+Shift+B', label: '⌘⇧ B' },
-  { value: 'CommandOrControl+Shift+K', label: '⌘⇧ K' },
-  { value: 'Control+Space', label: '⌃ Space' },
-] as const;
+const VOICE_TYPING_PRESETS: readonly ShortcutPreset[] = [
+  { value: 'DoubleTap:Option', label: '2× ⌥ Option', hint: 'Doppelklick auf Option' },
+  { value: 'Modifier:Option', label: '⌥ Option', hint: 'Ideal für Gedrückt halten (Push-to-Talk)' },
+  { value: 'DoubleTap:Command', label: '2× ⌘ Command', hint: 'Doppelklick auf Command' },
+  { value: 'DoubleTap:Control', label: '2× ⌃ Control', hint: 'Doppelklick auf Control' },
+  { value: 'Modifier:Fn', label: 'Fn', hint: 'Fn / Globe-Taste' },
+  { value: 'Alt+Shift+D', label: '⌥⇧ D', hint: 'Standard-Kombination' },
+  { value: 'CommandOrControl+Shift+D', label: '⌘⇧ D', hint: 'Command + Shift + D' },
+];
 
-const VOICE_TYPING_PRESETS = [
-  { value: 'Alt+Shift+D', label: '⌥⇧ D (Standard)' },
-  { value: 'CommandOrControl+Shift+D', label: '⌘⇧ D' },
-  { value: 'Alt+V', label: '⌥ V' },
-] as const;
+const HOVER_SHORTCUT_PRESETS: readonly ShortcutPreset[] = [
+  { value: 'Alt+Space', label: '⌥ Space', hint: 'Standard' },
+  { value: 'DoubleTap:Command', label: '2× ⌘ Command', hint: 'Doppelklick auf Command' },
+  { value: 'DoubleTap:Option', label: '2× ⌥ Option', hint: 'Doppelklick auf Option' },
+  { value: 'CommandOrControl+Shift+Space', label: '⌘⇧ Space' },
+  { value: 'Control+Space', label: '⌃ Space' },
+];
+
+function formatSizeMb(sizeMb: number): string {
+  return sizeMb >= 1024 ? `${(sizeMb / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
+}
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   lang,
@@ -264,6 +274,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDownloadNeuralVoiceprintModels,
   onSetGlobalShortcut,
   onSetVoiceTypingShortcut,
+  onSetVoiceTypingTriggerMode,
   onToggleVoiceTyping,
   onAddCalendarFeed,
   onDeleteCalendarFeed,
@@ -297,6 +308,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       : src;
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'ai');
+  const [aiSubTab, setAiSubTab] = useState<'router' | 'keys' | 'subscriptions'>('router');
+  const [audioSubTab, setAudioSubTab] = useState<'crispasr' | 'whisper' | 'voiceprints'>('crispasr');
+  const [shortcutsSubTab, setShortcutsSubTab] = useState<'triggers' | 'polish'>('triggers');
+  const [meetingsSubTab, setMeetingsSubTab] = useState<'recording' | 'calendar'>('recording');
+  const [systemSubTab, setSystemSubTab] = useState<'updates' | 'permissions'>('updates');
+
   const [aiForm, setAiForm] = useState<AiProviderSettings>(() => normalizeAiSettings(aiSettings));
   const [aiSaved, setAiSaved] = useState(false);
 
@@ -317,14 +334,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [neuralVpFeedback, setNeuralVpFeedback] = useState<{ ok: boolean; msg: string } | null>(
     null,
   );
-  const [shortcutDraft, setShortcutDraft] = useState(aiSettings.hover_shortcut || 'Alt+Space');
-  const [shortcutFeedback, setShortcutFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
-  const [vtShortcutDraft, setVtShortcutDraft] = useState(
-    aiSettings.voice_typing_shortcut || 'Alt+Shift+D',
+  const [shortcutFeedback, setShortcutFeedback] = useState<{ ok: boolean; msg: string } | null>(
+    null,
   );
   const [vtFeedback, setVtFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [vtCustomSaved, setVtCustomSaved] = useState(false);
-  const [showDictationHistory, setShowDictationHistory] = useState(false);
 
   const [feedName, setFeedName] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
@@ -342,21 +356,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const updateInfo = localUpdateInfo ?? externalUpdateInfo;
 
   useEffect(() => {
-    if (initialTab) {
-      setActiveTab(initialTab);
-    }
+    if (initialTab) setActiveTab(initialTab);
   }, [initialTab]);
 
   useEffect(() => {
-    if (externalUpdateInfo) {
-      setLocalUpdateInfo(externalUpdateInfo);
-    }
+    if (externalUpdateInfo) setLocalUpdateInfo(externalUpdateInfo);
   }, [externalUpdateInfo]);
 
   useEffect(() => {
     setAiForm(normalizeAiSettings(aiSettings));
-    setShortcutDraft(aiSettings.hover_shortcut || 'Alt+Space');
-    setVtShortcutDraft(aiSettings.voice_typing_shortcut || 'Alt+Shift+D');
   }, [aiSettings]);
 
   const configuredProviders = useMemo(
@@ -437,25 +445,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, aiForm.llm_provider, fetchedForProvider, hasKeyForSelectedProvider, onFetchProviderModels]);
+  }, [
+    activeTab,
+    aiForm.llm_provider,
+    fetchedForProvider,
+    hasKeyForSelectedProvider,
+    onFetchProviderModels,
+  ]);
 
   const isLiveModelList = fetchedForProvider === aiForm.llm_provider;
 
   const modelSuggestions = useMemo(() => {
-    if (isLiveModelList) {
-      return Array.from(new Set(fetchedModels));
-    }
-    if (aiForm.llm_provider === 'local_ollama') {
-      return Array.from(new Set(ollamaModels));
-    }
+    if (isLiveModelList) return Array.from(new Set(fetchedModels));
+    if (aiForm.llm_provider === 'local_ollama') return Array.from(new Set(ollamaModels));
     if (aiForm.llm_provider === 'hybrid_auto') {
       const activePresets = configuredProviders.flatMap((p) => PROVIDER_PRESET_MODELS[p.id] ?? []);
       return Array.from(
-        new Set([
-          ...activePresets,
-          ...ollamaModels,
-          ...(aiForm.llm_model ? [aiForm.llm_model] : []),
-        ]),
+        new Set([...activePresets, ...ollamaModels, ...(aiForm.llm_model ? [aiForm.llm_model] : [])]),
       );
     }
     const providerOnlyPresets =
@@ -474,25 +480,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     configuredProviders,
   ]);
 
-  const handleProviderChange = (nextProvider: string) => {
+  const saveAiPatch = async (patch: Partial<AiProviderSettings>) => {
+    const next = { ...aiForm, ...patch };
+    setAiForm(next);
+    await onSaveAiSettings(next);
+    setAiSaved(true);
+    window.setTimeout(() => setAiSaved(false), 1500);
+  };
+
+  const handleProviderChange = async (nextProvider: string) => {
     const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
-    setAiForm({
-      ...aiForm,
+    setFetchedModels([]);
+    setFetchedForProvider(null);
+    await saveAiPatch({
       llm_provider: nextProvider,
       llm_model: nextProvider === 'primalabs' ? '' : defaultModel,
     });
-    setFetchedModels([]);
-    setFetchedForProvider(null);
-  };
-
-  const handleSaveAi = async () => {
-    await onSaveAiSettings(aiForm);
-    setAiSaved(true);
-    setTimeout(() => setAiSaved(false), 1800);
   };
 
   const handleApplyShortcut = async (nextSpec: string) => {
-    setShortcutDraft(nextSpec);
     setShortcutFeedback(null);
     try {
       const display = await onSetGlobalShortcut(nextSpec);
@@ -509,13 +515,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleApplyVtShortcut = async (nextSpec: string) => {
-    setVtShortcutDraft(nextSpec);
     setVtFeedback(null);
     try {
       const display = await onSetVoiceTypingShortcut(nextSpec);
       setVtFeedback({
         ok: true,
         msg: lang === 'de' ? `Aktiv: ${display}` : `Active: ${display}`,
+      });
+    } catch (err) {
+      setVtFeedback({
+        ok: false,
+        msg: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleApplyVtTriggerMode = async (mode: 'toggle' | 'hold') => {
+    setVtFeedback(null);
+    try {
+      const saved = await onSetVoiceTypingTriggerMode(mode);
+      setAiForm((prev) => ({ ...prev, voice_typing_trigger_mode: saved }));
+      setVtFeedback({
+        ok: true,
+        msg:
+          saved === 'hold'
+            ? lang === 'de'
+              ? 'Modus aktiv: Gedrückt halten (Push-to-Talk)'
+              : 'Active mode: Press & Hold (Push-to-Talk)'
+            : lang === 'de'
+              ? 'Modus aktiv: Antippen (Start / Stopp)'
+              : 'Active mode: Tap to Toggle',
       });
     } catch (err) {
       setVtFeedback({
@@ -539,1937 +568,2098 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const currentTriggerMode: 'toggle' | 'hold' =
+    (aiForm.voice_typing_trigger_mode || telemetry.voice_typing_trigger_mode) === 'hold'
+      ? 'hold'
+      : 'toggle';
+
+  const currentVtSpec = aiForm.voice_typing_shortcut || 'Alt+Shift+D';
+  const currentHoverSpec = aiForm.hover_shortcut || 'Alt+Space';
+  const isVtDoubleTap = currentVtSpec.startsWith('DoubleTap:');
+  const isVtSingleModifier = currentVtSpec.startsWith('Modifier:');
+
+  const missingPermCount = [
+    permissions.accessibility_granted,
+    permissions.screen_capture_granted,
+    permissions.microphone_granted,
+    permissions.calendar_granted,
+  ].filter((ok) => !ok).length;
+
+  const navGroups: Array<{
+    groupLabel: string;
+    items: Array<{ id: SettingsTab; label: string; icon: React.ReactNode; badge?: string }>;
+  }> = [
+    {
+      groupLabel: lang === 'de' ? 'KI & Sprache' : 'AI & Speech',
+      items: [
+        {
+          id: 'ai',
+          label: lang === 'de' ? 'KI & Zugänge' : 'AI & Access',
+          icon: <Cpu size={14} />,
+        },
+        {
+          id: 'local',
+          label: lang === 'de' ? 'Spracherkennung' : 'Transcription',
+          icon: <AudioLines size={14} />,
+        },
+        {
+          id: 'shortcuts',
+          label: lang === 'de' ? 'Diktieren & Shortcuts' : 'Voice & Shortcuts',
+          icon: <Keyboard size={14} />,
+        },
+      ],
+    },
+    {
+      groupLabel: lang === 'de' ? 'Aufnahme & Schutz' : 'Capture & Privacy',
+      items: [
+        {
+          id: 'meetings',
+          label: lang === 'de' ? 'Meetings & Kalender' : 'Meetings & Calendar',
+          icon: <Calendar size={14} />,
+        },
+        {
+          id: 'privacy',
+          label: 'Privacy Shield',
+          icon: <Shield size={14} />,
+        },
+      ],
+    },
+    {
+      groupLabel: lang === 'de' ? 'System & Agenten' : 'System & Agents',
+      items: [
+        {
+          id: 'mcp',
+          label: 'MCP-Server',
+          icon: <Terminal size={14} />,
+        },
+        {
+          id: 'system',
+          label: lang === 'de' ? 'System & Updates' : 'System & Updates',
+          icon: <Settings size={14} />,
+          badge: updateInfo?.update_available
+            ? 'Neu'
+            : missingPermCount > 0
+              ? `${missingPermCount}`
+              : undefined,
+        },
+      ],
+    },
+  ];
+
+  const currentPolishMode =
+    aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish === false ? 'off' : 'router');
+
   return (
-    <div className="page-container">
-      <header className="page-header">
+    <div className="page-container settings-page-container">
+      <header className="page-header" style={{ marginBottom: 14 }}>
         <div>
           <h1 className="page-title">{lang === 'de' ? 'Einstellungen' : 'Settings'}</h1>
         </div>
-
-        <div className="tab-strip">
-          <button
-            type="button"
-            id="settings-tab-ai"
-            className={`tab-btn ${activeTab === 'ai' ? 'active' : ''}`}
-            onClick={() => setActiveTab('ai')}
-          >
-            {lang === 'de' ? 'KI & Zugänge' : 'AI & Access'}
-          </button>
-          <button
-            type="button"
-            id="settings-tab-local"
-            className={`tab-btn ${activeTab === 'local' ? 'active' : ''}`}
-            onClick={() => setActiveTab('local')}
-          >
-            {lang === 'de' ? 'Lokale Modelle' : 'Local Models'}
-          </button>
-          <button
-            type="button"
-            id="settings-tab-shortcuts"
-            className={`tab-btn ${activeTab === 'shortcuts' ? 'active' : ''}`}
-            onClick={() => setActiveTab('shortcuts')}
-          >
-            {lang === 'de' ? 'Voice & Shortcuts' : 'Voice & Shortcuts'}
-          </button>
-          <button
-            type="button"
-            id="settings-tab-meetings"
-            className={`tab-btn ${activeTab === 'meetings' ? 'active' : ''}`}
-            onClick={() => setActiveTab('meetings')}
-          >
-            {lang === 'de' ? 'Meetings & Kalender' : 'Meetings & Calendar'}
-          </button>
-          <button
-            type="button"
-            id="settings-tab-privacy"
-            className={`tab-btn ${activeTab === 'privacy' ? 'active' : ''}`}
-            onClick={() => setActiveTab('privacy')}
-          >
-            Privacy Shield
-          </button>
-          <button
-            type="button"
-            id="settings-tab-mcp"
-            className={`tab-btn ${activeTab === 'mcp' ? 'active' : ''}`}
-            onClick={() => setActiveTab('mcp')}
-          >
-            MCP Server
-          </button>
-          <button
-            type="button"
-            id="settings-tab-system"
-            className={`tab-btn ${activeTab === 'system' ? 'active' : ''}`}
-            onClick={() => setActiveTab('system')}
-          >
-            {lang === 'de' ? 'System & Updates' : 'System & Updates'}
-          </button>
-        </div>
+        {aiSaved && (
+          <span className="pill pill-sage" id="settings-saved-pill">
+            <CheckCircle2 size={11} />
+            {lang === 'de' ? 'Gespeichert' : 'Saved'}
+          </span>
+        )}
       </header>
 
-      {/* TAB 1: AI Router, Subscription CLIs & Clean API Key Vault */}
-      {activeTab === 'ai' && (
-        <div className="two-col-grid" style={{ alignItems: 'start' }}>
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Cpu size={15} />
-                {lang === 'de' ? 'KI-Router & Spracherkennung' : 'AI Router & Transcription'}
-              </span>
-              {aiSaved && <span className="pill pill-sage">Gespeichert</span>}
-            </h2>
+      <div className="settings-shell">
+        {/* Clean Grouped Left Navigation Rail (Zwischenebene) */}
+        <aside className="settings-rail" aria-label={lang === 'de' ? 'Einstellungs-Kategorien' : 'Settings categories'}>
+          {navGroups.map((group) => (
+            <div key={group.groupLabel} className="settings-rail-group">
+              <div className="settings-rail-heading">{group.groupLabel}</div>
+              {group.items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  id={`settings-tab-${item.id}`}
+                  className={`settings-rail-item ${activeTab === item.id ? 'active' : ''}`}
+                  onClick={() => setActiveTab(item.id)}
+                >
+                  <span className="settings-rail-item-main">
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </span>
+                  {item.badge && (
+                    <span className="pill pill-ochre" style={{ padding: '1px 6px', fontSize: 10 }}>
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          ))}
+        </aside>
 
-            <label style={{ fontSize: 12.5, fontWeight: 600 }}>
-              LLM-Provider
-              <select
-                id="llm-provider-select"
-                className="select-field"
-                style={{ marginTop: 4 }}
-                value={aiForm.llm_provider}
-                onChange={(e) => handleProviderChange(e.target.value)}
-              >
-                <option value="hybrid_auto">
-                  Automatisch (API-Keys → Abo-CLIs → Ollama)
-                </option>
-                <optgroup label={lang === 'de' ? 'Abo-Modelle (CLI-Login · kein API-Key)' : 'Subscriptions (CLI Login · No API Key)'}>
-                  <option value="claude_cli">Claude Abo (claude CLI · Pro/Max)</option>
-                  <option value="codex_cli">ChatGPT / Codex Abo (codex CLI · Plus/Pro)</option>
-                  <option value="antigravity_cli">Antigravity Abo (agy CLI)</option>
-                </optgroup>
-                <optgroup label={lang === 'de' ? 'API-Provider' : 'API Providers'}>
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="primalabs">PrimaLabs (Zero Data Retention)</option>
-                  <option value="anthropic">Anthropic Claude (API)</option>
-                  <option value="openai">OpenAI (API)</option>
-                  <option value="gemini">Google Gemini (API)</option>
-                </optgroup>
-                <optgroup label={lang === 'de' ? 'Lokal' : 'Local'}>
-                  <option value="local_ollama">Lokal via Ollama</option>
-                </optgroup>
-              </select>
-            </label>
-
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                <label htmlFor="llm-model-input" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                  {lang === 'de' ? 'LLM-Modell' : 'LLM Model'}
-                </label>
-                {fetchingModels ? (
-                  <span className="mono-ts">{lang === 'de' ? 'Lädt…' : 'Loading…'}</span>
-                ) : isLiveModelList && fetchedModels.length > 0 ? (
-                  <span className="mono-ts">{fetchedModels.length} Modelle</span>
-                ) : null}
+        {/* Clean Focused Main Content Pane */}
+        <div className="settings-main-pane">
+          {/* ================================================================
+              PAGE 1: KI & ZUGÄNGE (LLM-Router | API-Schlüssel | Abo-CLIs & Ollama)
+              ================================================================ */}
+          {activeTab === 'ai' && (
+            <div className="settings-stack">
+              <div className="settings-subtab-bar" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  id="ai-subtab-router"
+                  aria-selected={aiSubTab === 'router'}
+                  className={`settings-subtab-btn ${aiSubTab === 'router' ? 'active' : ''}`}
+                  onClick={() => setAiSubTab('router')}
+                >
+                  <Cpu size={13} />
+                  {lang === 'de' ? 'KI-Router & Suche' : 'AI Router & Search'}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="ai-subtab-keys"
+                  aria-selected={aiSubTab === 'keys'}
+                  className={`settings-subtab-btn ${aiSubTab === 'keys' ? 'active' : ''}`}
+                  onClick={() => setAiSubTab('keys')}
+                >
+                  <KeyRound size={13} />
+                  {lang === 'de' ? 'API-Schlüssel' : 'API Keys'}
+                  <span className="mono-ts">{configuredProviders.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="ai-subtab-subscriptions"
+                  aria-selected={aiSubTab === 'subscriptions'}
+                  className={`settings-subtab-btn ${aiSubTab === 'subscriptions' ? 'active' : ''}`}
+                  onClick={() => setAiSubTab('subscriptions')}
+                >
+                  <Terminal size={13} />
+                  {lang === 'de' ? 'Abo-CLIs & Ollama' : 'CLI Subscriptions & Ollama'}
+                </button>
               </div>
-              <ModelCombobox
-                id="llm-model-input"
-                value={aiForm.llm_model}
-                options={modelSuggestions}
-                loading={fetchingModels}
-                placeholder={
-                  lang === 'de'
-                    ? 'Modell suchen oder wählen…'
-                    : 'Search or pick a model…'
-                }
-                emptyLabel={
-                  !hasKeyForSelectedProvider
-                    ? lang === 'de'
-                      ? 'Zuerst API-Key hinterlegen.'
-                      : 'Add an API key first.'
-                    : lang === 'de'
-                      ? 'Kein passendes Modell gefunden'
-                      : 'No matching model found'
-                }
-                refreshLabel={lang === 'de' ? 'Aktualisieren' : 'Refresh'}
-                onChange={(nextModel) => setAiForm({ ...aiForm, llm_model: nextModel })}
-                onRefresh={async () => {
-                  setFetchingModels(true);
-                  try {
-                    const list = await onFetchProviderModels(aiForm.llm_provider);
-                    setFetchedModels(list);
-                    setFetchedForProvider(aiForm.llm_provider);
-                    if (
-                      list.length > 0 &&
-                      (!aiForm.llm_model || !list.includes(aiForm.llm_model))
-                    ) {
-                      setAiForm((prev) => ({
-                        ...prev,
-                        llm_model: prev.llm_model || list[0],
-                      }));
-                    }
-                  } finally {
-                    setFetchingModels(false);
-                  }
-                }}
-              />
-              {isLiveModelList && fetchedModels.length === 0 && (
-                <div style={{ fontSize: 11.5, color: 'var(--accent-terracotta)', marginTop: 4 }}>
-                  {lang === 'de'
-                    ? 'Keine Modelle geladen — Zugang prüfen.'
-                    : 'No models returned — check credentials.'}
+
+              {aiSubTab === 'router' && (
+                <section className="surface-sheet settings-card">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <Cpu size={15} />
+                      {lang === 'de' ? 'Sprachmodell (LLM) & Semantische Suche' : 'LLM & Semantic Search'}
+                    </span>
+                    <span className="mono-ts">
+                      {lang === 'de' ? 'Speichert automatisch' : 'Auto-saves'}
+                    </span>
+                  </h2>
+
+                  <div className="settings-field-grid">
+                    <label className="settings-field-label">
+                      <span>{lang === 'de' ? 'LLM-Provider' : 'LLM Provider'}</span>
+                      <select
+                        id="llm-provider-select"
+                        className="select-field"
+                        value={aiForm.llm_provider}
+                        onChange={(e) => void handleProviderChange(e.target.value)}
+                      >
+                        <option value="hybrid_auto">
+                          Automatisch (API-Keys → Abo-CLIs → Ollama)
+                        </option>
+                        <optgroup
+                          label={
+                            lang === 'de'
+                              ? 'Abo-Modelle (CLI-Login · kein API-Key)'
+                              : 'Subscriptions (CLI Login · No API Key)'
+                          }
+                        >
+                          <option value="claude_cli">Claude Abo (claude CLI · Pro/Max)</option>
+                          <option value="codex_cli">ChatGPT / Codex Abo (codex CLI · Plus/Pro)</option>
+                          <option value="antigravity_cli">Antigravity Abo (agy CLI)</option>
+                        </optgroup>
+                        <optgroup label={lang === 'de' ? 'API-Provider' : 'API Providers'}>
+                          <option value="openrouter">OpenRouter</option>
+                          <option value="primalabs">PrimaLabs (Zero Data Retention)</option>
+                          <option value="anthropic">Anthropic Claude (API)</option>
+                          <option value="openai">OpenAI (API)</option>
+                          <option value="gemini">Google Gemini (API)</option>
+                        </optgroup>
+                        <optgroup label={lang === 'de' ? 'Lokal' : 'Local'}>
+                          <option value="local_ollama">Lokal via Ollama</option>
+                        </optgroup>
+                      </select>
+                    </label>
+
+                    <label className="settings-field-label">
+                      <span>{lang === 'de' ? 'Semantische Embeddings' : 'Semantic Embeddings'}</span>
+                      <select
+                        id="embedding-provider-select"
+                        className="select-field"
+                        value={aiForm.embedding_provider}
+                        onChange={(e) => void saveAiPatch({ embedding_provider: e.target.value })}
+                      >
+                        <option value="local_hybrid">Offline Multilingual Hash-256</option>
+                        <option value="ollama">Ollama Lokal (nomic-embed-text)</option>
+                        <option value="openai">OpenAI text-embedding-3-small</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: 5,
+                      }}
+                    >
+                      <label htmlFor="llm-model-input" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {lang === 'de' ? 'LLM-Modell' : 'LLM Model'}
+                      </label>
+                      {fetchingModels ? (
+                        <span className="mono-ts">{lang === 'de' ? 'Lädt…' : 'Loading…'}</span>
+                      ) : isLiveModelList && fetchedModels.length > 0 ? (
+                        <span className="mono-ts">{fetchedModels.length} Modelle</span>
+                      ) : null}
+                    </div>
+                    <ModelCombobox
+                      id="llm-model-input"
+                      value={aiForm.llm_model}
+                      options={modelSuggestions}
+                      loading={fetchingModels}
+                      placeholder={
+                        lang === 'de' ? 'Modell suchen oder wählen…' : 'Search or pick a model…'
+                      }
+                      emptyLabel={
+                        !hasKeyForSelectedProvider
+                          ? lang === 'de'
+                            ? 'Zuerst API-Key im Tab „API-Schlüssel“ hinterlegen.'
+                            : 'Add an API key in the API Keys tab first.'
+                          : lang === 'de'
+                            ? 'Kein passendes Modell gefunden'
+                            : 'No matching model found'
+                      }
+                      refreshLabel={lang === 'de' ? 'Aktualisieren' : 'Refresh'}
+                      onChange={(nextModel) => {
+                        setAiForm((prev) => ({ ...prev, llm_model: nextModel }));
+                        if (nextModel.trim()) {
+                          void saveAiPatch({ llm_model: nextModel });
+                        }
+                      }}
+                      onRefresh={async () => {
+                        setFetchingModels(true);
+                        try {
+                          const list = await onFetchProviderModels(aiForm.llm_provider);
+                          setFetchedModels(list);
+                          setFetchedForProvider(aiForm.llm_provider);
+                          if (
+                            list.length > 0 &&
+                            (!aiForm.llm_model || !list.includes(aiForm.llm_model))
+                          ) {
+                            await saveAiPatch({ llm_model: aiForm.llm_model || list[0] });
+                          }
+                        } finally {
+                          setFetchingModels(false);
+                        }
+                      }}
+                    />
+                    {isLiveModelList && fetchedModels.length === 0 && (
+                      <div style={{ fontSize: 11.5, color: 'var(--accent-terracotta)', marginTop: 4 }}>
+                        {lang === 'de'
+                          ? 'Keine Modelle geladen — bitte Zugang prüfen.'
+                          : 'No models returned — please check credentials.'}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="settings-inline-callout">
+                    <span style={{ fontSize: 12.2, color: 'var(--text-secondary)' }}>
+                      {lang === 'de'
+                        ? 'Spracherkennung, lokale Metal-Modelle & Stimmprofile findest du gebündelt unter „Spracherkennung“.'
+                        : 'Speech-to-text engines, local Metal models & voiceprints live in “Transcription”.'}
+                    </span>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => setActiveTab('local')}
+                    >
+                      <AudioLines size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                      {lang === 'de' ? 'Zur Spracherkennung' : 'Open Transcription'}
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              {aiSubTab === 'keys' && (
+                <section className="surface-sheet settings-card">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <KeyRound size={15} />
+                      {lang === 'de' ? 'Verbundene API-Schlüssel' : 'Connected API Keys'}
+                    </span>
+                    <span className="mono-ts">{configuredProviders.length} aktiv</span>
+                  </h2>
+
+                  <div id="configured-apikeys-list" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {configuredProviders.length === 0 ? (
+                      <div
+                        className="transcript-row"
+                        style={{
+                          fontSize: 12.4,
+                          color: 'var(--text-tertiary)',
+                          background: 'var(--bg-surface-subtle)',
+                        }}
+                      >
+                        {lang === 'de'
+                          ? 'Noch keine API-Schlüssel hinterlegt. Füge unten einen Provider hinzu oder nutze Abo-CLIs / lokale Modelle.'
+                          : 'No API keys configured yet. Add a provider below or use CLI subscriptions / local models.'}
+                      </div>
+                    ) : (
+                      configuredProviders.map((prov) => {
+                        const testRes = testResults[prov.id];
+                        const isEditing = editingKeyProvider === prov.id;
+                        return (
+                          <div key={prov.id} className="transcript-row" style={{ gap: 7 }}>
+                            <div className="transcript-meta">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                                <strong style={{ fontSize: 12.8 }}>{prov.label}</strong>
+                                <span className="pill pill-sage">Verbunden</span>
+                              </div>
+                              <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  disabled={testingProvider === prov.id}
+                                  onClick={async () => {
+                                    setTestingProvider(prov.id);
+                                    try {
+                                      const res = await onTestProvider(prov.id);
+                                      setTestResults((prev) => ({ ...prev, [prov.id]: res }));
+                                    } finally {
+                                      setTestingProvider(null);
+                                    }
+                                  }}
+                                >
+                                  {testingProvider === prov.id ? 'Teste…' : 'Test'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  title="Schlüssel aktualisieren"
+                                  onClick={() => {
+                                    if (isEditing) {
+                                      setEditingKeyProvider(null);
+                                      setEditKeyDraft('');
+                                    } else {
+                                      setEditingKeyProvider(prov.id);
+                                      setEditKeyDraft('');
+                                    }
+                                  }}
+                                >
+                                  <Pencil size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  title="Schlüssel entfernen"
+                                  onClick={async () => {
+                                    await onDeleteApiKey(prov.id);
+                                    if (editingKeyProvider === prov.id) setEditingKeyProvider(null);
+                                  }}
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEditing && (
+                              <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                                <input
+                                  type="password"
+                                  className="input-field"
+                                  style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                                  placeholder={`Neuer Key (${prov.placeholder})`}
+                                  value={editKeyDraft}
+                                  onChange={(e) => setEditKeyDraft(e.target.value)}
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  style={{ padding: '5px 10px', fontSize: 12 }}
+                                  disabled={!editKeyDraft.trim()}
+                                  onClick={async () => {
+                                    const val = editKeyDraft.trim();
+                                    if (!val) return;
+                                    await onSetApiKey(prov.id, val);
+                                    setEditingKeyProvider(null);
+                                    setEditKeyDraft('');
+                                  }}
+                                >
+                                  Speichern
+                                </button>
+                              </div>
+                            )}
+
+                            {testRes && (
+                              <div
+                                className="mono-ts"
+                                style={{
+                                  color: testRes.ok
+                                    ? 'var(--accent-sage)'
+                                    : 'var(--accent-terracotta)',
+                                }}
+                              >
+                                {testRes.ok ? '✓ ' : '✗ '}
+                                {testRes.message} ({testRes.latency_ms} ms)
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {unconfiguredProviders.length > 0 && selectedAddMeta && (
+                    <form
+                      onSubmit={handleAddApiKey}
+                      className="transcript-row"
+                      style={{
+                        gap: 8,
+                        marginTop: 4,
+                        background: 'var(--bg-surface-subtle)',
+                        borderStyle: 'dashed',
+                      }}
+                    >
+                      <div style={{ fontSize: 12.2, fontWeight: 600 }}>
+                        {lang === 'de' ? 'Neuen API-Key hinzufügen' : 'Add New API Key'}
+                      </div>
+                      <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
+                        <select
+                          id="add-apikey-provider-select"
+                          className="select-field"
+                          style={{ flex: '1 1 200px' }}
+                          value={selectedAddMeta.id}
+                          onChange={(e) => {
+                            setSelectedAddProvider(e.target.value as KeyProviderId);
+                            setNewApiKeyDraft('');
+                          }}
+                        >
+                          {unconfiguredProviders.map((prov) => (
+                            <option key={prov.id} value={prov.id}>
+                              {prov.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          id="add-apikey-input"
+                          type="password"
+                          className="input-field"
+                          style={{ flex: '2 1 220px', fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                          placeholder={selectedAddMeta.placeholder}
+                          value={newApiKeyDraft}
+                          onChange={(e) => setNewApiKeyDraft(e.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          id="add-apikey-submit-btn"
+                          className="btn btn-primary"
+                          disabled={savingKey || !newApiKeyDraft.trim()}
+                        >
+                          <Plus size={13} />
+                          {lang === 'de' ? 'Hinzufügen' : 'Add'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </section>
+              )}
+
+              {aiSubTab === 'subscriptions' && (
+                <div className="settings-stack">
+                  <section className="surface-sheet settings-card" id="subscription-cli-card">
+                    <h2 className="section-heading">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Terminal size={15} />
+                        {lang === 'de' ? 'Abo-Modelle (CLI-Login)' : 'Subscription Models (CLI Login)'}
+                      </span>
+                    </h2>
+                    <p className="settings-section-hint">
+                      {lang === 'de'
+                        ? 'Nutze bestehende Abos (Claude Pro/Max, ChatGPT Plus/Pro, Antigravity) direkt über die lokale CLI — ohne separaten API-Schlüssel.'
+                        : 'Use existing subscriptions (Claude, ChatGPT/Codex, Antigravity) through local CLIs without separate API keys.'}
+                    </p>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                      {SUBSCRIPTION_CLIS.map((sub) => {
+                        const detected = Boolean(telemetry[sub.telemetryField]);
+                        const isActive = aiForm.llm_provider === sub.id;
+                        const testRes = testResults[sub.id];
+                        return (
+                          <div key={sub.id} className="transcript-row" style={{ gap: 6 }}>
+                            <div className="transcript-meta">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                                <strong style={{ fontSize: 12.8 }}>{sub.label}</strong>
+                                <span className={`pill ${detected ? 'pill-sage' : 'pill-neutral'}`}>
+                                  {detected ? 'Bereit' : 'Nicht installiert'}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  disabled={testingProvider === sub.id}
+                                  onClick={async () => {
+                                    setTestingProvider(sub.id);
+                                    try {
+                                      const res = await onTestProvider(sub.id);
+                                      setTestResults((prev) => ({ ...prev, [sub.id]: res }));
+                                    } finally {
+                                      setTestingProvider(null);
+                                    }
+                                  }}
+                                >
+                                  {testingProvider === sub.id ? 'Prüfe…' : 'Test'}
+                                </button>
+                                <button
+                                  type="button"
+                                  id={`activate-${sub.id}-btn`}
+                                  className={`mini-btn ${isActive ? 'active-choice' : ''}`}
+                                  onClick={async () => {
+                                    setFetchedForProvider(null);
+                                    await saveAiPatch({
+                                      llm_provider: sub.id,
+                                      llm_model: sub.defaultModel,
+                                    });
+                                  }}
+                                >
+                                  {isActive ? 'Aktiv' : 'Nutzen'}
+                                </button>
+                              </div>
+                            </div>
+                            {!detected && (
+                              <div className="mono-ts">
+                                Login im Terminal: <code>{sub.loginCmd}</code>
+                              </div>
+                            )}
+                            {testRes && (
+                              <div
+                                className="mono-ts"
+                                style={{
+                                  color: testRes.ok
+                                    ? 'var(--accent-sage)'
+                                    : 'var(--accent-terracotta)',
+                                }}
+                              >
+                                {testRes.ok ? '✓ ' : '✗ '}
+                                {testRes.message}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  <section className="surface-sheet settings-card">
+                    <h2 className="section-heading">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Cpu size={15} />
+                        Ollama (Lokale LLMs)
+                      </span>
+                      <span className="mono-ts">{ollamaModels.length} erkannt</span>
+                    </h2>
+
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                      <label className="settings-field-label" style={{ flex: 1 }}>
+                        <span>Endpoint URL</span>
+                        <input
+                          className="input-field"
+                          style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                          value={aiForm.ollama_url}
+                          onChange={(e) => setAiForm({ ...aiForm, ollama_url: e.target.value })}
+                          onBlur={() => void saveAiPatch({ ollama_url: aiForm.ollama_url })}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          await onSaveAiSettings(aiForm);
+                          const res = await onTestProvider('ollama');
+                          setTestResults((prev) => ({ ...prev, ollama: res }));
+                        }}
+                      >
+                        Testen
+                      </button>
+                    </div>
+
+                    {testResults.ollama && (
+                      <div
+                        className="mono-ts"
+                        style={{
+                          color: testResults.ollama.ok
+                            ? 'var(--accent-sage)'
+                            : 'var(--accent-terracotta)',
+                        }}
+                      >
+                        {testResults.ollama.message}
+                      </div>
+                    )}
+
+                    {ollamaModels.length > 0 ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {ollamaModels.map((m) => (
+                          <div
+                            key={m}
+                            className="transcript-row"
+                            style={{
+                              flexDirection: 'row',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <span className="mono-ts" style={{ color: 'var(--text-primary)' }}>
+                              {m}
+                            </span>
+                            <button
+                              type="button"
+                              className={`mini-btn ${
+                                aiForm.llm_provider === 'local_ollama' && aiForm.llm_model === m
+                                  ? 'active-choice'
+                                  : ''
+                              }`}
+                              onClick={() =>
+                                void saveAiPatch({ llm_provider: 'local_ollama', llm_model: m })
+                              }
+                            >
+                              {aiForm.llm_provider === 'local_ollama' && aiForm.llm_model === m
+                                ? 'Aktiv'
+                                : 'Als LLM nutzen'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="transcript-row" style={{ fontSize: 12.3, color: 'var(--text-tertiary)' }}>
+                        Kein lokaler Ollama-Server aktiv.
+                      </div>
+                    )}
+                  </section>
                 </div>
               )}
             </div>
+          )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <label style={{ fontSize: 12.5, fontWeight: 600 }}>
-                Spracherkennung (STT)
-                <select
-                  id="stt-provider-select"
-                  className="select-field"
-                  style={{ marginTop: 4 }}
-                  value={aiForm.stt_provider}
-                  onChange={(e) => setAiForm({ ...aiForm, stt_provider: e.target.value })}
-                >
-                  <option value="local_whisper">Lokal: Whisper.cpp (Metal)</option>
-                  <option value="local_nemotron">
-                    Lokal: CrispASR Metal (Fluid / Parakeet / Cohere / Nemotron)
-                  </option>
-                  <option value="openrouter_nemotron">
-                    Cloud: Nemotron 3.5 (30B · OpenRouter)
-                  </option>
-                  <option value="deepgram">Cloud: Deepgram Nova-3</option>
-                  <option value="openai_audio">Cloud: OpenAI Whisper</option>
-                  <option value="groq_whisper">Cloud: Groq Whisper</option>
-                </select>
-              </label>
-
-              <label style={{ fontSize: 12.5, fontWeight: 600 }}>
-                Transkriptions-Sprache
-                <select
-                  id="stt-language-select"
-                  className="select-field"
-                  style={{ marginTop: 4 }}
-                  value={aiForm.stt_language || 'profile'}
-                  onChange={(e) => setAiForm({ ...aiForm, stt_language: e.target.value })}
-                >
-                  <option value="profile">Aus Profil (DE/EN)</option>
-                  <option value="de">Deutsch fest</option>
-                  <option value="en">Englisch fest</option>
-                  <option value="auto">Automatisch</option>
-                </select>
-              </label>
-            </div>
-
-            {aiForm.stt_provider === 'local_nemotron' && nemotronModels.length > 0 && (
-              <div
-                id="crispasr-active-model-row"
-                className="transcript-row"
-                style={{ background: 'var(--bg-surface-subtle)', gap: 6 }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <label
-                    htmlFor="crispasr-model-select"
-                    style={{ fontSize: 12.3, fontWeight: 600 }}
-                  >
-                    {lang === 'de'
-                      ? 'Aktives lokales CrispASR-Modell (Apple Metal)'
-                      : 'Active local CrispASR model (Apple Metal)'}
-                  </label>
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    onClick={() => setActiveTab('local')}
-                  >
-                    {lang === 'de' ? 'Modelle verwalten' : 'Manage models'}
-                  </button>
-                </div>
-                <select
-                  id="crispasr-model-select"
-                  className="select-field"
-                  value={aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16'}
-                  onChange={(e) => setAiForm({ ...aiForm, nemotron_model_id: e.target.value })}
-                >
-                  {nemotronModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.installed ? '✓ ' : '⬇ '}
-                      {m.name} (
-                      {m.size_mb >= 1024
-                        ? `${(m.size_mb / 1024).toFixed(2)} GB`
-                        : `${m.size_mb} MB`}
-                      )
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {aiForm.stt_provider === 'openrouter_nemotron' ? (
-              <div
-                id="nemotron-openrouter-hint"
-                className="transcript-row"
-                style={{ background: 'var(--bg-surface-subtle)', gap: 4 }}
-              >
-                <div className="transcript-meta" style={{ flexWrap: 'wrap', gap: 6 }}>
-                  <strong style={{ fontSize: 12.4 }}>
-                    {lang === 'de'
-                      ? 'NVIDIA Nemotron 3.5 Transcribe (30B · OpenRouter)'
-                      : 'NVIDIA Nemotron 3.5 Transcribe (30B · OpenRouter)'}
-                  </strong>
-                  <span
-                    className={`pill ${
-                      aiForm.openrouter_api_key_set ? 'pill-sage' : 'pill-ochre'
-                    }`}
-                  >
-                    {aiForm.openrouter_api_key_set
-                      ? lang === 'de'
-                        ? 'OpenRouter bereit'
-                        : 'OpenRouter ready'
-                      : lang === 'de'
-                        ? 'OpenRouter Key fehlt'
-                        : 'OpenRouter key missing'}
+          {/* ================================================================
+              PAGE 2: SPRACHERKENNUNG (Unified Engine Control + Model Shelf)
+              ================================================================ */}
+          {activeTab === 'local' && (
+            <div className="settings-stack">
+              {/* Top Canonical Speech Engine Control Sheet */}
+              <section className="surface-sheet settings-card">
+                <h2 className="section-heading">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                    <AudioLines size={15} />
+                    {lang === 'de' ? 'Aktive Spracherkennung & Live-Aufnahme' : 'Active Transcription & Live Capture'}
                   </span>
+                  <span className="mono-ts">
+                    {lang === 'de' ? 'Gilt für Meetings & Diktat' : 'Applies to Meetings & Dictation'}
+                  </span>
+                </h2>
+
+                <div className="settings-field-grid">
+                  <label className="settings-field-label">
+                    <span>{lang === 'de' ? 'Transkriptions-Engine' : 'Transcription Engine'}</span>
+                    <select
+                      id="stt-provider-select"
+                      className="select-field"
+                      value={aiForm.stt_provider}
+                      onChange={(e) => void saveAiPatch({ stt_provider: e.target.value })}
+                    >
+                      <option value="local_nemotron">
+                        Lokal: High-Accuracy Metal (Fluid / Parakeet / Cohere / Nemotron)
+                      </option>
+                      <option value="local_whisper">Lokal: Whisper.cpp (Metal)</option>
+                      <option value="openrouter_nemotron">
+                        Cloud: Nemotron 3.5 (30B · OpenRouter)
+                      </option>
+                      <option value="deepgram">Cloud: Deepgram Nova-3</option>
+                      <option value="openai_audio">Cloud: OpenAI Whisper</option>
+                      <option value="groq_whisper">Cloud: Groq Whisper</option>
+                    </select>
+                  </label>
+
+                  <label className="settings-field-label">
+                    <span>{lang === 'de' ? 'Transkriptions-Sprache' : 'Transcription Language'}</span>
+                    <select
+                      id="stt-language-select"
+                      className="select-field"
+                      value={aiForm.stt_language || 'profile'}
+                      onChange={(e) => void saveAiPatch({ stt_language: e.target.value })}
+                    >
+                      <option value="profile">Aus Profil (DE/EN)</option>
+                      <option value="de">Deutsch fest</option>
+                      <option value="en">Englisch fest</option>
+                      <option value="auto">Automatisch</option>
+                    </select>
+                  </label>
                 </div>
-                <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
-                  {lang === 'de'
-                    ? 'Nutzt deinen bestehenden OpenRouter-Schlüssel (~6 ct/Std., 40 Sprachen inkl. Deutsch & Fachglossar).'
-                    : 'Uses your existing OpenRouter key (~$0.06/hr, 40 languages with custom glossary prompting).'}
+
+                {/* Live Meeting Segment Window (Clearly labeled for ALL models!) */}
+                <div className="settings-row-split">
+                  <div>
+                    <strong style={{ fontSize: 12.6 }}>
+                      {lang === 'de'
+                        ? 'Live-Segment-Fenster (Meetings)'
+                        : 'Live Chunk Window (Meetings)'}
+                    </strong>
+                    <div className="mono-ts" style={{ marginTop: 2 }}>
+                      {lang === 'de'
+                        ? 'Maximale Länge pro Live-Chunk für alle STT-Engines (Pausen flushen bereits früher).'
+                        : 'Max chunk duration for all live STT engines (natural pauses flush sooner).'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', flexShrink: 0 }}>
+                    {(
+                      [
+                        [8, lang === 'de' ? '8s · Schnell' : '8s · Fast'],
+                        [12, lang === 'de' ? '12s · Standard' : '12s · Balanced'],
+                        [18, lang === 'de' ? '18s · Max. Fluss' : '18s · Max Flow'],
+                      ] as const
+                    ).map(([sec, label]) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        id={`stt-chunk-btn-${sec}`}
+                        className={`mini-btn ${(aiForm.stt_max_chunk_secs || 12) === sec ? 'active-choice' : ''}`}
+                        onClick={() => void saveAiPatch({ stt_max_chunk_secs: sec })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ) : (
-              <div
-                id="nemotron-post-transcribe-card"
-                className="transcript-row"
-                style={{ background: 'var(--bg-surface-subtle)', gap: 6 }}
-              >
-                <label
-                  htmlFor="nemotron-post-transcribe-toggle"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+
+                {/* Optional Nemotron 30B Post-Recording Studio Pass */}
+                {aiForm.stt_provider !== 'openrouter_nemotron' && (
+                  <label
+                    htmlFor="nemotron-post-transcribe-toggle"
+                    id="nemotron-post-transcribe-card"
+                    className="settings-toggle-row"
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de'
+                            ? 'Nemotron 3.5 Nachbearbeitung nach Meeting-Ende (30B · OpenRouter)'
+                            : 'Nemotron 3.5 Post-Recording Pass (30B · OpenRouter)'}
+                        </strong>
+                        <span
+                          className={`pill ${
+                            aiForm.openrouter_api_key_set ? 'pill-sage' : 'pill-neutral'
+                          }`}
+                        >
+                          {aiForm.openrouter_api_key_set
+                            ? 'OpenRouter bereit'
+                            : 'OpenRouter Key nötig'}
+                        </span>
+                      </div>
+                      <div className="mono-ts" style={{ marginTop: 2 }}>
+                        {lang === 'de'
+                          ? 'Live lokal transkribieren — nach Aufnahmeende veredelt Nemotron 30B das gesamte Audio inkl. Fachglossar (~6 ct/Std.).'
+                          : 'Transcribe locally live, then refine full audio with Nemotron 30B + glossary after stopping.'}
+                      </div>
+                    </div>
                     <input
                       id="nemotron-post-transcribe-toggle"
                       type="checkbox"
                       checked={Boolean(aiForm.nemotron_post_transcribe)}
                       onChange={(e) =>
-                        setAiForm({ ...aiForm, nemotron_post_transcribe: e.target.checked })
+                        void saveAiPatch({ nemotron_post_transcribe: e.target.checked })
                       }
                     />
-                    <strong style={{ fontSize: 12.5 }}>
-                      {lang === 'de'
-                        ? 'Nemotron 3.5 Nachbearbeitung (30B · OpenRouter)'
-                        : 'Nemotron 3.5 Post-Recording Pass (30B · OpenRouter)'}
-                    </strong>
-                  </span>
+                  </label>
+                )}
+              </section>
+
+              {/* Zwischenebene Sub-Tabs for Local Model Downloads */}
+              <div className="settings-subtab-bar" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  id="audio-subtab-crispasr"
+                  aria-selected={audioSubTab === 'crispasr'}
+                  className={`settings-subtab-btn ${audioSubTab === 'crispasr' ? 'active' : ''}`}
+                  onClick={() => setAudioSubTab('crispasr')}
+                >
+                  <Sparkles size={13} />
+                  {lang === 'de' ? 'High-Accuracy (Metal)' : 'High-Accuracy (Metal)'}
+                  <span className="mono-ts">{nemotronModels.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="audio-subtab-whisper"
+                  aria-selected={audioSubTab === 'whisper'}
+                  className={`settings-subtab-btn ${audioSubTab === 'whisper' ? 'active' : ''}`}
+                  onClick={() => setAudioSubTab('whisper')}
+                >
+                  <Mic size={13} />
+                  Whisper.cpp (Metal)
+                  <span className="mono-ts">{whisperModels.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="audio-subtab-voiceprints"
+                  aria-selected={audioSubTab === 'voiceprints'}
+                  className={`settings-subtab-btn ${audioSubTab === 'voiceprints' ? 'active' : ''}`}
+                  onClick={() => setAudioSubTab('voiceprints')}
+                >
+                  <AudioLines size={13} />
+                  {lang === 'de' ? 'Stimmprofile (CoreML)' : 'Voiceprints (CoreML)'}
                   <span
-                    className={`pill ${
-                      aiForm.openrouter_api_key_set ? 'pill-sage' : 'pill-neutral'
-                    }`}
+                    className={`pill ${telemetry.neural_voiceprints_ready ? 'pill-sage' : 'pill-ochre'}`}
+                    style={{ padding: '1px 6px', fontSize: 10 }}
                   >
-                    {aiForm.openrouter_api_key_set
-                      ? lang === 'de'
-                        ? 'OpenRouter bereit'
-                        : 'OpenRouter ready'
-                      : lang === 'de'
-                        ? 'OpenRouter Key nötig'
-                        : 'OpenRouter key needed'}
+                    {telemetry.neural_voiceprints_ready ? 'Bereit' : 'Laden'}
                   </span>
-                </label>
-                <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
-                  {lang === 'de'
-                    ? 'Live lokal & schnell transkribieren — nach Aufnahmeende veredelt NVIDIA Nemotron 3.5 (30B) das gesamte Audio inkl. Fachglossar vor der Sprechertrennung (~6 ct/Std.).'
-                    : 'Record locally with zero latency, then automatically refine the full audio via NVIDIA Nemotron 3.5 (30B) + glossary before speaker diarization.'}
-                </div>
+                </button>
               </div>
-            )}
 
-            <label style={{ fontSize: 12.5, fontWeight: 600 }}>
-              Semantische Embeddings
-              <select
-                className="select-field"
-                style={{ marginTop: 4 }}
-                value={aiForm.embedding_provider}
-                onChange={(e) => setAiForm({ ...aiForm, embedding_provider: e.target.value })}
-              >
-                <option value="local_hybrid">Offline Multilingual Hash-256</option>
-                <option value="ollama">Ollama Lokal (nomic-embed-text)</option>
-                <option value="openai">OpenAI text-embedding-3-small</option>
-              </select>
-            </label>
-
-            <button
-              type="button"
-              id="save-ai-settings-btn"
-              className="btn btn-primary"
-              style={{ alignSelf: 'flex-start' }}
-              onClick={handleSaveAi}
-            >
-              {lang === 'de' ? 'Speichern' : 'Save'}
-            </button>
-          </section>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            {/* Subscription Models (Claude / Codex / Gemini CLIs) */}
-            <section className="surface-sheet" id="subscription-cli-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <h2 className="section-heading" style={{ marginBottom: 0 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <Terminal size={15} />
-                  {lang === 'de' ? 'Abo-Modelle (CLI-Login)' : 'Subscription Models (CLI Login)'}
-                </span>
-              </h2>
-              <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
-                {lang === 'de'
-                  ? 'Nutze bestehende Abos (Claude, ChatGPT/Codex, Antigravity) über die lokale CLI — ohne API-Key.'
-                  : 'Use existing subscriptions (Claude, ChatGPT/Codex, Antigravity) through local CLIs without API keys.'}
-              </p>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {SUBSCRIPTION_CLIS.map((sub) => {
-                  const detected = Boolean(telemetry[sub.telemetryField]);
-                  const isActive = aiForm.llm_provider === sub.id;
-                  const testRes = testResults[sub.id];
-                  return (
-                    <div key={sub.id} className="transcript-row" style={{ gap: 6 }}>
-                      <div className="transcript-meta">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                          <strong style={{ fontSize: 12.8, whiteSpace: 'nowrap' }}>{sub.label}</strong>
-                          <span className={`pill ${detected ? 'pill-sage' : 'pill-neutral'}`}>
-                            {detected ? 'Bereit' : 'Nicht installiert'}
-                          </span>
-                        </div>
-                        <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            disabled={testingProvider === sub.id}
-                            onClick={async () => {
-                              setTestingProvider(sub.id);
-                              try {
-                                const res = await onTestProvider(sub.id);
-                                setTestResults((prev) => ({ ...prev, [sub.id]: res }));
-                              } finally {
-                                setTestingProvider(null);
-                              }
-                            }}
-                          >
-                            {testingProvider === sub.id ? 'Prüfe…' : 'Test'}
-                          </button>
-                          <button
-                            type="button"
-                            id={`activate-${sub.id}-btn`}
-                            className={`mini-btn ${isActive ? 'active-choice' : ''}`}
-                            onClick={async () => {
-                              const next = {
-                                ...aiForm,
-                                llm_provider: sub.id,
-                                llm_model: sub.defaultModel,
-                              };
-                              setAiForm(next);
-                              setFetchedForProvider(null);
-                              await onSaveAiSettings(next);
-                            }}
-                          >
-                            {isActive ? 'Aktiv' : 'Nutzen'}
-                          </button>
-                        </div>
-                      </div>
-                      {!detected && (
-                        <div className="mono-ts">
-                          Login im Terminal: <code>{sub.loginCmd}</code>
-                        </div>
-                      )}
-                      {testRes && (
-                        <div
-                          className="mono-ts"
-                          style={{
-                            color: testRes.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)',
-                          }}
-                        >
-                          {testRes.ok ? '✓ ' : '✗ '}
-                          {testRes.message}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* Clean API Key Vault (without redundant encryption/keychain hint texts) */}
-            <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-              <h2 className="section-heading" style={{ marginBottom: 0 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <KeyRound size={15} />
-                  {lang === 'de' ? 'API-Schlüssel' : 'API Keys'}
-                </span>
-              </h2>
-
-              <div id="configured-apikeys-list" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {configuredProviders.length === 0 ? (
-                  <div
-                    className="transcript-row"
-                    style={{ fontSize: 12.2, color: 'var(--text-tertiary)', background: 'var(--bg-surface-subtle)' }}
-                  >
+              {audioSubTab === 'crispasr' && (
+                <section className="surface-sheet settings-card" id="settings-nemotron-local-card">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <Sparkles size={15} />
+                      {lang === 'de'
+                        ? 'Lokale High-Accuracy ASR-Modelle (Apple Metal)'
+                        : 'Local High-Accuracy ASR Models (Apple Metal)'}
+                    </span>
+                    <span
+                      id="crispasr-status-pill"
+                      className={`pill ${telemetry.crispasr_detected ? 'pill-sage' : 'pill-ochre'}`}
+                    >
+                      {telemetry.crispasr_detected
+                        ? lang === 'de'
+                          ? 'Apple Metal bereit'
+                          : 'Apple Metal ready'
+                        : 'crispasr fehlt'}
+                    </span>
+                  </h2>
+                  <p className="settings-section-hint">
                     {lang === 'de'
-                      ? 'Keine API-Schlüssel hinterlegt.'
-                      : 'No API keys configured.'}
-                  </div>
-                ) : (
-                  configuredProviders.map((prov) => {
-                    const testRes = testResults[prov.id];
-                    const isEditing = editingKeyProvider === prov.id;
+                      ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine.'
+                      : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine.'}
+                  </p>
+
+                  {nemotronModels.map((m) => {
+                    const isSelected =
+                      aiForm.stt_provider === 'local_nemotron' &&
+                      (aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16') === m.id;
                     return (
-                      <div key={prov.id} className="transcript-row" style={{ gap: 7 }}>
-                        <div className="transcript-meta">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                            <strong style={{ fontSize: 12.8 }}>{prov.label}</strong>
-                            <span className="pill pill-sage">Verbunden</span>
+                      <div key={m.id} className="transcript-row">
+                        <div
+                          className="transcript-meta"
+                          style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <strong style={{ fontSize: 13 }}>{m.name}</strong>
+                            <div className="mono-ts">
+                              {formatSizeMb(m.size_mb)} · {m.language_support}
+                            </div>
                           </div>
-                          <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              disabled={testingProvider === prov.id}
-                              onClick={async () => {
-                                setTestingProvider(prov.id);
-                                try {
-                                  const res = await onTestProvider(prov.id);
-                                  setTestResults({ ...testResults, [prov.id]: res });
-                                } finally {
-                                  setTestingProvider(null);
-                                }
-                              }}
-                            >
-                              {testingProvider === prov.id ? 'Teste…' : 'Test'}
-                            </button>
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              title="Schlüssel aktualisieren"
-                              onClick={() => {
-                                if (isEditing) {
-                                  setEditingKeyProvider(null);
-                                  setEditKeyDraft('');
-                                } else {
-                                  setEditingKeyProvider(prov.id);
-                                  setEditKeyDraft('');
-                                }
-                              }}
-                            >
-                              <Pencil size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              title="Schlüssel entfernen"
-                              onClick={async () => {
-                                await onDeleteApiKey(prov.id);
-                                if (editingKeyProvider === prov.id) {
-                                  setEditingKeyProvider(null);
-                                }
-                              }}
-                            >
-                              <Trash2 size={11} />
-                            </button>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+                            {m.installed ? (
+                              isSelected ? (
+                                <span className="pill pill-sage">
+                                  <CheckCircle2 size={11} />
+                                  Aktiv
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  id={`activate-crispasr-${m.id}`}
+                                  className="mini-btn"
+                                  onClick={() =>
+                                    void saveAiPatch({
+                                      stt_provider: 'local_nemotron',
+                                      nemotron_model_id: m.id,
+                                    })
+                                  }
+                                >
+                                  Aktivieren
+                                </button>
+                              )
+                            ) : (
+                              <button
+                                type="button"
+                                id={`download-crispasr-${m.id}`}
+                                className="btn"
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                                disabled={downloadingModelId !== null}
+                                onClick={async () => {
+                                  setDownloadingModelId(m.id);
+                                  try {
+                                    await onDownloadNemotronModel(m.id);
+                                    await saveAiPatch({
+                                      stt_provider: 'local_nemotron',
+                                      nemotron_model_id: m.id,
+                                    });
+                                  } finally {
+                                    setDownloadingModelId(null);
+                                  }
+                                }}
+                              >
+                                <Download size={13} />
+                                <span>
+                                  {downloadingModelId === m.id || m.downloading
+                                    ? `${m.progress_pct}%…`
+                                    : 'Laden'}
+                                </span>
+                              </button>
+                            )}
                           </div>
                         </div>
-
-                        {isEditing && (
-                          <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
-                            <input
-                              type="password"
-                              className="input-field"
-                              style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                              placeholder={`Neuer Key (${prov.placeholder})`}
-                              value={editKeyDraft}
-                              onChange={(e) => setEditKeyDraft(e.target.value)}
-                              autoFocus
-                            />
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              style={{ padding: '5px 10px', fontSize: 12 }}
-                              disabled={!editKeyDraft.trim()}
-                              onClick={async () => {
-                                const val = editKeyDraft.trim();
-                                if (!val) return;
-                                await onSetApiKey(prov.id, val);
-                                setEditingKeyProvider(null);
-                                setEditKeyDraft('');
-                              }}
-                            >
-                              Speichern
-                            </button>
-                          </div>
-                        )}
-
-                        {testRes && (
-                          <div
-                            className="mono-ts"
-                            style={{
-                              color: testRes.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)',
-                            }}
-                          >
-                            {testRes.ok ? '✓ ' : '✗ '}
-                            {testRes.message} ({testRes.latency_ms} ms)
-                          </div>
-                        )}
                       </div>
                     );
-                  })
-                )}
+                  })}
+                </section>
+              )}
+
+              {audioSubTab === 'whisper' && (
+                <section className="surface-sheet settings-card">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <Mic size={15} />
+                      Whisper.cpp (Apple Metal)
+                    </span>
+                    <span
+                      className={`pill ${telemetry.whisper_cli_detected ? 'pill-sage' : 'pill-ochre'}`}
+                    >
+                      {telemetry.whisper_server_detected
+                        ? 'Warm-Server aktiv'
+                        : telemetry.whisper_cli_detected
+                          ? 'Metal bereit'
+                          : 'Nicht gefunden'}
+                    </span>
+                  </h2>
+                  <p className="settings-section-hint">
+                    {lang === 'de'
+                      ? 'Bewährte 99-Sprachen-Alternative mit starkem Fachglossar-Prompting und 574 MB Footprint.'
+                      : 'Battle-tested 99-language fallback with strong vocabulary prompting and a compact 574 MB footprint.'}
+                  </p>
+
+                  {whisperModels.map((m) => {
+                    const isSelected =
+                      aiForm.stt_provider === 'local_whisper' && aiForm.whisper_model_id === m.id;
+                    return (
+                      <div key={m.id} className="transcript-row">
+                        <div
+                          className="transcript-meta"
+                          style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <strong style={{ fontSize: 13 }}>{m.name}</strong>
+                            <div className="mono-ts">
+                              {formatSizeMb(m.size_mb)} · {m.language_support}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+                            {m.installed ? (
+                              isSelected ? (
+                                <span className="pill pill-sage">
+                                  <CheckCircle2 size={11} />
+                                  Aktiv
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  onClick={() =>
+                                    void saveAiPatch({
+                                      stt_provider: 'local_whisper',
+                                      whisper_model_id: m.id,
+                                    })
+                                  }
+                                >
+                                  Aktivieren
+                                </button>
+                              )
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                                disabled={downloadingModelId !== null}
+                                onClick={async () => {
+                                  setDownloadingModelId(m.id);
+                                  try {
+                                    await onDownloadWhisperModel(m.id);
+                                    await saveAiPatch({
+                                      stt_provider: 'local_whisper',
+                                      whisper_model_id: m.id,
+                                    });
+                                  } finally {
+                                    setDownloadingModelId(null);
+                                  }
+                                }}
+                              >
+                                <Download size={13} />
+                                <span>
+                                  {downloadingModelId === m.id || m.downloading
+                                    ? `${m.progress_pct}%…`
+                                    : 'Laden'}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </section>
+              )}
+
+              {audioSubTab === 'voiceprints' && (
+                <section className="surface-sheet settings-card" id="settings-diarization-status">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <AudioLines size={15} />
+                      {lang === 'de'
+                        ? 'Neuronale Stimmprofile (WeSpeaker ResNet34)'
+                        : 'Neural Speaker Embeddings (WeSpeaker ResNet34)'}
+                    </span>
+                    <span
+                      id="neural-voiceprint-status-pill"
+                      className={`pill ${telemetry.neural_voiceprints_ready ? 'pill-sage' : 'pill-ochre'}`}
+                    >
+                      {telemetry.neural_voiceprints_ready
+                        ? telemetry.neural_voiceprint_backend || 'CoreML bereit'
+                        : lang === 'de'
+                          ? 'Modell nicht geladen (~26 MB)'
+                          : 'Not downloaded (~26 MB)'}
+                    </span>
+                  </h2>
+                  <p className="settings-section-hint">
+                    {lang === 'de'
+                      ? 'Erkennt wiederkehrende Sprecher automatisch anhand echter neuronaler 256-D-Stimm-Embeddings über Apple CoreML — 100 % lokal auf dem Gerät.'
+                      : 'Automatically recognizes recurring speakers using 256-D neural voice embeddings via Apple CoreML — 100% on-device.'}
+                  </p>
+
+                  {!telemetry.neural_voiceprints_ready && (
+                    <div>
+                      <button
+                        type="button"
+                        id="download-neural-voiceprint-btn"
+                        className="btn btn-primary"
+                        disabled={downloadingNeuralVp}
+                        onClick={async () => {
+                          setDownloadingNeuralVp(true);
+                          setNeuralVpFeedback(null);
+                          try {
+                            const status = await onDownloadNeuralVoiceprintModels();
+                            setNeuralVpFeedback({
+                              ok: status.installed,
+                              msg: status.installed
+                                ? lang === 'de'
+                                  ? `WeSpeaker ResNet34 bereit (${status.size_mb} MB · ${status.backend}).`
+                                  : `WeSpeaker ResNet34 ready (${status.size_mb} MB · ${status.backend}).`
+                                : lang === 'de'
+                                  ? 'Download unvollständig.'
+                                  : 'Download incomplete.',
+                            });
+                          } catch (err) {
+                            setNeuralVpFeedback({
+                              ok: false,
+                              msg: err instanceof Error ? err.message : String(err),
+                            });
+                          } finally {
+                            setDownloadingNeuralVp(false);
+                          }
+                        }}
+                      >
+                        <Download size={13} />
+                        {downloadingNeuralVp
+                          ? lang === 'de'
+                            ? 'Lade WeSpeaker CoreML (~26 MB)…'
+                            : 'Downloading WeSpeaker CoreML (~26 MB)…'
+                          : lang === 'de'
+                            ? 'WeSpeaker CoreML-Modell laden (~26 MB)'
+                            : 'Download WeSpeaker CoreML (~26 MB)'}
+                      </button>
+                    </div>
+                  )}
+
+                  {neuralVpFeedback && (
+                    <div
+                      className="mono-ts"
+                      style={{
+                        color: neuralVpFeedback.ok
+                          ? 'var(--accent-sage)'
+                          : 'var(--accent-terracotta)',
+                      }}
+                    >
+                      {neuralVpFeedback.msg}
+                    </div>
+                  )}
+                </section>
+              )}
+            </div>
+          )}
+
+          {/* ================================================================
+              PAGE 3: DIKTIEREN & SHORTCUTS (Auslöser & Shortcuts | Feinschliff & Verlauf)
+              ================================================================ */}
+          {activeTab === 'shortcuts' && (
+            <div className="settings-stack">
+              <div className="settings-subtab-bar" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  id="shortcuts-subtab-triggers"
+                  aria-selected={shortcutsSubTab === 'triggers'}
+                  className={`settings-subtab-btn ${shortcutsSubTab === 'triggers' ? 'active' : ''}`}
+                  onClick={() => setShortcutsSubTab('triggers')}
+                >
+                  <Keyboard size={13} />
+                  {lang === 'de' ? 'Auslöser & Shortcuts' : 'Triggers & Shortcuts'}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="shortcuts-subtab-polish"
+                  aria-selected={shortcutsSubTab === 'polish'}
+                  className={`settings-subtab-btn ${shortcutsSubTab === 'polish' ? 'active' : ''}`}
+                  onClick={() => setShortcutsSubTab('polish')}
+                >
+                  <Sparkles size={13} />
+                  {lang === 'de' ? 'KI-Feinschliff & Verlauf' : 'AI Polish & History'}
+                  {dictations.length > 0 && <span className="mono-ts">{dictations.length}</span>}
+                </button>
               </div>
 
-              {unconfiguredProviders.length > 0 && selectedAddMeta && (
-                <form
-                  onSubmit={handleAddApiKey}
-                  className="transcript-row"
-                  style={{
-                    gap: 8,
-                    marginTop: 2,
-                    background: 'var(--bg-surface-subtle)',
-                    borderStyle: 'dashed',
-                  }}
-                >
-                  <div style={{ fontSize: 12.2, fontWeight: 600, color: 'var(--text-primary)' }}>
-                    {lang === 'de' ? 'Provider hinzufügen' : 'Add Provider'}
-                  </div>
-                  <select
-                    id="add-apikey-provider-select"
-                    className="select-field"
-                    value={selectedAddMeta.id}
-                    onChange={(e) => {
-                      setSelectedAddProvider(e.target.value as KeyProviderId);
-                      setNewApiKeyDraft('');
-                    }}
-                  >
-                    {unconfiguredProviders.map((prov) => (
-                      <option key={prov.id} value={prov.id}>
-                        {prov.label}
-                      </option>
-                    ))}
-                  </select>
-                  <div style={{ display: 'flex', gap: 7 }}>
-                    <input
-                      id="add-apikey-input"
-                      type="password"
-                      className="input-field"
-                      style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                      placeholder={selectedAddMeta.placeholder}
-                      value={newApiKeyDraft}
-                      onChange={(e) => setNewApiKeyDraft(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      id="add-apikey-submit-btn"
-                      className="btn btn-primary"
-                      disabled={savingKey || !newApiKeyDraft.trim()}
-                    >
-                      <Plus size={13} />
-                      {lang === 'de' ? 'Hinzufügen' : 'Add'}
-                    </button>
-                  </div>
-                </form>
-              )}
-            </section>
-          </div>
-        </div>
-      )}
+              {shortcutsSubTab === 'triggers' && (
+                <div className="settings-stack">
+                  {/* Voice Typing Trigger & Mode Card */}
+                  <section className="surface-sheet settings-card" id="voice-typing-trigger-card">
+                    <h2 className="section-heading">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Mic size={15} style={{ color: 'var(--accent-terracotta)' }} />
+                        {lang === 'de'
+                          ? 'Voice Typing (Systemweites Diktat)'
+                          : 'Voice Typing (System-Wide Dictation)'}
+                      </span>
+                      <button
+                        type="button"
+                        id="test-voice-typing-btn"
+                        className={voiceTypingActive ? 'btn btn-recording' : 'mini-btn'}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                        onClick={onToggleVoiceTyping}
+                      >
+                        {voiceTypingActive ? <Square size={11} /> : <Mic size={11} />}
+                        {voiceTypingActive ? 'Stoppen & einfügen' : 'Testen'}
+                      </button>
+                    </h2>
 
-      {/* TAB 2: Local Models (Whisper Metal & Ollama) */}
-      {activeTab === 'local' && (
-        <div className="two-col-grid" style={{ alignItems: 'start' }}>
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Sparkles size={15} />
-                Lokale Whisper-Modelle
-              </span>
-              <span
-                className={`pill ${
-                  telemetry.whisper_server_detected || telemetry.whisper_cli_detected
-                    ? 'pill-sage'
-                    : 'pill-ochre'
-                }`}
-              >
-                {telemetry.whisper_server_detected
-                  ? 'Apple Metal bereit'
-                  : telemetry.whisper_cli_detected
-                    ? 'whisper-cli bereit'
-                    : 'whisper-cli fehlt'}
-              </span>
-            </h2>
-            {!telemetry.whisper_server_detected && !telemetry.whisper_cli_detected && (
-              <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
-                Installiere <code>brew install whisper-cpp</code> oder wähle Cloud-STT unter KI & Zugänge.
-              </p>
-            )}
-            {whisperModels.map((m) => {
-              const isSelected =
-                aiForm.stt_provider === 'local_whisper' && aiForm.whisper_model_id === m.id;
-              return (
-                <div key={m.id} className="transcript-row">
-                  <div className="transcript-meta">
-                    <div>
-                      <strong style={{ fontSize: 13 }}>{m.name}</strong>
-                      <div className="mono-ts">
-                        {m.size_mb} MB · {m.language_support}
+                    {/* Trigger Mode: Tap to Toggle vs Press & Hold */}
+                    <div className="settings-row-split">
+                      <div>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de' ? 'Auslöse-Verhalten' : 'Trigger Behavior'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {currentTriggerMode === 'hold'
+                            ? isVtDoubleTap
+                              ? lang === 'de'
+                                ? '2× kurz tippen und beim 2. Mal gedrückt halten — loslassen fügt ein.'
+                                : 'Double-tap and hold on the 2nd press — release to insert.'
+                              : lang === 'de'
+                                ? 'Taste gedrückt halten zum Sprechen, loslassen fügt sofort ein (normale Kombis wie ⌥+L bleiben unberührt).'
+                                : 'Hold key while speaking, release to insert immediately (normal chords stay unaffected).'
+                            : isVtSingleModifier
+                              ? lang === 'de'
+                                ? 'Einmal kurz antippen startet, erneut antippen (oder Enter) fügt ein.'
+                                : 'Tap once to start, tap again (or Enter) to insert.'
+                              : lang === 'de'
+                                ? 'Auslösen startet Diktat, erneut auslösen (oder Enter) fügt ein · Esc bricht ab.'
+                                : 'Trigger once to start, trigger again (or Enter) to insert · Esc cancels.'}
+                        </div>
+                      </div>
+                      <div
+                        className="segmented-pill-group"
+                        id="vt-trigger-mode-control"
+                        role="radiogroup"
+                      >
+                        <button
+                          type="button"
+                          id="vt-mode-toggle-btn"
+                          className={`segmented-pill-btn ${currentTriggerMode === 'toggle' ? 'active' : ''}`}
+                          onClick={() => void handleApplyVtTriggerMode('toggle')}
+                        >
+                          {lang === 'de' ? 'Antippen (Start/Stopp)' : 'Tap (Toggle)'}
+                        </button>
+                        <button
+                          type="button"
+                          id="vt-mode-hold-btn"
+                          className={`segmented-pill-btn ${currentTriggerMode === 'hold' ? 'active' : ''}`}
+                          onClick={() => void handleApplyVtTriggerMode('hold')}
+                        >
+                          {lang === 'de' ? 'Gedrückt halten' : 'Press & Hold'}
+                        </button>
                       </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                      {m.installed ? (
-                        isSelected ? (
-                          <span className="pill pill-sage">
-                            <CheckCircle2 size={11} />
-                            Aktiv
-                          </span>
-                        ) : (
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <strong style={{ fontSize: 12.6 }}>
+                        {lang === 'de' ? 'Auslöse-Taste / Tastenkürzel' : 'Trigger Key / Shortcut'}
+                      </strong>
+                      <ShortcutTriggerPicker
+                        id="vt-shortcut-picker"
+                        lang={lang}
+                        value={currentVtSpec}
+                        displayLabel={telemetry.voice_typing_shortcut || '⌥⇧ D'}
+                        presets={VOICE_TYPING_PRESETS}
+                        feedback={vtFeedback}
+                        onApply={handleApplyVtShortcut}
+                      />
+                    </div>
+
+                    {!permissions.accessibility_granted && (
+                      <div
+                        className="settings-inline-callout"
+                        style={{ background: 'var(--accent-ochre-soft)' }}
+                      >
+                        <span style={{ fontSize: 12.2 }}>
+                          {lang === 'de'
+                            ? 'Für Modifier-Doppelklick & Auto-Einfügen wird „Bedienungshilfen“ benötigt.'
+                            : 'Accessibility permission is required for modifier triggers & auto-paste.'}
+                        </span>
+                        <button
+                          type="button"
+                          className="mini-btn active-choice"
+                          onClick={() => onRequestPermission('accessibility')}
+                        >
+                          {lang === 'de' ? 'Freigeben' : 'Grant'}
+                        </button>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Hover Assistant Shortcut Card */}
+                  <section className="surface-sheet settings-card">
+                    <h2 className="section-heading">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Command size={15} />
+                        {lang === 'de' ? 'Hover-Assistent (Kontext-Chat)' : 'Hover Assistant (Context Chat)'}
+                      </span>
+                    </h2>
+                    <p className="settings-section-hint">
+                      {lang === 'de'
+                        ? 'Öffnet den schnellen Kontext-Assistenten über allen Apps (unsichtbar bei Screen-Sharing).'
+                        : 'Opens the quick context overlay above any app (hidden from screen sharing).'}
+                    </p>
+                    <ShortcutTriggerPicker
+                      id="hover-shortcut-picker"
+                      lang={lang}
+                      value={currentHoverSpec}
+                      displayLabel={telemetry.global_shortcut || '⌥ Space'}
+                      presets={HOVER_SHORTCUT_PRESETS}
+                      feedback={shortcutFeedback}
+                      onApply={handleApplyShortcut}
+                    />
+                  </section>
+                </div>
+              )}
+
+              {shortcutsSubTab === 'polish' && (
+                <div className="settings-stack">
+                  <section className="surface-sheet settings-card" id="voice-typing-settings-card">
+                    <h2 className="section-heading">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Sparkles size={15} />
+                        {lang === 'de' ? 'KI-Feinschliff für Diktate' : 'AI Polish for Dictations'}
+                      </span>
+                      <span className="pill pill-neutral">
+                        {currentPolishMode === 'off'
+                          ? 'Nur Wörterbuch'
+                          : currentPolishMode === 'local_ollama'
+                            ? `Lokal (${aiForm.voice_typing_ollama_model || 'qwen3:4b'})`
+                            : 'KI-Router'}
+                      </span>
+                    </h2>
+
+                    <div className="settings-row-split" id="voice-typing-polish-controls">
+                      <div>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de' ? 'Feinschliff-Engine' : 'Polish Engine'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {lang === 'de'
+                            ? 'Glättet Füllwörter, Grammatik & Fachbegriffe vor dem Einfügen.'
+                            : 'Cleans filler words, grammar, and glossary terms before pasting.'}
+                        </div>
+                      </div>
+                      <div className="segmented-pill-group">
+                        {(
+                          [
+                            ['off', lang === 'de' ? 'Aus' : 'Off'],
+                            ['local_ollama', lang === 'de' ? 'Lokal (Ollama)' : 'Local (Ollama)'],
+                            ['router', lang === 'de' ? 'KI-Router' : 'AI Router'],
+                          ] as const
+                        ).map(([modeKey, label]) => (
                           <button
+                            key={modeKey}
                             type="button"
-                            className="mini-btn"
+                            id={`vt-polish-mode-${modeKey}`}
+                            className={`segmented-pill-btn ${currentPolishMode === modeKey ? 'active' : ''}`}
                             onClick={() =>
-                              onSaveAiSettings({
-                                ...aiForm,
-                                stt_provider: 'local_whisper',
-                                whisper_model_id: m.id,
+                              void saveAiPatch({
+                                voice_typing_ai_polish: modeKey !== 'off',
+                                voice_typing_polish_mode: modeKey,
                               })
                             }
                           >
-                            Aktivieren
+                            {label}
                           </button>
-                        )
-                      ) : (
+                        ))}
+                      </div>
+                    </div>
+
+                    {currentPolishMode === 'local_ollama' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <label className="settings-field-label">
+                          <span>Lokales Ollama-Modell</span>
+                          <input
+                            id="vt-ollama-model-input"
+                            className="input-field"
+                            style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                            value={aiForm.voice_typing_ollama_model ?? 'qwen3:4b'}
+                            onChange={(e) =>
+                              setAiForm({ ...aiForm, voice_typing_ollama_model: e.target.value })
+                            }
+                            onBlur={() =>
+                              void saveAiPatch({
+                                voice_typing_ollama_model: aiForm.voice_typing_ollama_model,
+                              })
+                            }
+                            placeholder="qwen3:4b"
+                          />
+                        </label>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                          {Array.from(
+                            new Set([
+                              ...ollamaModels.slice(0, 4),
+                              'qwen3:4b',
+                              'gemma3:4b',
+                              'llama3.2:3b',
+                            ]),
+                          ).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              className={`mini-btn ${(aiForm.voice_typing_ollama_model ?? 'qwen3:4b') === m ? 'active-choice' : ''}`}
+                              onClick={() => void saveAiPatch({ voice_typing_ollama_model: m })}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {currentPolishMode !== 'off' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de' ? 'Feinschliff-Stil' : 'Polish Style'}
+                        </strong>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {(
+                            [
+                              ['minimal', lang === 'de' ? 'Minimal' : 'Minimal'],
+                              ['clean', lang === 'de' ? 'Klar & Professionell' : 'Clean & Pro'],
+                              ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullets'],
+                              ['custom', lang === 'de' ? 'Eigener Prompt' : 'Custom Prompt'],
+                            ] as const
+                          ).map(([styleKey, label]) => {
+                            const curStyle = aiForm.voice_typing_polish_style || 'minimal';
+                            return (
+                              <button
+                                key={styleKey}
+                                type="button"
+                                id={`vt-polish-style-${styleKey}`}
+                                className={`mini-btn ${curStyle === styleKey ? 'active-choice' : ''}`}
+                                onClick={() =>
+                                  void saveAiPatch({ voice_typing_polish_style: styleKey })
+                                }
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {aiForm.voice_typing_polish_style === 'custom' && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <textarea
+                              id="vt-custom-prompt-input"
+                              className="textarea-field"
+                              rows={3}
+                              style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
+                              value={aiForm.voice_typing_custom_prompt ?? ''}
+                              onChange={(e) =>
+                                setAiForm({ ...aiForm, voice_typing_custom_prompt: e.target.value })
+                              }
+                              placeholder="z. B. Formuliere das Diktat als kurze, freundliche Slack-Nachricht ohne Füllwörter."
+                            />
+                            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                              <button
+                                type="button"
+                                id="save-vt-custom-prompt-btn"
+                                className="mini-btn active-choice"
+                                onClick={async () => {
+                                  await onSaveAiSettings(aiForm);
+                                  setVtCustomSaved(true);
+                                  window.setTimeout(() => setVtCustomSaved(false), 1800);
+                                }}
+                              >
+                                Speichern
+                              </button>
+                              {vtCustomSaved && <span className="pill pill-sage">Gespeichert</span>}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="surface-sheet settings-card">
+                    <h2 className="section-heading">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Mic size={15} />
+                        {lang === 'de' ? 'Letzte Diktate' : 'Recent Dictations'}
+                      </span>
+                      <span className="mono-ts">{dictations.length}</span>
+                    </h2>
+                    {dictations.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+                        {lang === 'de'
+                          ? 'Noch keine Diktate aufgezeichnet.'
+                          : 'No dictations recorded yet.'}
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 260, overflowY: 'auto' }}>
+                        {dictations.slice(0, 10).map((d) => (
+                          <div key={d.id} className="transcript-row" style={{ padding: '7px 10px' }}>
+                            <div className="transcript-meta">
+                              <span className="mono-ts">{d.target_app}</span>
+                              <span className="mono-ts">
+                                {new Date(d.created_at).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 12.4 }}>{d.cleaned_text}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ================================================================
+              PAGE 4: MEETINGS & KALENDER (Aufnahme & Ansicht | Kalender & Import)
+              ================================================================ */}
+          {activeTab === 'meetings' && (
+            <div className="settings-stack">
+              <div className="settings-subtab-bar" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  id="meetings-subtab-recording"
+                  aria-selected={meetingsSubTab === 'recording'}
+                  className={`settings-subtab-btn ${meetingsSubTab === 'recording' ? 'active' : ''}`}
+                  onClick={() => setMeetingsSubTab('recording')}
+                >
+                  <SlidersHorizontal size={13} />
+                  {lang === 'de' ? 'Aufnahme & Ansicht' : 'Recording & Layout'}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="meetings-subtab-calendar"
+                  aria-selected={meetingsSubTab === 'calendar'}
+                  className={`settings-subtab-btn ${meetingsSubTab === 'calendar' ? 'active' : ''}`}
+                  onClick={() => setMeetingsSubTab('calendar')}
+                >
+                  <Calendar size={13} />
+                  {lang === 'de' ? 'Kalender & Granola-Import' : 'Calendar & Granola Import'}
+                  {calendarFeeds.length > 0 && <span className="mono-ts">{calendarFeeds.length}</span>}
+                </button>
+              </div>
+
+              {meetingsSubTab === 'recording' && (
+                <section className="surface-sheet settings-card">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <SlidersHorizontal size={15} />
+                      {lang === 'de' ? 'Meeting-Erkennung & Darstellung' : 'Meeting Detection & Layout'}
+                    </span>
+                  </h2>
+
+                  <label className="settings-toggle-row">
+                    <div>
+                      <strong style={{ fontSize: 13 }}>Meetings automatisch starten & beenden</strong>
+                      <div className="mono-ts" style={{ marginTop: 2 }}>
+                        Erkennt aktive Calls (Teams, Zoom, Meet, FaceTime) und beendet die Aufnahme nach dem Auflegen automatisch.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={profile.auto_record_meetings}
+                      onChange={(e) =>
+                        void onSaveProfile({ ...profile, auto_record_meetings: e.target.checked })
+                      }
+                    />
+                  </label>
+
+                  <label className="settings-toggle-row">
+                    <strong style={{ fontSize: 13 }}>
+                      Einwilligungs-Erinnerung bei Meeting-Start anzeigen
+                    </strong>
+                    <input
+                      type="checkbox"
+                      checked={profile.consent_reminder_enabled}
+                      onChange={(e) =>
+                        void onSaveProfile({
+                          ...profile,
+                          consent_reminder_enabled: e.target.checked,
+                        })
+                      }
+                    />
+                  </label>
+
+                  <div className="transcript-row" style={{ gap: 8 }}>
+                    <div className="transcript-meta">
+                      <strong>Breite der Meeting-Detailseite</strong>
+                      <span className="mono-ts">
+                        {(profile.meeting_content_width || 'standard') === 'full'
+                          ? 'Füllen (100 %)'
+                          : (profile.meeting_content_width || 'standard') === 'wide'
+                            ? 'Breit (1120 px)'
+                            : 'Standard (820 px)'}
+                      </span>
+                    </div>
+                    <div className="width-segmented-control" id="settings-width-control">
+                      {(
+                        [
+                          { id: 'standard', label: 'Standard', hint: '820 px' },
+                          { id: 'wide', label: 'Breit', hint: '1120 px' },
+                          { id: 'full', label: 'Füllen', hint: '100 %' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          id={`width-opt-${opt.id}`}
+                          className={`width-seg-btn ${(profile.meeting_content_width || 'standard') === opt.id ? 'active' : ''}`}
+                          onClick={() =>
+                            void onSaveProfile({ ...profile, meeting_content_width: opt.id })
+                          }
+                        >
+                          <span>{opt.label}</span>
+                          <span className="mono-ts">{opt.hint}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {meetingsSubTab === 'calendar' && (
+                <div className="settings-stack">
+                  <section className="surface-sheet settings-card">
+                    <div className="section-heading" style={{ marginBottom: 0 }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Calendar size={15} />
+                        Kalender (EventKit & ICS)
+                      </span>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={syncingCal}
+                        onClick={async () => {
+                          setSyncingCal(true);
+                          try {
+                            await onSyncCalendars();
+                          } finally {
+                            setSyncingCal(false);
+                          }
+                        }}
+                      >
+                        <RefreshCw size={13} className={syncingCal ? 'spin-icon' : ''} />
+                        {syncingCal ? 'Synchronisiere…' : 'Synchronisieren'}
+                      </button>
+                    </div>
+                    <p className="settings-section-hint">
+                      Vergangene Kalendertermine ohne Aufzeichnung oder Notizen werden automatisch entfernt.
+                    </p>
+
+                    {calendarFeeds.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                        {calendarFeeds.map((f) => (
+                          <div
+                            key={f.id}
+                            className="transcript-row"
+                            style={{
+                              flexDirection: 'row',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <strong>{f.name}</strong>
+                              <div className="mono-ts" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {f.ics_url}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              onClick={() => void onDeleteCalendarFeed(f.id)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!feedUrl.trim()) return;
+                        await onAddCalendarFeed(feedName.trim() || 'Externer Kalender', feedUrl.trim());
+                        setFeedName('');
+                        setFeedUrl('');
+                      }}
+                      style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+                    >
+                      <input
+                        className="input-field"
+                        style={{ flex: '1 1 160px' }}
+                        value={feedName}
+                        onChange={(e) => setFeedName(e.target.value)}
+                        placeholder="Kalendername (z. B. Arbeit)"
+                      />
+                      <input
+                        className="input-field"
+                        style={{ flex: '2 1 260px', fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                        value={feedUrl}
+                        onChange={(e) => setFeedUrl(e.target.value)}
+                        placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+                      />
+                      <button type="submit" className="btn">
+                        <Plus size={14} />
+                        ICS verbinden
+                      </button>
+                    </form>
+                  </section>
+
+                  <section className="surface-sheet settings-card">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 14,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
+                        <h2 className="section-heading" style={{ marginBottom: 0 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                            <Upload size={15} />
+                            {lang === 'de' ? 'Granola-Export importieren' : 'Import Granola Export'}
+                          </span>
+                          {telemetry.local_granola_cache_detected && (
+                            <span className="pill pill-sage">
+                              {lang === 'de' ? 'Granola-App erkannt' : 'Granola App Detected'}
+                            </span>
+                          )}
+                        </h2>
+                        <p className="settings-section-hint">
+                          {lang === 'de'
+                            ? 'Importiere bestehende Granola-Meetings aus CSV-, Markdown-, JSON-/cache-v3.json- oder ZIP-Exporten inkl. Notizen, Transkripten, Ordnern & Teilnehmern.'
+                            : 'Import existing Granola meetings from CSV, Markdown, JSON/cache-v3.json, or ZIP exports including notes, transcripts, folders, and attendees.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        id="settings-open-granola-import-btn"
+                        className="btn btn-primary"
+                        onClick={onOpenGranolaImport}
+                      >
+                        <Upload size={13} />
+                        {lang === 'de' ? 'Granola importieren…' : 'Import from Granola…'}
+                      </button>
+                    </div>
+                  </section>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ================================================================
+              PAGE 5: PRIVACY SHIELD (Littlebird-style with internal sub-tabs)
+              ================================================================ */}
+          {activeTab === 'privacy' && (
+            <PrivacyShieldView
+              lang={lang}
+              state={privacyShield}
+              onUpdateSettings={onUpdatePrivacyShieldSettings}
+              onToggleApp={onTogglePrivacyApp}
+              onToggleWebsite={onTogglePrivacyWebsite}
+              onAddApp={onAddPrivacyApp}
+              onAddWebsite={onAddPrivacyWebsite}
+              onRemoveCustomItem={onRemovePrivacyCustomItem}
+              onToggleWindowRule={onTogglePrivacyRule}
+              onAddWindowRule={(pattern, description) =>
+                onAddPrivacyRule('window_title', pattern, description)
+              }
+              onDeleteWindowRule={onDeletePrivacyRule}
+            />
+          )}
+
+          {/* ================================================================
+              PAGE 6: MCP-SERVER (Policy | Client Setup | Audit Log sub-tabs)
+              ================================================================ */}
+          {activeTab === 'mcp' && (
+            <McpAndPrivacyView
+              embedded
+              lang={lang}
+              policy={mcpPolicy}
+              snippets={mcpSnippets}
+              auditLogs={mcpAuditLogs}
+              onSavePolicy={onSaveMcpPolicy}
+            />
+          )}
+
+          {/* ================================================================
+              PAGE 7: SYSTEM & UPDATES (Updates & Start | macOS Berechtigungen)
+              ================================================================ */}
+          {activeTab === 'system' && (
+            <div className="settings-stack">
+              <div className="settings-subtab-bar" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  id="system-subtab-updates"
+                  aria-selected={systemSubTab === 'updates'}
+                  className={`settings-subtab-btn ${systemSubTab === 'updates' ? 'active' : ''}`}
+                  onClick={() => setSystemSubTab('updates')}
+                >
+                  <Download size={13} />
+                  {lang === 'de' ? 'Updates & Start' : 'Updates & Startup'}
+                  <span className="pill pill-sage" style={{ padding: '1px 6px', fontSize: 10 }}>
+                    v{updateInfo?.current_version ?? '1.7.0'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="system-subtab-permissions"
+                  aria-selected={systemSubTab === 'permissions'}
+                  className={`settings-subtab-btn ${systemSubTab === 'permissions' ? 'active' : ''}`}
+                  onClick={() => setSystemSubTab('permissions')}
+                >
+                  <ShieldCheck size={13} />
+                  {lang === 'de' ? 'macOS Berechtigungen' : 'macOS Permissions'}
+                  {missingPermCount > 0 && (
+                    <span className="pill pill-ochre" style={{ padding: '1px 6px', fontSize: 10 }}>
+                      {missingPermCount} offen
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {systemSubTab === 'updates' && (
+                <section className="surface-sheet settings-card">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <Download size={15} />
+                      System & In-App-Updates
+                    </span>
+                    <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.7.0'}</span>
+                  </h2>
+
+                  <label className="settings-toggle-row">
+                    <strong style={{ fontSize: 13 }}>Autostart beim macOS-Login</strong>
+                    <input
+                      id="autostart-toggle"
+                      type="checkbox"
+                      checked={telemetry.autostart_enabled}
+                      onChange={(e) => void onToggleAutostart(e.target.checked)}
+                    />
+                  </label>
+
+                  <label className="settings-toggle-row">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
+                      <Bell size={14} style={{ color: 'var(--text-secondary)' }} />
+                      <strong>Bei neuen Versionen benachrichtigen</strong>
+                    </span>
+                    <input
+                      id="notify-updates-toggle"
+                      type="checkbox"
+                      checked={Boolean(aiForm.notify_on_updates)}
+                      onChange={(e) => void saveAiPatch({ notify_on_updates: e.target.checked })}
+                    />
+                  </label>
+
+                  <div
+                    className="transcript-row"
+                    id="in-app-updater-card"
+                    style={{ gap: 10, background: 'var(--bg-surface-subtle)' }}
+                  >
+                    <div className="transcript-meta">
+                      <strong style={{ fontSize: 12.8 }}>In-App Auto-Updater</strong>
+                      {updateInfo && (
+                        <span
+                          className={`pill ${updateInfo.update_available ? 'pill-terracotta' : 'pill-sage'}`}
+                        >
+                          {updateInfo.update_available
+                            ? `Neu: v${updateInfo.latest_version}`
+                            : `Aktuell (v${updateInfo.current_version})`}
+                        </span>
+                      )}
+                    </div>
+
+                    {updateInfo && updateInfo.release_notes && !updateProgress && (
+                      <div className="updater-release-notes-box" id="updater-release-notes">
+                        <div className="updater-release-notes-header">
+                          <span>
+                            {updateInfo.update_available
+                              ? `Änderungen in v${updateInfo.latest_version}`
+                              : `Release Notes (v${updateInfo.latest_version})`}
+                          </span>
+                        </div>
+                        <div className="updater-release-notes-body">
+                          <FormattedMarkdown text={updateInfo.release_notes} />
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        id="check-updates-btn"
+                        className="btn"
+                        disabled={checkingUpdate || installingUpdate}
+                        onClick={async () => {
+                          setCheckingUpdate(true);
+                          try {
+                            const res = await onCheckUpdates();
+                            setLocalUpdateInfo(res);
+                          } finally {
+                            setCheckingUpdate(false);
+                          }
+                        }}
+                      >
+                        <RefreshCw size={13} className={checkingUpdate ? 'spin-icon' : ''} />
+                        {checkingUpdate ? 'Prüfe Releases…' : 'Nach Updates suchen'}
+                      </button>
+
+                      {updateInfo?.update_available && updateInfo.download_url && (
                         <button
                           type="button"
-                          className="btn"
-                          disabled={downloadingModelId !== null}
+                          id="install-update-btn"
+                          className="btn btn-primary"
+                          disabled={installingUpdate}
                           onClick={async () => {
-                            setDownloadingModelId(m.id);
+                            if (!updateInfo.download_url) return;
+                            setInstallingUpdate(true);
                             try {
-                              await onDownloadWhisperModel(m.id);
-                              await onSaveAiSettings({
-                                ...aiForm,
-                                stt_provider: 'local_whisper',
-                                whisper_model_id: m.id,
-                              });
+                              await onInstallUpdate(updateInfo.download_url, updateInfo.asset_name);
                             } finally {
-                              setDownloadingModelId(null);
+                              setInstallingUpdate(false);
                             }
                           }}
                         >
                           <Download size={13} />
-                          {downloadingModelId === m.id || m.downloading
-                            ? `${m.progress_pct}%…`
-                            : 'Laden'}
+                          {installingUpdate
+                            ? 'Installiere Update…'
+                            : `v${updateInfo.latest_version} installieren & neu starten`}
                         </button>
                       )}
                     </div>
+
+                    {updateProgress && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <div className="update-progress-track">
+                          <div
+                            className="update-progress-fill"
+                            style={{
+                              width: `${Math.min(100, Math.max(4, updateProgress.progress_pct))}%`,
+                            }}
+                          />
+                        </div>
+                        <div
+                          className="mono-ts"
+                          style={{
+                            color: updateProgress.error
+                              ? 'var(--accent-terracotta)'
+                              : 'var(--accent-sage)',
+                          }}
+                        >
+                          {updateProgress.progress_pct}% · {updateProgress.message}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              );
-            })}
 
-            <div
-              className="transcript-row"
-              style={{ marginTop: 4, gap: 8, background: 'var(--bg-surface-subtle)' }}
-            >
-              <div className="transcript-meta">
-                <strong style={{ fontSize: 12.8 }}>
-                  {lang === 'de' ? 'Segment-Fenster (Whisper)' : 'Chunk Window (Whisper)'}
-                </strong>
-                <span className="pill pill-sage">Max. {aiForm.stt_max_chunk_secs || 12}s</span>
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {(
-                  [
-                    [8, lang === 'de' ? '8s (Schnell)' : '8s (Fast)'],
-                    [12, lang === 'de' ? '12s (Empfohlen)' : '12s (Recommended)'],
-                    [18, lang === 'de' ? '18s (Max. Fluss)' : '18s (Max Fluency)'],
-                  ] as const
-                ).map(([sec, label]) => (
-                  <button
-                    key={sec}
-                    type="button"
-                    id={`stt-chunk-btn-${sec}`}
-                    className={`mini-btn ${(aiForm.stt_max_chunk_secs || 12) === sec ? 'active-choice' : ''}`}
-                    onClick={() => onSaveAiSettings({ ...aiForm, stt_max_chunk_secs: sec })}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
+                  {telemetry.demo_data_present && (
+                    <div style={{ paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
+                      <button type="button" className="btn" onClick={() => void onClearDemoData()}>
+                        <Trash2 size={13} />
+                        Beispieldaten leeren & sauber starten
+                      </button>
+                    </div>
+                  )}
+                </section>
+              )}
 
-            <div
-              id="settings-diarization-status"
-              className="transcript-row"
-              style={{ marginTop: 2, gap: 8, background: 'var(--bg-surface-subtle)' }}
-            >
-              <div className="transcript-meta" style={{ flexWrap: 'wrap', gap: 8 }}>
-                <strong style={{ fontSize: 12.8 }}>
-                  {lang === 'de'
-                    ? 'Neuronale Stimmprofile (WeSpeaker ResNet34)'
-                    : 'Neural Voiceprints (WeSpeaker ResNet34)'}
-                </strong>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span
-                    id="neural-voiceprint-status-pill"
-                    className={`pill ${
-                      telemetry.neural_voiceprints_ready ? 'pill-sage' : 'pill-ochre'
-                    }`}
-                  >
-                    {telemetry.neural_voiceprints_ready
-                      ? telemetry.neural_voiceprint_backend ||
-                        (lang === 'de' ? 'Apple CoreML bereit' : 'Apple CoreML ready')
-                      : lang === 'de'
-                        ? 'Nicht geladen'
-                        : 'Not downloaded'}
-                  </span>
-                  {!telemetry.neural_voiceprints_ready && (
+              {systemSubTab === 'permissions' && (
+                <section className="surface-sheet settings-card">
+                  <h2 className="section-heading">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                      <ShieldCheck size={15} />
+                      macOS Berechtigungen & Signatur
+                    </span>
                     <button
                       type="button"
-                      id="download-neural-voiceprint-btn"
+                      id="refresh-permissions-btn"
                       className="mini-btn"
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                      disabled={downloadingNeuralVp}
+                      disabled={refreshingPerms}
                       onClick={async () => {
-                        setDownloadingNeuralVp(true);
-                        setNeuralVpFeedback(null);
+                        setRefreshingPerms(true);
                         try {
-                          const st = await onDownloadNeuralVoiceprintModels();
-                          setNeuralVpFeedback({
-                            ok: st.installed,
-                            msg:
-                              lang === 'de'
-                                ? `Bereit (${st.backend}${st.size_mb > 0 ? ` · ${st.size_mb} MB` : ''})`
-                                : `Ready (${st.backend}${st.size_mb > 0 ? ` · ${st.size_mb} MB` : ''})`,
-                          });
-                        } catch (err) {
-                          setNeuralVpFeedback({
-                            ok: false,
-                            msg:
-                              err instanceof Error
-                                ? err.message
-                                : lang === 'de'
-                                  ? 'Download fehlgeschlagen'
-                                  : 'Download failed',
-                          });
+                          await onRefreshPermissions();
                         } finally {
-                          setDownloadingNeuralVp(false);
+                          setRefreshingPerms(false);
                         }
                       }}
                     >
-                      <Download size={12} />
-                      <span>
-                        {downloadingNeuralVp
-                          ? lang === 'de'
-                            ? 'Lädt…'
-                            : 'Downloading…'
-                          : lang === 'de'
-                            ? 'Modell laden'
-                            : 'Download'}
-                      </span>
+                      <RefreshCw size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                      {refreshingPerms ? 'Prüfe…' : 'Neu prüfen'}
                     </button>
-                  )}
-                </div>
-              </div>
-              <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
-                {lang === 'de'
-                  ? '256-dim neuronale Speaker-Embeddings (CoreML) für Sprechertrennung & automatische Wiedererkennung ab 1 Aufnahme.'
-                  : '256-dim neural speaker embeddings (CoreML) for diarization & automatic voice recognition from 1 clip.'}
-              </div>
-              {neuralVpFeedback && (
-                <div
-                  className="mono-ts"
-                  style={{
-                    color: neuralVpFeedback.ok
-                      ? 'var(--accent-sage)'
-                      : 'var(--accent-terracotta)',
-                  }}
-                >
-                  {neuralVpFeedback.msg}
-                </div>
-              )}
-            </div>
-          </section>
+                  </h2>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            <section
-              id="settings-nemotron-local-card"
-              className="surface-sheet"
-              style={{ display: 'flex', flexDirection: 'column', gap: 11 }}
-            >
-              <h2 className="section-heading">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <Sparkles size={15} />
-                  {lang === 'de'
-                    ? 'Lokale High-Accuracy ASR-Modelle (Metal)'
-                    : 'Local High-Accuracy ASR Models (Metal)'}
-                </span>
-                <span
-                  id="crispasr-status-pill"
-                  className={`pill ${telemetry.crispasr_detected ? 'pill-sage' : 'pill-ochre'}`}
-                >
-                  {telemetry.crispasr_detected
-                    ? lang === 'de'
-                      ? 'Apple Metal bereit'
-                      : 'Apple Metal ready'
-                    : lang === 'de'
-                      ? 'crispasr fehlt'
-                      : 'crispasr missing'}
-                </span>
-              </h2>
-              <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
-                {lang === 'de'
-                  ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine (crispasr) mit nativer Interpunktion.'
-                  : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine (crispasr) with native punctuation.'}
-              </p>
-
-              {nemotronModels.map((m) => {
-                const isSelected =
-                  aiForm.stt_provider === 'local_nemotron' &&
-                  (aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16') === m.id;
-                return (
-                  <div key={m.id} className="transcript-row">
+                  {(
+                    [
+                      [
+                        'accessibility',
+                        'Bedienungshilfen (Fenster, Modifier-Shortcuts & Auto-Einfügen)',
+                        permissions.accessibility_granted,
+                      ],
+                      [
+                        'screen',
+                        'Bildschirmaufnahme (System-Audio & OCR)',
+                        permissions.screen_capture_granted,
+                      ],
+                      ['microphone', 'Mikrofon', permissions.microphone_granted],
+                      ['calendar', 'Kalender (EventKit)', permissions.calendar_granted],
+                    ] as const
+                  ).map(([kind, label, ok]) => (
                     <div
-                      className="transcript-meta"
-                      style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
+                      key={kind}
+                      className="transcript-row"
+                      style={{
+                        flexDirection: 'row',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
                     >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <strong style={{ fontSize: 13 }}>{m.name}</strong>
-                        <div className="mono-ts">
-                          {m.size_mb >= 1024
-                            ? `${(m.size_mb / 1024).toFixed(2)} GB`
-                            : `${m.size_mb} MB`}{' '}
-                          · {m.language_support}
-                        </div>
-                      </div>
+                      <strong style={{ fontSize: 12.8 }}>{label}</strong>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
-                        {m.installed ? (
-                          isSelected ? (
-                            <span className="pill pill-sage">
-                              <CheckCircle2 size={11} />
-                              Aktiv
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              id={`activate-crispasr-${m.id}`}
-                              className="mini-btn"
-                              onClick={() => {
-                                const next = {
-                                  ...aiForm,
-                                  stt_provider: 'local_nemotron',
-                                  nemotron_model_id: m.id,
-                                };
-                                setAiForm(next);
-                                onSaveAiSettings(next);
-                              }}
-                            >
-                              Aktivieren
-                            </button>
-                          )
-                        ) : (
+                        <span className={`pill ${ok ? 'pill-sage' : 'pill-ochre'}`}>
+                          {ok ? 'Erteilt' : 'Ausstehend'}
+                        </span>
+                        {!ok && (
                           <button
                             type="button"
-                            id={`download-crispasr-${m.id}`}
-                            className="btn"
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                            disabled={downloadingModelId !== null}
-                            onClick={async () => {
-                              setDownloadingModelId(m.id);
-                              try {
-                                await onDownloadNemotronModel(m.id);
-                                const next = {
-                                  ...aiForm,
-                                  stt_provider: 'local_nemotron',
-                                  nemotron_model_id: m.id,
-                                };
-                                setAiForm(next);
-                                await onSaveAiSettings(next);
-                              } finally {
-                                setDownloadingModelId(null);
-                              }
-                            }}
+                            className="mini-btn active-choice"
+                            onClick={() => void onRequestPermission(kind)}
                           >
-                            <Download size={13} />
-                            <span>
-                              {downloadingModelId === m.id || m.downloading
-                                ? `${m.progress_pct}%…`
-                                : 'Laden'}
-                            </span>
+                            Freigeben
                           </button>
                         )}
                       </div>
                     </div>
-                  </div>
-                );
-              })}
-
-              <div
-                className="transcript-row"
-                style={{ gap: 4, background: 'var(--bg-surface-subtle)' }}
-              >
-                <div className="transcript-meta" style={{ flexWrap: 'wrap', gap: 6 }}>
-                  <strong style={{ fontSize: 12.4 }}>
-                    {lang === 'de'
-                      ? 'Kombi-Tipp: Lokal + 30B Nachbearbeitung'
-                      : 'Hybrid Tip: Local + 30B Post-Pass'}
-                  </strong>
-                  <span
-                    className={`pill ${
-                      aiForm.nemotron_post_transcribe && aiForm.openrouter_api_key_set
-                        ? 'pill-sage'
-                        : 'pill-neutral'
-                    }`}
-                  >
-                    {aiForm.nemotron_post_transcribe && aiForm.openrouter_api_key_set
-                      ? lang === 'de'
-                        ? 'Aktiv'
-                        : 'Enabled'
-                      : lang === 'de'
-                        ? 'Optional unter KI & Zugänge'
-                        : 'Optional in AI & Keys'}
-                  </span>
-                </div>
-                <div className="mono-ts" style={{ color: 'var(--text-secondary)' }}>
-                  {lang === 'de'
-                    ? 'Aktiviere unter KI & Zugänge die Nemotron 3.5 Transcribe (30B) Nachbearbeitung für Studio-Genauigkeit nach Aufnahmeende.'
-                    : 'Enable the Nemotron 3.5 Transcribe (30B) post-recording pass in AI & Keys for studio-grade accuracy after stopping.'}
-                </div>
-              </div>
-            </section>
-
-            <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <h2 className="section-heading">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <Cpu size={15} />
-                  Ollama (Lokale LLMs)
-                </span>
-                <span className="mono-ts">{ollamaModels.length} erkannt</span>
-              </h2>
-
-              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-                <label style={{ fontSize: 12.5, fontWeight: 600, flex: 1 }}>
-                  Endpoint URL
-                  <input
-                    className="input-field"
-                    style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                    value={aiForm.ollama_url}
-                    onChange={(e) => setAiForm({ ...aiForm, ollama_url: e.target.value })}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={async () => {
-                    await onSaveAiSettings(aiForm);
-                    const res = await onTestProvider('ollama');
-                    setTestResults({ ...testResults, ollama: res });
-                  }}
-                >
-                  Testen
-                </button>
-              </div>
-
-              {testResults.ollama && (
-                <div
-                  className="mono-ts"
-                  style={{ color: testResults.ollama.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)' }}
-                >
-                  {testResults.ollama.message}
-                </div>
-              )}
-
-              {ollamaModels.length > 0 ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {ollamaModels.map((m) => (
-                    <div
-                      key={m}
-                      className="transcript-row"
-                      style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
-                    >
-                      <span className="mono-ts" style={{ color: 'var(--text-primary)' }}>
-                        {m}
-                      </span>
-                      <button
-                        type="button"
-                        className={`mini-btn ${
-                          aiForm.llm_provider === 'local_ollama' && aiForm.llm_model === m
-                            ? 'active-choice'
-                            : ''
-                        }`}
-                        onClick={() =>
-                          onSaveAiSettings({
-                            ...aiForm,
-                            llm_provider: 'local_ollama',
-                            llm_model: m,
-                          })
-                        }
-                      >
-                        Als LLM nutzen
-                      </button>
-                    </div>
                   ))}
-                </div>
-              ) : (
-                <div className="transcript-row" style={{ fontSize: 12.3, color: 'var(--text-tertiary)' }}>
-                  Kein lokaler Ollama-Server aktiv.
-                </div>
-              )}
-            </section>
-          </div>
-        </div>
-      )}
 
-      {/* TAB 3: Voice Typing & Global Shortcuts */}
-      {activeTab === 'shortcuts' && (
-        <div className="two-col-grid" style={{ alignItems: 'start' }}>
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Command size={15} />
-                Globale Tastenkürzel
-              </span>
-            </h2>
-
-            <div className="transcript-row" style={{ gap: 9 }}>
-              <div className="transcript-meta">
-                <strong style={{ fontSize: 12.8 }}>Hover-Assistent</strong>
-                <span className="kbd">{telemetry.global_shortcut}</span>
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {SHORTCUT_PRESETS.map((preset) => (
-                  <button
-                    key={preset.value}
-                    type="button"
-                    className={`mini-btn ${shortcutDraft === preset.value ? 'active-choice' : ''}`}
-                    onClick={() => handleApplyShortcut(preset.value)}
+                  <div
+                    className="transcript-row"
+                    id="persistent-signing-card"
+                    style={{ marginTop: 4, gap: 8, background: 'var(--bg-surface-subtle)' }}
                   >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  id="hover-shortcut-input"
-                  className="input-field"
-                  style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                  value={shortcutDraft}
-                  onChange={(e) => setShortcutDraft(e.target.value)}
-                  placeholder="Alt+Space"
-                />
-                <button
-                  type="button"
-                  id="apply-shortcut-btn"
-                  className="btn"
-                  onClick={() => handleApplyShortcut(shortcutDraft)}
-                >
-                  Übernehmen
-                </button>
-              </div>
-              {shortcutFeedback && (
-                <div
-                  className="mono-ts"
-                  style={{
-                    color: shortcutFeedback.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)',
-                  }}
-                >
-                  {shortcutFeedback.msg}
-                </div>
-              )}
-            </div>
-
-            <div className="transcript-row" style={{ gap: 9 }}>
-              <div className="transcript-meta">
-                <strong style={{ fontSize: 12.8 }}>Voice Typing (Systemweites Diktat)</strong>
-                <span className="kbd">{telemetry.voice_typing_shortcut || '⌥⇧ D'}</span>
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {VOICE_TYPING_PRESETS.map((preset) => (
-                  <button
-                    key={preset.value}
-                    type="button"
-                    className={`mini-btn ${vtShortcutDraft === preset.value ? 'active-choice' : ''}`}
-                    onClick={() => handleApplyVtShortcut(preset.value)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  id="voice-typing-shortcut-input"
-                  className="input-field"
-                  style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                  value={vtShortcutDraft}
-                  onChange={(e) => setVtShortcutDraft(e.target.value)}
-                  placeholder="Alt+Shift+D"
-                />
-                <button
-                  type="button"
-                  id="apply-vt-shortcut-btn"
-                  className="btn"
-                  onClick={() => handleApplyVtShortcut(vtShortcutDraft)}
-                >
-                  Übernehmen
-                </button>
-              </div>
-              {vtFeedback && (
-                <div
-                  className="mono-ts"
-                  style={{
-                    color: vtFeedback.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)',
-                  }}
-                >
-                  {vtFeedback.msg}
-                </div>
-              )}
-            </div>
-          </section>
-
-          <section
-            className="surface-sheet"
-            id="voice-typing-settings-card"
-            style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
-          >
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Mic size={15} style={{ color: 'var(--accent-terracotta)' }} />
-                Voice Typing & KI-Feinschliff
-              </span>
-              <span className="pill pill-neutral">
-                {(aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish ? 'router' : 'off')) === 'off'
-                  ? 'Nur Wörterbuch'
-                  : aiForm.voice_typing_polish_mode === 'local_ollama'
-                    ? `Lokal (${aiForm.voice_typing_ollama_model || 'qwen3:4b'})`
-                    : 'KI-Router'}
-              </span>
-            </h2>
-
-            <div
-              className="transcript-row"
-              id="voice-typing-polish-controls"
-              style={{ gap: 10, background: 'var(--bg-surface-subtle)' }}
-            >
-              <div style={{ fontSize: 12.2, fontWeight: 600 }}>
-                {lang === 'de' ? 'Feinschliff-Engine' : 'Polish Engine'}
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {(
-                  [
-                    ['off', lang === 'de' ? 'Aus (Wörterbuch)' : 'Off (Dictionary)'],
-                    ['local_ollama', lang === 'de' ? 'Lokal (Ollama)' : 'Local (Ollama)'],
-                    ['router', lang === 'de' ? 'KI-Router' : 'AI Router'],
-                  ] as const
-                ).map(([modeKey, label]) => {
-                  const currentMode =
-                    aiForm.voice_typing_polish_mode ||
-                    (aiForm.voice_typing_ai_polish === false ? 'off' : 'router');
-                  return (
-                    <button
-                      key={modeKey}
-                      type="button"
-                      id={`vt-polish-mode-${modeKey}`}
-                      className={`mini-btn ${currentMode === modeKey ? 'active-choice' : ''}`}
-                      onClick={() =>
-                        onSaveAiSettings({
-                          ...aiForm,
-                          voice_typing_ai_polish: modeKey !== 'off',
-                          voice_typing_polish_mode: modeKey,
-                        })
-                      }
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {aiForm.voice_typing_polish_mode === 'local_ollama' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <label style={{ fontSize: 12, fontWeight: 600 }}>
-                    Lokales Ollama-Modell
-                    <input
-                      id="vt-ollama-model-input"
-                      className="input-field"
-                      style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                      value={aiForm.voice_typing_ollama_model ?? 'qwen3:4b'}
-                      onChange={(e) =>
-                        setAiForm({ ...aiForm, voice_typing_ollama_model: e.target.value })
-                      }
-                      onBlur={() => onSaveAiSettings(aiForm)}
-                      placeholder="qwen3:4b"
-                    />
-                  </label>
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                    {Array.from(
-                      new Set([...ollamaModels.slice(0, 4), 'qwen3:4b', 'gemma3:4b', 'llama3.2:3b']),
-                    ).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`mini-btn ${(aiForm.voice_typing_ollama_model ?? 'qwen3:4b') === m ? 'active-choice' : ''}`}
-                        onClick={() =>
-                          onSaveAiSettings({ ...aiForm, voice_typing_ollama_model: m })
-                        }
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {(aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish === false ? 'off' : 'router')) !== 'off' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600 }}>
-                    {lang === 'de' ? 'Feinschliff-Stil' : 'Polish Style'}
-                  </div>
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                    {(
-                      [
-                        ['minimal', lang === 'de' ? 'Minimal' : 'Minimal'],
-                        ['clean', lang === 'de' ? 'Klar & Professionell' : 'Clean & Pro'],
-                        ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullets'],
-                        ['custom', lang === 'de' ? 'Eigener Prompt' : 'Custom Prompt'],
-                      ] as const
-                    ).map(([styleKey, label]) => {
-                      const curStyle = aiForm.voice_typing_polish_style || 'minimal';
-                      return (
-                        <button
-                          key={styleKey}
-                          type="button"
-                          id={`vt-polish-style-${styleKey}`}
-                          className={`mini-btn ${curStyle === styleKey ? 'active-choice' : ''}`}
-                          onClick={() =>
-                            onSaveAiSettings({ ...aiForm, voice_typing_polish_style: styleKey })
-                          }
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {aiForm.voice_typing_polish_style === 'custom' && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <textarea
-                        id="vt-custom-prompt-input"
-                        className="textarea-field"
-                        rows={3}
-                        style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
-                        value={aiForm.voice_typing_custom_prompt ?? ''}
-                        onChange={(e) =>
-                          setAiForm({ ...aiForm, voice_typing_custom_prompt: e.target.value })
-                        }
-                        placeholder="z. B. Formuliere das Diktat als kurze, freundliche Slack-Nachricht ohne Füllwörter."
-                      />
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <button
-                          type="button"
-                          id="save-vt-custom-prompt-btn"
-                          className="mini-btn active-choice"
-                          onClick={async () => {
-                            await onSaveAiSettings(aiForm);
-                            setVtCustomSaved(true);
-                            window.setTimeout(() => setVtCustomSaved(false), 1800);
-                          }}
-                        >
-                          Speichern
-                        </button>
-                        {vtCustomSaved && <span className="pill pill-sage">Gespeichert</span>}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {!permissions.accessibility_granted && (
-              <div
-                className="transcript-row"
-                style={{
-                  flexDirection: 'row',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  background: 'var(--accent-ochre-soft)',
-                }}
-              >
-                <span style={{ fontSize: 12 }}>
-                  Für Auto-Einfügen wird „Bedienungshilfen“ benötigt.
-                </span>
-                <button
-                  type="button"
-                  className="mini-btn active-choice"
-                  onClick={() => onRequestPermission('accessibility')}
-                >
-                  Freigeben
-                </button>
-              </div>
-            )}
-
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                id="test-voice-typing-btn"
-                className={voiceTypingActive ? 'btn btn-recording' : 'btn'}
-                onClick={onToggleVoiceTyping}
-              >
-                {voiceTypingActive ? <Square size={12} /> : <Mic size={13} />}
-                {voiceTypingActive ? 'Diktat stoppen & einfügen' : 'Voice Typing testen'}
-              </button>
-
-              {dictations.length > 0 && (
-                <button
-                  type="button"
-                  className="mini-btn"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  onClick={() => setShowDictationHistory((v) => !v)}
-                >
-                  {showDictationHistory ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  Letzte Diktate ({dictations.length})
-                </button>
-              )}
-            </div>
-
-            {showDictationHistory && dictations.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 170, overflowY: 'auto' }}>
-                {dictations.slice(0, 6).map((d) => (
-                  <div key={d.id} className="transcript-row" style={{ padding: '7px 10px' }}>
                     <div className="transcript-meta">
-                      <span className="mono-ts">{d.target_app}</span>
-                      <span className="mono-ts">
-                        {new Date(d.created_at).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
+                      <strong style={{ fontSize: 12.8 }}>
+                        Dauerhafte Berechtigungen bei Updates
+                      </strong>
+                      <span
+                        className={`pill ${telemetry.persistent_signing_ready ? 'pill-sage' : 'pill-ochre'}`}
+                      >
+                        {telemetry.persistent_signing_ready ? 'Aktiv' : 'Einmalig einrichten'}
                       </span>
                     </div>
-                    <div style={{ fontSize: 12.3 }}>{d.cleaned_text}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
-
-      {/* TAB 4: Meetings & Calendar (Single canonical home for Meeting Detail Width!) */}
-      {activeTab === 'meetings' && (
-        <div className="two-col-grid" style={{ alignItems: 'start' }}>
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <SlidersHorizontal size={15} />
-                Meeting-Erkennung & Darstellung
-              </span>
-            </h2>
-
-            <div className="transcript-row" style={{ gap: 10 }}>
-              <label style={{ display: 'flex', gap: 9, alignItems: 'flex-start', fontSize: 13, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  style={{ marginTop: 3 }}
-                  checked={profile.auto_record_meetings}
-                  onChange={(e) =>
-                    onSaveProfile({ ...profile, auto_record_meetings: e.target.checked })
-                  }
-                />
-                <span>
-                  <strong>Meetings automatisch starten & beenden</strong>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                    Erkennt aktive Calls (Teams, Zoom, Meet, FaceTime) und beendet die Aufnahme nach dem Auflegen automatisch.
-                  </div>
-                </span>
-              </label>
-
-              <label style={{ display: 'flex', gap: 9, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={profile.consent_reminder_enabled}
-                  onChange={(e) =>
-                    onSaveProfile({ ...profile, consent_reminder_enabled: e.target.checked })
-                  }
-                />
-                Einwilligungs-Erinnerung bei Meeting-Start anzeigen
-              </label>
-            </div>
-
-            <div className="transcript-row" style={{ gap: 8 }}>
-              <div className="transcript-meta">
-                <strong>Breite der Meeting-Detailseite</strong>
-                <span className="mono-ts">
-                  {(profile.meeting_content_width || 'standard') === 'full'
-                    ? 'Füllen (100 %)'
-                    : (profile.meeting_content_width || 'standard') === 'wide'
-                      ? 'Breit (1120 px)'
-                      : 'Standard (820 px)'}
-                </span>
-              </div>
-              <div className="width-segmented-control" id="settings-width-control">
-                {(
-                  [
-                    { id: 'standard', label: 'Standard', hint: '820 px' },
-                    { id: 'wide', label: 'Breit', hint: '1120 px' },
-                    { id: 'full', label: 'Füllen', hint: '100 %' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    id={`width-opt-${opt.id}`}
-                    className={`width-seg-btn ${(profile.meeting_content_width || 'standard') === opt.id ? 'active' : ''}`}
-                    onClick={() => onSaveProfile({ ...profile, meeting_content_width: opt.id })}
-                  >
-                    <span>{opt.label}</span>
-                    <span className="mono-ts">{opt.hint}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </section>
-
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div className="section-heading" style={{ marginBottom: 0 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Calendar size={15} />
-                Kalender (EventKit & ICS)
-              </span>
-              <button
-                type="button"
-                className="btn"
-                disabled={syncingCal}
-                onClick={async () => {
-                  setSyncingCal(true);
-                  try {
-                    await onSyncCalendars();
-                  } finally {
-                    setSyncingCal(false);
-                  }
-                }}
-              >
-                <RefreshCw size={13} className={syncingCal ? 'spin-icon' : ''} />
-                {syncingCal ? 'Synchronisiere…' : 'Synchronisieren'}
-              </button>
-            </div>
-            <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
-              Vergangene Kalendertermine ohne Aufzeichnung oder Notizen werden automatisch entfernt.
-            </p>
-
-            {calendarFeeds.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {calendarFeeds.map((f) => (
-                  <div
-                    key={f.id}
-                    className="transcript-row"
-                    style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <strong>{f.name}</strong>
-                      <div className="mono-ts" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {f.ics_url}
-                      </div>
-                    </div>
-                    <button type="button" className="mini-btn" onClick={() => onDeleteCalendarFeed(f.id)}>
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!feedUrl.trim()) return;
-                await onAddCalendarFeed(feedName.trim() || 'Externer Kalender', feedUrl.trim());
-                setFeedName('');
-                setFeedUrl('');
-              }}
-              style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
-            >
-              <input
-                className="input-field"
-                value={feedName}
-                onChange={(e) => setFeedName(e.target.value)}
-                placeholder="Kalendername (z. B. Arbeit)"
-              />
-              <input
-                className="input-field"
-                style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                value={feedUrl}
-                onChange={(e) => setFeedUrl(e.target.value)}
-                placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
-              />
-              <button type="submit" className="btn" style={{ alignSelf: 'flex-start' }}>
-                <Plus size={14} />
-                ICS-Feed verbinden
-              </button>
-            </form>
-          </section>
-
-          <section
-            className="surface-sheet"
-            style={{
-              gridColumn: '1 / -1',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 16,
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <h2 className="section-heading" style={{ marginBottom: 0 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                  <Upload size={15} />
-                  {lang === 'de' ? 'Granola-Export importieren' : 'Import Granola Export'}
-                </span>
-                {telemetry.local_granola_cache_detected && (
-                  <span className="pill pill-sage">
-                    {lang === 'de' ? 'Granola-App erkannt' : 'Granola App Detected'}
-                  </span>
-                )}
-              </h2>
-              <p style={{ margin: 0, fontSize: 12.4, color: 'var(--text-secondary)' }}>
-                {lang === 'de'
-                  ? 'Importiere bestehende Granola-Meetings aus CSV-, Markdown-, JSON-/cache-v3.json- oder ZIP-Exporten inkl. Notizen, Transkripten, Ordnern & Teilnehmern.'
-                  : 'Import existing Granola meetings from CSV, Markdown, JSON/cache-v3.json, or ZIP exports including notes, transcripts, folders, and attendees.'}
-              </p>
-            </div>
-            <button
-              type="button"
-              id="settings-open-granola-import-btn"
-              className="btn btn-primary"
-              onClick={onOpenGranolaImport}
-            >
-              <Upload size={13} />
-              {lang === 'de' ? 'Granola importieren…' : 'Import from Granola…'}
-            </button>
-          </section>
-        </div>
-      )}
-
-      {/* TAB 5: Dedicated Littlebird-style Privacy Shield */}
-      {activeTab === 'privacy' && (
-        <PrivacyShieldView
-          lang={lang}
-          state={privacyShield}
-          onUpdateSettings={onUpdatePrivacyShieldSettings}
-          onToggleApp={onTogglePrivacyApp}
-          onToggleWebsite={onTogglePrivacyWebsite}
-          onAddApp={onAddPrivacyApp}
-          onAddWebsite={onAddPrivacyWebsite}
-          onRemoveCustomItem={onRemovePrivacyCustomItem}
-          onToggleWindowRule={onTogglePrivacyRule}
-          onAddWindowRule={(pattern, description) =>
-            onAddPrivacyRule('window_title', pattern, description)
-          }
-          onDeleteWindowRule={onDeletePrivacyRule}
-        />
-      )}
-
-      {/* TAB 6: MCP Server, Agent Governance & Live Audit Log */}
-      {activeTab === 'mcp' && (
-        <McpAndPrivacyView
-          embedded
-          lang={lang}
-          policy={mcpPolicy}
-          snippets={mcpSnippets}
-          auditLogs={mcpAuditLogs}
-          onSavePolicy={onSaveMcpPolicy}
-        />
-      )}
-
-      {/* TAB 6: System, Permissions & 1-Click In-App Updater (No DB Encryption card!) */}
-      {activeTab === 'system' && (
-        <div className="two-col-grid" style={{ alignItems: 'start' }}>
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <ShieldCheck size={15} />
-                macOS Berechtigungen
-              </span>
-              <button
-                type="button"
-                id="refresh-permissions-btn"
-                className="mini-btn"
-                disabled={refreshingPerms}
-                onClick={async () => {
-                  setRefreshingPerms(true);
-                  try {
-                    await onRefreshPermissions();
-                  } finally {
-                    setRefreshingPerms(false);
-                  }
-                }}
-              >
-                <RefreshCw size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-                {refreshingPerms ? 'Prüfe…' : 'Neu prüfen'}
-              </button>
-            </h2>
-
-            {(
-              [
-                ['accessibility', 'Bedienungshilfen (Fenster & Auto-Einfügen)', permissions.accessibility_granted],
-                ['screen', 'Bildschirmaufnahme (System-Audio & OCR)', permissions.screen_capture_granted],
-                ['microphone', 'Mikrofon', permissions.microphone_granted],
-                ['calendar', 'Kalender (EventKit)', permissions.calendar_granted],
-              ] as const
-            ).map(([kind, label, ok]) => (
-              <div
-                key={kind}
-                className="transcript-row"
-                style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
-              >
-                <strong style={{ fontSize: 12.8 }}>{label}</strong>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span className={`pill ${ok ? 'pill-sage' : 'pill-ochre'}`}>
-                    {ok ? 'Erteilt' : 'Ausstehend'}
-                  </span>
-                  {!ok && (
                     <button
                       type="button"
-                      className="mini-btn active-choice"
-                      onClick={() => onRequestPermission(kind)}
+                      id="setup-persistent-signing-btn"
+                      className="btn"
+                      style={{ alignSelf: 'flex-start' }}
+                      disabled={signingBusy}
+                      onClick={async () => {
+                        setSigningBusy(true);
+                        setSigningFeedback(null);
+                        try {
+                          const res = await onSetupPersistentSigning();
+                          setSigningFeedback({ ok: res.ok, msg: res.message });
+                        } catch (err) {
+                          setSigningFeedback({
+                            ok: false,
+                            msg: err instanceof Error ? err.message : String(err),
+                          });
+                        } finally {
+                          setSigningBusy(false);
+                        }
+                      }}
                     >
-                      Freigeben
+                      <ShieldCheck size={13} />
+                      {signingBusy
+                        ? 'Richte ein…'
+                        : telemetry.persistent_signing_ready
+                          ? 'App neu signieren'
+                          : 'Signatur-Zertifikat einrichten'}
                     </button>
-                  )}
-                </div>
-              </div>
-            ))}
-
-            {/* Persistent Local Code-Signing Card */}
-            <div
-              className="transcript-row"
-              id="persistent-signing-card"
-              style={{ marginTop: 4, gap: 8, background: 'var(--bg-surface-subtle)' }}
-            >
-              <div className="transcript-meta">
-                <strong style={{ fontSize: 12.8 }}>Dauerhafte Berechtigungen bei Updates</strong>
-                <span
-                  className={`pill ${telemetry.persistent_signing_ready ? 'pill-sage' : 'pill-ochre'}`}
-                >
-                  {telemetry.persistent_signing_ready ? 'Aktiv' : 'Einmalig einrichten'}
-                </span>
-              </div>
-              <button
-                type="button"
-                id="setup-persistent-signing-btn"
-                className="btn"
-                style={{ alignSelf: 'flex-start' }}
-                disabled={signingBusy}
-                onClick={async () => {
-                  setSigningBusy(true);
-                  setSigningFeedback(null);
-                  try {
-                    const res = await onSetupPersistentSigning();
-                    setSigningFeedback({ ok: res.ok, msg: res.message });
-                  } catch (err) {
-                    setSigningFeedback({
-                      ok: false,
-                      msg: err instanceof Error ? err.message : String(err),
-                    });
-                  } finally {
-                    setSigningBusy(false);
-                  }
-                }}
-              >
-                <ShieldCheck size={13} />
-                {signingBusy
-                  ? 'Richte ein…'
-                  : telemetry.persistent_signing_ready
-                    ? 'App neu signieren'
-                    : 'Signatur-Zertifikat einrichten'}
-              </button>
-              {signingFeedback && (
-                <div
-                  className="mono-ts"
-                  style={{
-                    color: signingFeedback.ok ? 'var(--accent-sage)' : 'var(--accent-terracotta)',
-                  }}
-                >
-                  {signingFeedback.msg}
-                </div>
+                    {signingFeedback && (
+                      <div
+                        className="mono-ts"
+                        style={{
+                          color: signingFeedback.ok
+                            ? 'var(--accent-sage)'
+                            : 'var(--accent-terracotta)',
+                        }}
+                      >
+                        {signingFeedback.msg}
+                      </div>
+                    )}
+                  </div>
+                </section>
               )}
             </div>
-          </section>
-
-          <section className="surface-sheet" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <h2 className="section-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Download size={15} />
-                System & In-App-Updates
-              </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.6.0'}</span>
-            </h2>
-
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '10px 12px',
-                borderRadius: 6,
-                background: 'var(--bg-surface-subtle)',
-                cursor: 'pointer',
-              }}
-            >
-              <span style={{ fontSize: 13 }}>
-                <strong>Autostart beim macOS-Login</strong>
-              </span>
-              <input
-                id="autostart-toggle"
-                type="checkbox"
-                checked={telemetry.autostart_enabled}
-                onChange={(e) => onToggleAutostart(e.target.checked)}
-              />
-            </label>
-
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '10px 12px',
-                borderRadius: 6,
-                background: 'var(--bg-surface-subtle)',
-                cursor: 'pointer',
-              }}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
-                <Bell size={14} style={{ color: 'var(--text-secondary)' }} />
-                <span>
-                  <strong>Bei neuen Versionen benachrichtigen</strong>
-                </span>
-              </span>
-              <input
-                id="notify-updates-toggle"
-                type="checkbox"
-                checked={Boolean(aiForm.notify_on_updates)}
-                onChange={(e) => {
-                  const next = { ...aiForm, notify_on_updates: e.target.checked };
-                  setAiForm(next);
-                  void onSaveAiSettings(next);
-                }}
-              />
-            </label>
-
-            {/* 1-Click In-App Auto-Updater Card with Full Release Notes Preview */}
-            <div
-              className="transcript-row"
-              id="in-app-updater-card"
-              style={{ gap: 10, background: 'var(--bg-surface-subtle)' }}
-            >
-              <div className="transcript-meta">
-                <strong style={{ fontSize: 12.8 }}>In-App Auto-Updater</strong>
-                {updateInfo && (
-                  <span
-                    className={`pill ${updateInfo.update_available ? 'pill-terracotta' : 'pill-sage'}`}
-                  >
-                    {updateInfo.update_available
-                      ? `Neu: v${updateInfo.latest_version}`
-                      : `Aktuell (v${updateInfo.current_version})`}
-                  </span>
-                )}
-              </div>
-
-              {updateInfo && updateInfo.release_notes && !updateProgress && (
-                <div className="updater-release-notes-box" id="updater-release-notes">
-                  <div className="updater-release-notes-header">
-                    <span>
-                      {updateInfo.update_available
-                        ? `Änderungen in v${updateInfo.latest_version}`
-                        : `Release Notes (v${updateInfo.latest_version})`}
-                    </span>
-                  </div>
-                  <div className="updater-release-notes-body">
-                    <FormattedMarkdown text={updateInfo.release_notes} />
-                  </div>
-                </div>
-              )}
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  id="check-updates-btn"
-                  className="btn"
-                  disabled={checkingUpdate || installingUpdate}
-                  onClick={async () => {
-                    setCheckingUpdate(true);
-                    try {
-                      const res = await onCheckUpdates();
-                      setLocalUpdateInfo(res);
-                    } finally {
-                      setCheckingUpdate(false);
-                    }
-                  }}
-                >
-                  <RefreshCw size={13} className={checkingUpdate ? 'spin-icon' : ''} />
-                  {checkingUpdate ? 'Prüfe Releases…' : 'Nach Updates suchen'}
-                </button>
-
-                {updateInfo?.update_available && updateInfo.download_url && (
-                  <button
-                    type="button"
-                    id="install-update-btn"
-                    className="btn btn-primary"
-                    disabled={installingUpdate}
-                    onClick={async () => {
-                      if (!updateInfo.download_url) return;
-                      setInstallingUpdate(true);
-                      try {
-                        await onInstallUpdate(updateInfo.download_url, updateInfo.asset_name);
-                      } finally {
-                        setInstallingUpdate(false);
-                      }
-                    }}
-                  >
-                    <Download size={13} />
-                    {installingUpdate
-                      ? 'Installiere Update…'
-                      : `v${updateInfo.latest_version} installieren & neu starten`}
-                  </button>
-                )}
-              </div>
-
-              {updateProgress && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                  <div className="update-progress-track">
-                    <div
-                      className="update-progress-fill"
-                      style={{ width: `${Math.min(100, Math.max(4, updateProgress.progress_pct))}%` }}
-                    />
-                  </div>
-                  <div
-                    className="mono-ts"
-                    style={{
-                      color: updateProgress.error
-                        ? 'var(--accent-terracotta)'
-                        : 'var(--accent-sage)',
-                    }}
-                  >
-                    {updateProgress.progress_pct}% · {updateProgress.message}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {telemetry.demo_data_present && (
-              <div style={{ paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
-                <button type="button" className="btn" onClick={onClearDemoData}>
-                  <Trash2 size={13} />
-                  Beispieldaten leeren & sauber starten
-                </button>
-              </div>
-            )}
-          </section>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 };

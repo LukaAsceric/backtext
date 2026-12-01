@@ -766,6 +766,8 @@ pub struct AiProviderSettings {
     pub voice_typing_enabled: bool,
     #[serde(default = "default_voice_typing_shortcut")]
     pub voice_typing_shortcut: String,
+    #[serde(default = "default_voice_typing_trigger_mode")]
+    pub voice_typing_trigger_mode: String,
     #[serde(default = "default_voice_typing_polish")]
     pub voice_typing_ai_polish: bool,
     #[serde(default = "default_voice_typing_polish_mode")]
@@ -834,6 +836,10 @@ fn default_voice_typing_shortcut() -> String {
     "Alt+Shift+D".to_string()
 }
 
+fn default_voice_typing_trigger_mode() -> String {
+    "toggle".to_string()
+}
+
 fn default_voice_typing_polish() -> bool {
     true
 }
@@ -870,6 +876,7 @@ impl Default for AiProviderSettings {
             hover_shortcut: default_hover_shortcut(),
             voice_typing_enabled: default_voice_typing_enabled(),
             voice_typing_shortcut: default_voice_typing_shortcut(),
+            voice_typing_trigger_mode: default_voice_typing_trigger_mode(),
             voice_typing_ai_polish: default_voice_typing_polish(),
             voice_typing_polish_mode: default_voice_typing_polish_mode(),
             voice_typing_ollama_model: default_voice_typing_ollama_model(),
@@ -938,6 +945,8 @@ pub struct DaemonTelemetry {
     pub global_shortcut: String,
     #[serde(default)]
     pub voice_typing_shortcut: String,
+    #[serde(default = "default_voice_typing_trigger_mode")]
+    pub voice_typing_trigger_mode: String,
     pub demo_data_present: bool,
     pub whisper_cli_detected: bool,
     #[serde(default)]

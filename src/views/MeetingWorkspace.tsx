@@ -12,7 +12,6 @@ import {
   AlertCircle,
   Settings as SettingsIcon,
   Radio,
-  UserPlus,
   X,
   Search,
   Folder,
@@ -47,7 +46,7 @@ import { formatDurationMs, sourceBadgeLabel, t } from '../lib/i18n';
 import { RecipeChatBar } from '../components/RecipeChatBar';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { RichNotepad } from '../components/RichNotepad';
-import { parseContactFromEmail } from '../lib/emailParser';
+import { PersonCombobox } from '../components/PersonCombobox';
 import { handleTitlebarMouseDown } from '../lib/ipc';
 
 export interface MeetingTemplateDraft {
@@ -100,7 +99,13 @@ interface MeetingWorkspaceProps {
   onAddSeriesAutoFolder: (folderId: string, seriesKey: string) => Promise<void>;
   onStartScopedChat: (scope: ChatScope, label: string) => void;
   onToggleActionItem: (meetingId: string, actionId: string) => Promise<void>;
-  onAssignSpeaker: (meetingId: string, speakerLabel: string, personName: string) => Promise<void>;
+  onAssignSpeaker: (
+    meetingId: string,
+    speakerLabel: string,
+    personName: string,
+    email?: string,
+    company?: string,
+  ) => Promise<void>;
   onAddParticipant: (
     meetingId: string,
     displayName: string,
@@ -301,13 +306,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       '### Kurzüberblick\n### Kernpunkte\n### Entscheidungen & Action Items',
   });
 
-  const [renamingLabel, setRenamingLabel] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-  const [newPartName, setNewPartName] = useState('');
-  const [newPartEmail, setNewPartEmail] = useState('');
-  const [newPartCompany, setNewPartCompany] = useState('');
-  const [partNameTouched, setPartNameTouched] = useState(false);
-  const [partCompanyTouched, setPartCompanyTouched] = useState(false);
+  const [editingTranscriptTurnKey, setEditingTranscriptTurnKey] = useState<string | null>(null);
   const [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
@@ -365,7 +364,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       setDraftTitle(current.title ?? '');
       setShowPeoplePopover(false);
       setShowFolderPopover(false);
-      setRenamingLabel(null);
+      setEditingTranscriptTurnKey(null);
       setHighlightedSegmentId(null);
       setSaveState('idle');
       setEnhancedSaveState('idle');
@@ -499,20 +498,13 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     return sameSeries[0] ?? null;
   }, [meetings, current]);
 
-  // Existing contacts not yet added to this meeting (for 1-click quick add)
-  const suggestedContacts = useMemo(() => {
+  // Person IDs already linked in this meeting (excluded from the "Add participant" combobox)
+  const existingParticipantPersonIds = useMemo(() => {
     if (!current) return [];
-    const existingIds = new Set(
-      current.participants.map((p) => p.person_id).filter(Boolean) as string[],
-    );
-    const existingNames = new Set(
-      current.participants.map((p) => p.display_name.toLowerCase()),
-    );
-    return persons.filter(
-      (per) =>
-        !existingIds.has(per.id) && !existingNames.has(per.full_name.toLowerCase()),
-    );
-  }, [persons, current]);
+    return current.participants
+      .map((p) => p.person_id)
+      .filter((id): id is string => Boolean(id));
+  }, [current]);
 
   const activeFolder = useMemo(
     () => folders.find((f) => f.id === activeFolderId) ?? null,
@@ -1339,14 +1331,21 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                 </div>
               )}
 
-              {/* Full Meeting Participant Management Popover */}
+              {/* Clean Meeting Participant & Speaker Assignment Popover */}
               {showPeoplePopover && (
                 <div className="granola-people-popover" id="participants-manager-panel">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 10,
+                    }}
+                  >
+                    <span style={{ fontSize: 12.2, fontWeight: 600, color: 'var(--text-secondary)' }}>
                       {lang === 'de'
-                        ? 'Teilnehmer verwalten & Sprecher zuordnen'
-                        : 'Manage Participants & Assign Speakers'}
+                        ? 'Sprecher & Teilnehmer zuordnen'
+                        : 'Assign Speakers & Participants'}
                     </span>
                     <button
                       type="button"
@@ -1358,197 +1357,127 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     </button>
                   </div>
 
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <div className="speaker-assign-list">
                     {current.participants.map((p) => {
-                      const talkHint =
-                        !p.is_self && p.talk_time_ms >= 1000
-                          ? formatDurationMs(p.talk_time_ms)
-                          : !p.is_self && p.identification_source === 'unidentified_cluster'
-                            ? lang === 'de'
-                              ? 'Benennen'
-                              : 'Rename'
-                            : null;
+                      const isUnidentified =
+                        !p.is_self && p.identification_source === 'unidentified_cluster';
+                      const talkHint = p.talk_time_ms >= 1000 ? formatDurationMs(p.talk_time_ms) : null;
                       return (
                         <div
                           key={p.speaker_label}
-                          className="participant-chip"
+                          className="speaker-assign-row"
                           title={`${sourceBadgeLabel(p.identification_source, lang)} (${Math.round(p.confidence * 100)}%)${p.email ? ` · ${p.email}` : ''}`}
                         >
-                          <button
-                            type="button"
-                            className="participant-chip-main"
-                            style={{ cursor: p.is_self ? 'default' : 'pointer' }}
-                            onClick={() => {
-                              if (!p.is_self) {
-                                setRenamingLabel(p.speaker_label);
-                                setRenameValue(p.display_name);
-                              }
-                            }}
-                          >
-                            <span>{p.display_name}</span>
-                            {talkHint && <span className="mono-ts">· {talkHint}</span>}
-                          </button>
-                          {!p.is_self && (
-                            <button
-                              type="button"
-                              className="participant-remove-btn"
-                              title={lang === 'de' ? 'Aus Meeting entfernen' : 'Remove from meeting'}
-                              onClick={() => onRemoveParticipant(current.id, p.speaker_label)}
-                            >
-                              <X size={11} />
-                            </button>
+                          <div className="speaker-assign-meta">
+                            <span className={`pill ${p.is_self ? 'pill-sage' : isUnidentified ? 'pill-ochre' : 'pill-neutral'}`}>
+                              {p.is_self
+                                ? lang === 'de'
+                                  ? 'Ich'
+                                  : 'Me'
+                                : isUnidentified
+                                  ? p.display_name
+                                  : sourceBadgeLabel(p.identification_source, lang)}
+                            </span>
+                            {talkHint && <span className="mono-ts">{talkHint}</span>}
+                          </div>
+
+                          {p.is_self ? (
+                            <div className="speaker-assign-self-name">
+                              <strong>{p.display_name}</strong>
+                              <span className="mono-ts">
+                                {lang === 'de' ? 'Mikrofon' : 'Microphone'}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="speaker-assign-control">
+                              <PersonCombobox
+                                id={`speaker-assign-combo-${p.speaker_label}`}
+                                lang={lang}
+                                compact
+                                persons={persons}
+                                currentName={isUnidentified ? '' : p.display_name}
+                                currentPersonId={p.person_id}
+                                placeholder={
+                                  isUnidentified
+                                    ? lang === 'de'
+                                      ? `${p.display_name} einer Person zuordnen…`
+                                      : `Assign ${p.display_name} to a person…`
+                                    : lang === 'de'
+                                      ? 'Person suchen oder neu anlegen…'
+                                      : 'Search or create person…'
+                                }
+                                createActionLabel={
+                                  lang === 'de' ? 'Neu anlegen & Stimme lernen' : 'Create & learn voice'
+                                }
+                                onSelect={async (sel) => {
+                                  await onAssignSpeaker(
+                                    current.id,
+                                    p.speaker_label,
+                                    sel.fullName,
+                                    sel.email,
+                                    sel.company,
+                                  );
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="icon-ghost-btn"
+                                style={{ opacity: 0.72, flexShrink: 0 }}
+                                title={lang === 'de' ? 'Aus Meeting entfernen' : 'Remove from meeting'}
+                                onClick={() => onRemoveParticipant(current.id, p.speaker_label)}
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
                           )}
                         </div>
                       );
                     })}
                   </div>
 
-                  {renamingLabel && (
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 10 }}>
-                      <input
-                        className="input-field"
-                        style={{ maxWidth: 220, padding: '5px 9px', fontSize: 12.5 }}
-                        value={renameValue}
-                        onChange={(e) => setRenameValue(e.target.value)}
-                        placeholder={lang === 'de' ? 'Vor- und Nachname' : 'Full name'}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={{ padding: '5px 10px', fontSize: 12 }}
-                        onClick={async () => {
-                          if (renameValue.trim()) {
-                            await onAssignSpeaker(current.id, renamingLabel, renameValue.trim());
-                            setRenamingLabel(null);
-                          }
-                        }}
-                      >
-                        {lang === 'de' ? 'Speichern & Stimme lernen' : 'Save & Learn Voice'}
-                      </button>
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        onClick={() => setRenamingLabel(null)}
-                      >
-                        {lang === 'de' ? 'Abbrechen' : 'Cancel'}
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Quick-Add Known Contacts */}
-                  {suggestedContacts.length > 0 && (
-                    <div style={{ marginTop: 10, paddingTop: 9, borderTop: '1px solid var(--border-subtle)' }}>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)', marginBottom: 6 }}>
-                        {lang === 'de' ? 'Bekannten Kontakt hinzufügen:' : 'Quick-add known contact:'}
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {suggestedContacts.slice(0, 6).map((per) => (
-                          <button
-                            key={per.id}
-                            type="button"
-                            className="mini-btn"
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                            onClick={() =>
-                              onAddParticipant(
-                                current.id,
-                                per.full_name,
-                                per.email ?? undefined,
-                                per.id,
-                                per.company ?? undefined,
-                              )
-                            }
-                          >
-                            <Plus size={11} />
-                            {per.full_name}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Add New Participant Form (Email auto-derives First Name, Last Name & Company) */}
-                  <form
+                  {/* Single Searchable & Creatable Combobox to Add Another Participant */}
+                  <div
                     style={{
-                      display: 'flex',
-                      gap: 7,
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
                       marginTop: 10,
-                      paddingTop: 9,
+                      paddingTop: 10,
                       borderTop: '1px solid var(--border-subtle)',
-                    }}
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      if (!newPartName.trim()) return;
-                      await onAddParticipant(
-                        current.id,
-                        newPartName.trim(),
-                        newPartEmail.trim() || undefined,
-                        undefined,
-                        newPartCompany.trim() || undefined,
-                      );
-                      setNewPartName('');
-                      setNewPartEmail('');
-                      setNewPartCompany('');
-                      setPartNameTouched(false);
-                      setPartCompanyTouched(false);
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
                     }}
                   >
-                    <input
-                      id="add-participant-email-input"
-                      className="input-field"
-                      style={{ flex: '1 1 180px', padding: '5px 9px', fontSize: 12.5 }}
-                      value={newPartEmail}
-                      onChange={(e) => {
-                        const nextEmail = e.target.value;
-                        setNewPartEmail(nextEmail);
-                        const parsed = parseContactFromEmail(nextEmail);
-                        if (!partNameTouched && parsed.fullName) {
-                          setNewPartName(parsed.fullName);
-                        }
-                        if (!partCompanyTouched && parsed.company) {
-                          setNewPartCompany(parsed.company);
-                        }
-                      }}
+                    <label
+                      htmlFor="add-participant-combobox"
+                      style={{ fontSize: 11.4, fontWeight: 600, color: 'var(--text-tertiary)' }}
+                    >
+                      {lang === 'de'
+                        ? 'Teilnehmer hinzufügen (Kontakt suchen oder Namen / E-Mail anlegen)'
+                        : 'Add participant (search contacts or type name / email)'}
+                    </label>
+                    <PersonCombobox
+                      id="add-participant-combobox"
+                      lang={lang}
+                      compact
+                      clearOnSelect
+                      persons={persons}
+                      excludePersonIds={existingParticipantPersonIds}
                       placeholder={
                         lang === 'de'
-                          ? 'E-Mail (leitet Name & Firma ab)…'
-                          : 'Email (auto-fills name & company)…'
+                          ? 'Kontakt suchen oder z. B. anna.meier@firma.de eingeben…'
+                          : 'Search contact or type e.g. anna.meier@company.com…'
                       }
-                    />
-                    <input
-                      id="add-participant-name-input"
-                      className="input-field"
-                      style={{ flex: '1 1 150px', padding: '5px 9px', fontSize: 12.5 }}
-                      value={newPartName}
-                      onChange={(e) => {
-                        setNewPartName(e.target.value);
-                        setPartNameTouched(e.target.value.trim().length > 0);
+                      createActionLabel={lang === 'de' ? 'Neu anlegen & hinzufügen' : 'Create & add'}
+                      onSelect={async (sel) => {
+                        await onAddParticipant(
+                          current.id,
+                          sel.fullName,
+                          sel.email,
+                          sel.personId,
+                          sel.company,
+                        );
                       }}
-                      placeholder={lang === 'de' ? 'Vor- & Nachname…' : 'Full name…'}
                     />
-                    <input
-                      id="add-participant-company-input"
-                      className="input-field"
-                      style={{ flex: '1 1 130px', padding: '5px 9px', fontSize: 12.5 }}
-                      value={newPartCompany}
-                      onChange={(e) => {
-                        setNewPartCompany(e.target.value);
-                        setPartCompanyTouched(e.target.value.trim().length > 0);
-                      }}
-                      placeholder={lang === 'de' ? 'Firma (optional)' : 'Company (optional)'}
-                    />
-                    <button
-                      type="submit"
-                      id="add-participant-submit-btn"
-                      className="btn btn-primary"
-                      style={{ padding: '5px 10px', fontSize: 12 }}
-                      disabled={!newPartName.trim()}
-                    >
-                      <UserPlus size={12} />
-                      {lang === 'de' ? 'Hinzufügen' : 'Add'}
-                    </button>
-                  </form>
+                  </div>
                 </div>
               )}
 
@@ -2110,21 +2039,70 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                           className={`transcript-row ${turnHasHighlight ? 'highlighted' : ''}`}
                         >
                           <div className="transcript-meta">
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                style={{ fontWeight: 600, color: 'var(--text-primary)' }}
-                                onClick={() => {
-                                  if (turn.channel !== 'microphone') {
-                                    setShowPeoplePopover(true);
-                                    setRenamingLabel(turn.speaker_label);
-                                    setRenameValue(turn.speaker_name);
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
+                              {editingTranscriptTurnKey === turn.key && turn.channel !== 'microphone' ? (
+                                <div style={{ width: 280, maxWidth: '100%' }}>
+                                  <PersonCombobox
+                                    id={`transcript-speaker-combo-${turn.key}`}
+                                    lang={lang}
+                                    compact
+                                    autoFocus
+                                    persons={persons}
+                                    currentName={turn.speaker_name}
+                                    placeholder={
+                                      lang === 'de'
+                                        ? 'Person suchen oder neu anlegen…'
+                                        : 'Search or create person…'
+                                    }
+                                    createActionLabel={
+                                      lang === 'de'
+                                        ? 'Neu anlegen & Stimme lernen'
+                                        : 'Create & learn voice'
+                                    }
+                                    onSelect={async (sel) => {
+                                      setEditingTranscriptTurnKey(null);
+                                      await onAssignSpeaker(
+                                        current.id,
+                                        turn.speaker_label,
+                                        sel.fullName,
+                                        sel.email,
+                                        sel.company,
+                                      );
+                                    }}
+                                    onCancel={() => setEditingTranscriptTurnKey(null)}
+                                  />
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  style={{
+                                    fontWeight: 600,
+                                    color: 'var(--text-primary)',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 5,
+                                    cursor: turn.channel === 'microphone' ? 'default' : 'pointer',
+                                  }}
+                                  title={
+                                    turn.channel === 'microphone'
+                                      ? undefined
+                                      : lang === 'de'
+                                        ? 'Klicken, um Sprecher einer Person zuzuordnen'
+                                        : 'Click to assign speaker to a person'
                                   }
-                                }}
-                              >
-                                {turn.speaker_name}
-                              </button>
+                                  onClick={() => {
+                                    if (turn.channel !== 'microphone') {
+                                      setEditingTranscriptTurnKey(turn.key);
+                                    }
+                                  }}
+                                >
+                                  <span>{turn.speaker_name}</span>
+                                  {turn.channel !== 'microphone' && (
+                                    <Pencil size={10} style={{ opacity: 0.55 }} />
+                                  )}
+                                </button>
+                              )}
                               <span
                                 className={`pill ${
                                   turn.channel === 'microphone' ? 'pill-sage' : 'pill-neutral'

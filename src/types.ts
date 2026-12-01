@@ -30,6 +30,7 @@ export interface DaemonTelemetry {
   autostart_enabled: boolean;
   global_shortcut: string;
   voice_typing_shortcut: string;
+  voice_typing_trigger_mode?: 'toggle' | 'hold' | string;
   demo_data_present: boolean;
   whisper_cli_detected: boolean;
   whisper_server_detected: boolean;
@@ -419,6 +420,7 @@ export interface AiProviderSettings {
   hover_shortcut: string;
   voice_typing_enabled: boolean;
   voice_typing_shortcut: string;
+  voice_typing_trigger_mode?: 'toggle' | 'hold' | string;
   voice_typing_ai_polish: boolean;
   voice_typing_polish_mode?: 'off' | 'local_ollama' | 'router' | string;
   voice_typing_ollama_model?: string;

@@ -63,23 +63,36 @@ export const DictationHud: React.FC = () => {
   const [liveText, setLiveText] = useState<string>('');
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [shortcutLabel, setShortcutLabel] = useState<string>('⌥⇧ D');
+  const [triggerMode, setTriggerMode] = useState<'toggle' | 'hold'>('toggle');
   const [engineLabel, setEngineLabel] = useState<string>('Whisper');
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const captionRef = useRef<HTMLDivElement | null>(null);
 
   const refreshMetadata = () => {
     syncThemeFromStorage();
-    callRpc<{ voice_typing_shortcut?: string }>('get_daemon_telemetry')
+    callRpc<{ voice_typing_shortcut?: string; voice_typing_trigger_mode?: string }>(
+      'get_daemon_telemetry',
+    )
       .then((tel) => {
         if (tel?.voice_typing_shortcut) {
           setShortcutLabel(tel.voice_typing_shortcut);
         }
+        if (tel?.voice_typing_trigger_mode === 'hold' || tel?.voice_typing_trigger_mode === 'toggle') {
+          setTriggerMode(tel.voice_typing_trigger_mode);
+        }
       })
       .catch(() => {});
-    callRpc<{ stt_provider?: string; nemotron_model_id?: string }>('get_ai_settings')
+    callRpc<{
+      stt_provider?: string;
+      nemotron_model_id?: string;
+      voice_typing_trigger_mode?: string;
+    }>('get_ai_settings')
       .then((ai) => {
         if (ai?.stt_provider) {
           setEngineLabel(formatSttEngineLabel(ai.stt_provider, ai.nemotron_model_id));
+        }
+        if (ai?.voice_typing_trigger_mode === 'hold' || ai?.voice_typing_trigger_mode === 'toggle') {
+          setTriggerMode(ai.voice_typing_trigger_mode);
         }
       })
       .catch(() => {});
@@ -220,7 +233,9 @@ export const DictationHud: React.FC = () => {
       ? state.status
       : isProcessing
         ? 'Bereinige Text & wende Fachwörterbuch an…'
-        : 'Sprich jetzt — Live-Vorschau erscheint sofort…';
+        : triggerMode === 'hold'
+          ? 'Sprich jetzt — Taste loslassen zum Einfügen…'
+          : 'Sprich jetzt — Live-Vorschau erscheint sofort…';
 
   return (
     <div className="dictation-hud-root" id="global-dictation-hud">

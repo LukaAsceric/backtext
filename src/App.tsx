@@ -59,6 +59,7 @@ import {
   setNativeAutostart,
   setNativeGlobalShortcut,
   setNativeVoiceTypingShortcut,
+  setNativeVoiceTypingTriggerMode,
   subscribeBacktextEvents,
   subscribeOpenMeeting,
   subscribeOpenRoute,
@@ -1140,11 +1141,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               });
               setSelectedMeeting(detail);
             }}
-            onAssignSpeaker={async (meetingId, speakerLabel, personName) => {
+            onAssignSpeaker={async (meetingId, speakerLabel, personName, email, company) => {
               const detail = await callRpc<MeetingDetail>('assign_speaker', {
                 meetingId,
                 speakerLabel,
                 personName,
+                email,
+                company,
               });
               setSelectedMeeting(detail);
               await refreshBootstrap(meetingId);
@@ -1462,6 +1465,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                   : prev,
               );
               return display;
+            }}
+            onSetVoiceTypingTriggerMode={async (mode) => {
+              const saved = await setNativeVoiceTypingTriggerMode(mode);
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      ai_settings: { ...prev.ai_settings, voice_typing_trigger_mode: saved },
+                      telemetry: { ...prev.telemetry, voice_typing_trigger_mode: saved },
+                    }
+                  : prev,
+              );
+              return saved;
             }}
             onToggleVoiceTyping={handleToggleSystemVoiceTyping}
             onAddCalendarFeed={async (name, icsUrl) => {

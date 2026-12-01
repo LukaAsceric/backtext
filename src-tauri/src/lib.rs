@@ -5,8 +5,13 @@ pub mod privacy_shield;
 pub mod updater;
 
 use backtext_core::BacktextEvent;
-use controller::{format_shortcut_display, AppController};
+use controller::{
+    format_shortcut_display, is_modifier_only_shortcut, is_valid_modifier_only_shortcut,
+    normalize_voice_typing_trigger_mode, AppController,
+};
 use serde_json::Value;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -20,6 +25,7 @@ use tauri::{
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tauri::command]
 async fn backtext_rpc(
@@ -83,8 +89,138 @@ fn set_autostart_enabled(
 struct ShortcutBindings {
     hover: parking_lot::Mutex<Option<Shortcut>>,
     voice_typing: parking_lot::Mutex<Option<Shortcut>>,
+    voice_typing_trigger_mode: parking_lot::Mutex<String>,
     dictation_enter: parking_lot::Mutex<Option<Shortcut>>,
     dictation_escape: parking_lot::Mutex<Option<Shortcut>>,
+    modifier_watcher_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+fn detect_macos_sensor_binary_for_hotkeys() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("BACKTEXT_MACOS_SENSOR_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("backtext-macos-sensor");
+            if bundled.exists() {
+                return Some(bundled);
+            }
+        }
+    }
+    let fallback = PathBuf::from("/Applications/backtext.app/Contents/MacOS/backtext-macos-sensor");
+    if fallback.exists() {
+        return Some(fallback);
+    }
+    None
+}
+
+/// Starts or stops the lightweight native `backtext-macos-sensor watch-hotkey` process whenever
+/// either Hover or Voice Typing uses a modifier-only / double-tap trigger (`DoubleTap:Option`,
+/// `Modifier:Option`, `Modifier:Fn`, etc.). Dropping/aborting the task closes stdin & kills child.
+fn sync_modifier_hotkey_watcher(
+    app: &tauri::AppHandle,
+    bindings: &ShortcutBindings,
+    hover_mod_spec: Option<&str>,
+    vt_mod_spec: Option<&str>,
+    vt_trigger_mode: &str,
+) {
+    if let Some(old) = bindings.modifier_watcher_task.lock().take() {
+        old.abort();
+    }
+    if hover_mod_spec.is_none() && vt_mod_spec.is_none() {
+        return;
+    }
+    let Some(sensor_bin) = detect_macos_sensor_binary_for_hotkeys() else {
+        tracing::warn!("Modifier hotkey requested, but backtext-macos-sensor binary not found");
+        return;
+    };
+
+    let hover_arg = hover_mod_spec.unwrap_or("none").to_string();
+    let voice_arg = vt_mod_spec.unwrap_or("none").to_string();
+    let mode_arg = normalize_voice_typing_trigger_mode(vt_trigger_mode).to_string();
+    let app_handle = app.clone();
+
+    let handle = tauri::async_runtime::spawn(async move {
+        let mut child = match tokio::process::Command::new(&sensor_bin)
+            .args([
+                "watch-hotkey",
+                "--hover",
+                &hover_arg,
+                "--voice",
+                &voice_arg,
+                "--voice-mode",
+                &mode_arg,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!("Failed to spawn backtext-macos-sensor watch-hotkey: {err}");
+                return;
+            }
+        };
+
+        // Hold stdin open until this task is aborted (closing stdin exits the Swift helper cleanly)
+        let _keep_stdin = child.stdin.take();
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            return;
+        };
+        let mut lines = BufReader::new(stdout).lines();
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let ev = v.get("event").and_then(|s| s.as_str()).unwrap_or("");
+            match ev {
+                "hover_toggle" => {
+                    let _ = toggle_hover_overlay(app_handle.clone());
+                }
+                "voice_toggle" => {
+                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                        let ctrl = ctrl_state.inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = ctrl.toggle_voice_typing("system").await {
+                                tracing::warn!("Modifier voice toggle failed: {err}");
+                            }
+                        });
+                    }
+                }
+                "voice_down" => {
+                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                        let ctrl = ctrl_state.inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = ctrl.start_voice_typing_hold("system").await {
+                                tracing::warn!("Modifier voice hold start failed: {err}");
+                            }
+                        });
+                    }
+                }
+                "voice_up" => {
+                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                        let ctrl = ctrl_state.inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = ctrl.finish_voice_typing_hold().await {
+                                tracing::warn!("Modifier voice hold finish failed: {err}");
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = child.kill().await;
+    });
+
+    *bindings.modifier_watcher_task.lock() = Some(handle);
 }
 
 /// Temporarily binds global `Enter` (finish & paste) and `Escape` (cancel) ONLY while
@@ -126,16 +262,36 @@ fn rebind_global_shortcuts(
     hover_spec: &str,
     vt_spec: &str,
     vt_enabled: bool,
+    vt_trigger_mode: &str,
 ) -> Result<(), String> {
-    let hover_sc = Shortcut::from_str(hover_spec.trim())
-        .map_err(|e| format!("Ungültiges Hover-Shortcut-Format '{hover_spec}': {e}"))?;
-    let vt_sc = if vt_enabled && !vt_spec.trim().is_empty() {
-        Some(
-            Shortcut::from_str(vt_spec.trim())
-                .map_err(|e| format!("Ungültiges Voice-Typing-Shortcut-Format '{vt_spec}': {e}"))?,
-        )
+    let hover_trimmed = hover_spec.trim();
+    let vt_trimmed = vt_spec.trim();
+    let mode_norm = normalize_voice_typing_trigger_mode(vt_trigger_mode);
+
+    let (hover_sc, hover_mod) = if is_modifier_only_shortcut(hover_trimmed) {
+        if !is_valid_modifier_only_shortcut(hover_trimmed) {
+            return Err(format!("Ungültiger Modifier-Shortcut '{hover_trimmed}'"));
+        }
+        (None, Some(hover_trimmed))
     } else {
-        None
+        let sc = Shortcut::from_str(hover_trimmed)
+            .map_err(|e| format!("Ungültiges Hover-Shortcut-Format '{hover_spec}': {e}"))?;
+        (Some(sc), None)
+    };
+
+    let (vt_sc, vt_mod) = if vt_enabled && !vt_trimmed.is_empty() {
+        if is_modifier_only_shortcut(vt_trimmed) {
+            if !is_valid_modifier_only_shortcut(vt_trimmed) {
+                return Err(format!("Ungültiger Voice-Typing-Modifier '{vt_trimmed}'"));
+            }
+            (None, Some(vt_trimmed))
+        } else {
+            let sc = Shortcut::from_str(vt_trimmed)
+                .map_err(|e| format!("Ungültiges Voice-Typing-Shortcut-Format '{vt_spec}': {e}"))?;
+            (Some(sc), None)
+        }
+    } else {
+        (None, None)
     };
 
     let gs = app.global_shortcut();
@@ -143,15 +299,19 @@ fn rebind_global_shortcuts(
     *bindings.dictation_escape.lock() = None;
     let _ = gs.unregister_all();
 
-    gs.register(hover_sc).map_err(|e| {
-        format!(
-            "Shortcut '{hover_spec}' konnte nicht registriert werden (evtl. bereits durch macOS oder eine andere App belegt): {e}"
-        )
-    })?;
-    *bindings.hover.lock() = Some(hover_sc);
+    if let Some(hsc) = hover_sc {
+        gs.register(hsc).map_err(|e| {
+            format!(
+                "Shortcut '{hover_spec}' konnte nicht registriert werden (evtl. bereits durch macOS oder eine andere App belegt): {e}"
+            )
+        })?;
+        *bindings.hover.lock() = Some(hsc);
+    } else {
+        *bindings.hover.lock() = None;
+    }
 
     if let Some(vt) = vt_sc {
-        if vt != hover_sc {
+        if Some(vt) != hover_sc {
             if let Err(err) = gs.register(vt) {
                 tracing::warn!("Could not register voice typing shortcut '{vt_spec}': {err}");
                 *bindings.voice_typing.lock() = None;
@@ -166,6 +326,9 @@ fn rebind_global_shortcuts(
     } else {
         *bindings.voice_typing.lock() = None;
     }
+
+    *bindings.voice_typing_trigger_mode.lock() = mode_norm.to_string();
+    sync_modifier_hotkey_watcher(app, bindings, hover_mod, vt_mod, mode_norm);
     Ok(())
 }
 
@@ -187,6 +350,7 @@ fn set_global_shortcut(
         trimmed,
         &ai.voice_typing_shortcut,
         ai.voice_typing_enabled,
+        &ai.voice_typing_trigger_mode,
     )?;
 
     if let Ok(mut ai_mut) = controller.storage.get_ai_settings() {
@@ -219,6 +383,7 @@ fn set_voice_typing_shortcut(
         &ai.hover_shortcut,
         trimmed,
         true,
+        &ai.voice_typing_trigger_mode,
     )?;
 
     if let Ok(mut ai_mut) = controller.storage.get_ai_settings() {
@@ -232,6 +397,35 @@ fn set_voice_typing_shortcut(
         .events
         .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
     Ok(display)
+}
+
+#[tauri::command]
+fn set_voice_typing_trigger_mode(
+    app: tauri::AppHandle,
+    controller: State<'_, AppController>,
+    bindings: State<'_, ShortcutBindings>,
+    mode: String,
+) -> Result<String, String> {
+    let normalized = normalize_voice_typing_trigger_mode(&mode).to_string();
+    let ai = controller.storage.get_ai_settings().unwrap_or_default();
+    rebind_global_shortcuts(
+        &app,
+        &bindings,
+        &ai.hover_shortcut,
+        &ai.voice_typing_shortcut,
+        ai.voice_typing_enabled,
+        &normalized,
+    )?;
+
+    if let Ok(mut ai_mut) = controller.storage.get_ai_settings() {
+        ai_mut.voice_typing_trigger_mode = normalized.clone();
+        let _ = controller.storage.save_ai_settings(&ai_mut);
+    }
+    let tel = controller.update_telemetry(|t| t.voice_typing_trigger_mode = normalized.clone());
+    controller
+        .events
+        .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+    Ok(normalized)
 }
 
 fn setup_menubar_tray(
@@ -356,10 +550,7 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    if event.state() != ShortcutState::Pressed {
-                        return;
-                    }
-                    let (is_vt, is_dict_enter, is_dict_escape) = app
+                    let (is_vt, is_dict_enter, is_dict_escape, vt_is_hold) = app
                         .try_state::<ShortcutBindings>()
                         .map(|b| {
                             (
@@ -372,9 +563,28 @@ pub fn run() {
                                     .lock()
                                     .map(|sc| sc == *shortcut)
                                     .unwrap_or(false),
+                                b.voice_typing_trigger_mode.lock().as_str() == "hold",
                             )
                         })
-                        .unwrap_or((false, false, false));
+                        .unwrap_or((false, false, false, false));
+
+                    // In Push-to-Talk ("hold") mode, releasing the Voice Typing shortcut finishes & pastes
+                    if event.state() == ShortcutState::Released {
+                        if is_vt && vt_is_hold {
+                            if let Some(ctrl_state) = app.try_state::<AppController>() {
+                                let ctrl = ctrl_state.inner().clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(err) = ctrl.finish_voice_typing_hold().await {
+                                        tracing::warn!("Voice typing hold release failed: {err}");
+                                    }
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
 
                     if is_dict_enter {
                         set_dictation_action_shortcuts(app, false);
@@ -400,7 +610,11 @@ pub fn run() {
                         if let Some(ctrl_state) = app.try_state::<AppController>() {
                             let ctrl = ctrl_state.inner().clone();
                             tauri::async_runtime::spawn(async move {
-                                if let Err(err) = ctrl.toggle_voice_typing("system").await {
+                                if vt_is_hold {
+                                    if let Err(err) = ctrl.start_voice_typing_hold("system").await {
+                                        tracing::warn!("Voice typing hold start failed: {err}");
+                                    }
+                                } else if let Err(err) = ctrl.toggle_voice_typing("system").await {
                                     tracing::warn!("Voice typing shortcut failed: {err}");
                                 }
                             });
@@ -459,6 +673,8 @@ pub fn run() {
             let hover_spec = saved_ai.hover_shortcut.clone();
             let vt_spec = saved_ai.voice_typing_shortcut.clone();
             let vt_enabled = saved_ai.voice_typing_enabled;
+            let vt_mode = normalize_voice_typing_trigger_mode(&saved_ai.voice_typing_trigger_mode)
+                .to_string();
             let bindings = app.state::<ShortcutBindings>();
             if let Err(err) = rebind_global_shortcuts(
                 app.handle(),
@@ -466,6 +682,7 @@ pub fn run() {
                 &hover_spec,
                 &vt_spec,
                 vt_enabled,
+                &vt_mode,
             ) {
                 tracing::warn!("Initial global shortcut binding warning: {err}");
                 // Ensure fallback hover shortcut is attempted
@@ -479,6 +696,7 @@ pub fn run() {
             setup_controller.update_telemetry(|t| {
                 t.global_shortcut = display_shortcut.clone();
                 t.voice_typing_shortcut = display_vt.clone();
+                t.voice_typing_trigger_mode = vt_mode.clone();
             });
 
             // Forward Rust EventBus events directly into Tauri webview windows for live token & audio streaming,
@@ -637,7 +855,8 @@ pub fn run() {
             hide_hover_overlay,
             set_autostart_enabled,
             set_global_shortcut,
-            set_voice_typing_shortcut
+            set_voice_typing_shortcut,
+            set_voice_typing_trigger_mode
         ])
         .build(tauri::generate_context!())
         .expect("error while building backtext Tauri application")

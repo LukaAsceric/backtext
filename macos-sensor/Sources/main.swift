@@ -1659,9 +1659,274 @@ func handleRecordMic(outPath: String, seconds: Double) {
     JSONOut.emit(payload)
 }
 
+// ============================================================================
+// Native macOS Modifier & Double-Tap Global Hotkey Watcher (`watch-hotkey`)
+// Supports Double-Tap Option/Command/Control/Shift & Single-Modifier Hold/Toggle
+// with zero false triggers during normal keyboard chords (e.g. Option+L -> '@').
+// ============================================================================
+
+enum ModifierTriggerKind {
+    case doubleTap
+    case singleModifier
+}
+
+final class ModifierTriggerSlot {
+    let kind: ModifierTriggerKind
+    let targetBit: UInt64
+    let actionPrefix: String
+    let isHoldMode: Bool
+
+    private var isDown: Bool = false
+    private var contaminated: Bool = false
+    private var downAt: TimeInterval = 0
+    private var lastCleanTapReleaseAt: TimeInterval = 0
+    private var holdActive: Bool = false
+    private var holdWorkItem: DispatchWorkItem?
+
+    init?(spec: String, actionPrefix: String, isHoldMode: Bool) {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return nil }
+
+        switch parts[0] {
+        case "DoubleTap":
+            self.kind = .doubleTap
+        case "Modifier":
+            self.kind = .singleModifier
+        default:
+            return nil
+        }
+
+        switch parts[1] {
+        case "Option", "Alt":
+            self.targetBit = CGEventFlags.maskAlternate.rawValue
+        case "Command", "Super", "Cmd":
+            self.targetBit = CGEventFlags.maskCommand.rawValue
+        case "Control", "Ctrl":
+            self.targetBit = CGEventFlags.maskControl.rawValue
+        case "Shift":
+            self.targetBit = CGEventFlags.maskShift.rawValue
+        case "Fn":
+            self.targetBit = CGEventFlags.maskSecondaryFn.rawValue
+        default:
+            return nil
+        }
+
+        self.actionPrefix = actionPrefix
+        self.isHoldMode = isHoldMode
+    }
+
+    func onKeyDown() {
+        if isDown && !holdActive {
+            contaminated = true
+            holdWorkItem?.cancel()
+            holdWorkItem = nil
+        }
+        lastCleanTapReleaseAt = 0
+    }
+
+    func onFlagsChanged(activeBits: UInt64) {
+        let targetDown = (activeBits & targetBit) != 0
+        let otherDown = (activeBits & ~targetBit) != 0
+
+        if targetDown && !isDown {
+            isDown = true
+            downAt = ProcessInfo.processInfo.systemUptime
+            contaminated = otherDown
+
+            if !contaminated {
+                if kind == .singleModifier && isHoldMode {
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self = self else { return }
+                        if self.isDown && !self.contaminated && !self.holdActive {
+                            self.holdActive = true
+                            JSONOut.emit(["event": "\(self.actionPrefix)_down"])
+                        }
+                    }
+                    holdWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: item)
+                } else if kind == .doubleTap && isHoldMode && lastCleanTapReleaseAt > 0 && (downAt - lastCleanTapReleaseAt) <= 0.42 {
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self = self else { return }
+                        if self.isDown && !self.contaminated && !self.holdActive {
+                            self.holdActive = true
+                            self.lastCleanTapReleaseAt = 0
+                            JSONOut.emit(["event": "\(self.actionPrefix)_down"])
+                        }
+                    }
+                    holdWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: item)
+                }
+            }
+        } else if targetDown && isDown {
+            if otherDown && !holdActive {
+                contaminated = true
+                holdWorkItem?.cancel()
+                holdWorkItem = nil
+                lastCleanTapReleaseAt = 0
+            }
+        } else if !targetDown && isDown {
+            let now = ProcessInfo.processInfo.systemUptime
+            let duration = now - downAt
+            holdWorkItem?.cancel()
+            holdWorkItem = nil
+            isDown = false
+
+            if holdActive {
+                holdActive = false
+                JSONOut.emit(["event": "\(actionPrefix)_up"])
+            } else if !contaminated {
+                if kind == .singleModifier && !isHoldMode {
+                    if duration <= 0.45 {
+                        JSONOut.emit(["event": "\(actionPrefix)_toggle"])
+                    }
+                } else if kind == .doubleTap {
+                    if duration <= 0.38 {
+                        if lastCleanTapReleaseAt > 0 && (downAt - lastCleanTapReleaseAt) <= 0.42 {
+                            lastCleanTapReleaseAt = 0
+                            JSONOut.emit(["event": "\(actionPrefix)_toggle"])
+                        } else {
+                            lastCleanTapReleaseAt = now
+                        }
+                    } else {
+                        lastCleanTapReleaseAt = 0
+                    }
+                }
+            } else {
+                lastCleanTapReleaseAt = 0
+            }
+            contaminated = false
+        }
+    }
+}
+
+final class ModifierHotkeyWatcher {
+    let slots: [ModifierTriggerSlot]
+    var eventTap: CFMachPort?
+
+    private static let relevantMask: UInt64 =
+        CGEventFlags.maskAlternate.rawValue |
+        CGEventFlags.maskCommand.rawValue |
+        CGEventFlags.maskControl.rawValue |
+        CGEventFlags.maskShift.rawValue |
+        CGEventFlags.maskSecondaryFn.rawValue
+
+    init(slots: [ModifierTriggerSlot]) {
+        self.slots = slots
+    }
+
+    func handleKeyDown() {
+        for slot in slots {
+            slot.onKeyDown()
+        }
+    }
+
+    func handleFlagsChanged(rawBits: UInt64) {
+        let active = rawBits & ModifierHotkeyWatcher.relevantMask
+        for slot in slots {
+            slot.onFlagsChanged(activeBits: active)
+        }
+    }
+}
+
+func nsModifiersToCGMask(_ flags: NSEvent.ModifierFlags) -> UInt64 {
+    var mask: UInt64 = 0
+    if flags.contains(.option) { mask |= CGEventFlags.maskAlternate.rawValue }
+    if flags.contains(.command) { mask |= CGEventFlags.maskCommand.rawValue }
+    if flags.contains(.control) { mask |= CGEventFlags.maskControl.rawValue }
+    if flags.contains(.shift) { mask |= CGEventFlags.maskShift.rawValue }
+    if flags.contains(.function) { mask |= CGEventFlags.maskSecondaryFn.rawValue }
+    return mask
+}
+
+func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceMode: String) {
+    var slots: [ModifierTriggerSlot] = []
+    if let h = ModifierTriggerSlot(spec: hoverSpec, actionPrefix: "hover", isHoldMode: false) {
+        slots.append(h)
+    }
+    let isHold = voiceMode.lowercased() == "hold"
+    if let v = ModifierTriggerSlot(spec: voiceSpec, actionPrefix: "voice", isHoldMode: isHold) {
+        slots.append(v)
+    }
+    if slots.isEmpty {
+        JSONOut.emit(["event": "idle", "reason": "no_modifier_slots"])
+        return
+    }
+
+    // Exit automatically when parent process closes stdin pipe
+    DispatchQueue.global(qos: .utility).async {
+        while true {
+            let chunk = FileHandle.standardInput.availableData
+            if chunk.isEmpty {
+                exit(0)
+            }
+        }
+    }
+
+    let watcher = ModifierHotkeyWatcher(slots: slots)
+    let eventMask: CGEventMask =
+        (CGEventMask(1) << CGEventType.flagsChanged.rawValue) |
+        (CGEventMask(1) << CGEventType.keyDown.rawValue)
+    let userInfo = Unmanaged.passUnretained(watcher).toOpaque()
+
+    let callback: CGEventTapCallBack = { _, type, event, refcon in
+        guard let refcon = refcon else {
+            return Unmanaged.passUnretained(event)
+        }
+        let w = Unmanaged<ModifierHotkeyWatcher>.fromOpaque(refcon).takeUnretainedValue()
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = w.eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .keyDown {
+            w.handleKeyDown()
+        } else if type == .flagsChanged {
+            w.handleFlagsChanged(rawBits: event.flags.rawValue)
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
+    if let tap = CGEvent.tapCreate(
+        tap: .cgSessionEventTap,
+        place: .headInsertEventTap,
+        options: .listenOnly,
+        eventsOfInterest: eventMask,
+        callback: callback,
+        userInfo: userInfo
+    ), let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) {
+        watcher.eventTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        JSONOut.emit(["event": "ready", "backend": "cgevent_tap"])
+        CFRunLoopRun()
+    } else {
+        // Fallback when Accessibility permission is not yet granted: NSEvent global flagsChanged monitor
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { ev in
+            if ev.type == .keyDown {
+                watcher.handleKeyDown()
+            } else if ev.type == .flagsChanged {
+                watcher.handleFlagsChanged(rawBits: nsModifiersToCGMask(ev.modifierFlags))
+            }
+        }
+        JSONOut.emit(["event": "ready", "backend": "nsevent_global"])
+        app.run()
+    }
+}
+
 // Entrypoint CLI Router
 let args = CommandLine.arguments
 let cmd = args.count > 1 ? args[1] : "permissions"
+
+func argValue(_ flag: String, defaultVal: String = "") -> String {
+    if let idx = args.firstIndex(of: flag), idx + 1 < args.count {
+        return args[idx + 1]
+    }
+    return defaultVal
+}
 
 switch cmd {
 case "permissions":
@@ -1698,6 +1963,12 @@ case "record-mic":
     let outWav = args.count > 2 ? args[2] : "/tmp/backtext-self.wav"
     let secs = args.count > 3 ? (Double(args[3]) ?? 6.0) : 6.0
     handleRecordMic(outPath: outWav, seconds: secs)
+case "watch-hotkey":
+    handleWatchHotkey(
+        hoverSpec: argValue("--hover", defaultVal: "none"),
+        voiceSpec: argValue("--voice", defaultVal: "none"),
+        voiceMode: argValue("--voice-mode", defaultVal: "toggle")
+    )
 default:
     JSONOut.emit(["error": "Unknown subcommand: \(cmd)"])
 }

@@ -228,13 +228,55 @@ pub struct AppController {
     active_dictation: Arc<
         Mutex<Option<(String, String, DictationCaptureSession, Option<tokio::task::JoinHandle<()>>)>>,
     >,
+    dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     telemetry: Arc<Mutex<DaemonTelemetry>>,
     pending_manual_stop: Arc<Mutex<bool>>,
 }
 
+/// Returns `true` when `shortcut` is a modifier-only or double-tap trigger handled by our native
+/// macOS CGEvent/NSEvent hotkey watcher rather than Carbon `RegisterEventHotKey`.
+pub fn is_modifier_only_shortcut(shortcut: &str) -> bool {
+    let s = shortcut.trim();
+    s.starts_with("DoubleTap:") || s.starts_with("Modifier:")
+}
+
+/// Validates canonical modifier-only shortcut specs (`DoubleTap:Option`, `Modifier:Option`,
+/// `Modifier:Fn`, etc.).
+pub fn is_valid_modifier_only_shortcut(shortcut: &str) -> bool {
+    matches!(
+        shortcut.trim(),
+        "DoubleTap:Option"
+            | "DoubleTap:Command"
+            | "DoubleTap:Control"
+            | "DoubleTap:Shift"
+            | "Modifier:Option"
+            | "Modifier:Command"
+            | "Modifier:Control"
+            | "Modifier:Shift"
+            | "Modifier:Fn"
+    )
+}
+
+pub fn normalize_voice_typing_trigger_mode(mode: &str) -> &'static str {
+    if mode.trim().eq_ignore_ascii_case("hold") {
+        "hold"
+    } else {
+        "toggle"
+    }
+}
+
 pub fn format_shortcut_display(shortcut: &str) -> String {
-    match shortcut {
-        "Alt+Space" => "Alt+Space (⌥ Space)".to_string(),
+    match shortcut.trim() {
+        "DoubleTap:Option" => "2× ⌥ Option".to_string(),
+        "DoubleTap:Command" => "2× ⌘ Command".to_string(),
+        "DoubleTap:Control" => "2× ⌃ Control".to_string(),
+        "DoubleTap:Shift" => "2× ⇧ Shift".to_string(),
+        "Modifier:Option" => "⌥ Option".to_string(),
+        "Modifier:Command" => "⌘ Command".to_string(),
+        "Modifier:Control" => "⌃ Control".to_string(),
+        "Modifier:Shift" => "⇧ Shift".to_string(),
+        "Modifier:Fn" => "Fn".to_string(),
+        "Alt+Space" => "⌥ Space".to_string(),
         "CommandOrControl+Shift+Space" => "⌘⇧ Space".to_string(),
         "Alt+Shift+Space" => "⌥⇧ Space".to_string(),
         "CommandOrControl+Shift+B" => "⌘⇧ B".to_string(),
@@ -243,7 +285,25 @@ pub fn format_shortcut_display(shortcut: &str) -> String {
         "Alt+Shift+D" => "⌥⇧ D".to_string(),
         "CommandOrControl+Shift+D" => "⌘⇧ D".to_string(),
         "Alt+V" => "⌥ V".to_string(),
-        other => other.to_string(),
+        other => {
+            let mut mods = String::new();
+            let mut key = String::new();
+            for part in other.split('+') {
+                match part.trim() {
+                    "CommandOrControl" | "Super" | "Meta" | "Command" | "Cmd" => mods.push('⌘'),
+                    "Control" | "Ctrl" => mods.push('⌃'),
+                    "Alt" | "Option" => mods.push('⌥'),
+                    "Shift" => mods.push('⇧'),
+                    k if !k.is_empty() => key = k.to_string(),
+                    _ => {}
+                }
+            }
+            if !mods.is_empty() && !key.is_empty() {
+                format!("{mods} {key}")
+            } else {
+                other.to_string()
+            }
+        }
     }
 }
 
@@ -274,6 +334,10 @@ impl AppController {
             .as_ref()
             .map(|s| s.voice_typing_shortcut.clone())
             .unwrap_or_else(|| "Alt+Shift+D".into());
+        let saved_vt_mode = saved_ai
+            .as_ref()
+            .map(|s| normalize_voice_typing_trigger_mode(&s.voice_typing_trigger_mode).to_string())
+            .unwrap_or_else(|| "toggle".into());
 
         let initial_telemetry = DaemonTelemetry {
             loop_running: false,
@@ -290,6 +354,7 @@ impl AppController {
             autostart_enabled: false,
             global_shortcut: format_shortcut_display(&saved_shortcut),
             voice_typing_shortcut: format_shortcut_display(&saved_vt_shortcut),
+            voice_typing_trigger_mode: saved_vt_mode,
             demo_data_present: demo_present,
             whisper_cli_detected: detect_whisper_cli_path().is_some(),
             whisper_server_detected: detect_whisper_server_path().is_some(),
@@ -314,6 +379,7 @@ impl AppController {
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_recorders: Arc::new(Mutex::new(HashMap::new())),
             active_dictation: Arc::new(Mutex::new(None)),
+            dictation_started_at: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(initial_telemetry)),
             pending_manual_stop: Arc::new(Mutex::new(false)),
         })
@@ -1262,6 +1328,7 @@ impl AppController {
                 old_handle.abort();
             }
             *guard = Some((mode_clean.clone(), target_app.clone(), session, None));
+            *self.dictation_started_at.lock() = Some(std::time::Instant::now());
         }
 
         if let Some(mut preview_rx) = preview_rx_opt {
@@ -1359,7 +1426,10 @@ impl AppController {
 
     /// Cancels an active Voice Typing session without transcribing or pasting anything.
     pub async fn cancel_dictation(&self) -> Result<bool> {
-        let taken = { self.active_dictation.lock().take() };
+        let taken = {
+            *self.dictation_started_at.lock() = None;
+            self.active_dictation.lock().take()
+        };
         let Some((mode, target_app, session, preview_handle)) = taken else {
             return Ok(false);
         };
@@ -1383,7 +1453,10 @@ impl AppController {
     /// Stops active Voice Typing, transcribes + polishes with custom vocabulary,
     /// pastes at cursor when in `system` mode, and stores a `DictationEntry`.
     pub async fn stop_dictation(&self) -> Result<DictationEntry> {
-        let taken = { self.active_dictation.lock().take() };
+        let taken = {
+            *self.dictation_started_at.lock() = None;
+            self.active_dictation.lock().take()
+        };
         let Some((mode, target_app, session, preview_handle)) = taken else {
             anyhow::bail!("Keine aktive Diktat-Aufnahme gefunden.");
         };
@@ -1520,6 +1593,36 @@ impl AppController {
                 "active": true
             }))
         }
+    }
+
+    pub fn is_dictation_active(&self) -> bool {
+        self.active_dictation.lock().is_some()
+    }
+
+    /// Starts Push-to-Talk dictation on key press (no-op if already recording).
+    pub async fn start_voice_typing_hold(&self, mode: &str) -> Result<bool> {
+        if self.is_dictation_active() {
+            return Ok(false);
+        }
+        self.start_dictation(mode).await
+    }
+
+    /// Finishes Push-to-Talk dictation on key release (cancels silently if held < 220ms).
+    pub async fn finish_voice_typing_hold(&self) -> Result<()> {
+        if !self.is_dictation_active() {
+            return Ok(());
+        }
+        let elapsed_ms = self
+            .dictation_started_at
+            .lock()
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(500);
+        if elapsed_ms < 220 {
+            let _ = self.cancel_dictation().await;
+            return Ok(());
+        }
+        let _ = self.stop_dictation().await?;
+        Ok(())
     }
 
     /// Feeds a realistic multi-modal simulation step (Mic Self, Voiceprint Recognition,
@@ -2490,14 +2593,23 @@ impl AppController {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let label = args.get("speakerLabel").and_then(|v| v.as_str()).unwrap_or("");
                 let name = args.get("personName").and_then(|v| v.as_str()).unwrap_or("");
-                let email = args.get("email").and_then(|v| v.as_str());
+                let email = args
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let company = args
+                    .get("company")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let live_vp = {
                     let sessions = self.live_sessions.lock();
                     sessions
                         .get(mid)
                         .and_then(|rt| rt.attribution.cluster_centroid_with_model_for_label(label))
                 };
-                let person = self.storage.assign_speaker_identity_with_model(
+                let mut person = self.storage.assign_speaker_identity_with_model(
                     mid,
                     label,
                     name,
@@ -2506,6 +2618,12 @@ impl AppController {
                         .as_ref()
                         .map(|(vec, model)| (vec.as_slice(), model.as_str())),
                 )?;
+                if let Some(comp) = company {
+                    if person.company.is_none() {
+                        person.company = Some(comp.to_string());
+                        let _ = self.storage.upsert_person(&person);
+                    }
+                }
                 {
                     let mut sessions = self.live_sessions.lock();
                     if let Some(rt) = sessions.get_mut(mid) {
@@ -2819,6 +2937,20 @@ impl AppController {
                 self.events
                     .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
                 Ok(serde_json::json!({ "shortcut": shortcut, "display": display }))
+            }
+            "set_voice_typing_trigger_mode" => {
+                let raw_mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("toggle");
+                let mode = normalize_voice_typing_trigger_mode(raw_mode).to_string();
+                let mut settings = self.storage.get_ai_settings()?;
+                settings.voice_typing_trigger_mode = mode.clone();
+                self.storage.save_ai_settings(&settings)?;
+                let tel = self.update_telemetry(|t| t.voice_typing_trigger_mode = mode.clone());
+                self.events
+                    .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+                Ok(serde_json::json!({ "mode": mode }))
             }
             "list_ollama_models" => {
                 let settings = self.storage.get_ai_settings()?;
@@ -3150,9 +3282,14 @@ impl AppController {
             }
             "save_ai_settings" => {
                 let prev = self.storage.get_ai_settings().ok();
-                let settings: AiProviderSettings =
+                let mut settings: AiProviderSettings =
                     serde_json::from_value(args.get("settings").cloned().unwrap_or_default())?;
+                settings.voice_typing_trigger_mode =
+                    normalize_voice_typing_trigger_mode(&settings.voice_typing_trigger_mode)
+                        .to_string();
                 self.storage.save_ai_settings(&settings)?;
+                let mode_str = settings.voice_typing_trigger_mode.clone();
+                self.update_telemetry(|t| t.voice_typing_trigger_mode = mode_str);
                 if settings.stt_provider != "local_whisper"
                     || prev
                         .as_ref()
@@ -4035,6 +4172,30 @@ mod tests {
         assert_eq!(after.transcript.len(), 2);
         assert_eq!(after.transcript[0].channel, AudioChannel::System);
         assert_eq!(after.transcript[1].channel, AudioChannel::Microphone);
+    }
+
+    #[test]
+    fn modifier_only_and_combo_shortcut_helpers_format_and_validate_cleanly() {
+        assert!(is_modifier_only_shortcut("DoubleTap:Option"));
+        assert!(is_modifier_only_shortcut("Modifier:Fn"));
+        assert!(!is_modifier_only_shortcut("Alt+Shift+D"));
+
+        assert!(is_valid_modifier_only_shortcut("DoubleTap:Option"));
+        assert!(is_valid_modifier_only_shortcut("DoubleTap:Command"));
+        assert!(is_valid_modifier_only_shortcut("Modifier:Option"));
+        assert!(is_valid_modifier_only_shortcut("Modifier:Fn"));
+        assert!(!is_valid_modifier_only_shortcut("DoubleTap:Bogus"));
+
+        assert_eq!(format_shortcut_display("DoubleTap:Option"), "2× ⌥ Option");
+        assert_eq!(format_shortcut_display("Modifier:Option"), "⌥ Option");
+        assert_eq!(format_shortcut_display("Modifier:Fn"), "Fn");
+        assert_eq!(format_shortcut_display("Alt+Space"), "⌥ Space");
+        assert_eq!(format_shortcut_display("CommandOrControl+Alt+M"), "⌘⌥ M");
+
+        assert_eq!(normalize_voice_typing_trigger_mode("hold"), "hold");
+        assert_eq!(normalize_voice_typing_trigger_mode("HOLD"), "hold");
+        assert_eq!(normalize_voice_typing_trigger_mode("toggle"), "toggle");
+        assert_eq!(normalize_voice_typing_trigger_mode("anything"), "toggle");
     }
 }
 

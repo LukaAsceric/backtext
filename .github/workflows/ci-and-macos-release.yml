@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.6.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.7.0 .dmg & .app.zip
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
@@ -86,7 +86,7 @@ jobs:
           path: macos-sensor/build/backtext-macos-sensor
           key: macos-sensor-arm64-dep13-${{ hashFiles('macos-sensor/Sources/**') }}
 
-      - name: Compile Native Swift macOS Sensor (Non-Ducking Dual-Audio Stream, Vision OCR, AX, EventKit)
+      - name: Compile Native Swift macOS Sensor (Non-Ducking Dual-Audio Stream, Hotkey Watcher, Vision OCR, AX, EventKit)
         if: steps.cache-swift-sensor.outputs.cache-hit != 'true'
         run: |
           mkdir -p macos-sensor/build
@@ -110,6 +110,7 @@ jobs:
           chmod 755 macos-sensor/build/backtext-macos-sensor
           file macos-sensor/build/backtext-macos-sensor
           ./macos-sensor/build/backtext-macos-sensor permissions
+          ./macos-sensor/build/backtext-macos-sensor watch-hotkey --hover none --voice none | grep -q '"event":"idle"'
 
       - name: Cache Self-Contained Apple Silicon Metal whisper-cli & whisper-server
         id: cache-whisper
@@ -292,18 +293,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.6.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.7.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.6.0_macos_arm64.dmg
+            dist-macos/backtext_1.7.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.6.0_macos_arm64.app.zip
+            dist-macos/backtext_1.7.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -311,14 +312,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.6.0
+          name: backtext-macos-apple-silicon-arm64-v1.7.0
           path: |
-            dist-macos/backtext_1.6.0_macos_arm64.dmg
-            dist-macos/backtext_1.6.0_macos_arm64.app.zip
+            dist-macos/backtext_1.7.0_macos_arm64.dmg
+            dist-macos/backtext_1.7.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.6.0
+    name: Publish GitHub Release v1.7.0
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -326,37 +327,37 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.6.0
+          name: backtext-macos-apple-silicon-arm64-v1.7.0
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.6.0
+      - name: Publish / Update GitHub Release v1.7.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.6.0 — Lokale High-Accuracy ASR-Modelle: Fluid Speech Pro, Parakeet Ultra & Cohere Transcribe 2B (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.7.0 — Aufgeräumte Einstellungen, Flexible Shortcuts (Doppelklick & Gedrückt halten) & Sprecher-Combobox (`arm64` · M1–M5)' \
             '' \
-            '### Neu in v1.6.0' \
-            '- **3 neue Top-ASR-Modelle per 1-Klick lokal auf Apple Metal (`crispasr`):** Unter **Einstellungen → Lokale Modelle** stehen neben **Nemotron 3.5 ASR 0.6B** jetzt auch **Fluid Speech Pro 0.63B Q8_0** (~645 MB, Allround-Empfehlung, 25 EU-Sprachen inkl. DE/EN-Code-Switching & Fachglossar-Hotwords), **Parakeet Ultra 0.6B Q8_0** (~643 MB, 3,6 % DE-WER & besonders rauschfest) und **Cohere Transcribe 2B Q5_0** (~1,66 GB, #1 Open-ASR-Genauigkeit für MacBooks mit ≥ 16 GB RAM) bereit.' \
-            '- **100 % offline ohne versteckte Zusatz-Downloads:** Automatische Backend-Steuerung (`--backend parakeet` / `--backend cohere` / `--backend nemotron`) mit `--lid-backend off`, deterministischer Sprachzuordnung für Cohere (14 unterstützte Sprachen), Stille-Schutz vor Halluzinationen und sofortiger RAM-Freigabe beim Modellwechsel.' \
-            '- **Direkte Modellauswahl in KI & Zugänge + Diktier-HUD:** Aktives CrispASR-Modell lässt sich direkt unter **Einstellungen → KI & Zugänge** wechseln und wird im schwebenden Diktier-HUD exakt angezeigt (`Fluid Speech Pro`, `Parakeet Ultra`, `Cohere 2B`, `Nemotron 0.6B`).' \
+            '### Neu in v1.7.0' \
+            '- **Komplett neu strukturierte Einstellungen mit klarer Zwischenebene:** Statt einer überladenen Tab-Leiste gibt es jetzt links eine ruhig gruppierte Navigation (**KI & Sprache**, **Aufnahme & Schutz**, **System & Agenten**) und innerhalb jeder Seite klare Unter-Tabs (z. B. *KI & Zugänge → KI-Router & Suche | API-Schlüssel | Abo-CLIs & Ollama*; *Spracherkennung → High-Accuracy (Metal) | Whisper.cpp (Metal) | Stimmprofile*; *Diktieren & Shortcuts → Auslöser & Shortcuts | KI-Feinschliff & Verlauf*; *MCP-Server → Zugriffsrichtlinien | Client-Einrichtung | Audit-Log*). Alle LLM-Provider inkl. Ollama leben nun vereint unter **KI & Zugänge**, und die gesamte Spracherkennung inkl. Live-Segment-Fenster an einer Stelle unter **Spracherkennung**.' \
+            '- **Flexible Shortcuts inkl. Doppelklick-Modifier & Push-to-Talk:** Für Diktieren und Hover-Assistant stehen jetzt neben Tastenkombinationen auch **Modifier-Auslöser** wie **`2× ⌥ Option`**, **`⌥ Option`**, **`2× ⌘ Command`**, **`2× ⌃ Control`** und **`Fn`** sowie ein **Live-Tasten-Recorder** bereit. Zusätzlich lässt sich für Voice Typing direkt zwischen **Antippen (Start / Stopp)** und **Gedrückt halten (Push-to-Talk)** wählen — nativ umgesetzt via macOS `CGEventTap` ohne Fehlauslösungen bei normalen Zeichen wie `⌥+L` (`@`).' \
+            '- **Intuitive Sprecher-Zuordnung per Such- & Anlage-Combobox:** In Meetings wurde der überladene Bereich *„Bekannten Kontakt hinzufügen“* entfernt. Sowohl im Teilnehmer-Popover als auch direkt per Klick auf einen Sprecher-Badge im Transkript öffnet sich nun eine **durchsuchbare Combobox**, mit der bestehende Kontakte sofort gefunden (inkl. Stimmprofil-Badge) oder neue Kontakte per Name oder E-Mail (inkl. automatischer Namens- & Firmen-Erkennung) direkt angelegt und dem Sprecher zugeordnet werden.' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.6.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.6.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.6.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.6.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.6.0_macos_arm64.dmg \
-              dist-macos/backtext_1.6.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.7.0 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.7.0_macos_arm64.dmg`** installieren.')
+          if gh release view v1.7.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.7.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.7.0_macos_arm64.dmg \
+              dist-macos/backtext_1.7.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.6.0 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.7.0 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.6.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.6.0_macos_arm64.dmg \
-              dist-macos/backtext_1.6.0_macos_arm64.app.zip \
+            gh release create v1.7.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.7.0_macos_arm64.dmg \
+              dist-macos/backtext_1.7.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.6.0 — Fluid Speech Pro, Parakeet Ultra & Cohere Transcribe 2B (Metal)" \
+              --title "backtext v1.7.0 — Aufgeräumte Einstellungen, Flexible Shortcuts & Sprecher-Combobox" \
               --notes "$NOTES"
           fi
 

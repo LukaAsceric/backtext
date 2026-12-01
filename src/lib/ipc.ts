@@ -144,6 +144,17 @@ export async function setNativeVoiceTypingShortcut(shortcut: string): Promise<st
   return res.display;
 }
 
+export async function setNativeVoiceTypingTriggerMode(
+  mode: 'toggle' | 'hold',
+): Promise<'toggle' | 'hold'> {
+  if (isTauriRuntime()) {
+    const res = await invoke<string>('set_voice_typing_trigger_mode', { mode });
+    return res === 'hold' ? 'hold' : 'toggle';
+  }
+  const res = await callRpc<{ mode: string }>('set_voice_typing_trigger_mode', { mode });
+  return res.mode === 'hold' ? 'hold' : 'toggle';
+}
+
 /**
  * Subscribes to real-time backend events (`ChatStreamDelta`, `DaemonTelemetryUpdated`,
  * `ModelDownloadProgress`, `CalendarSynced`) over Tauri native events or HTTP SSE (`/api/events`).
