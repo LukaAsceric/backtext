@@ -720,7 +720,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onChange={(e) => setAiForm({ ...aiForm, stt_provider: e.target.value })}
                 >
                   <option value="local_whisper">Lokal: Whisper.cpp (Metal)</option>
-                  <option value="local_nemotron">Lokal: Nemotron 3.5 0.6B (Metal)</option>
+                  <option value="local_nemotron">
+                    Lokal: CrispASR Metal (Fluid / Parakeet / Cohere / Nemotron)
+                  </option>
                   <option value="openrouter_nemotron">
                     Cloud: Nemotron 3.5 (30B · OpenRouter)
                   </option>
@@ -746,6 +748,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </select>
               </label>
             </div>
+
+            {aiForm.stt_provider === 'local_nemotron' && nemotronModels.length > 0 && (
+              <div
+                id="crispasr-active-model-row"
+                className="transcript-row"
+                style={{ background: 'var(--bg-surface-subtle)', gap: 6 }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <label
+                    htmlFor="crispasr-model-select"
+                    style={{ fontSize: 12.3, fontWeight: 600 }}
+                  >
+                    {lang === 'de'
+                      ? 'Aktives lokales CrispASR-Modell (Apple Metal)'
+                      : 'Active local CrispASR model (Apple Metal)'}
+                  </label>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => setActiveTab('local')}
+                  >
+                    {lang === 'de' ? 'Modelle verwalten' : 'Manage models'}
+                  </button>
+                </div>
+                <select
+                  id="crispasr-model-select"
+                  className="select-field"
+                  value={aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16'}
+                  onChange={(e) => setAiForm({ ...aiForm, nemotron_model_id: e.target.value })}
+                >
+                  {nemotronModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.installed ? '✓ ' : '⬇ '}
+                      {m.name} (
+                      {m.size_mb >= 1024
+                        ? `${(m.size_mb / 1024).toFixed(2)} GB`
+                        : `${m.size_mb} MB`}
+                      )
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {aiForm.stt_provider === 'openrouter_nemotron' ? (
               <div
@@ -1352,8 +1405,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                   <Sparkles size={15} />
                   {lang === 'de'
-                    ? 'NVIDIA Nemotron 3.5 ASR (Lokal)'
-                    : 'NVIDIA Nemotron 3.5 ASR (Local)'}
+                    ? 'Lokale High-Accuracy ASR-Modelle (Metal)'
+                    : 'Local High-Accuracy ASR Models (Metal)'}
                 </span>
                 <span
                   id="crispasr-status-pill"
@@ -1370,8 +1423,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </h2>
               <p style={{ margin: 0, fontSize: 12.2, color: 'var(--text-secondary)' }}>
                 {lang === 'de'
-                  ? 'NVIDIAs 0.6B-Streaming-Modell läuft 100 % offline über Apple Metal mit Fachglossar-Hotwords & nativer Interpunktion.'
-                  : "NVIDIA's 0.6B streaming ASR runs 100% offline on Apple Metal with glossary hotword boosting and native punctuation."}
+                  ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine (crispasr) mit nativer Interpunktion.'
+                  : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine (crispasr) with native punctuation.'}
               </p>
 
               {nemotronModels.map((m) => {
@@ -1387,7 +1440,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <strong style={{ fontSize: 13 }}>{m.name}</strong>
                         <div className="mono-ts">
-                          {m.size_mb} MB · {m.language_support}
+                          {m.size_mb >= 1024
+                            ? `${(m.size_mb / 1024).toFixed(2)} GB`
+                            : `${m.size_mb} MB`}{' '}
+                          · {m.language_support}
                         </div>
                       </div>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
@@ -1400,15 +1456,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           ) : (
                             <button
                               type="button"
-                              id="activate-nemotron-local-btn"
+                              id={`activate-crispasr-${m.id}`}
                               className="mini-btn"
-                              onClick={() =>
-                                onSaveAiSettings({
+                              onClick={() => {
+                                const next = {
                                   ...aiForm,
                                   stt_provider: 'local_nemotron',
                                   nemotron_model_id: m.id,
-                                })
-                              }
+                                };
+                                setAiForm(next);
+                                onSaveAiSettings(next);
+                              }}
                             >
                               Aktivieren
                             </button>
@@ -1416,7 +1474,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         ) : (
                           <button
                             type="button"
-                            id="download-nemotron-local-btn"
+                            id={`download-crispasr-${m.id}`}
                             className="btn"
                             style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                             disabled={downloadingModelId !== null}
@@ -1424,11 +1482,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               setDownloadingModelId(m.id);
                               try {
                                 await onDownloadNemotronModel(m.id);
-                                await onSaveAiSettings({
+                                const next = {
                                   ...aiForm,
                                   stt_provider: 'local_nemotron',
                                   nemotron_model_id: m.id,
-                                });
+                                };
+                                setAiForm(next);
+                                await onSaveAiSettings(next);
                               } finally {
                                 setDownloadingModelId(null);
                               }
@@ -2245,7 +2305,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <Download size={15} />
                 System & In-App-Updates
               </span>
-              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.5.1'}</span>
+              <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.6.0'}</span>
             </h2>
 
             <label

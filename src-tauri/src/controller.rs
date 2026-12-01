@@ -3149,13 +3149,30 @@ impl AppController {
                 Ok(serde_json::to_value(self.storage.get_mcp_policy()?)?)
             }
             "save_ai_settings" => {
+                let prev = self.storage.get_ai_settings().ok();
                 let settings: AiProviderSettings =
                     serde_json::from_value(args.get("settings").cloned().unwrap_or_default())?;
                 self.storage.save_ai_settings(&settings)?;
-                if settings.stt_provider != "local_whisper" {
+                if settings.stt_provider != "local_whisper"
+                    || prev
+                        .as_ref()
+                        .map(|p| {
+                            p.whisper_model_id != settings.whisper_model_id
+                                || p.stt_language != settings.stt_language
+                        })
+                        .unwrap_or(false)
+                {
                     stop_whisper_server().await;
                 }
-                if settings.stt_provider != "local_nemotron" {
+                if settings.stt_provider != "local_nemotron"
+                    || prev
+                        .as_ref()
+                        .map(|p| {
+                            p.nemotron_model_id != settings.nemotron_model_id
+                                || p.stt_language != settings.stt_language
+                        })
+                        .unwrap_or(false)
+                {
                     stop_crispasr_server().await;
                 }
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)

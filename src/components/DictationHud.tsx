@@ -3,10 +3,19 @@ import { CheckCircle2, Loader2, X, AlertCircle } from 'lucide-react';
 import type { VoiceTypingStatePayload } from '../types';
 import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
 
-function formatSttEngineLabel(provider?: string | null): string {
+function formatSttEngineLabel(provider?: string | null, localModelId?: string | null): string {
   switch (provider) {
     case 'local_nemotron':
-      return 'Nemotron 0.6B';
+      switch (localModelId) {
+        case 'fluid-speech-pro-q8_0':
+          return 'Fluid Speech Pro';
+        case 'parakeet-ultra-q8_0':
+          return 'Parakeet Ultra';
+        case 'cohere-transcribe-q5_0':
+          return 'Cohere 2B';
+        default:
+          return 'Nemotron 0.6B';
+      }
     case 'openrouter_nemotron':
       return 'Nemotron 3.5';
     case 'deepgram':
@@ -67,10 +76,10 @@ export const DictationHud: React.FC = () => {
         }
       })
       .catch(() => {});
-    callRpc<{ stt_provider?: string }>('get_ai_settings')
+    callRpc<{ stt_provider?: string; nemotron_model_id?: string }>('get_ai_settings')
       .then((ai) => {
         if (ai?.stt_provider) {
-          setEngineLabel(formatSttEngineLabel(ai.stt_provider));
+          setEngineLabel(formatSttEngineLabel(ai.stt_provider, ai.nemotron_model_id));
         }
       })
       .catch(() => {});

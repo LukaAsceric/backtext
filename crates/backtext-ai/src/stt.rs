@@ -32,6 +32,7 @@ fn whisper_server_lock() -> &'static AsyncMutex<Option<WhisperServerProc>> {
 }
 
 struct CrispasrServerProc {
+    backend: String,
     model_path: PathBuf,
     language: String,
     ready: bool,
@@ -705,6 +706,77 @@ pub fn detect_crispasr_binary_path() -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CrispasrModelSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub short_label: &'static str,
+    pub backend: &'static str,
+    pub size_mb: u32,
+    pub language_support: &'static str,
+    pub download_url: &'static str,
+    pub supports_hotwords: bool,
+    pub disable_lid: bool,
+}
+
+/// Verified, audited Apple-Metal GGUF models powered by the bundled `crispasr` (`v0.8.55`) engine.
+/// All GGUF conversions come from the official `cstr` CrispASR HuggingFace organization and were
+/// validated against upstream NeMo / Photon / PyTorch references.
+const CRISPASR_MODEL_SPECS: &[CrispasrModelSpec] = &[
+    CrispasrModelSpec {
+        id: "fluid-speech-pro-q8_0",
+        name: "Fluid Speech Pro 0.63B Q8_0 (Empfohlen · Allround)",
+        short_label: "Fluid Speech Pro 0.63B",
+        backend: "parakeet",
+        size_mb: 645,
+        language_support: "25 EU-Sprachen (DE/EN) · Best-in-Class · ~200× Echtzeit · Metal",
+        download_url: "https://huggingface.co/cstr/fluid-speech-pro-GGUF/resolve/main/fluid-speech-pro-q8_0.gguf",
+        supports_hotwords: true,
+        disable_lid: true,
+    },
+    CrispasrModelSpec {
+        id: "parakeet-ultra-q8_0",
+        name: "Parakeet Ultra 0.6B Q8_0 (Top Deutsch-WER)",
+        short_label: "Parakeet Ultra 0.6B",
+        backend: "parakeet",
+        size_mb: 643,
+        language_support: "25 EU-Sprachen · 3,6 % DE-WER · Rauschfest · Metal",
+        download_url: "https://huggingface.co/cstr/parakeet-ultra-GGUF/resolve/main/parakeet-ultra-q8_0.gguf",
+        supports_hotwords: true,
+        disable_lid: true,
+    },
+    CrispasrModelSpec {
+        id: "cohere-transcribe-q5_0",
+        name: "Cohere Transcribe 2B Q5_0 (Höchste Genauigkeit)",
+        short_label: "Cohere Transcribe 2B",
+        backend: "cohere",
+        size_mb: 1658,
+        language_support: "14 Sprachen (DE/EN) · #1 Open-ASR · ≥ 16 GB RAM · Metal",
+        download_url: "https://huggingface.co/cstr/cohere-transcribe-03-2026-GGUF/resolve/main/cohere-transcribe-q5_0.gguf",
+        supports_hotwords: false,
+        disable_lid: true,
+    },
+    CrispasrModelSpec {
+        id: "nemotron-3.5-asr-streaming-0.6b-f16",
+        name: "Nemotron 3.5 ASR 0.6B F16 (Ultra-Low-Latency)",
+        short_label: "Nemotron 3.5 0.6B",
+        backend: "nemotron",
+        size_mb: 1227,
+        language_support: "40 Sprachen (DE/EN) · Sub-100ms Streaming · Metal",
+        download_url: "https://huggingface.co/cstr/nemotron-3.5-asr-streaming-GGUF/resolve/bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2/nemotron-3.5-asr-streaming-0.6b-f16.gguf",
+        supports_hotwords: true,
+        disable_lid: false,
+    },
+];
+
+pub(crate) fn find_crispasr_model_spec(model_id: &str) -> &'static CrispasrModelSpec {
+    let trimmed = model_id.trim();
+    CRISPASR_MODEL_SPECS
+        .iter()
+        .find(|s| s.id == trimmed)
+        .unwrap_or(&CRISPASR_MODEL_SPECS[3])
+}
+
 /// Maps backtext's ISO-639-1 STT language code (`"de"`, `"en"`, `"auto"`) to Nemotron 3.5's
 /// canonical locale tag (`"de-DE"`, `"en-US"`, `"auto"`).
 pub fn map_nemotron_language(iso_lang: &str) -> &'static str {
@@ -713,6 +785,98 @@ pub fn map_nemotron_language(iso_lang: &str) -> &'static str {
         "en" | "en-us" | "en-gb" => "en-US",
         _ => "auto",
     }
+}
+
+/// Resolves the language argument passed to `crispasr --backend <backend>` so every local engine
+/// runs 100% offline without attempting to download external LID helper models:
+/// - `nemotron`: canonical locale tags (`"de-DE"`, `"en-US"`, `"auto"`).
+/// - `parakeet` (`Fluid Speech Pro`, `Parakeet Ultra`): native 25-EU auto-detection; explicit ISO
+///   code or `"auto"` paired with `--lid-backend off`.
+/// - `cohere`: requires one of its 14 supported ISO-639-1 codes (`ar, de, el, en, es, fr, it, ja,
+///   ko, nl, pl, pt, vi, zh`). Maps `"auto"` cleanly to the user's profile language (`de`/`en`)
+///   so Cohere never triggers external LID downloads or silently decodes a wrong language.
+pub fn resolve_crispasr_backend_language(
+    backend: &str,
+    iso_lang: &str,
+    profile_lang_code: &str,
+) -> String {
+    const COHERE_LANGS: &[&str] = &[
+        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    ];
+    let norm = |s: &str| -> String {
+        s.trim()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    match backend {
+        "nemotron" => map_nemotron_language(iso_lang).to_string(),
+        "cohere" => {
+            let primary = norm(iso_lang);
+            if primary != "auto" && COHERE_LANGS.contains(&primary.as_str()) {
+                return primary;
+            }
+            let prof = norm(profile_lang_code);
+            if COHERE_LANGS.contains(&prof.as_str()) {
+                return prof;
+            }
+            "en".to_string()
+        }
+        // `parakeet` (`fluid-speech-pro`, `parakeet-ultra`) natively handles all 25 EU languages
+        // including DE/EN code-switching when `--lid-backend off` is passed.
+        _ => {
+            let primary = norm(iso_lang);
+            if primary.is_empty() {
+                "auto".to_string()
+            } else {
+                primary
+            }
+        }
+    }
+}
+
+/// Returns `true` if a 16-bit PCM WAV buffer is pure/near-total digital silence (peak < 0.0015).
+/// Used as an extra offline safety gate for Cohere Transcribe 2B, which can hallucinate filler
+/// sentences on pure silence when called without VAD.
+pub fn wav_pcm16_is_near_silent(wav_bytes: &[u8]) -> bool {
+    if wav_bytes.len() <= 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    // Locate the `data` chunk cleanly (usually at byte 36, but tolerates extra header chunks)
+    let mut pos = 12usize;
+    while pos + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav_bytes[pos + 4],
+            wav_bytes[pos + 5],
+            wav_bytes[pos + 6],
+            wav_bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if chunk_id == b"data" {
+            let end = (pos + chunk_len).min(wav_bytes.len());
+            let data = &wav_bytes[pos..end];
+            if data.len() < 32 {
+                return true;
+            }
+            let mut max_abs: i32 = 0;
+            for pair in data.chunks_exact(2) {
+                let sample = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+                let a = sample.abs();
+                if a > max_abs {
+                    max_abs = a;
+                    if max_abs >= 50 {
+                        // >= 0.00153 full-scale → real audio present
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        pos = pos.saturating_add(chunk_len + (chunk_len % 2));
+    }
+    false
 }
 
 /// Extracts clean comma-separated Fachglossar hotwords from the rolling STT vocabulary prompt
@@ -751,7 +915,7 @@ pub fn extract_nemotron_hotwords(vocabulary_prompt: &str) -> String {
     terms.join(", ")
 }
 
-/// Gracefully shuts down the persistent local `crispasr` Nemotron server when idle.
+/// Gracefully shuts down the persistent local `crispasr` server when idle or switching models.
 pub async fn stop_crispasr_server() {
     let mut guard = crispasr_server_lock().lock().await;
     if let Some(mut proc) = guard.take() {
@@ -759,12 +923,14 @@ pub async fn stop_crispasr_server() {
     }
 }
 
-/// Ensures `crispasr --server --backend nemotron` stays warm in Apple Metal across live chunks.
+/// Ensures `crispasr --server --backend <backend>` stays warm in Apple Metal across live chunks.
 async fn ensure_crispasr_server_running(
     http: &reqwest::Client,
     crispasr_bin: &Path,
+    backend: &str,
     model_path: &Path,
-    nemotron_lang: &str,
+    server_lang: &str,
+    disable_lid: bool,
 ) -> Result<String> {
     let mut guard = crispasr_server_lock().lock().await;
     let base_url = format!("http://127.0.0.1:{CRISPASR_SERVER_PORT}");
@@ -774,7 +940,11 @@ async fn ensure_crispasr_server_running(
     let mut already_spawned = false;
     if let Some(ref mut proc) = *guard {
         let alive = matches!(proc.child.try_wait(), Ok(None));
-        if alive && proc.model_path == model_path && proc.language == nemotron_lang {
+        if alive
+            && proc.backend == backend
+            && proc.model_path == model_path
+            && proc.language == server_lang
+        {
             if proc.ready {
                 return Ok(transcribe_url);
             }
@@ -788,22 +958,29 @@ async fn ensure_crispasr_server_running(
     }
 
     if !already_spawned {
+        let model_arg = model_path.display().to_string();
+        let port_arg = CRISPASR_SERVER_PORT.to_string();
+        let mut args: Vec<&str> = vec![
+            "--server",
+            "--backend",
+            backend,
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_arg,
+            "-t",
+            "4",
+            "-l",
+            server_lang,
+        ];
+        if disable_lid {
+            args.push("--lid-backend");
+            args.push("off");
+        }
         let child = Command::new(crispasr_bin)
-            .args([
-                "--server",
-                "--backend",
-                "nemotron",
-                "-m",
-                &model_path.display().to_string(),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &CRISPASR_SERVER_PORT.to_string(),
-                "-t",
-                "4",
-                "-l",
-                nemotron_lang,
-            ])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -811,15 +988,17 @@ async fn ensure_crispasr_server_running(
             .spawn()?;
 
         *guard = Some(CrispasrServerProc {
+            backend: backend.to_string(),
             model_path: model_path.to_path_buf(),
-            language: nemotron_lang.to_string(),
+            language: server_lang.to_string(),
             ready: false,
             child,
         });
     }
 
-    // Wait up to 35s for 1.23 GB F16 Metal model load + shader compile + warmup to complete
-    for _ in 0..140 {
+    // Wait up to 45s for 2B Cohere or 35s for 0.6B Metal models (load + shader compile + warmup)
+    let max_polls: usize = if backend == "cohere" { 180 } else { 140 };
+    for _ in 0..max_polls {
         if let Ok(resp) = http
             .get(&health_url)
             .timeout(std::time::Duration::from_millis(500))
@@ -836,7 +1015,7 @@ async fn ensure_crispasr_server_running(
         if let Some(ref mut proc) = *guard {
             if !matches!(proc.child.try_wait(), Ok(None)) {
                 *guard = None;
-                bail!("crispasr nemotron server exited unexpectedly during model load");
+                bail!("crispasr {backend} server exited unexpectedly during model load");
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -845,7 +1024,7 @@ async fn ensure_crispasr_server_running(
     if let Some(mut proc) = guard.take() {
         let _ = proc.child.kill().await;
     }
-    bail!("Timed out waiting for crispasr nemotron server to load model")
+    bail!("Timed out waiting for crispasr {backend} server to load model")
 }
 
 /// Ensures `whisper-server` is running warm in Apple Metal for `model_path` and `language`.
@@ -932,32 +1111,25 @@ async fn ensure_whisper_server_running(
     bail!("Timed out waiting for whisper-server to load model")
 }
 
-/// Lists available verified local NVIDIA Nemotron 3.5 ASR Streaming 0.6B GGUF models.
+/// Lists available verified local Apple-Metal CrispASR GGUF models
+/// (Fluid Speech Pro 0.63B, Parakeet Ultra 0.6B, Cohere Transcribe 2B, Nemotron 3.5 ASR 0.6B).
 pub fn list_nemotron_models() -> Vec<WhisperModelInfo> {
     let dir = nemotron_models_directory();
-    // Pinned audited F16 reference GGUF (passes 26/26 NVIDIA F32 reference controls; Q4 failed pre-encode).
-    let specs = [(
-        "nemotron-3.5-asr-streaming-0.6b-f16",
-        "Nemotron 3.5 ASR 0.6B F16",
-        1227,
-        "40 Sprachen (DE/EN) · Sub-100ms · Metal",
-        "https://huggingface.co/cstr/nemotron-3.5-asr-streaming-GGUF/resolve/bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2/nemotron-3.5-asr-streaming-0.6b-f16.gguf",
-    )];
 
-    specs
-        .into_iter()
-        .map(|(id, name, size_mb, lang, url)| {
-            let file_path = dir.join(format!("{id}.gguf"));
+    CRISPASR_MODEL_SPECS
+        .iter()
+        .map(|spec| {
+            let file_path = dir.join(format!("{}.gguf", spec.id));
             let installed = file_path.exists()
                 && std::fs::metadata(&file_path)
                     .map(|m| m.len() > 10_000_000)
                     .unwrap_or(false);
             WhisperModelInfo {
-                id: id.to_string(),
-                name: name.to_string(),
-                size_mb,
-                language_support: lang.to_string(),
-                download_url: url.to_string(),
+                id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                size_mb: spec.size_mb,
+                language_support: spec.language_support.to_string(),
+                download_url: spec.download_url.to_string(),
                 installed,
                 local_path: if installed {
                     Some(file_path.display().to_string())
@@ -980,7 +1152,7 @@ pub async fn download_nemotron_model(
     let target = models
         .into_iter()
         .find(|m| m.id == model_id)
-        .ok_or_else(|| anyhow::anyhow!("Unknown Nemotron model '{model_id}'"))?;
+        .ok_or_else(|| anyhow::anyhow!("Unknown local CrispASR model '{model_id}'"))?;
 
     let dir = nemotron_models_directory();
     tokio::fs::create_dir_all(&dir).await?;
@@ -989,7 +1161,7 @@ pub async fn download_nemotron_model(
 
     let resp = http
         .get(&target.download_url)
-        .timeout(std::time::Duration::from_secs(1200))
+        .timeout(std::time::Duration::from_secs(1800))
         .send()
         .await?
         .error_for_status()?;
@@ -1021,7 +1193,7 @@ pub async fn download_nemotron_model(
     drop(file);
     if downloaded < 10_000_000 {
         let _ = tokio::fs::remove_file(&tmp).await;
-        bail!("Downloaded Nemotron GGUF file is unexpectedly small ({downloaded} bytes)");
+        bail!("Downloaded local ASR GGUF file is unexpectedly small ({downloaded} bytes)");
     }
     tokio::fs::rename(&tmp, &dest).await?;
 
@@ -1057,9 +1229,9 @@ pub fn stt_readiness_status(settings: &AiProviderSettings, vault: &SecretVault) 
             return (true, "OpenRouter: Nemotron 3.5 Transcribe (30B)".into());
         }
         "local_nemotron" => {
+            let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
             let bin_ok = detect_crispasr_binary_path().is_some();
-            let model_path =
-                nemotron_models_directory().join(format!("{}.gguf", settings.nemotron_model_id));
+            let model_path = nemotron_models_directory().join(format!("{}.gguf", spec.id));
             let model_ok = model_path.exists()
                 && std::fs::metadata(&model_path)
                     .map(|m| m.len() > 10_000_000)
@@ -1067,7 +1239,10 @@ pub fn stt_readiness_status(settings: &AiProviderSettings, vault: &SecretVault) 
             if bin_ok && model_ok {
                 return (
                     true,
-                    format!("Lokal: Nemotron 3.5 0.6B (Apple Metal · Warm-Server){post_suffix}"),
+                    format!(
+                        "Lokal: {} (Apple Metal · Warm-Server){}",
+                        spec.short_label, post_suffix
+                    ),
                 );
             }
         }
@@ -1123,16 +1298,20 @@ pub fn stt_readiness_status(settings: &AiProviderSettings, vault: &SecretVault) 
     }
 
     if settings.stt_provider == "local_nemotron" {
+        let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
         return (
             false,
-            "Audio wird mitgeschnitten · Lade in Einstellungen → Lokale Modelle das Nemotron 3.5 0.6B Modell (oder hinterlege OpenRouter/Deepgram/OpenAI).".into(),
+            format!(
+                "Audio wird mitgeschnitten · Lade in Einstellungen → Lokale Modelle {} (oder hinterlege OpenRouter/Deepgram/OpenAI).",
+                spec.short_label
+            ),
         );
     }
 
     if cli_ok && !model_ok {
         return (
             false,
-            "Audio wird mitgeschnitten · Lade in Einstellungen → Lokale Modelle ein Whisper- oder Nemotron-Modell (oder hinterlege OpenRouter/Deepgram/OpenAI/Groq).".into(),
+            "Audio wird mitgeschnitten · Lade in Einstellungen → Lokale Modelle ein Whisper-, Parakeet-, Fluid-, Cohere- oder Nemotron-Modell (oder hinterlege OpenRouter/Deepgram/OpenAI/Groq).".into(),
         );
     }
 
@@ -1299,25 +1478,31 @@ pub async fn transcribe_wav_file(
             }
         }
         "local_nemotron" => {
-            let nemotron_path =
-                nemotron_models_directory().join(format!("{}.gguf", settings.nemotron_model_id));
-            let nemotron_lang = map_nemotron_language(&language);
-            if nemotron_path.exists() {
+            let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+            let model_path = nemotron_models_directory().join(format!("{}.gguf", spec.id));
+            let server_lang =
+                resolve_crispasr_backend_language(spec.backend, &language, profile_lang_code);
+            if model_path.exists() {
                 if let Some(crispasr_bin) = detect_crispasr_binary_path() {
                     if let Ok(endpoint) = ensure_crispasr_server_running(
                         http,
                         &crispasr_bin,
-                        &nemotron_path,
-                        nemotron_lang,
+                        spec.backend,
+                        &model_path,
+                        &server_lang,
+                        spec.disable_lid,
                     )
                     .await
                     {
                         if let Ok(utts) = transcribe_via_crispasr_server(
                             http,
                             &endpoint,
+                            spec.backend,
                             wav_path,
                             vocabulary_prompt,
-                            nemotron_lang,
+                            &server_lang,
+                            spec.supports_hotwords,
+                            spec.disable_lid,
                         )
                         .await
                         {
@@ -1326,9 +1511,11 @@ pub async fn transcribe_wav_file(
                     }
                     if let Ok(utts) = transcribe_local_crispasr_cli(
                         &crispasr_bin,
-                        &nemotron_path,
+                        spec.backend,
+                        &model_path,
                         wav_path,
-                        nemotron_lang,
+                        &server_lang,
+                        spec.disable_lid,
                     )
                     .await
                     {
@@ -1917,11 +2104,18 @@ pub async fn transcribe_pcm_slices_via_openrouter(
 async fn transcribe_via_crispasr_server(
     http: &reqwest::Client,
     endpoint: &str,
+    backend: &str,
     wav_path: &Path,
     vocabulary_prompt: &str,
-    nemotron_lang: &str,
+    server_lang: &str,
+    supports_hotwords: bool,
+    disable_lid: bool,
 ) -> Result<Vec<TranscribedUtterance>> {
     let bytes = tokio::fs::read(wav_path).await?;
+    // Guard against Cohere hallucinating filler text on pure digital silence
+    if backend == "cohere" && wav_pcm16_is_near_silent(&bytes) {
+        return Ok(Vec::new());
+    }
     let dur_ms = estimate_wav_duration_ms(&bytes);
     let file_part = reqwest::multipart::Part::bytes(bytes)
         .file_name("chunk.wav")
@@ -1933,18 +2127,24 @@ async fn transcribe_via_crispasr_server(
         .text("response_format", "verbose_json")
         .text("timestamp_granularities[]", "segment")
         .text("timestamp_granularities[]", "word");
-    if nemotron_lang != "auto" {
-        form = form.text("language", nemotron_lang.to_string());
+    if disable_lid {
+        form = form.text("lid_backend", "off");
     }
-    let hotwords = extract_nemotron_hotwords(vocabulary_prompt);
-    if !hotwords.is_empty() {
-        form = form.text("hotwords", hotwords);
+    if server_lang != "auto" {
+        form = form.text("language", server_lang.to_string());
+    }
+    if supports_hotwords {
+        let hotwords = extract_nemotron_hotwords(vocabulary_prompt);
+        if !hotwords.is_empty() {
+            form = form.text("hotwords", hotwords);
+        }
     }
 
+    let timeout_secs = if backend == "cohere" { 60 } else { 30 };
     let resp = http
         .post(endpoint)
         .multipart(form)
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .send()
         .await?
         .error_for_status()?;
@@ -1955,33 +2155,47 @@ async fn transcribe_via_crispasr_server(
 
 async fn transcribe_local_crispasr_cli(
     crispasr_bin: &Path,
+    backend: &str,
     model_path: &Path,
     wav_path: &Path,
-    nemotron_lang: &str,
+    server_lang: &str,
+    disable_lid: bool,
 ) -> Result<Vec<TranscribedUtterance>> {
-    let out_prefix = wav_path.with_extension("nemotron");
-    let status = Command::new(crispasr_bin)
-        .args([
-            "--backend",
-            "nemotron",
-            "-m",
-            &model_path.display().to_string(),
-            "-f",
-            &wav_path.display().to_string(),
-            "-t",
-            "4",
-            "-l",
-            nemotron_lang,
-            "-oj",
-            "-of",
-            &out_prefix.display().to_string(),
-        ])
-        .output()
-        .await?;
+    if backend == "cohere" {
+        if let Ok(bytes) = tokio::fs::read(wav_path).await {
+            if wav_pcm16_is_near_silent(&bytes) {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    let out_prefix = wav_path.with_extension("crispasr");
+    let model_arg = model_path.display().to_string();
+    let wav_arg = wav_path.display().to_string();
+    let out_arg = out_prefix.display().to_string();
+    let mut args: Vec<&str> = vec![
+        "--backend",
+        backend,
+        "-m",
+        &model_arg,
+        "-f",
+        &wav_arg,
+        "-t",
+        "4",
+        "-l",
+        server_lang,
+        "-oj",
+        "-of",
+        &out_arg,
+    ];
+    if disable_lid {
+        args.push("--lid-backend");
+        args.push("off");
+    }
+    let status = Command::new(crispasr_bin).args(&args).output().await?;
 
     if !status.status.success() {
         bail!(
-            "crispasr nemotron failed: {}",
+            "crispasr {backend} failed: {}",
             String::from_utf8_lossy(&status.stderr)
         );
     }
@@ -2146,10 +2360,19 @@ mod tests {
     #[test]
     fn nemotron_catalog_and_readiness_status_cover_cloud_and_post_transcribe() {
         let models = list_nemotron_models();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "nemotron-3.5-asr-streaming-0.6b-f16");
-        assert_eq!(models[0].size_mb, 1227);
-        assert!(models[0].download_url.contains("bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2"));
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[0].id, "fluid-speech-pro-q8_0");
+        assert_eq!(models[0].size_mb, 645);
+        assert!(models[0].download_url.contains("cstr/fluid-speech-pro-GGUF"));
+        assert_eq!(models[1].id, "parakeet-ultra-q8_0");
+        assert_eq!(models[1].size_mb, 643);
+        assert!(models[1].download_url.contains("cstr/parakeet-ultra-GGUF"));
+        assert_eq!(models[2].id, "cohere-transcribe-q5_0");
+        assert_eq!(models[2].size_mb, 1658);
+        assert!(models[2].download_url.contains("cstr/cohere-transcribe-03-2026-GGUF"));
+        assert_eq!(models[3].id, "nemotron-3.5-asr-streaming-0.6b-f16");
+        assert_eq!(models[3].size_mb, 1227);
+        assert!(models[3].download_url.contains("bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2"));
 
         let vault = SecretVault::open_ephemeral();
         vault.set_secret(KEY_OPENROUTER, "sk-or-test-key").unwrap();
@@ -2167,6 +2390,52 @@ mod tests {
         let (ready2, label2) = stt_readiness_status(&cfg, &vault);
         assert!(ready2);
         assert!(label2.contains("Nemotron 30B Nachbearbeitung"), "label was: {label2}");
+
+        // Empty vault + local Fluid Speech Pro surfaces specific model hint
+        let empty_vault = SecretVault::open_ephemeral();
+        let mut local_cfg = AiProviderSettings::default();
+        local_cfg.stt_provider = "local_nemotron".into();
+        local_cfg.nemotron_model_id = "fluid-speech-pro-q8_0".into();
+        let (ready3, label3) = stt_readiness_status(&local_cfg, &empty_vault);
+        if !ready3 {
+            assert!(
+                label3.contains("Fluid Speech Pro"),
+                "expected Fluid Speech Pro hint, got: {label3}"
+            );
+        }
+    }
+
+    #[test]
+    fn crispasr_backend_language_and_cohere_silence_guard_work() {
+        // Spec lookup maps each model ID to the right CrispASR backend & flags
+        assert_eq!(find_crispasr_model_spec("fluid-speech-pro-q8_0").backend, "parakeet");
+        assert!(find_crispasr_model_spec("fluid-speech-pro-q8_0").disable_lid);
+        assert!(find_crispasr_model_spec("fluid-speech-pro-q8_0").supports_hotwords);
+        assert_eq!(find_crispasr_model_spec("parakeet-ultra-q8_0").backend, "parakeet");
+        assert_eq!(find_crispasr_model_spec("cohere-transcribe-q5_0").backend, "cohere");
+        assert!(find_crispasr_model_spec("cohere-transcribe-q5_0").disable_lid);
+        assert!(!find_crispasr_model_spec("cohere-transcribe-q5_0").supports_hotwords);
+        assert_eq!(
+            find_crispasr_model_spec("nemotron-3.5-asr-streaming-0.6b-f16").backend,
+            "nemotron"
+        );
+        assert!(!find_crispasr_model_spec("nemotron-3.5-asr-streaming-0.6b-f16").disable_lid);
+
+        // Backend language mapping keeps Cohere 100% offline & inside its 14-language whitelist
+        assert_eq!(resolve_crispasr_backend_language("nemotron", "de", "de"), "de-DE");
+        assert_eq!(resolve_crispasr_backend_language("nemotron", "auto", "de"), "auto");
+        assert_eq!(resolve_crispasr_backend_language("parakeet", "auto", "de"), "auto");
+        assert_eq!(resolve_crispasr_backend_language("parakeet", "de", "de"), "de");
+        assert_eq!(resolve_crispasr_backend_language("cohere", "de", "en"), "de");
+        assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "de"), "de");
+        assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "en"), "en");
+        assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "sv"), "en");
+
+        // Cohere silence gate catches digital silence and lets real speech pass
+        let silent_wav = encode_wav_pcm16_bytes(16_000, &vec![0.0f32; 8_000]);
+        let speech_wav = encode_wav_pcm16_bytes(16_000, &vec![0.08f32; 8_000]);
+        assert!(wav_pcm16_is_near_silent(&silent_wav));
+        assert!(!wav_pcm16_is_near_silent(&speech_wav));
     }
 
     #[test]

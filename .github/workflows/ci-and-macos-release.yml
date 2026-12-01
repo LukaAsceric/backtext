@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.5.1 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.6.0 .dmg & .app.zip
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
@@ -193,6 +193,11 @@ jobs:
             exit 1
           fi
           ./macos-sensor/build/crispasr --help | head -n 5
+          BACKENDS=$(./macos-sensor/build/crispasr --list-backends)
+          echo "$BACKENDS" | grep -q "parakeet"
+          echo "$BACKENDS" | grep -q "cohere"
+          echo "$BACKENDS" | grep -q "nemotron"
+          echo "Verified bundled Metal crispasr supports parakeet, cohere, and nemotron!"
 
       - name: Build Apple Silicon (arm64) backtext-mcp & Tauri .app bundle (incl. in-process CoreML WeSpeaker ResNet34)
         run: |
@@ -287,18 +292,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.5.1 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.6.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.5.1_macos_arm64.dmg
+            dist-macos/backtext_1.6.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.5.1_macos_arm64.app.zip
+            dist-macos/backtext_1.6.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -306,14 +311,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.5.1
+          name: backtext-macos-apple-silicon-arm64-v1.6.0
           path: |
-            dist-macos/backtext_1.5.1_macos_arm64.dmg
-            dist-macos/backtext_1.5.1_macos_arm64.app.zip
+            dist-macos/backtext_1.6.0_macos_arm64.dmg
+            dist-macos/backtext_1.6.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.5.1
+    name: Publish GitHub Release v1.6.0
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -321,37 +326,37 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.5.1
+          name: backtext-macos-apple-silicon-arm64-v1.6.0
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.5.1
+      - name: Publish / Update GitHub Release v1.6.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.5.1 — Fix für getrennte Wörter in Transkripten & gehärteter Nemotron-Server (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.6.0 — Lokale High-Accuracy ASR-Modelle: Fluid Speech Pro, Parakeet Ultra & Cohere Transcribe 2B (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Behoben in v1.5.1' \
-            '- **Keine zerstückelten Wörter mehr (`D ikt ier fun ktion`, `fle iß ig`, `zug ange`, `M ails`, `3. 5`):** `split_whisper_segment_with_words` unterscheidet jetzt zuverlässig zwischen BPE/SentencePiece-Subword-Token-Arrays (z. B. `whisper-server`, wo Wortanfänge durch führendes Leerzeichen/`▁` markiert sind) und Ganzwort-Arrays (`crispasr` / OpenAI / OpenRouter). Folge-Subwords werden nahtlos ohne Leerzeichen zusammengesetzt, Pausen-Splits erfolgen niemals mitten im Wort, und ein zusätzlicher Wortzahl-Abgleich mit `seg["text"]` verhindert Leerzeichen-Artefakte dauerhaft.' \
-            '- **Gehärteter Kaltstart für lokale STT-Server (`crispasr` & `whisper-server`):** Explizites `ready`-Tracking verhindert HTTP-503-Fallbacks, falls eine Live-Diktat-Vorschau während des ersten Metal-Modell-Ladevorgangs abgebrochen wird; das Kaltstart-Timeout für das 1,23 GB Nemotron-F16-Modell wurde auf 35 s erhöht.' \
-            '- **Saubere RAM-Freigabe beim Provider-Wechsel:** Beim Umschalten des STT-Providers unter **Einstellungen → KI & Zugänge** wird der jeweils nicht mehr genutzte lokale STT-Server sofort beendet.' \
+            '### Neu in v1.6.0' \
+            '- **3 neue Top-ASR-Modelle per 1-Klick lokal auf Apple Metal (`crispasr`):** Unter **Einstellungen → Lokale Modelle** stehen neben **Nemotron 3.5 ASR 0.6B** jetzt auch **Fluid Speech Pro 0.63B Q8_0** (~645 MB, Allround-Empfehlung, 25 EU-Sprachen inkl. DE/EN-Code-Switching & Fachglossar-Hotwords), **Parakeet Ultra 0.6B Q8_0** (~643 MB, 3,6 % DE-WER & besonders rauschfest) und **Cohere Transcribe 2B Q5_0** (~1,66 GB, #1 Open-ASR-Genauigkeit für MacBooks mit ≥ 16 GB RAM) bereit.' \
+            '- **100 % offline ohne versteckte Zusatz-Downloads:** Automatische Backend-Steuerung (`--backend parakeet` / `--backend cohere` / `--backend nemotron`) mit `--lid-backend off`, deterministischer Sprachzuordnung für Cohere (14 unterstützte Sprachen), Stille-Schutz vor Halluzinationen und sofortiger RAM-Freigabe beim Modellwechsel.' \
+            '- **Direkte Modellauswahl in KI & Zugänge + Diktier-HUD:** Aktives CrispASR-Modell lässt sich direkt unter **Einstellungen → KI & Zugänge** wechseln und wird im schwebenden Diktier-HUD exakt angezeigt (`Fluid Speech Pro`, `Parakeet Ultra`, `Cohere 2B`, `Nemotron 0.6B`).' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.5.1 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.5.1_macos_arm64.dmg`** installieren.')
-          if gh release view v1.5.1 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.5.1 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.5.1_macos_arm64.dmg \
-              dist-macos/backtext_1.5.1_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.6.0 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.6.0_macos_arm64.dmg`** installieren.')
+          if gh release view v1.6.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.6.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.6.0_macos_arm64.dmg \
+              dist-macos/backtext_1.6.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.5.1 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.6.0 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.5.1 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.5.1_macos_arm64.dmg \
-              dist-macos/backtext_1.5.1_macos_arm64.app.zip \
+            gh release create v1.6.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.6.0_macos_arm64.dmg \
+              dist-macos/backtext_1.6.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.5.1 — Fix für getrennte Wörter & gehärteter Nemotron-Server" \
+              --title "backtext v1.6.0 — Fluid Speech Pro, Parakeet Ultra & Cohere Transcribe 2B (Metal)" \
               --notes "$NOTES"
           fi
 
