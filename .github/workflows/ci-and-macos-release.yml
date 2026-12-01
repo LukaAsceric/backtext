@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.5.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.5.1 .dmg & .app.zip
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
@@ -287,18 +287,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.5.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.5.1 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.5.0_macos_arm64.dmg
+            dist-macos/backtext_1.5.1_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.5.0_macos_arm64.app.zip
+            dist-macos/backtext_1.5.1_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -306,14 +306,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.5.0
+          name: backtext-macos-apple-silicon-arm64-v1.5.1
           path: |
-            dist-macos/backtext_1.5.0_macos_arm64.dmg
-            dist-macos/backtext_1.5.0_macos_arm64.app.zip
+            dist-macos/backtext_1.5.1_macos_arm64.dmg
+            dist-macos/backtext_1.5.1_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.5.0
+    name: Publish GitHub Release v1.5.1
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -321,37 +321,37 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.5.0
+          name: backtext-macos-apple-silicon-arm64-v1.5.1
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.5.0
+      - name: Publish / Update GitHub Release v1.5.1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.5.0 — NVIDIA Nemotron 3.5 Speech (Lokal 0.6B Metal + Cloud 30B via OpenRouter) (`arm64` · M1–M5 Pro/Max)' \
+            '## backtext v1.5.1 — Fix für getrennte Wörter in Transkripten & gehärteter Nemotron-Server (`arm64` · M1–M5 Pro/Max)' \
             '' \
-            '### Neu & Verbessert in v1.5.0' \
-            '- **NVIDIA Nemotron 3.5 Transcribe (30B-A4B MoE) über OpenRouter:** Direkt als Cloud-STT-Provider auswählbar — nutzt deinen bestehenden OpenRouter-Schlüssel (~6 ct/Std., 40 Sprachen inkl. Deutsch & Fachglossar-Prompting, automatischer Minimal-Payload-Fallback bei Provider-Eigenheiten).' \
-            '- **Optionaler Post-Recording Studio-Pass (Hybrid-Workflow):** Live 100 % lokal & verzögerungsfrei transkribieren (Whisper oder lokales Nemotron 0.6B), und nach Aufnahmeende veredelt **NVIDIA Nemotron 3.5 Transcribe (30B)** automatisch die komplette System- & Mikrofonspur inkl. Fachglossar — direkt vor der neuronalen WeSpeaker-CoreML-Sprechertrennung und KI-Zusammenfassung.' \
-            '- **Lokal & Offline — NVIDIA Nemotron 3.5 ASR Streaming 0.6B (Apple Metal):** Fest gebündeltes, statisch gelinktes `crispasr` Apple-Metal-Binary (`v0.8.55`, Zero Extra-Dylibs) mit persistentem Warm-Server, Fachglossar-Hotwords, nativer Interpunktion & Wort-Zeitstempeln. 1-Klick-Download des verifizierten F16-Referenzmodells (~1,23 GB) direkt unter **Einstellungen → Lokale Modelle**.' \
+            '### Behoben in v1.5.1' \
+            '- **Keine zerstückelten Wörter mehr (`D ikt ier fun ktion`, `fle iß ig`, `zug ange`, `M ails`, `3. 5`):** `split_whisper_segment_with_words` unterscheidet jetzt zuverlässig zwischen BPE/SentencePiece-Subword-Token-Arrays (z. B. `whisper-server`, wo Wortanfänge durch führendes Leerzeichen/`▁` markiert sind) und Ganzwort-Arrays (`crispasr` / OpenAI / OpenRouter). Folge-Subwords werden nahtlos ohne Leerzeichen zusammengesetzt, Pausen-Splits erfolgen niemals mitten im Wort, und ein zusätzlicher Wortzahl-Abgleich mit `seg["text"]` verhindert Leerzeichen-Artefakte dauerhaft.' \
+            '- **Gehärteter Kaltstart für lokale STT-Server (`crispasr` & `whisper-server`):** Explizites `ready`-Tracking verhindert HTTP-503-Fallbacks, falls eine Live-Diktat-Vorschau während des ersten Metal-Modell-Ladevorgangs abgebrochen wird; das Kaltstart-Timeout für das 1,23 GB Nemotron-F16-Modell wurde auf 35 s erhöht.' \
+            '- **Saubere RAM-Freigabe beim Provider-Wechsel:** Beim Umschalten des STT-Providers unter **Einstellungen → KI & Zugänge** wird der jeweils nicht mehr genutzte lokale STT-Server sofort beendet.' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → Release Notes lesen → **„v1.5.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.5.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.5.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.5.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.5.0_macos_arm64.dmg \
-              dist-macos/backtext_1.5.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.5.1 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.5.1_macos_arm64.dmg`** installieren.')
+          if gh release view v1.5.1 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.5.1 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.5.1_macos_arm64.dmg \
+              dist-macos/backtext_1.5.1_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.5.0 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.5.1 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.5.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.5.0_macos_arm64.dmg \
-              dist-macos/backtext_1.5.0_macos_arm64.app.zip \
+            gh release create v1.5.1 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.5.1_macos_arm64.dmg \
+              dist-macos/backtext_1.5.1_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.5.0 — NVIDIA Nemotron 3.5 Speech (0.6B Lokal + 30B OpenRouter)" \
+              --title "backtext v1.5.1 — Fix für getrennte Wörter & gehärteter Nemotron-Server" \
               --notes "$NOTES"
           fi
 

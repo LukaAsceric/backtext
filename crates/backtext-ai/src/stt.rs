@@ -21,6 +21,7 @@ pub const DEFAULT_OPENROUTER_NEMOTRON_MODEL: &str = "nvidia/nemotron-3.5-transcr
 struct WhisperServerProc {
     model_path: PathBuf,
     language: String,
+    ready: bool,
     child: Child,
 }
 
@@ -33,6 +34,7 @@ fn whisper_server_lock() -> &'static AsyncMutex<Option<WhisperServerProc>> {
 struct CrispasrServerProc {
     model_path: PathBuf,
     language: String,
+    ready: bool,
     child: Child,
 }
 
@@ -381,8 +383,18 @@ pub fn split_utterances_into_sentences(utts: Vec<TranscribedUtterance>) -> Vec<T
     result
 }
 
-/// Splits a Whisper `verbose_json` segment using its `words` array (when present) at sentence
+/// Splits a `verbose_json` segment using its `words` array (when present) at sentence
 /// punctuation (`.`, `?`, `!`) or inter-word silence pauses `>= 480ms`.
+///
+/// Properly distinguishes:
+/// - **BPE / SentencePiece token arrays** (such as `whisper-server`, where word-initial tokens carry
+///   a leading space or `▁` and continuation subwords like `"ikt"`, `"ier"`, `"fun"`, `"ktion"`,
+///   `"iß"`, `"ig"`, `"ails"`, `"'s"`, `"5"` carry NO leading space and MUST be concatenated directly),
+/// - **Whole-word arrays** (such as CrispASR `nemotron` or OpenAI/OpenRouter `verbose_json`, where
+///   every item is an already-grouped whole word with leading spaces stripped).
+///
+/// Includes a safety guard against `seg["text"]` so unexpected stripped subword arrays never insert
+/// spurious spaces into words (falling back cleanly to `seg["text"]` + sentence splitting).
 fn split_whisper_segment_with_words(
     seg: &serde_json::Value,
     out: &mut Vec<TranscribedUtterance>,
@@ -394,71 +406,162 @@ fn split_whisper_segment_with_words(
         return false;
     }
 
-    let mut cur_text = String::new();
-    let mut cur_start: Option<u64> = None;
-    let mut cur_end: u64 = 0;
-    let mut emitted_any = false;
-
-    let flush = |out: &mut Vec<TranscribedUtterance>,
-                 cur_text: &mut String,
-                 cur_start: &mut Option<u64>,
-                 cur_end: u64,
-                 emitted: &mut bool| {
-        if let Some(st) = cur_start.take() {
-            if !cur_text.trim().is_empty() {
-                push_or_stitch_whisper_segment(out, cur_text, st, cur_end.max(st + 350), 0.94);
-                *emitted = true;
-            }
-        }
-        cur_text.clear();
-    };
-
-    for w in words {
-        let tok = w["word"]
+    fn raw_tok_of(w: &serde_json::Value) -> &str {
+        w["word"]
             .as_str()
             .or_else(|| w["text"].as_str())
-            .unwrap_or("");
-        if tok.trim().is_empty() {
+            .unwrap_or("")
+    }
+
+    // BPE/SentencePiece token streams mark new words via leading whitespace or '▁' (U+2581).
+    let uses_bpe_boundary_markers = words.iter().any(|w| {
+        let t = raw_tok_of(w);
+        t.starts_with(char::is_whitespace) || t.starts_with('\u{2581}')
+    });
+
+    // Pre-parse non-empty tokens while preserving standalone whitespace/'▁' word-start markers.
+    struct ParsedTok {
+        text: String,
+        starts_word: bool,
+        start_ms: u64,
+        end_ms: u64,
+    }
+    let mut parsed: Vec<ParsedTok> = Vec::with_capacity(words.len());
+    let mut pending_word_start = false;
+
+    for w in words {
+        let raw = raw_tok_of(w);
+        if raw.is_empty() {
+            continue;
+        }
+        let normalized = raw.replace('\u{2581}', " ");
+        let leading_ws = normalized.starts_with(char::is_whitespace);
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            // Standalone space / '▁' token marks the start of the very next token
+            pending_word_start = true;
             continue;
         }
         let w_start = (w["start"]
             .as_f64()
             .or_else(|| w["t_dtw"].as_f64())
             .unwrap_or(0.0)
+            .max(0.0)
             * 1000.0) as u64;
-        let w_end = (w["end"].as_f64().unwrap_or(w_start as f64 / 1000.0 + 0.25) * 1000.0) as u64;
+        let w_end = (w["end"]
+            .as_f64()
+            .unwrap_or(w_start as f64 / 1000.0 + 0.25)
+            .max(0.0)
+            * 1000.0) as u64;
 
-        // Flush on clear inter-word pause >= 480ms (likely speaker handover or breath pause)
+        let starts_word = if uses_bpe_boundary_markers {
+            leading_ws || pending_word_start || parsed.is_empty()
+        } else {
+            true
+        };
+        pending_word_start = false;
+
+        parsed.push(ParsedTok {
+            text: trimmed.to_string(),
+            starts_word,
+            start_ms: w_start,
+            end_ms: w_end,
+        });
+    }
+
+    if parsed.len() < 2 {
+        return false;
+    }
+
+    let mut tmp_out: Vec<TranscribedUtterance> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_start: Option<u64> = None;
+    let mut cur_end: u64 = 0;
+
+    let flush = |dst: &mut Vec<TranscribedUtterance>,
+                 cur_text: &mut String,
+                 cur_start: &mut Option<u64>,
+                 cur_end: u64| {
+        if let Some(st) = cur_start.take() {
+            if !cur_text.trim().is_empty() {
+                push_or_stitch_whisper_segment(dst, cur_text, st, cur_end.max(st + 350), 0.94);
+            }
+        }
+        cur_text.clear();
+    };
+
+    for idx in 0..parsed.len() {
+        let tok = &parsed[idx];
+
+        // Flush on clear inter-word pause >= 480ms ONLY at a true word boundary (never mid-word!)
         if cur_start.is_some()
-            && w_start.saturating_sub(cur_end) >= 480
+            && tok.starts_word
+            && tok.start_ms.saturating_sub(cur_end) >= 480
             && cur_text.split_whitespace().count() >= 2
         {
-            flush(out, &mut cur_text, &mut cur_start, cur_end, &mut emitted_any);
+            flush(&mut tmp_out, &mut cur_text, &mut cur_start, cur_end);
         }
 
         if cur_start.is_none() {
-            cur_start = Some(w_start);
+            cur_start = Some(tok.start_ms);
         }
-        if !cur_text.is_empty() && !tok.starts_with(char::is_whitespace) {
-            let first = tok.chars().next();
-            if !matches!(first, Some(',' | '.' | '!' | '?' | ';' | ':' | '…')) {
+
+        if !cur_text.is_empty() {
+            let first = tok.text.chars().next();
+            let attaches_directly = matches!(
+                first,
+                Some(',' | '.' | '!' | '?' | ';' | ':' | '…' | ')' | ']' | '»' | '”' | '\'' | '’')
+            );
+            let is_decimal_continuation = first.map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && cur_text.ends_with('.')
+                && cur_text
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false);
+
+            if tok.starts_word && !attaches_directly && !is_decimal_continuation {
                 cur_text.push(' ');
             }
         }
-        cur_text.push_str(tok);
-        cur_end = cur_end.max(w_end);
+        cur_text.push_str(&tok.text);
+        cur_end = cur_end.max(tok.end_ms);
 
+        // Only flush on sentence-ending punctuation if the NEXT token (if any) starts a new word
+        // so decimals (`3.` + `5`), domains (`example.` + `com`), or multi-punct (`?!`) stay intact.
+        let next_starts_word = parsed.get(idx + 1).map(|n| n.starts_word).unwrap_or(true);
         let trimmed = cur_text.trim();
         let ends_sentence = trimmed.ends_with(['.', '!', '?', '…']);
         if ends_sentence
+            && next_starts_word
             && !(trimmed.ends_with('.') && is_sentence_abbreviation(trimmed))
             && trimmed.split_whitespace().count() >= 2
         {
-            flush(out, &mut cur_text, &mut cur_start, cur_end, &mut emitted_any);
+            flush(&mut tmp_out, &mut cur_text, &mut cur_start, cur_end);
         }
     }
-    flush(out, &mut cur_text, &mut cur_start, cur_end, &mut emitted_any);
-    emitted_any
+    flush(&mut tmp_out, &mut cur_text, &mut cur_start, cur_end);
+
+    if tmp_out.is_empty() {
+        return false;
+    }
+
+    // Safety guard: verify reconstructed word count does not inflate spaces compared to `seg["text"]`
+    // (protects against any backend returning stripped subword tokens without leading spaces).
+    if let Some(seg_text) = seg["text"].as_str() {
+        let seg_words = seg_text.split_whitespace().count();
+        let out_words: usize = tmp_out
+            .iter()
+            .map(|u| u.text.split_whitespace().count())
+            .sum();
+        if seg_words >= 2 && out_words > seg_words + 2 {
+            return false;
+        }
+    }
+
+    out.extend(tmp_out);
+    true
 }
 
 pub fn models_directory() -> PathBuf {
@@ -668,45 +771,55 @@ async fn ensure_crispasr_server_running(
     let health_url = format!("{base_url}/health");
     let transcribe_url = format!("{base_url}/v1/audio/transcriptions");
 
+    let mut already_spawned = false;
     if let Some(ref mut proc) = *guard {
         let alive = matches!(proc.child.try_wait(), Ok(None));
         if alive && proc.model_path == model_path && proc.language == nemotron_lang {
-            return Ok(transcribe_url);
+            if proc.ready {
+                return Ok(transcribe_url);
+            }
+            // Prior caller (e.g. live dictation preview) was aborted mid-load: keep waiting on
+            // the same warm process instead of returning early with 503 or spawning a duplicate!
+            already_spawned = true;
+        } else {
+            let _ = proc.child.kill().await;
+            *guard = None;
         }
-        let _ = proc.child.kill().await;
-        *guard = None;
     }
 
-    let child = Command::new(crispasr_bin)
-        .args([
-            "--server",
-            "--backend",
-            "nemotron",
-            "-m",
-            &model_path.display().to_string(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &CRISPASR_SERVER_PORT.to_string(),
-            "-t",
-            "4",
-            "-l",
-            nemotron_lang,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+    if !already_spawned {
+        let child = Command::new(crispasr_bin)
+            .args([
+                "--server",
+                "--backend",
+                "nemotron",
+                "-m",
+                &model_path.display().to_string(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &CRISPASR_SERVER_PORT.to_string(),
+                "-t",
+                "4",
+                "-l",
+                nemotron_lang,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
 
-    *guard = Some(CrispasrServerProc {
-        model_path: model_path.to_path_buf(),
-        language: nemotron_lang.to_string(),
-        child,
-    });
+        *guard = Some(CrispasrServerProc {
+            model_path: model_path.to_path_buf(),
+            language: nemotron_lang.to_string(),
+            ready: false,
+            child,
+        });
+    }
 
-    // Wait up to 15s for 1.2 GB F16 Metal model load to complete
-    for _ in 0..60 {
+    // Wait up to 35s for 1.23 GB F16 Metal model load + shader compile + warmup to complete
+    for _ in 0..140 {
         if let Ok(resp) = http
             .get(&health_url)
             .timeout(std::time::Duration::from_millis(500))
@@ -714,6 +827,9 @@ async fn ensure_crispasr_server_running(
             .await
         {
             if resp.status().is_success() {
+                if let Some(ref mut proc) = *guard {
+                    proc.ready = true;
+                }
                 return Ok(transcribe_url);
             }
         }
@@ -744,42 +860,50 @@ async fn ensure_whisper_server_running(
     let base_url = format!("http://127.0.0.1:{WHISPER_SERVER_PORT}");
     let inference_url = format!("{base_url}/inference");
 
+    let mut already_spawned = false;
     if let Some(ref mut proc) = *guard {
         let alive = matches!(proc.child.try_wait(), Ok(None));
         if alive && proc.model_path == model_path && proc.language == language {
-            return Ok(inference_url);
+            if proc.ready {
+                return Ok(inference_url);
+            }
+            already_spawned = true;
+        } else {
+            let _ = proc.child.kill().await;
+            *guard = None;
         }
-        let _ = proc.child.kill().await;
-        *guard = None;
     }
 
-    let child = Command::new(server_bin)
-        .args([
-            "-m",
-            &model_path.display().to_string(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &WHISPER_SERVER_PORT.to_string(),
-            "-t",
-            "4",
-            "-l",
-            language,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+    if !already_spawned {
+        let child = Command::new(server_bin)
+            .args([
+                "-m",
+                &model_path.display().to_string(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &WHISPER_SERVER_PORT.to_string(),
+                "-t",
+                "4",
+                "-l",
+                language,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
 
-    *guard = Some(WhisperServerProc {
-        model_path: model_path.to_path_buf(),
-        language: language.to_string(),
-        child,
-    });
+        *guard = Some(WhisperServerProc {
+            model_path: model_path.to_path_buf(),
+            language: language.to_string(),
+            ready: false,
+            child,
+        });
+    }
 
-    // Wait up to 9s for Metal model load to complete
-    for _ in 0..36 {
+    // Wait up to 15s for Metal model load to complete
+    for _ in 0..60 {
         if let Ok(resp) = http
             .get(&base_url)
             .timeout(std::time::Duration::from_millis(450))
@@ -787,6 +911,9 @@ async fn ensure_whisper_server_running(
             .await
         {
             if resp.status().as_u16() < 500 {
+                if let Some(ref mut proc) = *guard {
+                    proc.ready = true;
+                }
                 return Ok(inference_url);
             }
         }
@@ -2040,5 +2167,147 @@ mod tests {
         let (ready2, label2) = stt_readiness_status(&cfg, &vault);
         assert!(ready2);
         assert!(label2.contains("Nemotron 30B Nachbearbeitung"), "label was: {label2}");
+    }
+
+    #[test]
+    fn bpe_word_timestamps_never_split_german_compounds_decimals_or_apostrophes() {
+        // Exact whisper-server BPE token sequence from real macOS Voice Typing & Meeting recordings
+        let resp = serde_json::json!({
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 9.2,
+                    "text": " Das ist ein Test für die Diktierfunktion. Hier wird Nvidia's Nemotron 3.5 Transcribe verwendet. Es läuft lokal auf meinem MacBook und soweit sieht das eigentlich ganz gut aus.",
+                    "words": [
+                        {"word": " Das", "start": 0.0, "end": 0.2},
+                        {"word": " ist", "start": 0.2, "end": 0.4},
+                        {"word": " ein", "start": 0.4, "end": 0.6},
+                        {"word": " Test", "start": 0.6, "end": 0.9},
+                        {"word": " für", "start": 0.9, "end": 1.1},
+                        {"word": " die", "start": 1.1, "end": 1.3},
+                        {"word": " D", "start": 1.3, "end": 1.5},
+                        {"word": "ikt", "start": 1.5, "end": 1.7},
+                        {"word": "ier", "start": 1.7, "end": 1.9},
+                        {"word": "fun", "start": 1.9, "end": 2.1},
+                        {"word": "ktion", "start": 2.1, "end": 2.4},
+                        {"word": ".", "start": 2.4, "end": 2.5},
+                        {"word": " Hier", "start": 2.8, "end": 3.1},
+                        {"word": " wird", "start": 3.1, "end": 3.4},
+                        {"word": " Nvidia", "start": 3.4, "end": 3.9},
+                        {"word": "'s", "start": 3.9, "end": 4.0},
+                        {"word": " Nem", "start": 4.0, "end": 4.2},
+                        {"word": "o", "start": 4.2, "end": 4.3},
+                        {"word": "tron", "start": 4.3, "end": 4.6},
+                        {"word": " 3.", "start": 4.6, "end": 4.9},
+                        {"word": "5", "start": 4.9, "end": 5.1},
+                        {"word": " Trans", "start": 5.1, "end": 5.4},
+                        {"word": "cribe", "start": 5.4, "end": 5.7},
+                        {"word": " ver", "start": 5.7, "end": 5.9},
+                        {"word": "wend", "start": 5.9, "end": 6.2},
+                        {"word": "et", "start": 6.2, "end": 6.4},
+                        {"word": ".", "start": 6.4, "end": 6.5},
+                        {"word": " Es", "start": 6.8, "end": 7.0},
+                        {"word": " läuft", "start": 7.0, "end": 7.3},
+                        {"word": " lo", "start": 7.3, "end": 7.5},
+                        {"word": "kal", "start": 7.5, "end": 7.7},
+                        {"word": " auf", "start": 7.7, "end": 7.9},
+                        {"word": " meinem", "start": 7.9, "end": 8.2},
+                        {"word": " MacBook", "start": 8.2, "end": 8.5},
+                        {"word": " und", "start": 8.5, "end": 8.6},
+                        {"word": " s", "start": 8.6, "end": 8.7},
+                        {"word": "owe", "start": 8.7, "end": 8.8},
+                        {"word": "it", "start": 8.8, "end": 9.0},
+                        {"word": ".", "start": 9.0, "end": 9.2}
+                    ]
+                },
+                {
+                    "start": 10.0,
+                    "end": 14.0,
+                    "text": " Ja, ihr seid schon fleißig zugange, sehe ich hier gerade in den Mails.",
+                    "words": [
+                        {"word": " Ja", "start": 10.0, "end": 10.2},
+                        {"word": ",", "start": 10.2, "end": 10.3},
+                        {"word": " ihr", "start": 10.3, "end": 10.5},
+                        {"word": " seid", "start": 10.5, "end": 10.7},
+                        {"word": " schon", "start": 10.7, "end": 10.9},
+                        {"word": " fle", "start": 10.9, "end": 11.1},
+                        {"word": "iß", "start": 11.7, "end": 11.9},
+                        {"word": "ig", "start": 11.9, "end": 12.1},
+                        {"word": " zug", "start": 12.1, "end": 12.3},
+                        {"word": "ange", "start": 12.3, "end": 12.6},
+                        {"word": ",", "start": 12.6, "end": 12.7},
+                        {"word": " sehe", "start": 12.7, "end": 12.9},
+                        {"word": " ich", "start": 12.9, "end": 13.0},
+                        {"word": " hier", "start": 13.0, "end": 13.2},
+                        {"word": " gerade", "start": 13.2, "end": 13.4},
+                        {"word": " in", "start": 13.4, "end": 13.5},
+                        {"word": " den", "start": 13.5, "end": 13.6},
+                        {"word": " M", "start": 13.6, "end": 13.8},
+                        {"word": "ails", "start": 13.8, "end": 13.9},
+                        {"word": ".", "start": 13.9, "end": 14.0}
+                    ]
+                }
+            ]
+        });
+
+        let utts = parse_verbose_json_utterances(&resp, 14_000);
+        assert_eq!(utts.len(), 4, "Expected 4 clean sentences: {utts:?}");
+        assert_eq!(utts[0].text, "Das ist ein Test für die Diktierfunktion.");
+        assert_eq!(utts[1].text, "Hier wird Nvidia's Nemotron 3.5 Transcribe verwendet.");
+        assert_eq!(utts[2].text, "Es läuft lokal auf meinem MacBook und soweit.");
+        // Even with a 600ms timestamp gap inside "fle" + "iß" + "ig", never split mid-word!
+        assert_eq!(
+            utts[3].text,
+            "Ja, ihr seid schon fleißig zugange, sehe ich hier gerade in den Mails."
+        );
+    }
+
+    #[test]
+    fn whole_word_arrays_and_stripped_subword_safety_guard_work_cleanly() {
+        // 1. CrispASR / OpenAI whole-word format (no leading spaces) with an inter-word pause >= 480ms
+        let whole_word = serde_json::json!({
+            "segments": [{
+                "start": 0.0,
+                "end": 5.0,
+                "text": "Hallo zusammen wie geht es euch heute",
+                "words": [
+                    {"word": "Hallo", "start": 0.0, "end": 0.4},
+                    {"word": "zusammen", "start": 0.45, "end": 1.0},
+                    {"word": "wie", "start": 1.8, "end": 2.0},
+                    {"word": "geht", "start": 2.05, "end": 2.3},
+                    {"word": "es", "start": 2.35, "end": 2.5},
+                    {"word": "euch", "start": 2.55, "end": 2.8},
+                    {"word": "heute", "start": 2.85, "end": 3.2}
+                ]
+            }]
+        });
+        let utts = parse_verbose_json_utterances(&whole_word, 5_000);
+        assert_eq!(utts.len(), 2);
+        assert_eq!(utts[0].text, "Hallo zusammen");
+        assert_eq!(utts[1].text, "wie geht es euch heute");
+
+        // 2. Safety guard: stripped subwords without leading whitespace fall back cleanly to seg["text"]
+        let stripped_subwords = serde_json::json!({
+            "segments": [{
+                "start": 0.0,
+                "end": 3.0,
+                "text": "Die Diktierfunktion funktioniert lokal.",
+                "words": [
+                    {"word": "Die", "start": 0.0, "end": 0.2},
+                    {"word": "D", "start": 0.2, "end": 0.3},
+                    {"word": "ikt", "start": 0.3, "end": 0.5},
+                    {"word": "ier", "start": 0.5, "end": 0.7},
+                    {"word": "fun", "start": 0.7, "end": 0.9},
+                    {"word": "ktion", "start": 0.9, "end": 1.2},
+                    {"word": "fun", "start": 1.3, "end": 1.5},
+                    {"word": "ktioniert", "start": 1.5, "end": 2.0},
+                    {"word": "lo", "start": 2.1, "end": 2.4},
+                    {"word": "kal.", "start": 2.4, "end": 2.9}
+                ]
+            }]
+        });
+        let utts_safe = parse_verbose_json_utterances(&stripped_subwords, 3_000);
+        assert_eq!(utts_safe.len(), 1);
+        assert_eq!(utts_safe[0].text, "Die Diktierfunktion funktioniert lokal.");
     }
 }

@@ -3152,6 +3152,12 @@ impl AppController {
                 let settings: AiProviderSettings =
                     serde_json::from_value(args.get("settings").cloned().unwrap_or_default())?;
                 self.storage.save_ai_settings(&settings)?;
+                if settings.stt_provider != "local_whisper" {
+                    stop_whisper_server().await;
+                }
+                if settings.stt_provider != "local_nemotron" {
+                    stop_crispasr_server().await;
+                }
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
             }
             "invoke_mcp_inspector" => {
