@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.7.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) v1.8.0 .dmg & .app.zip
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
@@ -293,18 +293,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.7.0 wurde erfolgreich gestartet!"' \
+            'echo "backtext v1.8.0 wurde erfolgreich gestartet!"' \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.7.0_macos_arm64.dmg
+            dist-macos/backtext_1.8.0_macos_arm64.dmg
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.7.0_macos_arm64.app.zip
+            dist-macos/backtext_1.8.0_macos_arm64.app.zip
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -312,14 +312,14 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.7.0
+          name: backtext-macos-apple-silicon-arm64-v1.8.0
           path: |
-            dist-macos/backtext_1.7.0_macos_arm64.dmg
-            dist-macos/backtext_1.7.0_macos_arm64.app.zip
+            dist-macos/backtext_1.8.0_macos_arm64.dmg
+            dist-macos/backtext_1.8.0_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.7.0
+    name: Publish GitHub Release v1.8.0
     runs-on: ubuntu-24.04
     needs: [verify-rust-and-ui, build-macos-bundle]
     if: github.ref == 'refs/heads/main'
@@ -327,37 +327,39 @@ jobs:
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.7.0
+          name: backtext-macos-apple-silicon-arm64-v1.8.0
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.7.0
+      - name: Publish / Update GitHub Release v1.8.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES=$(printf '%s\n' \
-            '## backtext v1.7.0 — Aufgeräumte Einstellungen, Flexible Shortcuts (Doppelklick & Gedrückt halten) & Sprecher-Combobox (`arm64` · M1–M5)' \
+            '## backtext v1.8.0 — Interaktiver Setup-Guide, Live-Granola-Import, Sofort-Löschen & Clipboard-schonendes Voice Typing (`arm64` · M1–M5)' \
             '' \
-            '### Neu in v1.7.0' \
-            '- **Komplett neu strukturierte Einstellungen mit klarer Zwischenebene:** Statt einer überladenen Tab-Leiste gibt es jetzt links eine ruhig gruppierte Navigation (**KI & Sprache**, **Aufnahme & Schutz**, **System & Agenten**) und innerhalb jeder Seite klare Unter-Tabs (z. B. *KI & Zugänge → KI-Router & Suche | API-Schlüssel | Abo-CLIs & Ollama*; *Spracherkennung → High-Accuracy (Metal) | Whisper.cpp (Metal) | Stimmprofile*; *Diktieren & Shortcuts → Auslöser & Shortcuts | KI-Feinschliff & Verlauf*; *MCP-Server → Zugriffsrichtlinien | Client-Einrichtung | Audit-Log*). Alle LLM-Provider inkl. Ollama leben nun vereint unter **KI & Zugänge**, und die gesamte Spracherkennung inkl. Live-Segment-Fenster an einer Stelle unter **Spracherkennung**.' \
-            '- **Flexible Shortcuts inkl. Doppelklick-Modifier & Push-to-Talk:** Für Diktieren und Hover-Assistant stehen jetzt neben Tastenkombinationen auch **Modifier-Auslöser** wie **`2× ⌥ Option`**, **`⌥ Option`**, **`2× ⌘ Command`**, **`2× ⌃ Control`** und **`Fn`** sowie ein **Live-Tasten-Recorder** bereit. Zusätzlich lässt sich für Voice Typing direkt zwischen **Antippen (Start / Stopp)** und **Gedrückt halten (Push-to-Talk)** wählen — nativ umgesetzt via macOS `CGEventTap` ohne Fehlauslösungen bei normalen Zeichen wie `⌥+L` (`@`).' \
-            '- **Intuitive Sprecher-Zuordnung per Such- & Anlage-Combobox:** In Meetings wurde der überladene Bereich *„Bekannten Kontakt hinzufügen“* entfernt. Sowohl im Teilnehmer-Popover als auch direkt per Klick auf einen Sprecher-Badge im Transkript öffnet sich nun eine **durchsuchbare Combobox**, mit der bestehende Kontakte sofort gefunden (inkl. Stimmprofil-Badge) oder neue Kontakte per Name oder E-Mail (inkl. automatischer Namens- & Firmen-Erkennung) direkt angelegt und dem Sprecher zugeordnet werden.' \
+            '### Neu in v1.8.0' \
+            '- **Interaktiver Setup-Guide:** Geführte 7-Schritte-Tour mit Live-Statuserkennung für offene Einrichtungsschritte (macOS-Berechtigungen, KI-Anbieter, Spracherkennung, Voice Typing, Stimmprofil & Meetings), automatischer Navigation zum jeweiligen Zielbereich, nicht-blockierendem Spotlight-Highlight und direkten Aktions-Buttons. Beim ersten Start automatisch aktiv und jederzeit über die Sidebar (**Setup-Guide**) oder **Einstellungen → System** abrufbar.' \
+            '- **Granola-Import mit Live-Status & korrekter Feldzuordnung:** Läuft komplett im Hintergrund ohne UI-Freeze, zeigt Live-Fortschritt (Prozentbalken, aktueller Meeting-Titel, Zähler) und mappt offizielle Granola-CSV-Spalten (`document_title`, `document_created`, `document_summary`, `document_transcript`, `people`), PostgreSQL-Zeitstempel, `cache-v3.json`-Kalenderdaten sowie Multi-Speaker-Transkripte zuverlässig.' \
+            '- **Blitzschnelles Löschen von Meetings:** Indexierte FTS5-`rowid`-Löschung in einer einzigen SQLite-Transaktion, Hintergrund-Bereinigung von Audio-Ordnern und sofortiges optimistisches UI-Update reduzieren die Löschdauer von mehreren Sekunden auf wenige Millisekunden.' \
+            '- **Kürzere STT-Startlatenz & geschützte Zwischenablage:** Ein vorgewärmter `dictation-daemon` (ohne aktives Mikrofon im Leerlauf), ein 512-Frame-Audio-Tap und sofortiger Capture-Start verkürzen die Zeit bis zur Aufnahme deutlich. Beim Einfügen sichert `clipboard-guard` alle `NSPasteboardItem`-Datentypen (Text, Bilder, Dateien, RTF/HTML), markiert Voice-Typing-Text als transient und stellt die originale Zwischenablage exakt wieder her.' \
+            '- **Meeting-UX verfeinert:** Neue Built-in-Vorlage **„Ausführliches Meeting“**, Anzeige der **Meeting-Dauer** statt der Segmentanzahl in der Meetingliste und bereinigte Versions-Verlauf-Leiste (nur noch der `Verlauf (N)`-Button).' \
             '' \
             '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.7.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.7.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.7.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.7.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.7.0_macos_arm64.dmg \
-              dist-macos/backtext_1.7.0_macos_arm64.app.zip \
+            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.8.0 installieren & neu starten“**.' \
+            '- Oder manuell über **`backtext_1.8.0_macos_arm64.dmg`** installieren.')
+          if gh release view v1.8.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.8.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.8.0_macos_arm64.dmg \
+              dist-macos/backtext_1.8.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
               --clobber
-            gh release edit v1.7.0 -R "${{ github.repository }}" --notes "$NOTES"
+            gh release edit v1.8.0 -R "${{ github.repository }}" --notes "$NOTES"
           else
-            gh release create v1.7.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.7.0_macos_arm64.dmg \
-              dist-macos/backtext_1.7.0_macos_arm64.app.zip \
+            gh release create v1.8.0 -R "${{ github.repository }}" \
+              dist-macos/backtext_1.8.0_macos_arm64.dmg \
+              dist-macos/backtext_1.8.0_macos_arm64.app.zip \
               dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.7.0 — Aufgeräumte Einstellungen, Flexible Shortcuts & Sprecher-Combobox" \
+              --title "backtext v1.8.0 — Interaktiver Setup-Guide, Live-Granola-Import & schnelleres Voice Typing" \
               --notes "$NOTES"
           fi
 

@@ -84,6 +84,18 @@ pub enum BacktextEvent {
         message: String,
         error: Option<String>,
     },
+    GranolaImportProgress {
+        stage: String,
+        current_meeting: usize,
+        total_meetings: usize,
+        imported_meetings: usize,
+        skipped_duplicates: usize,
+        imported_segments: usize,
+        #[serde(default)]
+        current_title: Option<String>,
+        progress_pct: u8,
+        message: String,
+    },
 }
 
 #[derive(Clone)]

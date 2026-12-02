@@ -27,6 +27,13 @@ pub fn spawn_background_daemon(controller: AppController) {
             t.poll_interval_secs = 4;
         });
 
+        // Pre-warm the persistent dictation worker so the first Voice Typing press starts listening in ~30ms
+        // (keeps microphone hardware completely OFF until triggered).
+        let warmup_sensors = controller.sensors.clone();
+        tokio::spawn(async move {
+            warmup_sensors.warmup_dictation().await;
+        });
+
         let mut interval = tokio::time::interval(Duration::from_secs(4));
         // Skip burst catch-up ticks if laptop wakes from sleep
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

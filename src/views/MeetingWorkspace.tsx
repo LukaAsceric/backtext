@@ -210,6 +210,62 @@ function chronologicalBucket(
   return { key: 'older', label: lang === 'de' ? 'Älter' : 'Older', order: 4 };
 }
 
+function formatHumanDuration(durationMs: number, lang: Language): string {
+  const totalSecs = Math.max(1, Math.round(durationMs / 1000));
+  if (totalSecs < 60) {
+    return lang === 'de' ? `${totalSecs} Sek.` : `${totalSecs}s`;
+  }
+  const totalMins = Math.round(totalSecs / 60);
+  if (totalMins < 60) {
+    return lang === 'de' ? `${totalMins} Min.` : `${totalMins} min`;
+  }
+  const hours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (remMins === 0) {
+    return lang === 'de' ? `${hours} Std.` : `${hours}h`;
+  }
+  return lang === 'de' ? `${hours} Std. ${remMins} Min.` : `${hours}h ${remMins}m`;
+}
+
+function formatMeetingListDuration(
+  m: Meeting,
+  lang: Language,
+  recordingLevel: RecordingAudioLevel | null,
+): string {
+  if (m.status === 'live') {
+    if (recordingLevel && recordingLevel.meeting_id === m.id && recordingLevel.elapsed_secs > 0) {
+      return formatHumanDuration(recordingLevel.elapsed_secs * 1000, lang);
+    }
+    const startedMs = Date.parse(m.started_at);
+    if (!Number.isNaN(startedMs)) {
+      const elapsed = Date.now() - startedMs;
+      if (elapsed >= 1_000 && elapsed < 24 * 60 * 60 * 1000) {
+        return formatHumanDuration(elapsed, lang);
+      }
+    }
+    return lang === 'de' ? 'Läuft' : 'Live';
+  }
+
+  let durMs = typeof m.duration_ms === 'number' && m.duration_ms > 0 ? m.duration_ms : 0;
+  if (durMs <= 0 && m.ended_at) {
+    const startMs = Date.parse(m.started_at);
+    const endMs = Date.parse(m.ended_at);
+    if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs) {
+      const diff = endMs - startMs;
+      if (diff < 24 * 60 * 60 * 1000) {
+        durMs = diff;
+      }
+    }
+  }
+
+  if (m.status === 'scheduled') {
+    const base = lang === 'de' ? 'Geplant' : 'Scheduled';
+    return durMs > 0 ? `${base} · ${formatHumanDuration(durMs, lang)}` : base;
+  }
+
+  return durMs > 0 ? formatHumanDuration(durMs, lang) : '';
+}
+
 export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   lang,
   platform,
@@ -278,7 +334,6 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [enhancedSaveState, setEnhancedSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
 
   const noteRevisions: MeetingNoteRevision[] = selectedDetail?.note_revisions ?? [];
-  const latestRevision = noteRevisions[0] ?? null;
   const previewRevision = useMemo(
     () => (previewRevisionId ? noteRevisions.find((r) => r.id === previewRevisionId) ?? null : null),
     [noteRevisions, previewRevisionId],
@@ -939,11 +994,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                             ))}
                           </span>
                           <span>
-                            {m.transcript_count > 0
-                              ? `${m.transcript_count} Seg.`
-                              : m.status === 'scheduled'
-                                ? 'Geplant'
-                                : ''}
+                            {formatMeetingListDuration(m, lang, recordingLevel)}
                           </span>
                         </div>
                       </div>
@@ -1690,45 +1741,6 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       </button>
                     </div>
                   </div>
-
-                  {/* Active Revision Provenance Bar (collapses smoothly into Revisions panel when open) */}
-                  {latestRevision && !editingEnhanced && !showRevisions && (
-                    <div
-                      id="note-revision-current-meta"
-                      className="note-revision-meta-strip"
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => setShowRevisions(true)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setShowRevisions(true);
-                        }
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
-                        <span className="pill pill-sage" style={{ fontSize: 10.6, padding: '1px 7px' }}>
-                          v{latestRevision.version_number}
-                        </span>
-                        <span className="note-revision-model">
-                          {formatRevisionProvider(latestRevision.provider_model, lang)}
-                        </span>
-                        <span style={{ color: 'var(--text-tertiary)' }}>·</span>
-                        <span>{formatRevisionTimestamp(latestRevision.created_at, lang)}</span>
-                        {latestRevision.trigger_note && (
-                          <>
-                            <span style={{ color: 'var(--text-tertiary)' }}>·</span>
-                            <span style={{ color: 'var(--text-tertiary)' }}>{latestRevision.trigger_note}</span>
-                          </>
-                        )}
-                      </div>
-                      <span style={{ fontSize: 11.2, color: 'var(--text-tertiary)', flexShrink: 0 }}>
-                        {lang === 'de'
-                          ? `${noteRevisions.length} ${noteRevisions.length === 1 ? 'Version' : 'Versionen'}`
-                          : `${noteRevisions.length} ${noteRevisions.length === 1 ? 'version' : 'versions'}`}
-                      </span>
-                    </div>
-                  )}
 
                   {/* Collapsible AI Notes Version History Panel */}
                   {showRevisions && noteRevisions.length > 0 && (

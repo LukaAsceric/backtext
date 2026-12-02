@@ -5,6 +5,7 @@ import {
   Calendar,
   CheckCircle2,
   Command,
+  Compass,
   Cpu,
   Download,
   Keyboard,
@@ -52,6 +53,8 @@ export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'privacy' 
 interface SettingsViewProps {
   lang: Language;
   initialTab?: SettingsTab;
+  initialSubTab?: string;
+  initialNavNonce?: number;
   profile: UserProfile;
   permissions: PermissionStatus;
   telemetry: DaemonTelemetry;
@@ -85,6 +88,7 @@ interface SettingsViewProps {
   onDeleteCalendarFeed: (id: string) => Promise<void>;
   onSyncCalendars: () => Promise<void>;
   onOpenGranolaImport: () => void;
+  onOpenSetupGuide?: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallUpdate: (downloadUrl: string, assetName?: string | null) => Promise<void>;
@@ -247,6 +251,8 @@ function formatSizeMb(sizeMb: number): string {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   lang,
   initialTab,
+  initialSubTab,
+  initialNavNonce,
   profile,
   permissions,
   telemetry,
@@ -280,6 +286,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDeleteCalendarFeed,
   onSyncCalendars,
   onOpenGranolaImport,
+  onOpenSetupGuide,
   onToggleAutostart,
   onCheckUpdates,
   onInstallUpdate,
@@ -357,7 +364,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab);
-  }, [initialTab]);
+    if (!initialSubTab) return;
+    if (initialSubTab === 'router' || initialSubTab === 'keys' || initialSubTab === 'subscriptions') {
+      setAiSubTab(initialSubTab);
+    } else if (
+      initialSubTab === 'crispasr' ||
+      initialSubTab === 'whisper' ||
+      initialSubTab === 'voiceprints'
+    ) {
+      setAudioSubTab(initialSubTab);
+    } else if (initialSubTab === 'triggers' || initialSubTab === 'polish') {
+      setShortcutsSubTab(initialSubTab);
+    } else if (initialSubTab === 'recording' || initialSubTab === 'calendar') {
+      setMeetingsSubTab(initialSubTab);
+    } else if (initialSubTab === 'updates' || initialSubTab === 'permissions') {
+      setSystemSubTab(initialSubTab);
+    }
+  }, [initialTab, initialSubTab, initialNavNonce]);
 
   useEffect(() => {
     if (externalUpdateInfo) setLocalUpdateInfo(externalUpdateInfo);
@@ -2362,7 +2385,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <Download size={13} />
                   {lang === 'de' ? 'Updates & Start' : 'Updates & Startup'}
                   <span className="pill pill-sage" style={{ padding: '1px 6px', fontSize: 10 }}>
-                    v{updateInfo?.current_version ?? '1.7.0'}
+                    v{updateInfo?.current_version ?? '1.8.0'}
                   </span>
                 </button>
                 <button
@@ -2390,7 +2413,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <Download size={15} />
                       System & In-App-Updates
                     </span>
-                    <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.7.0'}</span>
+                    <span className="pill pill-sage">v{updateInfo?.current_version ?? '1.8.0'}</span>
                   </h2>
 
                   <label className="settings-toggle-row">
@@ -2516,6 +2539,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {onOpenSetupGuide && (
+                    <div
+                      className="transcript-row"
+                      id="settings-setup-guide-card"
+                      style={{
+                        flexDirection: 'row',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 12,
+                        background: 'var(--bg-surface-subtle)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <strong style={{ fontSize: 12.8 }}>
+                          {lang === 'de' ? 'Interaktiver Setup-Guide' : 'Interactive Setup Guide'}
+                        </strong>
+                        <span style={{ fontSize: 11.8, color: 'var(--text-secondary)' }}>
+                          {lang === 'de'
+                            ? 'Geführte Tour durch Berechtigungen, KI-Modelle, Voice Typing & Meetings.'
+                            : 'Guided tour through permissions, AI models, Voice Typing & meetings.'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        id="settings-open-setup-guide-btn"
+                        className="btn"
+                        style={{ flexShrink: 0 }}
+                        onClick={onOpenSetupGuide}
+                      >
+                        <Compass size={13} />
+                        {lang === 'de' ? 'Guide starten' : 'Launch Guide'}
+                      </button>
+                    </div>
+                  )}
 
                   {telemetry.demo_data_present && (
                     <div style={{ paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>

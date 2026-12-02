@@ -32,9 +32,24 @@ const FREEMAIL_DOMAINS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone)]
+pub struct GranolaImportProgressUpdate {
+    pub stage: String,
+    pub current_meeting: usize,
+    pub total_meetings: usize,
+    pub imported_meetings: usize,
+    pub skipped_duplicates: usize,
+    pub imported_segments: usize,
+    pub current_title: Option<String>,
+    pub progress_pct: u8,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
 struct ParsedAttendee {
     name: String,
     email: Option<String>,
+    company: Option<String>,
+    role: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,11 +100,54 @@ impl StorageEngine {
         files: &[GranolaImportFile],
         target_folder_id: Option<&str>,
     ) -> Result<GranolaImportResult> {
+        self.import_granola_files_with_progress(files, target_folder_id, |_| {})
+    }
+
+    /// Same as [`Self::import_granola_files`] with live progress callbacks and transactional batch writes
+    /// so large exports stream progress smoothly without freezing the UI.
+    pub fn import_granola_files_with_progress<F>(
+        &self,
+        files: &[GranolaImportFile],
+        target_folder_id: Option<&str>,
+        mut on_progress: F,
+    ) -> Result<GranolaImportResult>
+    where
+        F: FnMut(GranolaImportProgressUpdate),
+    {
         let mut parsed: Vec<ParsedGranolaMeeting> = Vec::new();
         let mut result = GranolaImportResult::default();
 
-        for file in files {
+        on_progress(GranolaImportProgressUpdate {
+            stage: "parsing".into(),
+            current_meeting: 0,
+            total_meetings: 0,
+            imported_meetings: 0,
+            skipped_duplicates: 0,
+            imported_segments: 0,
+            current_title: None,
+            progress_pct: 3,
+            message: format!(
+                "Analysiere {} Datei{}…",
+                files.len(),
+                if files.len() == 1 { "" } else { "en" }
+            ),
+        });
+
+        for (file_idx, file) in files.iter().enumerate() {
             let lower = file.name.to_lowercase();
+            let parse_pct = (4 + ((file_idx + 1) * 10 / files.len().max(1))).min(14) as u8;
+            on_progress(GranolaImportProgressUpdate {
+                stage: "parsing".into(),
+                current_meeting: 0,
+                total_meetings: parsed.len(),
+                imported_meetings: 0,
+                skipped_duplicates: 0,
+                imported_segments: 0,
+                current_title: Some(file.name.clone()),
+                progress_pct: parse_pct,
+                message: format!("Lese {}…", file.name),
+            });
+
             if lower.ends_with(".zip") {
                 let bytes = if let Some(ref b64) = file.content_base64 {
                     match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
@@ -152,12 +210,38 @@ impl StorageEngine {
             }
         }
 
-        if parsed.is_empty() && result.warnings.is_empty() {
-            result
-                .warnings
-                .push("Keine Granola-Meetings in den ausgewählten Dateien gefunden.".to_string());
+        if parsed.is_empty() {
+            if result.warnings.is_empty() {
+                result
+                    .warnings
+                    .push("Keine Granola-Meetings in den ausgewählten Dateien gefunden.".to_string());
+            }
+            on_progress(GranolaImportProgressUpdate {
+                stage: "done".into(),
+                current_meeting: 0,
+                total_meetings: 0,
+                imported_meetings: 0,
+                skipped_duplicates: 0,
+                imported_segments: 0,
+                current_title: None,
+                progress_pct: 100,
+                message: "Keine neuen Granola-Meetings gefunden.".into(),
+            });
             return Ok(result);
         }
+
+        let total_meetings = parsed.len();
+        on_progress(GranolaImportProgressUpdate {
+            stage: "importing".into(),
+            current_meeting: 0,
+            total_meetings,
+            imported_meetings: 0,
+            skipped_duplicates: 0,
+            imported_segments: 0,
+            current_title: None,
+            progress_pct: 15,
+            message: format!("{total_meetings} Meetings erkannt — starte Import…"),
+        });
 
         // Load existing meetings & folders for deduplication and folder reuse
         let existing_meetings = self.list_meetings()?;
@@ -194,8 +278,14 @@ impl StorageEngine {
         } else {
             profile.display_name.clone()
         };
+        let self_name_low = self_name.trim().to_lowercase();
+        let self_first_low = self_name_low
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
 
-        for item in parsed {
+        for (item_idx, item) in parsed.into_iter().enumerate() {
             let ext_key = item
                 .external_id
                 .as_deref()
@@ -207,12 +297,29 @@ impl StorageEngine {
                 .as_ref()
                 .map(|k| seen_ext_ids.contains(k))
                 .unwrap_or(false);
-            let is_dup_title_ts = seen_title_ts
-                .iter()
-                .any(|(t, t_ts)| t == &title_norm && (t_ts - ts).abs() <= 300);
+            let is_dup_title_ts = ext_key.is_none()
+                && seen_title_ts
+                    .iter()
+                    .any(|(t, t_ts)| t == &title_norm && (t_ts - ts).abs() <= 300);
 
             if is_dup_ext || is_dup_title_ts {
                 result.skipped_duplicates += 1;
+                let pct = (15 + ((item_idx + 1) * 83 / total_meetings.max(1))).min(98) as u8;
+                on_progress(GranolaImportProgressUpdate {
+                    stage: "importing".into(),
+                    current_meeting: item_idx + 1,
+                    total_meetings,
+                    imported_meetings: result.imported_meetings,
+                    skipped_duplicates: result.skipped_duplicates,
+                    imported_segments: result.imported_segments,
+                    current_title: Some(item.title.clone()),
+                    progress_pct: pct,
+                    message: format!(
+                        "Prüfe Meeting {} / {} (Duplikat übersprungen)…",
+                        item_idx + 1,
+                        total_meetings
+                    ),
+                });
                 continue;
             }
 
@@ -253,7 +360,21 @@ impl StorageEngine {
 
             // Resolve / create attendees & participants
             let mut participants: Vec<MeetingParticipant> = Vec::new();
-            let mut speaker_person_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+            // lowercase alias -> (speaker_label, canonical_display_name, person_id)
+            let mut speaker_person_map: HashMap<String, (String, String, Option<String>)> =
+                HashMap::new();
+            let mut first_name_counts: HashMap<String, usize> = HashMap::new();
+            let mut remote_attendees: Vec<(String, String, Option<String>)> = Vec::new();
+
+            for att in &item.attendees {
+                let clean_name = att.name.trim();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                if let Some(first) = clean_name.split_whitespace().next() {
+                    *first_name_counts.entry(first.to_lowercase()).or_insert(0) += 1;
+                }
+            }
 
             for (idx, att) in item.attendees.iter().enumerate() {
                 let clean_name = att.name.trim();
@@ -263,7 +384,7 @@ impl StorageEngine {
                 let email_low = att.email.as_deref().map(|e| e.trim().to_lowercase());
                 let name_low = clean_name.to_lowercase();
 
-                let is_self = name_low == self_name.to_lowercase()
+                let is_self = name_low == self_name_low
                     || name_low == "me"
                     || name_low == "ich"
                     || profile
@@ -279,7 +400,7 @@ impl StorageEngine {
                             speaker_label: "SELF".to_string(),
                             display_name: format!("{} (Ich)", self_name),
                             person_id: None,
-                            email: profile.email.clone(),
+                            email: profile.email.clone().or_else(|| att.email.clone()),
                             is_self: true,
                             identification_source: IdentificationSource::MicSelf,
                             confidence: 1.0,
@@ -295,16 +416,52 @@ impl StorageEngine {
                     .or_else(|| person_by_name.get(&name_low))
                     .cloned();
 
-                let person = if let Some(p) = existing_person {
+                let company_hint = att
+                    .company
+                    .clone()
+                    .filter(|c| !c.trim().is_empty())
+                    .or_else(|| att.email.as_deref().and_then(derive_company_from_email));
+
+                let person = if let Some(mut p) = existing_person {
+                    let mut changed = false;
+                    if p.email.is_none() && att.email.is_some() {
+                        p.email = att.email.clone();
+                        changed = true;
+                    }
+                    if p.company.is_none() && company_hint.is_some() {
+                        p.company = company_hint;
+                        changed = true;
+                    }
+                    if p.role_notes.trim().is_empty() {
+                        if let Some(ref role) = att.role {
+                            p.role_notes = role.clone();
+                            changed = true;
+                        }
+                    }
+                    if p.last_seen_at.map(|d| item.started_at > d).unwrap_or(true) {
+                        p.last_seen_at = Some(item.started_at);
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = self.upsert_person(&p);
+                        if let Some(ref e) = p.email {
+                            person_by_email.insert(e.trim().to_lowercase(), p.clone());
+                        }
+                        person_by_name.insert(p.full_name.trim().to_lowercase(), p.clone());
+                    }
                     p
                 } else {
-                    let company = att.email.as_deref().and_then(derive_company_from_email);
+                    let role_notes = att
+                        .role
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| "Aus Granola-Export importiert.".to_string());
                     let new_p = Person {
                         id: format!("per_{}", uuid::Uuid::new_v4().simple()),
                         full_name: clean_name.to_string(),
                         email: att.email.clone(),
-                        company,
-                        role_notes: "Aus Granola-Export importiert.".to_string(),
+                        company: company_hint,
+                        role_notes,
                         voiceprint_samples: 0,
                         voiceprint_confidence: 0.0,
                         voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
@@ -322,12 +479,26 @@ impl StorageEngine {
 
                 linked_person_ids.insert(person.id.clone());
                 let label = format!("GRN_P{}", idx + 1);
-                speaker_person_map.insert(name_low, (label.clone(), Some(person.id.clone())));
+                let mapping = (label.clone(), person.full_name.clone(), Some(person.id.clone()));
+                speaker_person_map.insert(name_low.clone(), mapping.clone());
+                if let Some(ref e_low) = email_low {
+                    speaker_person_map.insert(e_low.clone(), mapping.clone());
+                }
+                if let Some(first) = clean_name.split_whitespace().next() {
+                    let f_low = first.to_lowercase();
+                    if f_low.len() >= 2
+                        && first_name_counts.get(&f_low).copied().unwrap_or(0) == 1
+                        && f_low != self_first_low
+                    {
+                        speaker_person_map.entry(f_low).or_insert(mapping.clone());
+                    }
+                }
 
                 if !participants
                     .iter()
                     .any(|p| p.person_id.as_deref() == Some(person.id.as_str()))
                 {
+                    remote_attendees.push(mapping);
                     participants.push(MeetingParticipant {
                         speaker_label: label,
                         display_name: person.full_name.clone(),
@@ -344,7 +515,8 @@ impl StorageEngine {
             // Build transcript segments and calculate talk times
             let meeting_id = format!("mtg_{}", uuid::Uuid::new_v4().simple());
             let mut segments: Vec<TranscriptSegment> = Vec::with_capacity(item.segments.len());
-            let mut extra_speaker_labels: HashMap<String, String> = HashMap::new();
+            let mut extra_speaker_labels: HashMap<String, (String, String, Option<String>)> =
+                HashMap::new();
             let mut talk_ms_by_label: HashMap<String, u64> = HashMap::new();
 
             for seg in &item.segments {
@@ -354,10 +526,28 @@ impl StorageEngine {
                 }
                 let spk_clean = seg.speaker_name.trim();
                 let spk_low = spk_clean.to_lowercase();
+                let is_generic_remote = spk_clean.is_empty()
+                    || matches!(
+                        spk_low.as_str(),
+                        "system"
+                            | "them"
+                            | "other"
+                            | "remote"
+                            | "speaker"
+                            | "sprecher"
+                            | "sprecher 1"
+                            | "gegenüber"
+                            | "interlocutor"
+                    );
                 let is_mic_self = seg.channel == AudioChannel::Microphone
-                    || spk_low == "me"
-                    || spk_low == "ich"
-                    || spk_low == self_name.to_lowercase();
+                    || matches!(
+                        spk_low.as_str(),
+                        "me" | "ich" | "you" | "microphone" | "mic" | "user" | "local"
+                    )
+                    || spk_low == self_name_low
+                    || (!self_first_low.is_empty()
+                        && spk_low == self_first_low
+                        && !speaker_person_map.contains_key(&spk_low));
 
                 let (label, display_name, person_id, channel) = if is_mic_self {
                     if !participants.iter().any(|p| p.is_self) {
@@ -378,42 +568,75 @@ impl StorageEngine {
                         None,
                         AudioChannel::Microphone,
                     )
-                } else if let Some((lbl, pid)) = speaker_person_map.get(&spk_low) {
+                } else if let Some((lbl, canonical, pid)) = speaker_person_map.get(&spk_low) {
                     (
                         lbl.clone(),
-                        spk_clean.to_string(),
+                        canonical.clone(),
+                        pid.clone(),
+                        AudioChannel::System,
+                    )
+                } else if is_generic_remote && remote_attendees.len() == 1 {
+                    // In a 1:1 meeting, Granola's `system` / `Them` channel belongs to the sole attendee!
+                    let (lbl, canonical, pid) = &remote_attendees[0];
+                    (
+                        lbl.clone(),
+                        canonical.clone(),
                         pid.clone(),
                         AudioChannel::System,
                     )
                 } else {
-                    let display = if spk_clean.is_empty()
-                        || spk_low == "system"
-                        || spk_low == "them"
-                        || spk_low == "other"
-                    {
-                        "Sprecher 1".to_string()
+                    let display = if is_generic_remote {
+                        if spk_low == "them" || spk_low == "other" || spk_low == "system" {
+                            "Gegenüber".to_string()
+                        } else {
+                            "Sprecher 1".to_string()
+                        }
                     } else {
                         spk_clean.to_string()
                     };
                     let key = display.to_lowercase();
-                    let lbl = if let Some(existing_lbl) = extra_speaker_labels.get(&key) {
-                        existing_lbl.clone()
-                    } else {
-                        let next_lbl = format!("SPK_{}", extra_speaker_labels.len() + 1);
-                        extra_speaker_labels.insert(key, next_lbl.clone());
-                        participants.push(MeetingParticipant {
-                            speaker_label: next_lbl.clone(),
-                            display_name: display.clone(),
-                            person_id: None,
-                            email: None,
-                            is_self: false,
-                            identification_source: IdentificationSource::UnidentifiedCluster,
-                            confidence: 0.85,
-                            talk_time_ms: 0,
-                        });
-                        next_lbl
-                    };
-                    (lbl, display, None, AudioChannel::System)
+                    let (lbl, canon_name, pid) =
+                        if let Some(existing) = extra_speaker_labels.get(&key) {
+                            existing.clone()
+                        } else {
+                            let matched_dir_person =
+                                if !is_generic_remote && !looks_like_generic_speaker_tag(&display) {
+                                    person_by_name.get(&key).cloned()
+                                } else {
+                                    None
+                                };
+                            let next_lbl = format!("SPK_{}", extra_speaker_labels.len() + 1);
+                            let (canon, pid, email, src) = if let Some(dp) = matched_dir_person {
+                                linked_person_ids.insert(dp.id.clone());
+                                (
+                                    dp.full_name,
+                                    Some(dp.id),
+                                    dp.email,
+                                    IdentificationSource::CalendarPrior,
+                                )
+                            } else {
+                                (
+                                    display.clone(),
+                                    None,
+                                    None,
+                                    IdentificationSource::UnidentifiedCluster,
+                                )
+                            };
+                            let entry = (next_lbl.clone(), canon.clone(), pid.clone());
+                            extra_speaker_labels.insert(key, entry.clone());
+                            participants.push(MeetingParticipant {
+                                speaker_label: next_lbl,
+                                display_name: canon,
+                                person_id: pid,
+                                email,
+                                is_self: false,
+                                identification_source: src,
+                                confidence: 0.85,
+                                talk_time_ms: 0,
+                            });
+                            entry
+                        };
+                    (lbl, canon_name, pid, AudioChannel::System)
                 };
 
                 let dur = seg.end_ms.saturating_sub(seg.start_ms).max(1_500);
@@ -445,14 +668,19 @@ impl StorageEngine {
                 extract_executive_summary(&item.enhanced_markdown, &item.raw_user_notes)
             };
 
+            let max_seg_ms = segments.iter().map(|s| s.end_ms).max();
             let ended_at = item.ended_at.or_else(|| {
-                segments
-                    .iter()
-                    .map(|s| s.end_ms)
-                    .max()
+                max_seg_ms
+                    .filter(|&ms| ms > 0)
                     .map(|max_ms| item.started_at + chrono::Duration::milliseconds(max_ms as i64))
                     .or_else(|| Some(item.started_at + chrono::Duration::minutes(30)))
             });
+            let duration_ms = ended_at
+                .and_then(|e| {
+                    let diff = (e - item.started_at).num_milliseconds();
+                    if diff > 0 { Some(diff as u64) } else { None }
+                })
+                .or(max_seg_ms);
 
             let series_key = compute_series_key(&item.title);
             let meeting = Meeting {
@@ -475,12 +703,12 @@ impl StorageEngine {
                 screenshare_count: 0,
                 folder_ids,
                 series_key,
+                duration_ms,
             };
 
             self.save_meeting(&meeting)?;
-            for seg in &segments {
-                self.insert_transcript_segment(seg)?;
-            }
+            // Single-transaction batch insert + O(log N) FTS5 indexing!
+            self.insert_transcript_segments_batch(&segments)?;
             if !item.enhanced_markdown.trim().is_empty() {
                 let _ = self.record_meeting_note_revision_at(
                     &meeting_id,
@@ -501,11 +729,54 @@ impl StorageEngine {
             result.imported_meetings += 1;
             result.imported_segments += segments.len();
             result.imported_meeting_ids.push(meeting_id);
+
+            let pct = (15 + ((item_idx + 1) * 83 / total_meetings.max(1))).min(98) as u8;
+            on_progress(GranolaImportProgressUpdate {
+                stage: "importing".into(),
+                current_meeting: item_idx + 1,
+                total_meetings,
+                imported_meetings: result.imported_meetings,
+                skipped_duplicates: result.skipped_duplicates,
+                imported_segments: result.imported_segments,
+                current_title: Some(item.title),
+                progress_pct: pct,
+                message: format!(
+                    "Importiere Meeting {} / {}…",
+                    item_idx + 1,
+                    total_meetings
+                ),
+            });
         }
 
         result.persons_linked = linked_person_ids.len();
+        on_progress(GranolaImportProgressUpdate {
+            stage: "done".into(),
+            current_meeting: total_meetings,
+            total_meetings,
+            imported_meetings: result.imported_meetings,
+            skipped_duplicates: result.skipped_duplicates,
+            imported_segments: result.imported_segments,
+            current_title: None,
+            progress_pct: 100,
+            message: format!(
+                "{} Meeting{} erfolgreich importiert.",
+                result.imported_meetings,
+                if result.imported_meetings == 1 { "" } else { "s" }
+            ),
+        });
         Ok(result)
     }
+}
+
+fn looks_like_generic_speaker_tag(name: &str) -> bool {
+    let low = name.trim().to_lowercase();
+    low.starts_with("speaker ")
+        || low.starts_with("sprecher ")
+        || low.starts_with("spk_")
+        || low == "them"
+        || low == "other"
+        || low == "gegenüber"
+        || low == "system"
 }
 
 fn parse_single_text_file(
@@ -595,6 +866,7 @@ fn detect_csv_delimiter(header_line: &str) -> char {
     let mut in_quotes = false;
     let mut commas = 0usize;
     let mut semis = 0usize;
+    let mut tabs = 0usize;
     for ch in header_line.chars() {
         if ch == '"' {
             in_quotes = !in_quotes;
@@ -603,10 +875,14 @@ fn detect_csv_delimiter(header_line: &str) -> char {
                 commas += 1;
             } else if ch == ';' {
                 semis += 1;
+            } else if ch == '\t' {
+                tabs += 1;
             }
         }
     }
-    if semis > commas {
+    if tabs > commas && tabs > semis {
+        '\t'
+    } else if semis > commas {
         ';'
     } else {
         ','
@@ -669,6 +945,74 @@ fn parse_csv_rows(input: &str) -> Vec<Vec<String>> {
     rows
 }
 
+fn strip_granola_footer(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    while let Some(last) = lines.last() {
+        let t = last.trim();
+        let low = t.to_lowercase();
+        if t.is_empty()
+            || low.contains("chat with meeting transcript:")
+            || low.contains("notes.granola.ai/")
+            || low.starts_with("generated by granola")
+        {
+            lines.pop();
+        } else if t == "---" {
+            // Only strip trailing divider if we already removed a Granola footer or it's at the very end
+            if lines.len() < raw.lines().count() {
+                lines.pop();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn extract_first_markdown_heading(md: &str) -> Option<String> {
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let clean = rest.trim().trim_matches('*').trim();
+            if !clean.is_empty() && clean.len() <= 140 {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_duration_hint_ms(raw: &str, col_name: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(ms) = parse_mmss_to_ms(s) {
+        return Some(ms);
+    }
+    let cleaned = s.replace(',', ".");
+    let num: f64 = cleaned
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.').parse().ok())?;
+    if num <= 0.0 {
+        return None;
+    }
+    let low_col = col_name.to_lowercase();
+    let low_val = s.to_lowercase();
+    if low_col.contains("ms") || low_val.ends_with("ms") {
+        Some(num as u64)
+    } else if low_col.contains("min") || low_val.contains("min") || low_val.ends_with('m') {
+        Some((num * 60_000.0) as u64)
+    } else if low_col.contains("hour") || low_val.contains("hr") || low_val.ends_with('h') {
+        Some((num * 3_600_000.0) as u64)
+    } else {
+        // Default: seconds if >= 120 or column says sec, otherwise if < 120 treat as seconds unless clearly minutes
+        Some((num * 1_000.0) as u64)
+    }
+}
+
 fn parse_granola_csv(content: &str) -> Vec<ParsedGranolaMeeting> {
     let rows = parse_csv_rows(content);
     if rows.len() < 2 {
@@ -676,49 +1020,180 @@ fn parse_granola_csv(content: &str) -> Vec<ParsedGranolaMeeting> {
     }
     let headers: Vec<String> = rows[0]
         .iter()
-        .map(|h| h.trim().to_lowercase().replace([' ', '-'], "_"))
+        .map(|h| {
+            h.trim()
+                .trim_start_matches('\u{feff}')
+                .trim_matches('"')
+                .trim()
+                .to_lowercase()
+                .replace([' ', '-', '.', '/'], "_")
+        })
         .collect();
 
     let find_col = |aliases: &[&str]| -> Option<usize> {
-        headers
-            .iter()
-            .position(|h| aliases.iter().any(|a| h == a))
+        // Check aliases in priority order so e.g. `document_title` beats generic `name`
+        for alias in aliases {
+            if let Some(pos) = headers.iter().position(|h| h == alias) {
+                return Some(pos);
+            }
+        }
+        None
     };
 
-    let idx_id = find_col(&["id", "document_id", "granola_id", "note_id"]);
-    let idx_title = find_col(&["title", "meeting_title", "name", "subject"]);
+    let find_col_contains = |needle: &str, exclude: &[&str]| -> Option<usize> {
+        headers.iter().position(|h| {
+            h.contains(needle) && !exclude.iter().any(|ex| h.contains(ex))
+        })
+    };
+
+    let idx_id = find_col(&[
+        "document_id",
+        "id",
+        "granola_id",
+        "note_id",
+        "meeting_id",
+        "doc_id",
+    ]);
+    let idx_title = find_col(&[
+        "document_title",
+        "title",
+        "meeting_title",
+        "note_title",
+        "doc_title",
+        "meeting_name",
+        "calendar_event_title",
+        "event_title",
+        "calendar_title",
+        "name",
+        "subject",
+    ])
+    .or_else(|| find_col_contains("title", &["panel", "template", "job", "role"]));
+
     let idx_created = find_col(&[
-        "created_at",
-        "date",
+        "document_created",
+        "document_created_at",
+        "meeting_date",
         "started_at",
         "start_time",
-        "meeting_date",
+        "meeting_start",
+        "start_date",
+        "event_start",
+        "created_at",
+        "created",
+        "created_date",
+        "document_date",
+        "date",
+        "date_created",
         "timestamp",
+        "datetime",
+        "updated_at",
+        "document_updated",
+    ])
+    .or_else(|| find_col_contains("created", &["by", "creator"]))
+    .or_else(|| find_col_contains("date", &["updated", "end"]));
+
+    let idx_ended = find_col(&[
+        "ended_at",
+        "end_time",
+        "meeting_end",
+        "end_date",
+        "event_end",
+        "document_ended",
     ]);
-    let idx_ended = find_col(&["ended_at", "end_time"]);
+    let idx_duration = find_col(&[
+        "duration",
+        "duration_seconds",
+        "duration_secs",
+        "duration_minutes",
+        "duration_mins",
+        "duration_ms",
+        "meeting_duration",
+        "length",
+    ]);
     let idx_notes = find_col(&[
-        "notes",
-        "raw_notes",
         "my_notes",
+        "raw_notes",
         "user_notes",
         "notes_markdown",
         "notes_plain",
         "private_notes",
+        "personal_notes",
+        "document_notes",
+        "manual_notes",
+        "human_notes",
+        "notes_content",
+        "my_note",
+        "notes",
     ]);
     let idx_summary = find_col(&[
         "summary",
+        "document_summary",
+        "note_summary",
         "enhanced_notes",
-        "ai_notes",
         "enhanced_markdown",
-        "panel_content",
+        "enhanced_summary",
+        "ai_notes",
         "ai_summary",
+        "ai_summary_markdown",
+        "panel_content",
+        "generated_notes",
+        "overview",
         "content",
-    ]);
-    let idx_transcript = find_col(&["transcript", "full_transcript", "utterances"]);
-    let idx_attendees = find_col(&["attendees", "participants", "people", "invitees"]);
-    let idx_folders = find_col(&["folders", "folder", "lists", "tags", "workspace"]);
+        "markdown",
+        "body",
+    ])
+    .or_else(|| find_col_contains("summary", &[]))
+    .or_else(|| find_col_contains("enhanced", &[]));
 
-    let mut out = Vec::new();
+    let idx_transcript = find_col(&[
+        "transcript",
+        "document_transcript",
+        "full_transcript",
+        "meeting_transcript",
+        "utterances",
+        "transcript_text",
+        "raw_transcript",
+        "transcription",
+        "captions",
+    ])
+    .or_else(|| find_col_contains("transcript", &[]));
+
+    let idx_attendees = find_col(&[
+        "attendees",
+        "meeting_attendees",
+        "calendar_attendees",
+        "participants",
+        "people",
+        "invitees",
+        "attendee_emails",
+        "attendee_names",
+        "guests",
+        "members",
+        "speakers",
+    ])
+    .or_else(|| find_col_contains("attendee", &[]))
+    .or_else(|| find_col_contains("participant", &[]))
+    .or_else(|| find_col_contains("people", &[]));
+
+    let idx_creator = find_col(&["creator", "organizer", "owner", "host", "created_by"]);
+    let idx_folders = find_col(&[
+        "folders",
+        "folder",
+        "folder_names",
+        "lists",
+        "document_lists",
+        "list_names",
+        "tags",
+        "labels",
+        "categories",
+        "workspace",
+        "workspace_name",
+        "collection",
+    ]);
+
+    let mut out: Vec<ParsedGranolaMeeting> = Vec::new();
+    let mut index_by_ext_id: HashMap<String, usize> = HashMap::new();
+
     for (row_idx, row) in rows.iter().skip(1).enumerate() {
         let get = |opt: Option<usize>| -> String {
             opt.and_then(|i| row.get(i))
@@ -726,24 +1201,41 @@ fn parse_granola_csv(content: &str) -> Vec<ParsedGranolaMeeting> {
                 .unwrap_or_default()
         };
 
-        let title = {
-            let t = get(idx_title);
-            if t.is_empty() {
-                format!("Granola Meeting #{}", row_idx + 1)
-            } else {
-                t
-            }
-        };
-        let raw_notes = normalize_maybe_html_or_prosemirror(&get(idx_notes));
-        let enhanced = normalize_maybe_html_or_prosemirror(&get(idx_summary));
+        let raw_notes = strip_granola_footer(&normalize_maybe_html_or_prosemirror(&get(idx_notes)));
+        let enhanced = strip_granola_footer(&normalize_maybe_html_or_prosemirror(&get(idx_summary)));
         let transcript_raw = get(idx_transcript);
+        let raw_title = get(idx_title);
 
-        if raw_notes.is_empty() && enhanced.is_empty() && transcript_raw.is_empty() {
+        if raw_notes.is_empty()
+            && enhanced.is_empty()
+            && transcript_raw.is_empty()
+            && raw_title.is_empty()
+        {
             continue;
         }
 
-        let started_at = parse_flexible_datetime(&get(idx_created)).unwrap_or_else(Utc::now);
-        let ended_at = parse_flexible_datetime(&get(idx_ended));
+        let title = if !raw_title.is_empty() {
+            raw_title
+        } else {
+            extract_first_markdown_heading(&enhanced)
+                .or_else(|| extract_first_markdown_heading(&raw_notes))
+                .unwrap_or_else(|| format!("Granola Meeting #{}", row_idx + 1))
+        };
+
+        let (segments, first_utterance_dt) = parse_transcript_with_origin_dt(&transcript_raw);
+        let started_at = parse_flexible_datetime(&get(idx_created))
+            .or(first_utterance_dt)
+            .unwrap_or_else(Utc::now);
+
+        let mut ended_at = parse_flexible_datetime(&get(idx_ended));
+        if ended_at.is_none() {
+            if let Some(d_idx) = idx_duration {
+                if let Some(dur_ms) = parse_duration_hint_ms(&get(Some(d_idx)), &headers[d_idx]) {
+                    ended_at = Some(started_at + chrono::Duration::milliseconds(dur_ms as i64));
+                }
+            }
+        }
+
         let ext_id = {
             let raw = get(idx_id);
             if raw.is_empty() {
@@ -752,12 +1244,17 @@ fn parse_granola_csv(content: &str) -> Vec<ParsedGranolaMeeting> {
                 Some(raw)
             }
         };
-        let attendees = parse_attendees_string(&get(idx_attendees));
-        let folders = parse_folder_list_string(&get(idx_folders));
-        let segments = parse_transcript_text(&transcript_raw);
 
-        out.push(ParsedGranolaMeeting {
-            external_id: ext_id,
+        let mut attendees = parse_attendees_string(&get(idx_attendees));
+        if let Some(creator_col) = idx_creator {
+            attendees.extend(parse_attendees_string(&get(Some(creator_col))));
+        }
+        dedup_attendees(&mut attendees);
+
+        let folders = parse_folder_list_string(&get(idx_folders));
+
+        let parsed_meeting = ParsedGranolaMeeting {
+            external_id: ext_id.clone(),
             title,
             started_at,
             ended_at,
@@ -767,7 +1264,17 @@ fn parse_granola_csv(content: &str) -> Vec<ParsedGranolaMeeting> {
             attendees,
             folders,
             segments,
-        });
+        };
+
+        // For duplicate document_id rows in the same CSV, the last occurrence wins
+        if let Some(ref eid) = ext_id {
+            if let Some(&prev_pos) = index_by_ext_id.get(eid) {
+                out[prev_pos] = parsed_meeting;
+                continue;
+            }
+            index_by_ext_id.insert(eid.clone(), out.len());
+        }
+        out.push(parsed_meeting);
     }
     out
 }
@@ -902,6 +1409,21 @@ fn parse_granola_cache_state(state: &Value, docs_val: &Value) -> Vec<ParsedGrano
     out
 }
 
+fn parse_json_datetime_val(val: &Value) -> Option<DateTime<Utc>> {
+    if let Some(s) = val.as_str() {
+        return parse_flexible_datetime(s);
+    }
+    if let Some(n) = val.as_i64() {
+        return parse_unix_timestamp_num(n);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() {
+            return parse_unix_timestamp_num(f as i64);
+        }
+    }
+    None
+}
+
 fn parse_single_granola_json_doc(
     doc: &Value,
     external_transcript: Option<&Value>,
@@ -914,51 +1436,21 @@ fn parse_single_granola_json_doc(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let title = doc
-        .get("title")
-        .or_else(|| doc.get("name"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Granola Meeting".to_string());
-
-    let started_at = doc
-        .get("created_at")
-        .or_else(|| doc.get("date"))
-        .or_else(|| doc.get("started_at"))
-        .or_else(|| {
-            doc.get("google_calendar_event")
-                .and_then(|ev| ev.get("start"))
-                .and_then(|s| s.get("dateTime").or_else(|| s.get("date")))
-        })
-        .and_then(|v| v.as_str())
-        .and_then(parse_flexible_datetime)
-        .unwrap_or_else(Utc::now);
-
-    let ended_at = doc
-        .get("ended_at")
-        .or_else(|| {
-            doc.get("google_calendar_event")
-                .and_then(|ev| ev.get("end"))
-                .and_then(|s| s.get("dateTime").or_else(|| s.get("date")))
-        })
-        .and_then(|v| v.as_str())
-        .and_then(parse_flexible_datetime);
-
     // User raw notes: notes_markdown -> notes (ProseMirror or string) -> notes_plain
-    let raw_user_notes = doc
-        .get("notes_markdown")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .or_else(|| doc.get("notes").map(extract_rich_content_to_markdown))
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            doc.get("notes_plain")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-        })
-        .unwrap_or_default();
+    let raw_user_notes = strip_granola_footer(
+        &doc.get("notes_markdown")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .or_else(|| doc.get("notes").map(extract_rich_content_to_markdown))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                doc.get("notes_plain")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default(),
+    );
 
     // Enhanced AI notes: last_viewed_panel -> external documentPanels -> summary/enhanced_notes/overview
     let mut enhanced_markdown = String::new();
@@ -1005,6 +1497,7 @@ fn parse_single_granola_json_doc(
             "enhanced_markdown",
             "ai_notes",
             "summary",
+            "document_summary",
             "overview",
         ] {
             if let Some(val) = doc.get(key) {
@@ -1016,16 +1509,100 @@ fn parse_single_granola_json_doc(
             }
         }
     }
+    enhanced_markdown = strip_granola_footer(&enhanced_markdown);
 
-    // Attendees from `people.attendees`, `people.creator`, `attendees`, `participants`, `google_calendar_event.attendees`
+    let title = doc
+        .get("title")
+        .or_else(|| doc.get("document_title"))
+        .or_else(|| doc.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            doc.get("google_calendar_event")
+                .and_then(|ev| ev.get("summary").or_else(|| ev.get("title")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            doc.get("calendar_event")
+                .and_then(|ev| ev.get("title").or_else(|| ev.get("summary")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| extract_first_markdown_heading(&enhanced_markdown))
+        .or_else(|| extract_first_markdown_heading(&raw_user_notes))
+        .unwrap_or_else(|| "Granola Meeting".to_string());
+
+    // Transcript from external cache map OR inline `transcript` / `utterances`
+    let tr_val = external_transcript
+        .or_else(|| doc.get("transcript"))
+        .or_else(|| doc.get("utterances"));
+    let (segments, first_utt_dt) = tr_val
+        .map(parse_json_transcript_value_with_origin)
+        .unwrap_or_default();
+
+    // Prefer actual calendar meeting start time when available, then explicit start/created timestamps
+    let cal_start = doc
+        .get("google_calendar_event")
+        .or_else(|| doc.get("calendar_event"))
+        .and_then(|ev| ev.get("start"))
+        .and_then(|s| s.get("dateTime").or_else(|| s.get("date")).or(Some(s)))
+        .and_then(parse_json_datetime_val);
+
+    let started_at = cal_start
+        .or_else(|| {
+            for key in [
+                "started_at",
+                "meeting_date",
+                "document_created",
+                "created_at",
+                "date",
+                "updated_at",
+            ] {
+                if let Some(dt) = doc.get(key).and_then(parse_json_datetime_val) {
+                    return Some(dt);
+                }
+            }
+            None
+        })
+        .or(first_utt_dt)
+        .unwrap_or_else(Utc::now);
+
+    let ended_at = doc
+        .get("ended_at")
+        .or_else(|| {
+            doc.get("google_calendar_event")
+                .or_else(|| doc.get("calendar_event"))
+                .and_then(|ev| ev.get("end"))
+                .and_then(|s| s.get("dateTime").or_else(|| s.get("date")).or(Some(s)))
+        })
+        .and_then(parse_json_datetime_val)
+        .or_else(|| {
+            doc.get("duration_seconds")
+                .or_else(|| doc.get("duration"))
+                .and_then(|v| v.as_f64())
+                .filter(|&d| d > 0.0)
+                .map(|secs| started_at + chrono::Duration::milliseconds((secs * 1000.0) as i64))
+        });
+
+    // Attendees from `people` (object or array), `attendees`, `participants`, `google_calendar_event`
     let mut attendees = Vec::new();
     if let Some(people) = doc.get("people") {
-        if let Some(creator) = people.get("creator") {
-            push_json_attendee(&mut attendees, creator);
-        }
-        if let Some(arr) = people.get("attendees").and_then(|v| v.as_array()) {
+        if let Some(arr) = people.as_array() {
             for a in arr {
                 push_json_attendee(&mut attendees, a);
+            }
+        } else {
+            if let Some(creator) = people.get("creator") {
+                push_json_attendee(&mut attendees, creator);
+            }
+            if let Some(arr) = people.get("attendees").and_then(|v| v.as_array()) {
+                for a in arr {
+                    push_json_attendee(&mut attendees, a);
+                }
             }
         }
     }
@@ -1040,13 +1617,19 @@ fn parse_single_granola_json_doc(
             }
         }
     }
-    if let Some(arr) = doc
-        .get("google_calendar_event")
-        .and_then(|ev| ev.get("attendees"))
-        .and_then(|v| v.as_array())
-    {
-        for a in arr {
-            push_json_attendee(&mut attendees, a);
+    for cal_key in ["google_calendar_event", "calendar_event"] {
+        if let Some(ev) = doc.get(cal_key) {
+            if let Some(org) = ev.get("organizer") {
+                push_json_attendee(&mut attendees, org);
+            }
+            if let Some(cr) = ev.get("creator") {
+                push_json_attendee(&mut attendees, cr);
+            }
+            if let Some(arr) = ev.get("attendees").and_then(|v| v.as_array()) {
+                for a in arr {
+                    push_json_attendee(&mut attendees, a);
+                }
+            }
         }
     }
     dedup_attendees(&mut attendees);
@@ -1061,7 +1644,13 @@ fn parse_single_granola_json_doc(
     for key in ["folders", "folder", "lists", "tags"] {
         if let Some(val) = doc.get(key) {
             if let Some(arr) = val.as_array() {
-                for f in arr.iter().filter_map(|v| v.as_str()) {
+                for f in arr.iter().filter_map(|v| {
+                    v.as_str().or_else(|| {
+                        v.get("title")
+                            .or_else(|| v.get("name"))
+                            .and_then(|n| n.as_str())
+                    })
+                }) {
                     let clean = f.trim();
                     if !clean.is_empty() && !folders.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
                         folders.push(clean.to_string());
@@ -1076,12 +1665,6 @@ fn parse_single_granola_json_doc(
             }
         }
     }
-
-    // Transcript from external cache map OR inline `transcript` / `utterances`
-    let tr_val = external_transcript
-        .or_else(|| doc.get("transcript"))
-        .or_else(|| doc.get("utterances"));
-    let segments = tr_val.map(parse_json_transcript_value).unwrap_or_default();
 
     if raw_user_notes.is_empty() && enhanced_markdown.is_empty() && segments.is_empty() {
         return None;
@@ -1106,57 +1689,175 @@ fn push_json_attendee(out: &mut Vec<ParsedAttendee>, val: &Value) {
         out.extend(parse_attendees_string(s));
         return;
     }
+    if val.get("resource").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return;
+    }
     let email = val
         .get("email")
+        .or_else(|| val.get("address"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| s.contains('@'));
+
+    // Skip Google Calendar conference room resources
+    if let Some(ref em) = email {
+        let low = em.to_lowercase();
+        if low.ends_with("@resource.calendar.google.com")
+            || low.ends_with("@group.calendar.google.com")
+        {
+            return;
+        }
+    }
+
+    let details_person = val.get("details").and_then(|d| d.get("person"));
+    let composed_given_family = details_person
+        .and_then(|p| p.get("name"))
+        .and_then(|n| {
+            let given = n.get("givenName").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let family = n.get("familyName").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let full = format!("{given} {family}").trim().to_string();
+            if full.is_empty() { None } else { Some(full) }
+        });
+
     let name = val
         .get("name")
         .or_else(|| val.get("displayName"))
+        .or_else(|| val.get("fullName"))
+        .or_else(|| val.get("full_name"))
         .or_else(|| {
-            val.get("details")
-                .and_then(|d| d.get("person"))
+            details_person
                 .and_then(|p| p.get("name"))
                 .and_then(|n| n.get("fullName"))
         })
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.contains('@'))
+        .or(composed_given_family)
+        .or_else(|| {
+            val.get("name")
+                .or_else(|| val.get("displayName"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| email.as_deref().map(derive_name_from_email));
+
+    let company = val
+        .get("company")
+        .and_then(|v| v.as_str().or_else(|| v.get("name").and_then(|n| n.as_str())))
+        .or_else(|| {
+            val.get("details")
+                .and_then(|d| d.get("company"))
+                .and_then(|c| c.get("name"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            details_person
+                .and_then(|p| p.get("employment"))
+                .and_then(|e| e.get("name"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let role = val
+        .get("role")
+        .or_else(|| val.get("title"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            details_person
+                .and_then(|p| p.get("employment"))
+                .and_then(|e| e.get("title"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     if let Some(n) = name {
-        out.push(ParsedAttendee { name: n, email });
+        out.push(ParsedAttendee {
+            name: n,
+            email,
+            company,
+            role,
+        });
     }
 }
 
 fn dedup_attendees(list: &mut Vec<ParsedAttendee>) {
-    let mut seen: HashSet<String> = HashSet::new();
-    list.retain(|a| {
-        let key = a
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<ParsedAttendee> = Vec::with_capacity(list.len());
+    for att in list.drain(..) {
+        let key = att
             .email
             .as_deref()
-            .map(|e| e.to_lowercase())
-            .unwrap_or_else(|| a.name.to_lowercase());
-        seen.insert(key)
-    });
+            .map(|e| e.trim().to_lowercase())
+            .unwrap_or_else(|| att.name.trim().to_lowercase());
+        if let Some(&idx) = seen.get(&key) {
+            // Merge richer metadata (e.g. full name, company, role) into existing entry
+            let existing = &mut merged[idx];
+            if existing.name.contains('@') && !att.name.contains('@') {
+                existing.name = att.name;
+            }
+            if existing.email.is_none() && att.email.is_some() {
+                existing.email = att.email;
+            }
+            if existing.company.is_none() && att.company.is_some() {
+                existing.company = att.company;
+            }
+            if existing.role.is_none() && att.role.is_some() {
+                existing.role = att.role;
+            }
+        } else {
+            seen.insert(key, merged.len());
+            merged.push(att);
+        }
+    }
+    *list = merged;
 }
 
-fn parse_json_transcript_value(val: &Value) -> Vec<ParsedSegment> {
+fn parse_json_transcript_value_with_origin(val: &Value) -> (Vec<ParsedSegment>, Option<DateTime<Utc>>) {
     if let Some(s) = val.as_str() {
-        return parse_transcript_text(s);
+        return parse_transcript_with_origin_dt(s);
     }
-    let arr = match val.as_array() {
-        Some(a) => a,
-        None => return Vec::new(),
+
+    let items_vec: Vec<&Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else if let Some(obj) = val.as_object() {
+        if let Some(arr) = obj
+            .get("utterances")
+            .or_else(|| obj.get("segments"))
+            .or_else(|| obj.get("transcript"))
+            .or_else(|| obj.get("entries"))
+            .and_then(|v| v.as_array())
+        {
+            arr.iter().collect()
+        } else {
+            // Granola sometimes stores transcript chunks as an object map `{ chunk_id: { text, start_timestamp, ... } }`
+            let mut vals: Vec<&Value> = obj.values().filter(|v| v.is_object()).collect();
+            vals.sort_by_key(|v| {
+                v.get("start_timestamp")
+                    .or_else(|| v.get("start_time"))
+                    .and_then(parse_json_datetime_val)
+                    .map(|dt| dt.timestamp_millis())
+                    .or_else(|| v.get("start_ms").and_then(|x| x.as_i64()))
+                    .unwrap_or(0)
+            });
+            vals
+        }
+    } else {
+        return (Vec::new(), None);
     };
+
     let mut out = Vec::new();
     let mut base_epoch_ms: Option<i64> = None;
+    let mut first_dt: Option<DateTime<Utc>> = None;
     let mut fallback_cursor_ms = 0u64;
 
-    for item in arr {
+    for item in items_vec {
         let text = item
             .get("text")
             .or_else(|| item.get("content"))
+            .or_else(|| item.get("utterance"))
             .and_then(|v| v.as_str())
             .map(|s| s.trim())
             .unwrap_or("");
@@ -1165,52 +1866,99 @@ fn parse_json_transcript_value(val: &Value) -> Vec<ParsedSegment> {
         }
         let source = item
             .get("source")
+            .or_else(|| item.get("channel"))
             .and_then(|v| v.as_str())
-            .unwrap_or("system")
+            .unwrap_or("")
+            .trim()
             .to_lowercase();
-        let channel = if source == "microphone" || source == "mic" || source == "me" {
+
+        let explicit_speaker = item
+            .get("speaker")
+            .or_else(|| item.get("speaker_name"))
+            .or_else(|| item.get("speaker_label"))
+            .or_else(|| item.get("participant"))
+            .or_else(|| item.get("user"))
+            .or_else(|| item.get("author"))
+            .or_else(|| item.get("name"))
+            .and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("name").and_then(|n| n.as_str()))
+                    .or_else(|| v.get("displayName").and_then(|n| n.as_str()))
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("speaker_id")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| format!("Sprecher {}", n + 1)))
+                    })
+                    .filter(|s| !s.is_empty())
+            });
+
+        let spk_low = explicit_speaker
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let channel = if matches!(source.as_str(), "microphone" | "mic" | "me" | "local" | "user")
+            || matches!(spk_low.as_str(), "me" | "ich" | "you" | "microphone" | "mic")
+        {
             AudioChannel::Microphone
         } else {
             AudioChannel::System
         };
-        let speaker_name = item
-            .get("speaker")
-            .or_else(|| item.get("speaker_name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if channel == AudioChannel::Microphone {
-                    "Ich".to_string()
-                } else {
-                    "Sprecher 1".to_string()
-                }
-            });
 
-        let start_ts = item
+        let speaker_name = explicit_speaker.unwrap_or_else(|| {
+            if channel == AudioChannel::Microphone {
+                "Ich".to_string()
+            } else {
+                "system".to_string()
+            }
+        });
+
+        let start_dt = item
             .get("start_timestamp")
-            .and_then(|v| v.as_str())
-            .and_then(parse_flexible_datetime)
-            .map(|dt| dt.timestamp_millis());
-        let end_ts = item
+            .or_else(|| item.get("start_time"))
+            .or_else(|| item.get("timestamp"))
+            .and_then(parse_json_datetime_val);
+        let end_dt = item
             .get("end_timestamp")
-            .and_then(|v| v.as_str())
-            .and_then(parse_flexible_datetime)
-            .map(|dt| dt.timestamp_millis());
+            .or_else(|| item.get("end_time"))
+            .and_then(parse_json_datetime_val);
 
-        let (start_ms, end_ms) = if let Some(st) = start_ts {
+        if first_dt.is_none() {
+            first_dt = start_dt;
+        }
+
+        let (start_ms, end_ms) = if let Some(st_dt) = start_dt {
+            let st = st_dt.timestamp_millis();
             let base = *base_epoch_ms.get_or_insert(st);
             let s_rel = (st - base).max(0) as u64;
-            let e_rel = end_ts
-                .map(|et| (et - base).max(0) as u64)
+            let e_rel = end_dt
+                .map(|et| (et.timestamp_millis() - base).max(0) as u64)
                 .unwrap_or(s_rel + 3_000)
                 .max(s_rel + 1_000);
             fallback_cursor_ms = e_rel;
             (s_rel, e_rel)
-        } else if let Some(s_num) = item.get("start_ms").and_then(|v| v.as_u64()) {
+        } else if let Some(s_num) = item
+            .get("start_ms")
+            .or_else(|| item.get("offset_ms"))
+            .and_then(|v| v.as_u64())
+        {
             let e_num = item
                 .get("end_ms")
                 .and_then(|v| v.as_u64())
+                .unwrap_or(s_num + 3_000)
+                .max(s_num + 1_000);
+            fallback_cursor_ms = e_num;
+            (s_num, e_num)
+        } else if let Some(s_secs) = item.get("start").and_then(|v| v.as_f64()) {
+            let s_num = (s_secs.max(0.0) * 1000.0) as u64;
+            let e_num = item
+                .get("end")
+                .and_then(|v| v.as_f64())
+                .map(|e| (e.max(0.0) * 1000.0) as u64)
                 .unwrap_or(s_num + 3_000)
                 .max(s_num + 1_000);
             fallback_cursor_ms = e_num;
@@ -1230,7 +1978,7 @@ fn parse_json_transcript_value(val: &Value) -> Vec<ParsedSegment> {
             text: text.to_string(),
         });
     }
-    out
+    (out, first_dt)
 }
 
 /// Converts a Granola ProseMirror JSON node tree, HTML string, or plain string into clean Markdown.
@@ -1711,78 +2459,241 @@ fn strip_yaml_quotes(s: &str) -> String {
 // =============================================================================
 
 fn parse_transcript_text(raw: &str) -> Vec<ParsedSegment> {
+    parse_transcript_with_origin_dt(raw).0
+}
+
+fn parse_transcript_with_origin_dt(raw: &str) -> (Vec<ParsedSegment>, Option<DateTime<Utc>>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    // Check if the transcript column itself is a JSON array
-    if trimmed.starts_with('[') {
+    // Check if the transcript column itself is a JSON array or JSON object
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            let segs = parse_json_transcript_value(&val);
+            let (segs, dt) = parse_json_transcript_value_with_origin(&val);
             if !segs.is_empty() {
-                return segs;
+                return (segs, dt);
             }
         }
     }
 
     let mut out = Vec::new();
     let mut cursor_ms = 0u64;
+    let mut current_speaker: Option<String> = None;
+    let mut pending_ts: Option<u64> = None;
+    let mut first_origin_dt: Option<DateTime<Utc>> = None;
+    let mut base_origin_ms: Option<i64> = None;
 
-    for line in trimmed.lines() {
-        let mut l = line.trim();
+    for raw_line in trimmed.lines() {
+        let mut l = raw_line.trim();
         if l.is_empty() || l == "---" {
             continue;
         }
-        // Optional leading timestamp like `[00:12]` or `(01:23)` or `00:12`
+
+        // Optional leading timestamp: `[00:12]`, `(01:23)`, `00:12 -`, or ISO timestamp
         let mut parsed_ts: Option<u64> = None;
         if let Some((ts_ms, rest)) = strip_leading_timestamp(l) {
             parsed_ts = Some(ts_ms);
-            l = rest.trim();
+            l = rest
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == '|')
+                .trim();
+        } else if let Some((dt, rest)) = strip_leading_iso_timestamp(l) {
+            let ms = dt.timestamp_millis();
+            if first_origin_dt.is_none() {
+                first_origin_dt = Some(dt);
+            }
+            let base = *base_origin_ms.get_or_insert(ms);
+            parsed_ts = Some((ms - base).max(0) as u64);
+            l = rest
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == '|')
+                .trim();
         }
 
-        // Optional `Speaker:` or `**Speaker**:` or `**Speaker** (01:23):`
-        let (speaker, text) = if let Some((spk, body)) = split_speaker_prefix(l) {
-            // Check if speaker part itself contains trailing `(MM:SS)`
-            let mut clean_spk = spk.replace("**", "").trim().to_string();
-            if let Some(p_idx) = clean_spk.rfind('(') {
-                if clean_spk.ends_with(')') {
-                    let inner = &clean_spk[p_idx + 1..clean_spk.len() - 1];
-                    if let Some(ms) = parse_mmss_to_ms(inner) {
-                        if parsed_ts.is_none() {
-                            parsed_ts = Some(ms);
-                        }
-                        clean_spk = clean_spk[..p_idx].trim().to_string();
-                    }
-                }
+        if l.is_empty() {
+            if parsed_ts.is_some() {
+                pending_ts = parsed_ts;
             }
+            continue;
+        }
+
+        // Check for standalone speaker header line like `Sarah:` or `**Me** (01:23)` or `Speaker 1 [00:12]:`
+        if let Some((hdr_spk, hdr_ts)) = parse_standalone_speaker_header(l) {
+            current_speaker = Some(hdr_spk);
+            pending_ts = parsed_ts.or(hdr_ts);
+            continue;
+        }
+
+        // Check for inline `Speaker: text` or `**Speaker** (01:23): text` or `Speaker [01:23]: text`
+        let (speaker, text) = if let Some((spk, body)) = split_speaker_prefix(l) {
+            let (clean_spk, trailing_ts) = clean_speaker_label_and_ts(spk);
+            if parsed_ts.is_none() {
+                parsed_ts = trailing_ts;
+            }
+            current_speaker = Some(clean_spk.clone());
             (clean_spk, body.trim().to_string())
         } else {
-            ("Sprecher 1".to_string(), l.to_string())
+            let inherited = current_speaker
+                .clone()
+                .unwrap_or_else(|| "Sprecher 1".to_string());
+            (inherited, l.to_string())
         };
 
         if text.is_empty() {
             continue;
         }
+
         let spk_low = speaker.to_lowercase();
-        let channel = if spk_low == "me" || spk_low == "ich" || spk_low == "microphone" {
+        let channel = if matches!(
+            spk_low.as_str(),
+            "me" | "ich" | "you" | "microphone" | "mic" | "user" | "local"
+        ) {
             AudioChannel::Microphone
         } else {
             AudioChannel::System
         };
-        let start_ms = parsed_ts.unwrap_or(cursor_ms);
-        let dur = ((text.split_whitespace().count() as u64) * 420).clamp(2_000, 15_000);
-        let end_ms = start_ms + dur;
-        cursor_ms = end_ms;
 
-        out.push(ParsedSegment {
-            speaker_name: speaker,
-            channel,
-            start_ms,
-            end_ms,
-            text,
-        });
+        let start_ms_base = parsed_ts.or_else(|| pending_ts.take()).unwrap_or(cursor_ms);
+
+        // If an unsegmented Granola CSV row dumped a huge paragraph (>120 words) onto one line,
+        // split it cleanly into readable 2-4 sentence chunks with realistic speaking-rate timestamps.
+        let word_count = text.split_whitespace().count();
+        if word_count > 120 {
+            let chunks = split_long_transcript_block(&text, 55);
+            let mut local_cursor = start_ms_base;
+            for chunk in chunks {
+                let c_words = chunk.split_whitespace().count() as u64;
+                let dur = (c_words * 415).clamp(2_500, 35_000);
+                out.push(ParsedSegment {
+                    speaker_name: speaker.clone(),
+                    channel,
+                    start_ms: local_cursor,
+                    end_ms: local_cursor + dur,
+                    text: chunk,
+                });
+                local_cursor += dur;
+            }
+            cursor_ms = local_cursor;
+        } else {
+            let dur = ((word_count as u64) * 415).clamp(2_000, 25_000);
+            let end_ms = start_ms_base + dur;
+            cursor_ms = end_ms;
+            out.push(ParsedSegment {
+                speaker_name: speaker,
+                channel,
+                start_ms: start_ms_base,
+                end_ms,
+                text,
+            });
+        }
     }
-    out
+    (out, first_origin_dt)
+}
+
+fn split_long_transcript_block(text: &str, target_words: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_words = 0usize;
+
+    for word in text.split_whitespace() {
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+        current_words += 1;
+        let ends_sentence = word.ends_with('.') || word.ends_with('?') || word.ends_with('!');
+        if (current_words >= target_words && ends_sentence) || current_words >= target_words + 25 {
+            chunks.push(std::mem::take(&mut current));
+            current_words = 0;
+        }
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn clean_speaker_label_and_ts(raw_spk: &str) -> (String, Option<u64>) {
+    let mut clean = raw_spk.replace("**", "").trim().to_string();
+    let mut ts_opt: Option<u64> = None;
+
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(p_idx) = clean.rfind(open) {
+            if clean.ends_with(close) {
+                let inner = &clean[p_idx + 1..clean.len() - 1];
+                if let Some(ms) = parse_mmss_to_ms(inner) {
+                    if ts_opt.is_none() {
+                        ts_opt = Some(ms);
+                    }
+                    clean = clean[..p_idx].trim().to_string();
+                }
+            }
+        }
+    }
+    // Also strip trailing bare timestamp token like `Sarah 01:23`
+    if let Some((prefix, last_tok)) = clean.rsplit_once(' ') {
+        if let Some(ms) = parse_mmss_to_ms(last_tok) {
+            if ts_opt.is_none() {
+                ts_opt = Some(ms);
+            }
+            clean = prefix.trim().to_string();
+        }
+    }
+    (clean, ts_opt)
+}
+
+fn parse_standalone_speaker_header(line: &str) -> Option<(String, Option<u64>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    // Case 1: Ends with `:` (e.g. `Sarah:`, `**Me**:`, `Speaker 1 (00:12):`)
+    if let Some(before_colon) = trimmed.strip_suffix(':') {
+        let (clean, ts) = clean_speaker_label_and_ts(before_colon);
+        if is_plausible_speaker_name(&clean) {
+            return Some((clean, ts));
+        }
+    }
+    // Case 2: Bold speaker name + timestamp without colon (e.g. `**Sarah** 01:23` or `**Me** (00:05)`)
+    if trimmed.starts_with("**") {
+        let (clean, ts) = clean_speaker_label_and_ts(trimmed);
+        if (ts.is_some() || trimmed.ends_with("**")) && is_plausible_speaker_name(&clean) {
+            return Some((clean, ts));
+        }
+    }
+    // Case 3: `Speaker 1 [00:12]` or `Me (00:12)` without colon
+    if trimmed.ends_with(')') || trimmed.ends_with(']') {
+        let (clean, ts) = clean_speaker_label_and_ts(trimmed);
+        if ts.is_some() && is_plausible_speaker_name(&clean) {
+            return Some((clean, ts));
+        }
+    }
+    None
+}
+
+fn is_plausible_speaker_name(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 42 {
+        return false;
+    }
+    if t.starts_with("http") || t.contains("//") || t.starts_with('-') || t.starts_with('#') {
+        return false;
+    }
+    // Speaker labels rarely exceed 5 words or end with sentence punctuation
+    if t.split_whitespace().count() > 5 || t.ends_with('.') || t.ends_with('?') || t.ends_with('!') {
+        return false;
+    }
+    t.chars().any(|c| c.is_alphabetic())
+}
+
+fn strip_leading_iso_timestamp(s: &str) -> Option<(DateTime<Utc>, &str)> {
+    let first = s.split_whitespace().next()?;
+    let cleaned = first.trim_matches(['[', ']', '(', ')', ',']);
+    if cleaned.len() >= 19 && cleaned.contains('T') && cleaned.contains(':') {
+        if let Some(dt) = parse_flexible_datetime(cleaned) {
+            return Some((dt, s[first.len()..].trim_start()));
+        }
+    }
+    None
 }
 
 fn strip_leading_timestamp(s: &str) -> Option<(u64, &str)> {
@@ -1829,13 +2740,29 @@ fn parse_mmss_to_ms(raw: &str) -> Option<u64> {
 }
 
 fn split_speaker_prefix(line: &str) -> Option<(&str, &str)> {
-    let (lhs, rhs) = line.split_once(':')?;
-    let lhs_clean = lhs.trim();
-    if lhs_clean.is_empty()
-        || lhs_clean.len() > 48
-        || lhs_clean.starts_with("http")
-        || lhs_clean.contains("//")
-    {
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut colon_idx: Option<usize> = None;
+
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ':' if paren_depth == 0 && bracket_depth == 0 => {
+                colon_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let idx = colon_idx?;
+    let lhs_clean = line[..idx].trim();
+    let rhs = &line[idx + 1..];
+    let (spk_only, _) = clean_speaker_label_and_ts(lhs_clean);
+    if !is_plausible_speaker_name(&spk_only) {
         return None;
     }
     if rhs.trim().is_empty() {
@@ -1846,26 +2773,62 @@ fn split_speaker_prefix(line: &str) -> Option<(&str, &str)> {
 
 fn parse_attendees_string(raw: &str) -> Vec<ParsedAttendee> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed == "[]"
+        || trimmed == "{}"
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
         return Vec::new();
     }
-    if trimmed.starts_with('[') {
-        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+    // Handle stringified JSON array OR JSON object (e.g. Granola `people` column `{"creator": ..., "attendees": [...]}`)
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             let mut out = Vec::new();
-            for v in arr {
-                push_json_attendee(&mut out, &v);
+            match val {
+                Value::Array(arr) => {
+                    for v in arr {
+                        push_json_attendee(&mut out, &v);
+                    }
+                }
+                Value::Object(ref map) => {
+                    let mut found_nested = false;
+                    if let Some(cr) = map.get("creator") {
+                        push_json_attendee(&mut out, cr);
+                        found_nested = true;
+                    }
+                    if let Some(org) = map.get("organizer") {
+                        push_json_attendee(&mut out, org);
+                        found_nested = true;
+                    }
+                    for key in ["attendees", "participants", "people", "members"] {
+                        if let Some(arr) = map.get(key).and_then(|v| v.as_array()) {
+                            for v in arr {
+                                push_json_attendee(&mut out, v);
+                            }
+                            found_nested = true;
+                        }
+                    }
+                    if !found_nested {
+                        push_json_attendee(&mut out, &val);
+                    }
+                }
+                _ => {}
             }
             dedup_attendees(&mut out);
-            return out;
+            if !out.is_empty() {
+                return out;
+            }
         }
     }
+
     let mut out = Vec::new();
     for part in trimmed.split([',', ';', '\n']) {
-        let p = part.trim();
+        let p = part.trim().trim_matches('"').trim_matches('\'').trim();
         if p.is_empty() {
             continue;
         }
-        // Handle `Jane Doe <jane@acme.com>` or `Jane Doe (jane@acme.com)`
+        // Handle `Jane Doe <jane@acme.com>`
         if let Some(lt) = p.find('<') {
             if let Some(gt) = p.find('>') {
                 if gt > lt {
@@ -1879,6 +2842,28 @@ fn parse_attendees_string(raw: &str) -> Vec<ParsedAttendee> {
                     out.push(ParsedAttendee {
                         name: final_name,
                         email: if email.contains('@') { Some(email) } else { None },
+                        company: None,
+                        role: None,
+                    });
+                    continue;
+                }
+            }
+        }
+        // Handle `Jane Doe (jane@acme.com)`
+        if let Some(lp) = p.rfind('(') {
+            if p.ends_with(')') && lp > 0 {
+                let inside = p[lp + 1..p.len() - 1].trim();
+                if inside.contains('@') && !inside.contains(' ') {
+                    let name = p[..lp].trim().trim_matches('"').to_string();
+                    out.push(ParsedAttendee {
+                        name: if name.is_empty() {
+                            derive_name_from_email(inside)
+                        } else {
+                            name
+                        },
+                        email: Some(inside.to_string()),
+                        company: None,
+                        role: None,
                     });
                     continue;
                 }
@@ -1888,11 +2873,15 @@ fn parse_attendees_string(raw: &str) -> Vec<ParsedAttendee> {
             out.push(ParsedAttendee {
                 name: derive_name_from_email(p),
                 email: Some(p.to_string()),
+                company: None,
+                role: None,
             });
         } else {
             out.push(ParsedAttendee {
-                name: p.trim_matches('"').to_string(),
+                name: p.to_string(),
                 email: None,
+                company: None,
+                role: None,
             });
         }
     }
@@ -1901,7 +2890,25 @@ fn parse_attendees_string(raw: &str) -> Vec<ParsedAttendee> {
 }
 
 fn parse_folder_list_string(raw: &str) -> Vec<String> {
-    raw.split([',', ';', '|'])
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "{}" {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+            return arr
+                .iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("title").or_else(|| v.get("name")).and_then(|n| n.as_str()))
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    trimmed
+        .split([',', ';', '|'])
         .map(|s| s.trim().trim_matches('"').trim_matches('#').to_string())
         .filter(|s| !s.is_empty())
         .collect()
@@ -1941,28 +2948,104 @@ fn derive_company_from_email(email: &str) -> Option<String> {
     Some(format!("{}{}", first.to_uppercase(), chars.as_str()))
 }
 
+fn parse_unix_timestamp_num(n: i64) -> Option<DateTime<Utc>> {
+    // Plausible range: year 2000..2100 in seconds (~9.4e8..4.1e9) or milliseconds (~9.4e11..4.1e12)
+    if (946_684_800..=4_102_444_800).contains(&n) {
+        DateTime::from_timestamp(n, 0)
+    } else if (946_684_800_000..=4_102_444_800_000).contains(&n) {
+        DateTime::from_timestamp_millis(n)
+    } else {
+        None
+    }
+}
+
 fn parse_flexible_datetime(raw: &str) -> Option<DateTime<Utc>> {
-    let s = raw.trim();
+    let s = raw.trim().trim_matches('"').trim_matches('\'').trim();
     if s.is_empty() {
         return None;
     }
+    // 1. Standard RFC3339 (`2026-11-10T10:00:00Z`, `2026-11-10T10:00:00.123+02:00`)
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&Utc));
     }
+    // 2. Unix epoch seconds or milliseconds
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(num) = s.parse::<i64>() {
+            if let Some(dt) = parse_unix_timestamp_num(num) {
+                return Some(dt);
+            }
+        }
+    }
+    // 3. RFC2822 (`Wed, 03 Dec 2025 14:30:00 GMT`)
+    if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // 4. PostgreSQL / Supabase timestamps (`2025-12-03 14:30:00.123456+00`, `2025-12-03 14:30:00+02`, `...Z`)
     for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%#z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%#z",
+        "%Y-%m-%d %H:%M%#z",
+        "%Y-%m-%dT%H:%M%#z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    // 5. JavaScript Date.toString() (`Wed Dec 03 2025 14:30:00 GMT+0100 (Central European Standard Time)`)
+    let no_paren = s.split('(').next().unwrap_or(s).trim();
+    if let Ok(dt) = DateTime::parse_from_str(no_paren, "%a %b %e %Y %H:%M:%S GMT%z") {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_str(no_paren, "%a %b %d %Y %H:%M:%S GMT%z") {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // 6. Strip trailing `UTC` / `GMT` suffix for naive datetime parsing
+    let stripped_tz = no_paren
+        .trim_end_matches(" UTC")
+        .trim_end_matches(" GMT")
+        .trim_end_matches('Z')
+        .trim();
+
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
         "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%dT%H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%d.%m.%Y %H:%M:%S",
         "%d.%m.%Y %H:%M",
+        "%d.%m.%Y, %H:%M",
+        "%m/%d/%Y %H:%M:%S",
         "%m/%d/%Y %H:%M",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%Y, %I:%M %p",
+        "%b %e, %Y, %I:%M %p",
+        "%b %e, %Y %I:%M %p",
+        "%b %e, %Y %H:%M",
+        "%B %e, %Y, %I:%M %p",
+        "%B %e, %Y %I:%M %p",
+        "%B %e, %Y %H:%M",
     ] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(stripped_tz, fmt) {
             return Some(DateTime::from_naive_utc_and_offset(ndt, Utc));
         }
     }
-    for fmt in ["%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y"] {
-        if let Ok(nd) = NaiveDate::parse_from_str(s, fmt) {
+    for fmt in [
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d.%m.%Y",
+        "%m/%d/%Y",
+        "%b %e, %Y",
+        "%B %e, %Y",
+        "%e %b %Y",
+    ] {
+        if let Ok(nd) = NaiveDate::parse_from_str(stripped_tz, fmt) {
             if let Some(ndt) = nd.and_hms_opt(10, 0, 0) {
                 return Some(DateTime::from_naive_utc_and_offset(ndt, Utc));
             }
@@ -2304,5 +3387,127 @@ mod tests {
         assert_eq!(res.folders_created, 1);
         let folders = storage.list_meeting_folders().unwrap();
         assert!(folders.iter().any(|f| f.name == "Enterprise"));
+    }
+
+    #[test]
+    fn imports_official_granola_csv_headers_pg_dates_json_people_and_multispeaker_progress() {
+        let storage = StorageEngine::open_in_memory().unwrap();
+        let people_json = r#"{""creator"":{""name"":""Sarah Lindner"",""email"":""sarah@velox.de"",""details"":{""company"":{""name"":""Velox GmbH""},""person"":{""employment"":{""title"":""VP Product""}}}},""attendees"":[{""name"":""Tom Berg"",""email"":""tom@velox.de""}]}"#;
+        let csv = format!(
+            concat!(
+                "document_id,document_title,document_created,notes,summary,transcript,people,folders\n",
+                "doc_pg_42,\"Enterprise Kickoff\",2025-12-03 14:30:00.123456+00,\"- Verify SSO\",\"### Overview\nApproved Q1 rollout.\n---\nChat with meeting transcript: https://notes.granola.ai/d/doc_pg_42\",\"Sarah:\nWelcome everyone to kickoff.\nLet us review the timeline.\n\nMe:\nSounds great, SSO is ready.\n\nTom (00:25): I will send the security docs today.\",\"{}\",\"Enterprise\"\n"
+            ),
+            people_json
+        );
+
+        let mut progress_stages: Vec<String> = Vec::new();
+        let res = storage
+            .import_granola_files_with_progress(
+                &[GranolaImportFile {
+                    name: "granola_official.csv".into(),
+                    content_utf8: Some(csv),
+                    content_base64: None,
+                }],
+                None,
+                |p| progress_stages.push(p.stage),
+            )
+            .unwrap();
+
+        assert_eq!(res.imported_meetings, 1);
+        assert_eq!(res.imported_segments, 4);
+        assert!(progress_stages.iter().any(|s| s == "parsing"));
+        assert!(progress_stages.iter().any(|s| s == "importing"));
+        assert_eq!(progress_stages.last().map(|s| s.as_str()), Some("done"));
+
+        let detail = storage
+            .get_meeting_detail(&res.imported_meeting_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.meeting.title, "Enterprise Kickoff");
+        assert_eq!(detail.meeting.started_at.format("%Y-%m-%d %H:%M").to_string(), "2025-12-03 14:30");
+        assert!(!detail.meeting.enhanced_markdown.contains("notes.granola.ai"));
+
+        // Verify multi-speaker attribution including continuation line & first-name matching!
+        assert_eq!(detail.transcript[0].speaker_name, "Sarah Lindner");
+        assert_eq!(detail.transcript[1].speaker_name, "Sarah Lindner"); // continuation line preserved!
+        assert_eq!(detail.transcript[2].channel, AudioChannel::Microphone);
+        assert_eq!(detail.transcript[3].speaker_name, "Tom Berg");
+        assert_eq!(detail.transcript[3].start_ms, 25_000);
+
+        let persons = storage.list_persons().unwrap();
+        let sarah = persons.iter().find(|p| p.full_name == "Sarah Lindner").unwrap();
+        assert_eq!(sarah.company.as_deref(), Some("Velox GmbH"));
+        assert_eq!(sarah.role_notes, "VP Product");
+
+        // Verify fast indexed delete_meeting cleans up meeting, transcript & search index
+        assert!(storage.delete_meeting(&detail.meeting.id).unwrap());
+        assert!(storage.get_meeting_detail(&detail.meeting.id).unwrap().is_none());
+        let hits = storage
+            .search_hybrid("Enterprise Kickoff", 10, None, None, None)
+            .unwrap();
+        assert!(!hits.iter().any(|h| h.id.contains(&detail.meeting.id)));
+    }
+
+    #[test]
+    fn maps_cache_v3_calendar_title_dates_and_1on1_remote_speaker() {
+        let storage = StorageEngine::open_in_memory().unwrap();
+        let inner = serde_json::json!({
+            "state": {
+                "documents": {
+                    "doc-1on1": {
+                        "id": "doc-1on1",
+                        "title": "",
+                        "created_at": "2026-06-01T12:00:00Z",
+                        "google_calendar_event": {
+                            "summary": "1:1 Luka / Clara",
+                            "start": { "dateTime": "2026-05-15T09:00:00Z" },
+                            "end": { "dateTime": "2026-05-15T09:45:00Z" },
+                            "attendees": [
+                                { "displayName": "Clara Hoffmann", "email": "clara@designstudio.de" },
+                                { "displayName": "Room 4A", "email": "room4a@resource.calendar.google.com", "resource": true }
+                            ]
+                        },
+                        "last_viewed_panel": {
+                            "content": "### Notes\nDiscussed design tokens."
+                        }
+                    }
+                },
+                "transcripts": {
+                    "doc-1on1": [
+                        { "source": "system", "text": "Let us ship the new onboarding tour.", "start_timestamp": "2026-05-15T09:01:00Z", "end_timestamp": "2026-05-15T09:01:05Z" },
+                        { "source": "microphone", "text": "Agreed, let us make it interactive.", "start_timestamp": "2026-05-15T09:01:06Z", "end_timestamp": "2026-05-15T09:01:10Z" }
+                    ]
+                }
+            }
+        });
+        let outer = serde_json::json!({ "cache": inner.to_string() }).to_string();
+        let res = storage
+            .import_granola_files(
+                &[GranolaImportFile {
+                    name: "cache-v3.json".into(),
+                    content_utf8: Some(outer),
+                    content_base64: None,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(res.imported_meetings, 1);
+
+        let detail = storage
+            .get_meeting_detail(&res.imported_meeting_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.meeting.title, "1:1 Luka / Clara");
+        assert_eq!(detail.meeting.started_at.format("%Y-%m-%d %H:%M").to_string(), "2026-05-15 09:00");
+        assert_eq!(detail.meeting.duration_ms, Some(45 * 60 * 1000));
+        // 1:1 system utterance attributed to Clara Hoffmann instead of phantom "Sprecher 1"
+        assert_eq!(detail.transcript[0].speaker_name, "Clara Hoffmann");
+        assert_eq!(detail.transcript[1].channel, AudioChannel::Microphone);
+        // Conference room resource was filtered out
+        assert!(!detail.meeting.participants.iter().any(|p| p.display_name.contains("Room 4A")));
+        // Built-in detailed template is present
+        let templates = storage.list_meeting_templates().unwrap();
+        assert!(templates.iter().any(|t| t.id == "detailed"));
     }
 }

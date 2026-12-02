@@ -147,6 +147,7 @@ pub struct DictationCaptureSession {
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     done_rx: Option<tokio::sync::oneshot::Receiver<DictationCaptureResult>>,
     preview_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>>,
+    target_app: Option<String>,
 }
 
 impl DictationCaptureSession {
@@ -158,6 +159,7 @@ impl DictationCaptureSession {
             stop_tx: Some(stop_tx),
             done_rx: Some(done_rx),
             preview_rx: None,
+            target_app: None,
         }
     }
 
@@ -167,6 +169,15 @@ impl DictationCaptureSession {
     ) -> Self {
         self.preview_rx = Some(preview_rx);
         self
+    }
+
+    pub fn with_target_app(mut self, target_app: Option<String>) -> Self {
+        self.target_app = target_app;
+        self
+    }
+
+    pub fn target_app(&self) -> Option<&str> {
+        self.target_app.as_deref()
     }
 
     pub fn take_preview_rx(
@@ -228,6 +239,7 @@ pub trait PlatformSensors: Send + Sync {
         out_dir: &str,
         chunk_secs: u64,
     ) -> anyhow::Result<DualAudioStreamSession>;
+    async fn warmup_dictation(&self) {}
     async fn start_dictation_capture(
         &self,
         out_wav_path: &str,

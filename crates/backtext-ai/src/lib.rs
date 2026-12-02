@@ -1864,6 +1864,7 @@ mod tests {
             participants: vec![],
             transcript_count: 0,
             screenshare_count: 0,
+            duration_ms: None,
         };
 
         assert!(should_auto_generate_meeting_title(&base_meeting("Neues Meeting (12:36)", None)));

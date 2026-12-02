@@ -192,6 +192,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_thread ON chat_messages(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_meeting ON chat_messages(meeting_id);
 
 CREATE TABLE IF NOT EXISTS privacy_rules (
     id TEXT PRIMARY KEY,
@@ -234,7 +235,8 @@ CREATE TABLE IF NOT EXISTS memory_vectors (
     timestamp TEXT NOT NULL,
     project_tag TEXT,
     metadata_json TEXT NOT NULL DEFAULT '{}',
-    embedding_blob BLOB NOT NULL
+    embedding_blob BLOB NOT NULL,
+    fts_rowid INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_vectors_ts ON memory_vectors(timestamp DESC);

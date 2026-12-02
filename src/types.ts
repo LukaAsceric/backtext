@@ -217,6 +217,7 @@ export interface Meeting {
   participants: MeetingParticipant[];
   transcript_count: number;
   screenshare_count: number;
+  duration_ms?: number | null;
   folder_ids?: string[];
   series_key?: string | null;
 }
@@ -520,6 +521,18 @@ export interface GranolaImportResult {
   imported_meeting_ids: string[];
 }
 
+export interface GranolaImportProgressPayload {
+  stage: string;
+  current_meeting: number;
+  total_meetings: number;
+  imported_meetings: number;
+  skipped_duplicates: number;
+  imported_segments: number;
+  current_title: string | null;
+  progress_pct: number;
+  message: string;
+}
+
 export interface BootstrapPayload {
   capture_status: CaptureStatus;
   permissions: PermissionStatus;
@@ -559,6 +572,7 @@ export type BacktextRealtimeEvent =
       payload: { model_id: string; progress_pct: number; installed: boolean; error: string | null };
     }
   | { event: 'update_install_progress'; payload: UpdateInstallProgressPayload }
+  | { event: 'granola_import_progress'; payload: GranolaImportProgressPayload }
   | { event: 'calendar_synced'; payload: { imported_count: number } }
   | { event: 'capture_status_changed'; payload: CaptureStatus }
   | { event: 'recording_audio_level'; payload: RecordingAudioLevel }
