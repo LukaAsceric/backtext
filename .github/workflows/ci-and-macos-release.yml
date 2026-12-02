@@ -2,17 +2,80 @@ name: CI & macOS Bundle
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      force_republish:
+        description: "Bestehendes GitHub Release für diese Version überschreiben"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  prepare:
+    name: Validate Version & Release Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      should_build_macos: ${{ steps.meta.outputs.should_build_macos }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read & verify unified version across Cargo, package.json & Tauri
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          PKG_VER=$(jq -r '.version' package.json)
+          TAURI_VER=$(jq -r '.version' src-tauri/tauri.conf.json)
+
+          echo "Versions -> Cargo.toml: $CARGO_VER | package.json: $PKG_VER | tauri.conf.json: $TAURI_VER"
+          if [ "$CARGO_VER" != "$PKG_VER" ] || [ "$CARGO_VER" != "$TAURI_VER" ]; then
+            echo "::error::Version mismatch! Cargo.toml ($CARGO_VER), package.json ($PKG_VER), and src-tauri/tauri.conf.json ($TAURI_VER) must match."
+            exit 1
+          fi
+
+          TAG="v${CARGO_VER}"
+          RELEASE_EXISTS="false"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          fi
+
+          FORCE_REPUBLISH="${{ inputs.force_republish || 'false' }}"
+          SHOULD_RELEASE="false"
+          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
+            if [ "$RELEASE_EXISTS" = "false" ] || [ "$FORCE_REPUBLISH" = "true" ]; then
+              SHOULD_RELEASE="true"
+            fi
+          fi
+
+          # Always build macOS on PRs, manual dispatches, and new-version merges to main;
+          # skip redundant macOS repackaging when merging non-release commits (e.g. CI/docs) to main.
+          SHOULD_BUILD_MACOS="true"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ] && [ "$SHOULD_RELEASE" = "false" ]; then
+            SHOULD_BUILD_MACOS="false"
+          fi
+
+          echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "should_build_macos=$SHOULD_BUILD_MACOS" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=$TAG exists=$RELEASE_EXISTS force=$FORCE_REPUBLISH should_release=$SHOULD_RELEASE should_build_macos=$SHOULD_BUILD_MACOS"
+
   verify-rust-and-ui:
     name: Rust Workspace & Frontend Tests
+    needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -50,12 +113,15 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) v1.8.0 .dmg & .app.zip
+    name: Build Signed Apple Silicon (M1–M5) ${{ needs.prepare.outputs.tag }} .dmg & .app.zip
+    needs: [prepare]
+    if: needs.prepare.outputs.should_build_macos == 'true'
     runs-on: macos-15
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
       # so Cargo never recompiles vendored OpenSSL / SQLCipher twice.
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      APP_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -293,18 +359,18 @@ jobs:
             'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
             'xattr -cr /Applications/backtext.app' \
             'open /Applications/backtext.app' \
-            'echo "backtext v1.8.0 wurde erfolgreich gestartet!"' \
+            "echo \"backtext v${APP_VERSION} wurde erfolgreich gestartet!\"" \
             > "$HELPER"
           chmod 755 "$HELPER"
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            dist-macos/backtext_1.8.0_macos_arm64.dmg
+            "dist-macos/backtext_${APP_VERSION}_macos_arm64.dmg"
 
           ditto -c -k --sequesterRsrc --keepParent \
             "$APP_DIR" \
-            dist-macos/backtext_1.8.0_macos_arm64.app.zip
+            "dist-macos/backtext_${APP_VERSION}_macos_arm64.app.zip"
 
           cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
           chmod 755 dist-macos/backtext-mcp-macos-arm64
@@ -312,55 +378,92 @@ jobs:
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.8.0
+          name: backtext-macos-apple-silicon-arm64-${{ needs.prepare.outputs.tag }}
           path: |
-            dist-macos/backtext_1.8.0_macos_arm64.dmg
-            dist-macos/backtext_1.8.0_macos_arm64.app.zip
+            dist-macos/backtext_${{ needs.prepare.outputs.version }}_macos_arm64.dmg
+            dist-macos/backtext_${{ needs.prepare.outputs.version }}_macos_arm64.app.zip
             dist-macos/backtext-mcp-macos-arm64
 
   publish-release:
-    name: Publish GitHub Release v1.8.0
+    name: Publish GitHub Release ${{ needs.prepare.outputs.tag }}
     runs-on: ubuntu-24.04
-    needs: [verify-rust-and-ui, build-macos-bundle]
-    if: github.ref == 'refs/heads/main'
+    needs: [prepare, verify-rust-and-ui, build-macos-bundle]
+    if: success() && needs.prepare.outputs.should_release == 'true'
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download macOS Apple Silicon Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: backtext-macos-apple-silicon-arm64-v1.8.0
+          name: backtext-macos-apple-silicon-arm64-${{ needs.prepare.outputs.tag }}
           path: dist-macos
 
-      - name: Publish / Update GitHub Release v1.8.0
+      - name: Extract Release Notes from CHANGELOG.md & Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          APP_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          NOTES=$(printf '%s\n' \
-            '## backtext v1.8.0 — Interaktiver Setup-Guide, Live-Granola-Import, Sofort-Löschen & Clipboard-schonendes Voice Typing (`arm64` · M1–M5)' \
-            '' \
-            '### Neu in v1.8.0' \
-            '- **Interaktiver Setup-Guide:** Geführte 7-Schritte-Tour mit Live-Statuserkennung für offene Einrichtungsschritte (macOS-Berechtigungen, KI-Anbieter, Spracherkennung, Voice Typing, Stimmprofil & Meetings), automatischer Navigation zum jeweiligen Zielbereich, nicht-blockierendem Spotlight-Highlight und direkten Aktions-Buttons. Beim ersten Start automatisch aktiv und jederzeit über die Sidebar (**Setup-Guide**) oder **Einstellungen → System** abrufbar.' \
-            '- **Granola-Import mit Live-Status & korrekter Feldzuordnung:** Läuft komplett im Hintergrund ohne UI-Freeze, zeigt Live-Fortschritt (Prozentbalken, aktueller Meeting-Titel, Zähler) und mappt offizielle Granola-CSV-Spalten (`document_title`, `document_created`, `document_summary`, `document_transcript`, `people`), PostgreSQL-Zeitstempel, `cache-v3.json`-Kalenderdaten sowie Multi-Speaker-Transkripte zuverlässig.' \
-            '- **Blitzschnelles Löschen von Meetings:** Indexierte FTS5-`rowid`-Löschung in einer einzigen SQLite-Transaktion, Hintergrund-Bereinigung von Audio-Ordnern und sofortiges optimistisches UI-Update reduzieren die Löschdauer von mehreren Sekunden auf wenige Millisekunden.' \
-            '- **Kürzere STT-Startlatenz & geschützte Zwischenablage:** Ein vorgewärmter `dictation-daemon` (ohne aktives Mikrofon im Leerlauf), ein 512-Frame-Audio-Tap und sofortiger Capture-Start verkürzen die Zeit bis zur Aufnahme deutlich. Beim Einfügen sichert `clipboard-guard` alle `NSPasteboardItem`-Datentypen (Text, Bilder, Dateien, RTF/HTML), markiert Voice-Typing-Text als transient und stellt die originale Zwischenablage exakt wieder her.' \
-            '- **Meeting-UX verfeinert:** Neue Built-in-Vorlage **„Ausführliches Meeting“**, Anzeige der **Meeting-Dauer** statt der Segmentanzahl in der Meetingliste und bereinigte Versions-Verlauf-Leiste (nur noch der `Verlauf (N)`-Button).' \
-            '' \
-            '### 1-Klick-Update' \
-            '- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„v1.8.0 installieren & neu starten“**.' \
-            '- Oder manuell über **`backtext_1.8.0_macos_arm64.dmg`** installieren.')
-          if gh release view v1.8.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.8.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.8.0_macos_arm64.dmg \
-              dist-macos/backtext_1.8.0_macos_arm64.app.zip \
-              dist-macos/backtext-mcp-macos-arm64 \
-              --clobber
-            gh release edit v1.8.0 -R "${{ github.repository }}" --notes "$NOTES"
+          python3 - <<'PY' > /tmp/release_meta.env
+          import os, re, shlex
+
+          version = os.environ["APP_VERSION"]
+          tag = os.environ["APP_TAG"]
+          title = f"backtext {tag}"
+          body_lines = []
+
+          if os.path.exists("CHANGELOG.md"):
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              pattern = re.compile(rf"^##\s+{re.escape(tag)}(?:\s+[—-]\s+(.*))?$", re.M)
+              m = pattern.search(text)
+              if m:
+                  suffix = (m.group(1) or "").strip()
+                  if suffix:
+                      title = f"backtext {tag} — {suffix}"
+                  rest = text[m.end():]
+                  next_hdr = re.search(r"^##\s+v\d+", rest, re.M)
+                  section = rest[:next_hdr.start()] if next_hdr else rest
+                  body_lines = section.strip().splitlines()
+
+          footer = [
+              "",
+              "### 1-Klick-Update",
+              f"- In backtext **Einstellungen → System & Updates → Nach Updates suchen** → **„{tag} installieren & neu starten“**.",
+              f"- Oder manuell über **`backtext_{version}_macos_arm64.dmg`** installieren.",
+          ]
+
+          if body_lines:
+              notes = "\n".join([f"## {title} (`arm64` · M1–M5)", "", f"### Neu in {tag}", *body_lines, *footer])
+              with open("/tmp/release_notes.md", "w", encoding="utf-8") as f:
+                  f.write(notes + "\n")
+              has_notes = "true"
+          else:
+              has_notes = "false"
+
+          print(f"RELEASE_TITLE={shlex.quote(title)}")
+          print(f"HAS_CHANGELOG_NOTES={has_notes}")
+          PY
+
+          source /tmp/release_meta.env
+          DMG="dist-macos/backtext_${APP_VERSION}_macos_arm64.dmg"
+          ZIP="dist-macos/backtext_${APP_VERSION}_macos_arm64.app.zip"
+          MCP="dist-macos/backtext-mcp-macos-arm64"
+
+          if gh release view "$APP_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$APP_TAG" -R "${{ github.repository }}" "$DMG" "$ZIP" "$MCP" --clobber
+            if [ "$HAS_CHANGELOG_NOTES" = "true" ]; then
+              gh release edit "$APP_TAG" -R "${{ github.repository }}" --title "$RELEASE_TITLE" --notes-file /tmp/release_notes.md
+            fi
           else
-            gh release create v1.8.0 -R "${{ github.repository }}" \
-              dist-macos/backtext_1.8.0_macos_arm64.dmg \
-              dist-macos/backtext_1.8.0_macos_arm64.app.zip \
-              dist-macos/backtext-mcp-macos-arm64 \
-              --title "backtext v1.8.0 — Interaktiver Setup-Guide, Live-Granola-Import & schnelleres Voice Typing" \
-              --notes "$NOTES"
+            if [ "$HAS_CHANGELOG_NOTES" = "true" ]; then
+              gh release create "$APP_TAG" -R "${{ github.repository }}" "$DMG" "$ZIP" "$MCP" \
+                --title "$RELEASE_TITLE" \
+                --notes-file /tmp/release_notes.md
+            else
+              gh release create "$APP_TAG" -R "${{ github.repository }}" "$DMG" "$ZIP" "$MCP" \
+                --title "$RELEASE_TITLE" \
+                --generate-notes
+            fi
           fi
-
-
