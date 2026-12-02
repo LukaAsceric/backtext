@@ -4,23 +4,80 @@ use serde_json::Value;
 
 pub const PERSISTENT_SIGNING_IDENTITY: &str = "backtext Local Signer";
 
-/// Checks whether the user's persistent local macOS Code-Signing certificate
-/// (`backtext Local Signer`) is installed in the Login Keychain so TCC
-/// permissions (Accessibility, Screen Recording, Microphone) survive in-app updates.
+#[cfg(target_os = "macos")]
+fn running_app_bundle_path() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if ancestor.extension().and_then(|s| s.to_str()) == Some("app") {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    let default_app = std::path::PathBuf::from("/Applications/backtext.app");
+    if default_app.exists() {
+        Some(default_app)
+    } else {
+        None
+    }
+}
+
+/// Returns true iff `app_path` carries a valid, strictly verified Apple
+/// `Developer ID Application:` code signature (not ad-hoc or self-signed).
+#[cfg(target_os = "macos")]
+fn is_app_developer_id_signed(app_path: &std::path::Path) -> bool {
+    let path_s = app_path.to_string_lossy();
+    let Ok(info) = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dvv", path_s.as_ref()])
+        .output()
+    else {
+        return false;
+    };
+    if !info.status.success() {
+        return false;
+    }
+    let meta = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&info.stdout),
+        String::from_utf8_lossy(&info.stderr)
+    );
+    if !meta.contains("Authority=Developer ID Application:") {
+        return false;
+    }
+    std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", path_s.as_ref()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn has_local_signing_cert() -> bool {
+    let Ok(out) = std::process::Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.contains(PERSISTENT_SIGNING_IDENTITY)
+}
+
+/// Checks whether the app is either officially signed with an Apple
+/// `Developer ID Application` certificate OR has the local `backtext Local Signer`
+/// certificate installed so macOS TCC permissions survive in-app updates.
 pub fn is_persistent_signing_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
-        let Ok(out) = std::process::Command::new("/usr/bin/security")
-            .args(["find-identity", "-v", "-p", "codesigning"])
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
+        if running_app_bundle_path()
+            .map(|p| is_app_developer_id_signed(&p))
+            .unwrap_or(false)
+        {
+            return true;
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout.contains(PERSISTENT_SIGNING_IDENTITY)
+        has_local_signing_cert()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -55,6 +112,7 @@ async fn codesign_app_bundle(app_path: &std::path::Path, identity: &str) -> Resu
         "backtext-mcp",
         "whisper-cli",
         "whisper-server",
+        "crispasr",
     ] {
         let p = macos_dir.join(helper);
         if p.exists() {
@@ -75,11 +133,27 @@ async fn codesign_app_bundle(app_path: &std::path::Path, identity: &str) -> Resu
 /// Creates (if missing) a persistent self-signed macOS Code-Signing certificate
 /// (`backtext Local Signer`) inside the user's Login Keychain and re-signs
 /// `/Applications/backtext.app` so macOS TCC preserves all permissions across future updates.
+/// If the installed app is already officially Apple Developer ID signed, leaves its
+/// signature and notarization ticket completely untouched.
 pub async fn ensure_persistent_signing_cert_and_sign_current() -> Result<Value> {
     #[cfg(target_os = "macos")]
     {
+        if running_app_bundle_path()
+            .map(|p| is_app_developer_id_signed(&p))
+            .unwrap_or(false)
+        {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "ready": true,
+                "created": false,
+                "resigned_app": false,
+                "identity": "Developer ID Application",
+                "message": "backtext.app ist bereits offiziell mit Apple Developer ID signiert & notarisiert. Alle macOS-Berechtigungen bleiben bei Updates automatisch erhalten."
+            }));
+        }
+
         let mut created = false;
-        if !is_persistent_signing_ready() {
+        if !has_local_signing_cert() {
             let home = std::env::var("HOME")
                 .map_err(|_| anyhow::anyhow!("HOME Umgebungsvariable nicht gefunden"))?;
             let keychain = format!("{home}/Library/Keychains/login.keychain-db");
@@ -155,8 +229,8 @@ extendedKeyUsage = critical, codeSigning\n"
 
         let app_path = std::path::PathBuf::from("/Applications/backtext.app");
         let mut resigned_app = false;
-        if app_path.exists() && is_persistent_signing_ready() {
-            let _ = run_cmd_checked("/usr/bin/xattr", &["-cr", "/Applications/backtext.app"]).await;
+        if app_path.exists() && has_local_signing_cert() && !is_app_developer_id_signed(&app_path) {
+            let _ = run_cmd_checked("/usr/bin/xattr", &["-dr", "com.apple.quarantine", "/Applications/backtext.app"]).await;
             codesign_app_bundle(&app_path, PERSISTENT_SIGNING_IDENTITY).await?;
             resigned_app = true;
         }
@@ -303,29 +377,42 @@ pub async fn download_and_install_update(
                 events,
                 "extracting",
                 82,
-                "Entferne macOS Quarantine-Flag…",
+                "Prüfe Signatur & Quarantine-Flag…",
                 None,
             );
             let staged_s = staged_app.to_string_lossy().to_string();
-            let _ = run_cmd_checked("/usr/bin/xattr", &["-cr", &staged_s]).await;
+            let _ = run_cmd_checked("/usr/bin/xattr", &["-dr", "com.apple.quarantine", &staged_s]).await;
 
-            let identity = if is_persistent_signing_ready() {
-                PERSISTENT_SIGNING_IDENTITY
+            let is_official_dev_id = is_app_developer_id_signed(&staged_app);
+            let (signed_with, persistent_preserved) = if is_official_dev_id {
+                emit_progress(
+                    events,
+                    "signing",
+                    88,
+                    "Offizielle Apple Developer ID Signatur verifiziert…",
+                    None,
+                );
+                ("Developer ID Application", true)
             } else {
-                "-"
-            };
-            emit_progress(
-                events,
-                "signing",
-                88,
-                if identity == PERSISTENT_SIGNING_IDENTITY {
-                    "Signiere mit lokalem Zertifikat (Berechtigungen bleiben erhalten)…"
+                let identity = if has_local_signing_cert() {
+                    PERSISTENT_SIGNING_IDENTITY
                 } else {
-                    "Signiere App-Bundle lokal…"
-                },
-                None,
-            );
-            codesign_app_bundle(&staged_app, identity).await?;
+                    "-"
+                };
+                emit_progress(
+                    events,
+                    "signing",
+                    88,
+                    if identity == PERSISTENT_SIGNING_IDENTITY {
+                        "Signiere mit lokalem Zertifikat (Berechtigungen bleiben erhalten)…"
+                    } else {
+                        "Signiere App-Bundle lokal…"
+                    },
+                    None,
+                );
+                codesign_app_bundle(&staged_app, identity).await?;
+                (identity, identity == PERSISTENT_SIGNING_IDENTITY)
+            };
 
             emit_progress(
                 events,
@@ -358,7 +445,7 @@ pub async fn download_and_install_update(
             if backup_app.exists() {
                 let _ = std::fs::remove_dir_all(&backup_app);
             }
-            let _ = run_cmd_checked("/usr/bin/xattr", &["-cr", &target_s]).await;
+            let _ = run_cmd_checked("/usr/bin/xattr", &["-dr", "com.apple.quarantine", &target_s]).await;
 
             emit_progress(
                 events,
@@ -378,8 +465,8 @@ pub async fn download_and_install_update(
             Ok(serde_json::json!({
                 "ok": true,
                 "relaunching": true,
-                "signed_with": identity,
-                "persistent_permissions_preserved": identity == PERSISTENT_SIGNING_IDENTITY
+                "signed_with": signed_with,
+                "persistent_permissions_preserved": persistent_preserved
             }))
         }
         .await;
