@@ -2,6 +2,12 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.1 — Apple Developer ID Signierung & Notarisierung (Gatekeeper- & MDM-kompatibel)
+
+- **Offiziell von Apple signiert & notarisiert:** Sowohl `backtext.app` (inkl. aller eingebetteten Helfer-Binaries `backtext-macos-sensor`, `backtext-mcp`, `whisper-cli`, `whisper-server` & `crispasr`) als auch die `.dmg` sind jetzt mit Apple **Developer ID Application**, Hardened Runtime und Apple Notarization + Stapling versehen.
+- **Direkter Start auch auf Firmengeräten (MDM):** Kein Gatekeeper-Hilfsskript und kein „Dennoch öffnen“ mehr nötig — `backtext.app` einfach nach `/Applications` ziehen und direkt starten.
+- **Dauerhafte macOS-Berechtigungen bei Updates:** Der 1-Klick-In-App-Updater erkennt und bewahrt die offizielle Apple-Developer-ID-Signatur beim Update, sodass Mikrofon-, Bildschirmaufnahme-, Bedienungshilfen- und Kalender-Freigaben dauerhaft erhalten bleiben.
+
 ## v1.8.0 — Interaktiver Setup-Guide, Live-Granola-Import & schnelleres Voice Typing
 
 - **Interaktiver Setup-Guide:** Geführte 7-Schritte-Tour mit Live-Statuserkennung für offene Einrichtungsschritte (macOS-Berechtigungen, KI-Anbieter, Spracherkennung, Voice Typing, Stimmprofil & Meetings), automatischer Navigation zum jeweiligen Zielbereich, nicht-blockierendem Spotlight-Highlight und direkten Aktions-Buttons. Beim ersten Start automatisch aktiv und jederzeit über die Sidebar (**Setup-Guide**) oder **Einstellungen → System** abrufbar.

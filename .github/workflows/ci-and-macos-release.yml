@@ -271,7 +271,86 @@ jobs:
           cargo build --release --target aarch64-apple-darwin -p backtext-mcp --bin backtext-mcp
           pnpm tauri build --target aarch64-apple-darwin --bundles app
 
-      - name: Bundle macOS Helpers + Metal whisper-server + Metal crispasr, Deep Sign & Smoke-Test on Apple Silicon
+      - name: Configure Apple Developer ID Keychain & Notary API Key
+        id: signing
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          SIGNING_MODE="adhoc"
+          NOTARIZE_ENABLED="false"
+
+          if [ -n "${APPLE_CERTIFICATE_BASE64:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="$RUNNER_TEMP/cert.p12"
+
+            printf '%s' "$APPLE_CERTIFICATE_BASE64" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
+            chmod 600 "$CERT_PATH"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" \
+              -P "$APPLE_CERTIFICATE_PASSWORD" \
+              -A -t cert -f pkcs12 \
+              -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            EXISTING_KEYCHAINS=$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
+            security list-keychain -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
+
+            REQ_ID="$(printf '%s' "${APPLE_SIGNING_IDENTITY:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//')"
+            IDENTITIES_OUT="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+            SIGN_ID=""
+            if [ -n "$REQ_ID" ]; then
+              SIGN_ID="$(printf '%s\n' "$IDENTITIES_OUT" | grep -F "$REQ_ID" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+            fi
+            if [ -z "$SIGN_ID" ]; then
+              SIGN_ID="$(printf '%s\n' "$IDENTITIES_OUT" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+            fi
+
+            if [ -z "$SIGN_ID" ]; then
+              echo "::error::Imported .p12 does not contain a valid 'Developer ID Application' codesigning identity."
+              exit 1
+            fi
+
+            printf '%s' "$SIGN_ID" > "$RUNNER_TEMP/signing_identity.txt"
+            chmod 600 "$RUNNER_TEMP/signing_identity.txt"
+            SIGNING_MODE="developer_id"
+            echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+            echo "Apple Developer ID signing identity ready."
+
+            if [ -n "${APPLE_API_KEY_BASE64:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER_ID:-}" ]; then
+              API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+              if printf '%s' "$APPLE_API_KEY_BASE64" | grep -q "BEGIN PRIVATE KEY"; then
+                printf '%s\n' "$APPLE_API_KEY_BASE64" > "$API_KEY_PATH"
+              else
+                printf '%s' "$APPLE_API_KEY_BASE64" | tr -d '\r\n ' | base64 --decode > "$API_KEY_PATH"
+              fi
+              chmod 600 "$API_KEY_PATH"
+              if ! grep -q "BEGIN PRIVATE KEY" "$API_KEY_PATH"; then
+                echo "::error::APPLE_API_KEY_BASE64 did not decode to a valid .p8 PEM private key."
+                exit 1
+              fi
+              NOTARIZE_ENABLED="true"
+              echo "api_key_path=$API_KEY_PATH" >> "$GITHUB_OUTPUT"
+              echo "Apple Notary API key ready."
+            fi
+          else
+            echo "Developer ID secrets not configured; falling back to ad-hoc codesigning."
+          fi
+
+          echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
+          echo "notarize_enabled=$NOTARIZE_ENABLED" >> "$GITHUB_OUTPUT"
+
+      - name: Bundle macOS Helpers + Metal whisper-server + Metal crispasr, Sign & Smoke-Test on Apple Silicon
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
         run: |
           APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
           MCP_BIN="target/aarch64-apple-darwin/release/backtext-mcp"
@@ -279,6 +358,7 @@ jobs:
           WHISPER_BIN="macos-sensor/build/whisper-cli"
           WHISPER_SRV="macos-sensor/build/whisper-server"
           CRISPASR_BIN="macos-sensor/build/crispasr"
+          ENTITLEMENTS="src-tauri/entitlements.plist"
 
           cp "$MCP_BIN" "$APP_DIR/Contents/MacOS/backtext-mcp"
           cp "$SENSOR_BIN" "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
@@ -301,15 +381,49 @@ jobs:
           file "$APP_DIR/Contents/MacOS/whisper-server"
           file "$APP_DIR/Contents/MacOS/crispasr"
 
-          echo "=== Applying deep ad-hoc code signature for Apple Silicon AMFI ==="
-          codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-mcp"
-          codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
-          codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-cli"
-          codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-server"
-          codesign --force --sign - "$APP_DIR/Contents/MacOS/crispasr"
-          codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
-          codesign --force --deep --sign - "$APP_DIR"
-          codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+          xattr -cr "$APP_DIR"
+
+          if [ "$SIGNING_MODE" = "developer_id" ]; then
+            SIGN_ID="$(cat "$RUNNER_TEMP/signing_identity.txt")"
+            echo "=== Signing inside-out with Apple Developer ID + Hardened Runtime ==="
+
+            # Sign any embedded shared libraries first (inside-out)
+            find "$APP_DIR/Contents" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 | while IFS= read -r -d '' lib; do
+              codesign --force --options runtime --timestamp \
+                --keychain "$KEYCHAIN_PATH" \
+                --sign "$SIGN_ID" "$lib"
+            done
+
+            # Sign all bundled helper binaries + main executable with Hardened Runtime & entitlements
+            for bin_name in backtext-mcp backtext-macos-sensor whisper-cli whisper-server crispasr backtext-desktop; do
+              codesign --force --options runtime --timestamp \
+                --entitlements "$ENTITLEMENTS" \
+                --keychain "$KEYCHAIN_PATH" \
+                --sign "$SIGN_ID" \
+                "$APP_DIR/Contents/MacOS/$bin_name"
+            done
+
+            # Sign outer .app bundle
+            codesign --force --options runtime --timestamp \
+              --entitlements "$ENTITLEMENTS" \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$SIGN_ID" \
+              "$APP_DIR"
+
+            codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+            codesign -dvv "$APP_DIR" 2>&1 | grep -q "Authority=Developer ID Application:"
+            echo "Apple Developer ID signature verified strictly!"
+          else
+            echo "=== Applying deep ad-hoc code signature for Apple Silicon AMFI ==="
+            codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-mcp"
+            codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
+            codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-cli"
+            codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-server"
+            codesign --force --sign - "$APP_DIR/Contents/MacOS/crispasr"
+            codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
+            codesign --force --deep --sign - "$APP_DIR"
+            codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+          fi
 
           echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal whisper-server, Metal crispasr & CoreML WeSpeaker on arm64 ==="
           CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" &
@@ -326,6 +440,9 @@ jobs:
               echo "$TEL" | grep -q '"crispasr_detected":true'
               echo "$TEL" | grep -q '"speakrs_detected":true'
               echo "$TEL" | grep -q '"neural_voiceprint_backend":"Apple CoreML (WeSpeaker ResNet34)"'
+              if [ "$SIGNING_MODE" = "developer_id" ]; then
+                echo "$TEL" | grep -q '"persistent_signing_ready":true'
+              fi
               echo "macOS arm64 startup + SQLCipher + Metal whisper-server + Metal crispasr + CoreML WeSpeaker smoke-test PASSED!"
               HEALTH_OK=1
               break
@@ -338,42 +455,133 @@ jobs:
             exit 1
           fi
 
-      - name: Package permission-preserving .dmg & ditto .app.zip with Gatekeeper helper
+      - name: Notarize, Staple & Package Signed .dmg & .app.zip
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+          NOTARIZE_ENABLED: ${{ steps.signing.outputs.notarize_enabled }}
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
+          API_KEY_PATH: ${{ steps.signing.outputs.api_key_path }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
-          mkdir -p dist-macos/dmg-staging
           APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
+          DMG_PATH="dist-macos/backtext_${APP_VERSION}_macos_arm64.dmg"
+          ZIP_PATH="dist-macos/backtext_${APP_VERSION}_macos_arm64.app.zip"
+          MCP_OUT="dist-macos/backtext-mcp-macos-arm64"
+          mkdir -p dist-macos/dmg-staging
 
+          notarize_file() {
+            local target="$1"
+            local out_json="$RUNNER_TEMP/notary-result.json"
+            local key_id issuer_id
+            key_id="$(printf '%s' "$APPLE_API_KEY_ID" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            issuer_id="$(printf '%s' "$APPLE_API_ISSUER_ID" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+            echo "=== Submitting $target to Apple Notary Service ==="
+            xcrun notarytool submit "$target" \
+              --key "$API_KEY_PATH" \
+              --key-id "$key_id" \
+              --issuer "$issuer_id" \
+              --wait \
+              --output-format json > "$out_json" || true
+            cat "$out_json"
+
+            local status sub_id
+            status="$(jq -r '.status // "Unknown"' "$out_json" 2>/dev/null || echo "Unknown")"
+            sub_id="$(jq -r '.id // ""' "$out_json" 2>/dev/null || echo "")"
+            if [ "$status" != "Accepted" ]; then
+              echo "::error::Apple Notarization failed for $target (status=$status, id=$sub_id)"
+              if [ -n "$sub_id" ]; then
+                xcrun notarytool log "$sub_id" \
+                  --key "$API_KEY_PATH" \
+                  --key-id "$key_id" \
+                  --issuer "$issuer_id" || true
+              fi
+              exit 1
+            fi
+          }
+
+          if [ "$NOTARIZE_ENABLED" = "true" ]; then
+            codesign --verify --deep --strict "$APP_DIR"
+            APP_NOTARY_ZIP="$RUNNER_TEMP/backtext-app-notarize.zip"
+            ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$APP_NOTARY_ZIP"
+            notarize_file "$APP_NOTARY_ZIP"
+
+            echo "=== Stapling & verifying Apple Gatekeeper ticket on backtext.app ==="
+            xcrun stapler staple "$APP_DIR"
+            xcrun stapler validate "$APP_DIR"
+            spctl --assess --type execute --verbose=4 "$APP_DIR"
+          fi
+
+          # Package notarized & stapled .app.zip (used by 1-click in-app updater)
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+
+          # Stage clean drag-to-Applications DMG
           ditto "$APP_DIR" dist-macos/dmg-staging/backtext.app
           ln -s /Applications dist-macos/dmg-staging/Applications
 
-          HELPER="dist-macos/dmg-staging/Erster Start (Gatekeeper freischalten).command"
-          printf '%s\n' \
-            '#!/bin/bash' \
-            'set -e' \
-            'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"' \
-            'if [ -d "$SCRIPT_DIR/backtext.app" ]; then' \
-            '  echo "Installiere backtext.app nach /Applications..."' \
-            '  rm -rf /Applications/backtext.app' \
-            '  ditto "$SCRIPT_DIR/backtext.app" /Applications/backtext.app' \
-            'fi' \
-            'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
-            'xattr -cr /Applications/backtext.app' \
-            'open /Applications/backtext.app' \
-            "echo \"backtext v${APP_VERSION} wurde erfolgreich gestartet!\"" \
-            > "$HELPER"
-          chmod 755 "$HELPER"
+          if [ "$NOTARIZE_ENABLED" != "true" ]; then
+            HELPER="dist-macos/dmg-staging/Erster Start (Gatekeeper freischalten).command"
+            printf '%s\n' \
+              '#!/bin/bash' \
+              'set -e' \
+              'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"' \
+              'if [ -d "$SCRIPT_DIR/backtext.app" ]; then' \
+              '  echo "Installiere backtext.app nach /Applications..."' \
+              '  rm -rf /Applications/backtext.app' \
+              '  ditto "$SCRIPT_DIR/backtext.app" /Applications/backtext.app' \
+              'fi' \
+              'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
+              'xattr -cr /Applications/backtext.app' \
+              'open /Applications/backtext.app' \
+              "echo \"backtext v${APP_VERSION} wurde erfolgreich gestartet!\"" \
+              > "$HELPER"
+            chmod 755 "$HELPER"
+          fi
 
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
-            "dist-macos/backtext_${APP_VERSION}_macos_arm64.dmg"
+            "$DMG_PATH"
 
-          ditto -c -k --sequesterRsrc --keepParent \
-            "$APP_DIR" \
-            "dist-macos/backtext_${APP_VERSION}_macos_arm64.app.zip"
+          if [ "$SIGNING_MODE" = "developer_id" ]; then
+            SIGN_ID="$(cat "$RUNNER_TEMP/signing_identity.txt")"
+            codesign --force --timestamp \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$SIGN_ID" \
+              "$DMG_PATH"
+          fi
 
-          cp target/aarch64-apple-darwin/release/backtext-mcp dist-macos/backtext-mcp-macos-arm64
-          chmod 755 dist-macos/backtext-mcp-macos-arm64
+          if [ "$NOTARIZE_ENABLED" = "true" ]; then
+            notarize_file "$DMG_PATH"
+            echo "=== Stapling & verifying Apple Gatekeeper ticket on DMG ==="
+            xcrun stapler staple "$DMG_PATH"
+            xcrun stapler validate "$DMG_PATH"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
+          fi
+
+          cp target/aarch64-apple-darwin/release/backtext-mcp "$MCP_OUT"
+          chmod 755 "$MCP_OUT"
+          if [ "$SIGNING_MODE" = "developer_id" ]; then
+            SIGN_ID="$(cat "$RUNNER_TEMP/signing_identity.txt")"
+            codesign --force --options runtime --timestamp \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$SIGN_ID" \
+              "$MCP_OUT"
+          fi
+
+      - name: Clean up temporary Apple signing credentials
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          fi
+          rm -f \
+            "$RUNNER_TEMP/cert.p12" \
+            "$RUNNER_TEMP/AuthKey.p8" \
+            "$RUNNER_TEMP/signing_identity.txt" \
+            "$RUNNER_TEMP/backtext-app-notarize.zip" \
+            "$RUNNER_TEMP/notary-result.json"
 
       - name: Upload macOS Apple Silicon Artifacts
         uses: actions/upload-artifact@v4
