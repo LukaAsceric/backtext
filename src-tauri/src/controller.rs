@@ -574,6 +574,7 @@ impl AppController {
                 }],
                 transcript_count: 0,
                 screenshare_count: 0,
+                duration_ms: None,
                 folder_ids: vec![],
                 series_key,
             }
@@ -1302,16 +1303,9 @@ impl AppController {
     /// and streams live transcription previews to the Design B Floating Caption Card.
     pub async fn start_dictation(&self, mode: &str) -> Result<bool> {
         let mode_clean = if mode == "chat" { "chat" } else { "system" }.to_string();
-        let target_app = if mode_clean == "chat" {
-            "backtext Chat".to_string()
-        } else {
-            self.sensors
-                .observe_active_window()
-                .await
-                .map(|w| w.app_name)
-                .unwrap_or_else(|_| "Aktive App".to_string())
-        };
 
+        // Start microphone capture FIRST so the audio tap is live in tens of milliseconds
+        // without blocking on slow active-window AX/AppleScript inspection.
         let wav_path = std::env::temp_dir().join(format!(
             "backtext_dictation_{}.wav",
             uuid::Uuid::new_v4().simple()
@@ -1320,6 +1314,17 @@ impl AppController {
             .sensors
             .start_dictation_capture(&wav_path.display().to_string())
             .await?;
+
+        let sensor_target_app = session
+            .target_app()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let needs_async_app_lookup = mode_clean != "chat" && sensor_target_app.is_none();
+        let target_app = if mode_clean == "chat" {
+            "backtext Chat".to_string()
+        } else {
+            sensor_target_app.unwrap_or_else(|| "Aktive App".to_string())
+        };
 
         let preview_rx_opt = session.take_preview_rx();
         {
@@ -1331,10 +1336,42 @@ impl AppController {
             *self.dictation_started_at.lock() = Some(std::time::Instant::now());
         }
 
+        // If the sensor didn't immediately report the frontmost app (non-macOS / fallback path),
+        // resolve it asynchronously without delaying microphone start.
+        if needs_async_app_lookup {
+            let ctrl = self.clone();
+            let mode_bg = mode_clean.clone();
+            tokio::spawn(async move {
+                if let Ok(win) = ctrl.sensors.observe_active_window().await {
+                    let resolved = win.app_name.trim().to_string();
+                    if !resolved.is_empty() {
+                        let mut updated = false;
+                        {
+                            let mut guard = ctrl.active_dictation.lock();
+                            if let Some((_, ref mut app_slot, _, _)) = *guard {
+                                if app_slot == "Aktive App" {
+                                    *app_slot = resolved.clone();
+                                    updated = true;
+                                }
+                            }
+                        }
+                        if updated {
+                            ctrl.events.publish(BacktextEvent::VoiceTypingStateChanged {
+                                active: true,
+                                mode: mode_bg,
+                                status: format!("Diktat · {resolved}"),
+                                text: None,
+                                target_app: Some(resolved),
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
         if let Some(mut preview_rx) = preview_rx_opt {
             let ctrl = self.clone();
             let mode_bg = mode_clean.clone();
-            let app_bg = target_app.clone();
             let preview_handle = tokio::spawn(async move {
                 let profile = ctrl.storage.get_user_profile().unwrap_or_default();
                 let profile_lang = profile.preferred_output_language.as_code().to_string();
@@ -1390,17 +1427,21 @@ impl AppController {
                         }
                     };
 
-                    if ctrl.active_dictation.lock().is_none() {
-                        break;
-                    }
+                    let current_app = {
+                        let guard = ctrl.active_dictation.lock();
+                        match guard.as_ref() {
+                            Some((_, app, _, _)) => app.clone(),
+                            None => break,
+                        }
+                    };
                     if let Some(live_text) = maybe_text {
                         if !live_text.is_empty() {
                             ctrl.events.publish(BacktextEvent::VoiceTypingStateChanged {
                                 active: true,
                                 mode: mode_bg.clone(),
-                                status: format!("Diktat · {app_bg}"),
+                                status: format!("Diktat · {current_app}"),
                                 text: Some(live_text),
-                                target_app: Some(app_bg.clone()),
+                                target_app: Some(current_app),
                             });
                         }
                     }
@@ -1561,7 +1602,7 @@ impl AppController {
         } else if pasted {
             format!("In {target_app} eingefügt")
         } else if mode == "system" {
-            "Kopiert (⌘V) · Bedienungshilfen für Auto-Einfügen prüfen".to_string()
+            "Bedienungshilfen für Auto-Einfügen prüfen · Text im Diktat-Verlauf".to_string()
         } else {
             "Transkribiert".to_string()
         };
@@ -1607,7 +1648,7 @@ impl AppController {
         self.start_dictation(mode).await
     }
 
-    /// Finishes Push-to-Talk dictation on key release (cancels silently if held < 220ms).
+    /// Finishes Push-to-Talk dictation on key release (cancels silently if held < 160ms).
     pub async fn finish_voice_typing_hold(&self) -> Result<()> {
         if !self.is_dictation_active() {
             return Ok(());
@@ -1617,7 +1658,7 @@ impl AppController {
             .lock()
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(500);
-        if elapsed_ms < 220 {
+        if elapsed_ms < 160 {
             let _ = self.cancel_dictation().await;
             return Ok(());
         }
@@ -1984,7 +2025,11 @@ impl AppController {
             }
         }
         let rec_dir = self.meeting_recordings_dir(meeting_id);
-        let _ = std::fs::remove_dir_all(&rec_dir);
+        if rec_dir.exists() {
+            std::thread::spawn(move || {
+                let _ = std::fs::remove_dir_all(&rec_dir);
+            });
+        }
         self.storage.delete_meeting(meeting_id)
     }
 
@@ -2572,11 +2617,22 @@ impl AppController {
                 Ok(serde_json::to_value(self.storage.get_meeting_detail(id)?)?)
             }
             "delete_meeting" => {
-                let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
-                let deleted = self.delete_meeting(id)?;
+                let id = args
+                    .get("meetingId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ctrl = self.clone();
+                let (deleted, meetings) = tokio::task::spawn_blocking(move || {
+                    let deleted = ctrl.delete_meeting(&id)?;
+                    let meetings = ctrl.storage.list_meetings()?;
+                    Ok::<_, anyhow::Error>((deleted, meetings))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Meeting-Löschen fehlgeschlagen: {e}"))??;
                 Ok(serde_json::json!({
                     "deleted": deleted,
-                    "meetings": self.storage.list_meetings()?
+                    "meetings": meetings
                 }))
             }
             "enhance_meeting" => {
@@ -3237,13 +3293,51 @@ impl AppController {
                 let target_folder_id = args
                     .get("targetFolderId")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                let result = self.storage.import_granola_files(&files, target_folder_id)?;
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string());
+                let storage = self.storage.clone();
+                let events = self.events.clone();
+                events.publish(BacktextEvent::GranolaImportProgress {
+                    stage: "preparing".into(),
+                    current_meeting: 0,
+                    total_meetings: 0,
+                    imported_meetings: 0,
+                    skipped_duplicates: 0,
+                    imported_segments: 0,
+                    current_title: None,
+                    progress_pct: 2,
+                    message: format!("Analysiere {} Datei(en)…", files.len()),
+                });
+                let (result, meetings, folders, persons) = tokio::task::spawn_blocking(move || {
+                    let result = storage.import_granola_files_with_progress(
+                        &files,
+                        target_folder_id.as_deref(),
+                        |u| {
+                            events.publish(BacktextEvent::GranolaImportProgress {
+                                stage: u.stage,
+                                current_meeting: u.current_meeting,
+                                total_meetings: u.total_meetings,
+                                imported_meetings: u.imported_meetings,
+                                skipped_duplicates: u.skipped_duplicates,
+                                imported_segments: u.imported_segments,
+                                current_title: u.current_title,
+                                progress_pct: u.progress_pct,
+                                message: u.message,
+                            });
+                        },
+                    )?;
+                    let meetings = storage.list_meetings()?;
+                    let folders = storage.list_meeting_folders()?;
+                    let persons = storage.list_persons()?;
+                    Ok::<_, anyhow::Error>((result, meetings, folders, persons))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Granola-Import-Task fehlgeschlagen: {e}"))??;
                 Ok(serde_json::json!({
                     "result": result,
-                    "meetings": self.storage.list_meetings()?,
-                    "folders": self.storage.list_meeting_folders()?,
-                    "persons": self.storage.list_persons()?
+                    "meetings": meetings,
+                    "folders": folders,
+                    "persons": persons
                 }))
             }
             "import_local_granola_cache" => {
@@ -3252,26 +3346,64 @@ impl AppController {
                         "Kein lokaler Granola-Cache unter ~/Library/Application Support/Granola gefunden."
                     );
                 };
-                let content = std::fs::read_to_string(&cache_path)?;
                 let target_folder_id = args
                     .get("targetFolderId")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                let file = GranolaImportFile {
-                    name: cache_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("cache-v3.json")
-                        .to_string(),
-                    content_utf8: Some(content),
-                    content_base64: None,
-                };
-                let result = self.storage.import_granola_files(&[file], target_folder_id)?;
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string());
+                let storage = self.storage.clone();
+                let events = self.events.clone();
+                events.publish(BacktextEvent::GranolaImportProgress {
+                    stage: "reading_cache".into(),
+                    current_meeting: 0,
+                    total_meetings: 0,
+                    imported_meetings: 0,
+                    skipped_duplicates: 0,
+                    imported_segments: 0,
+                    current_title: None,
+                    progress_pct: 2,
+                    message: "Lese lokalen Granola-Cache…".into(),
+                });
+                let (result, meetings, folders, persons) = tokio::task::spawn_blocking(move || {
+                    let content = std::fs::read_to_string(&cache_path)?;
+                    let file = GranolaImportFile {
+                        name: cache_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("cache-v3.json")
+                            .to_string(),
+                        content_utf8: Some(content),
+                        content_base64: None,
+                    };
+                    let result = storage.import_granola_files_with_progress(
+                        &[file],
+                        target_folder_id.as_deref(),
+                        |u| {
+                            events.publish(BacktextEvent::GranolaImportProgress {
+                                stage: u.stage,
+                                current_meeting: u.current_meeting,
+                                total_meetings: u.total_meetings,
+                                imported_meetings: u.imported_meetings,
+                                skipped_duplicates: u.skipped_duplicates,
+                                imported_segments: u.imported_segments,
+                                current_title: u.current_title,
+                                progress_pct: u.progress_pct,
+                                message: u.message,
+                            });
+                        },
+                    )?;
+                    let meetings = storage.list_meetings()?;
+                    let folders = storage.list_meeting_folders()?;
+                    let persons = storage.list_persons()?;
+                    Ok::<_, anyhow::Error>((result, meetings, folders, persons))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Granola-Cache-Import fehlgeschlagen: {e}"))??;
                 Ok(serde_json::json!({
                     "result": result,
-                    "meetings": self.storage.list_meetings()?,
-                    "folders": self.storage.list_meeting_folders()?,
-                    "persons": self.storage.list_persons()?
+                    "meetings": meetings,
+                    "folders": folders,
+                    "persons": persons
                 }))
             }
             "save_mcp_policy" => {
@@ -3892,6 +4024,7 @@ mod tests {
             }],
             transcript_count: 0,
             screenshare_count: 0,
+            duration_ms: None,
             folder_ids: vec![],
             series_key: None,
         };
@@ -4091,6 +4224,7 @@ mod tests {
                 participants: vec![],
                 transcript_count: 0,
                 screenshare_count: 0,
+                duration_ms: None,
                 folder_ids: vec![],
                 series_key: None,
             })

@@ -13,6 +13,7 @@ import {
   Square,
   PanelLeftClose,
   PanelLeftOpen,
+  Compass,
 } from 'lucide-react';
 import type {
   AiProviderSettings,
@@ -24,6 +25,7 @@ import type {
   DaemonTelemetry,
   DictationEntry,
   GranolaImportFile,
+  GranolaImportProgressPayload,
   GranolaImportResult,
   Language,
   McpGovernancePolicy,
@@ -75,6 +77,12 @@ import { SettingsView, type SettingsTab } from './views/SettingsView';
 import { HoverModal } from './components/HoverModal';
 import { DictationHud } from './components/DictationHud';
 import { GranolaImportModal } from './components/GranolaImportModal';
+import {
+  SetupGuide,
+  SETUP_GUIDE_DISMISSED_KEY,
+  computeSetupReadiness,
+  type GuideNavKey,
+} from './components/SetupGuide';
 
 type NavKey =
   | 'today'
@@ -103,7 +111,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [activeNav, setActiveNav] = useState<NavKey>('today');
   const [recipesInitialTab, setRecipesInitialTab] = useState<'recipes' | 'templates'>('recipes');
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
+  const [settingsInitialSubTab, setSettingsInitialSubTab] = useState<string | undefined>(undefined);
+  const [settingsNavNonce, setSettingsNavNonce] = useState(0);
   const [granolaImportOpen, setGranolaImportOpen] = useState(false);
+  const [granolaImportProgress, setGranolaImportProgress] =
+    useState<GranolaImportProgressPayload | null>(null);
+  const [setupGuideOpen, setSetupGuideOpen] = useState(false);
+  const [setupGuideAutoChecked, setSetupGuideAutoChecked] = useState(false);
   const [navCollapsed, setNavCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 1080 : false,
   );
@@ -121,6 +135,21 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     (localStorage.getItem('backtext-theme') as 'light' | 'dark') || 'light',
   );
+
+  // Auto-open the interactive Setup Guide once on first run when core setup steps are still open
+  useEffect(() => {
+    if (!data || isHoverStandalone || setupGuideAutoChecked) return;
+    setSetupGuideAutoChecked(true);
+    let dismissed = false;
+    try {
+      dismissed = localStorage.getItem(SETUP_GUIDE_DISMISSED_KEY) === '1';
+    } catch {
+      dismissed = false;
+    }
+    if (!dismissed && computeSetupReadiness(data).openCoreCount > 0) {
+      setSetupGuideOpen(true);
+    }
+  }, [data, isHoverStandalone, setupGuideAutoChecked]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -365,6 +394,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         setData((prev) => (prev ? { ...prev, capture_status: nextStatus } : prev));
       } else if (ev.event === 'update_install_progress') {
         setUpdateProgress(ev.payload as UpdateInstallProgressPayload);
+      } else if (ev.event === 'granola_import_progress') {
+        setGranolaImportProgress(ev.payload as GranolaImportProgressPayload);
       } else if (ev.event === 'model_download_progress') {
         const p = ev.payload as {
           model_id: string;
@@ -491,12 +522,26 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   const lang: Language = data.profile.ui_language ?? 'de';
   const status: CaptureStatus = data.capture_status;
+  const setupReadiness = computeSetupReadiness(data);
   const globalStreamText = streamingByThread['global:workspace'] ?? null;
   const meetingStreamText = selectedMeeting
     ? (streamingByThread[`meeting:${selectedMeeting.meeting.id}`] ?? null)
     : null;
   const defaultTemplateId = data.ai_settings.default_meeting_template_id || 'general';
   const meetingContentWidth = data.profile.meeting_content_width ?? 'standard';
+
+  const handleGuideNavigate = (
+    nav: GuideNavKey,
+    settingsTab?: SettingsTab,
+    settingsSubTab?: string,
+  ) => {
+    if (nav === 'settings') {
+      if (settingsTab) setSettingsInitialTab(settingsTab);
+      setSettingsInitialSubTab(settingsSubTab);
+      setSettingsNavNonce((n) => n + 1);
+    }
+    setActiveNav(nav);
+  };
 
   const handlePause = async (minutes: number | null) => {
     const next = await callRpc<CaptureStatus>('set_capture_pause', { minutes });
@@ -840,6 +885,37 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         <div className="sidebar-footer">
           <button
             type="button"
+            id="nav-setup-guide"
+            title={
+              lang === 'de'
+                ? setupReadiness.openCoreCount > 0
+                  ? `Setup-Guide (${setupReadiness.openCoreCount} offen)`
+                  : 'Setup-Guide öffnen'
+                : setupReadiness.openCoreCount > 0
+                  ? `Setup Guide (${setupReadiness.openCoreCount} open)`
+                  : 'Open Setup Guide'
+            }
+            className={`nav-item sidebar-guide-btn ${setupGuideOpen ? 'selected' : ''}`}
+            onClick={() => setSetupGuideOpen((v) => !v)}
+          >
+            <span className="nav-item-left">
+              <Compass size={15} />
+              <span className="nav-label-text">
+                {lang === 'de' ? 'Setup-Guide' : 'Setup Guide'}
+              </span>
+            </span>
+            {setupReadiness.openCoreCount > 0 && (
+              <span
+                className="nav-badge"
+                style={{ background: 'var(--accent-ochre)', color: '#fff' }}
+              >
+                {setupReadiness.openCoreCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             id="nav-settings"
             title={
               updateInfo?.update_available
@@ -932,21 +1008,39 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onStartAdhocMeeting={handleStartAdhocMeeting}
             onStartScheduledMeeting={handleStartScheduledMeeting}
             onDeleteMeeting={async (meetingId) => {
-              const res = await callRpc<{ deleted: boolean; meetings: Meeting[] }>(
-                'delete_meeting',
-                { meetingId },
-              );
-              setData((prev) => (prev ? { ...prev, meetings: res.meetings } : prev));
-              if (selectedMeeting?.meeting.id === meetingId) {
-                const nextId = res.meetings[0]?.id;
-                if (nextId) {
-                  const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
-                    meetingId: nextId,
-                  });
-                  setSelectedMeeting(detail);
-                } else {
-                  setSelectedMeeting(null);
+              const prevMeetings = data.meetings;
+              const prevSelected = selectedMeeting;
+              const remaining = prevMeetings.filter((m) => m.id !== meetingId);
+              const deletingSelected = prevSelected?.meeting.id === meetingId;
+
+              setData((prev) => (prev ? { ...prev, meetings: remaining } : prev));
+              if (deletingSelected) {
+                setSelectedMeeting(null);
+              }
+
+              try {
+                const res = await callRpc<{ deleted: boolean; meetings: Meeting[] }>(
+                  'delete_meeting',
+                  { meetingId },
+                );
+                setData((prev) => (prev ? { ...prev, meetings: res.meetings } : prev));
+                if (deletingSelected) {
+                  const nextId = res.meetings[0]?.id;
+                  if (nextId) {
+                    const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+                      meetingId: nextId,
+                    });
+                    setSelectedMeeting(detail);
+                  } else {
+                    setSelectedMeeting(null);
+                  }
                 }
+              } catch (err) {
+                setData((prev) => (prev ? { ...prev, meetings: prevMeetings } : prev));
+                if (deletingSelected) {
+                  setSelectedMeeting(prevSelected);
+                }
+                setErrorMsg(err instanceof Error ? err.message : String(err));
               }
             }}
             onRenameMeeting={async (meetingId, title) => {
@@ -1362,6 +1456,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           <SettingsView
             lang={lang}
             initialTab={settingsInitialTab}
+            initialSubTab={settingsInitialSubTab}
+            initialNavNonce={settingsNavNonce}
             profile={data.profile}
             permissions={data.permissions}
             telemetry={data.telemetry}
@@ -1499,6 +1595,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await refreshBootstrap();
             }}
             onOpenGranolaImport={() => setGranolaImportOpen(true)}
+            onOpenSetupGuide={() => setSetupGuideOpen(true)}
             onToggleAutostart={async (enabled) => {
               const active = await setNativeAutostart(enabled);
               setData((prev) =>
@@ -1739,44 +1836,84 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         open={granolaImportOpen}
         folders={data.folders ?? []}
         localGranolaCacheDetected={Boolean(data.telemetry.local_granola_cache_detected)}
-        onClose={() => setGranolaImportOpen(false)}
+        importProgress={granolaImportProgress}
+        onClose={() => {
+          setGranolaImportOpen(false);
+          setGranolaImportProgress(null);
+        }}
         onImportFiles={async (files: GranolaImportFile[], targetFolderId: string | null) => {
-          const resp = await callRpc<{
-            result: GranolaImportResult;
-            meetings: Meeting[];
-            folders: MeetingFolder[];
-            persons: Person[];
-          }>('import_granola_files', { files, targetFolderId });
-          setData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  meetings: resp.meetings,
-                  folders: resp.folders,
-                  persons: resp.persons,
-                }
-              : prev,
-          );
-          return resp.result;
+          setGranolaImportProgress({
+            stage: 'preparing',
+            current_meeting: 0,
+            total_meetings: 0,
+            imported_meetings: 0,
+            skipped_duplicates: 0,
+            imported_segments: 0,
+            current_title: null,
+            progress_pct: 3,
+            message:
+              lang === 'de'
+                ? `Übertrage ${files.length} Datei(en) an Import-Engine…`
+                : `Sending ${files.length} file(s) to import engine…`,
+          });
+          try {
+            const resp = await callRpc<{
+              result: GranolaImportResult;
+              meetings: Meeting[];
+              folders: MeetingFolder[];
+              persons: Person[];
+            }>('import_granola_files', { files, targetFolderId });
+            setData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    meetings: resp.meetings,
+                    folders: resp.folders,
+                    persons: resp.persons,
+                  }
+                : prev,
+            );
+            return resp.result;
+          } finally {
+            setGranolaImportProgress(null);
+          }
         }}
         onImportLocalCache={async (targetFolderId: string | null) => {
-          const resp = await callRpc<{
-            result: GranolaImportResult;
-            meetings: Meeting[];
-            folders: MeetingFolder[];
-            persons: Person[];
-          }>('import_local_granola_cache', { targetFolderId });
-          setData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  meetings: resp.meetings,
-                  folders: resp.folders,
-                  persons: resp.persons,
-                }
-              : prev,
-          );
-          return resp.result;
+          setGranolaImportProgress({
+            stage: 'reading_cache',
+            current_meeting: 0,
+            total_meetings: 0,
+            imported_meetings: 0,
+            skipped_duplicates: 0,
+            imported_segments: 0,
+            current_title: null,
+            progress_pct: 3,
+            message:
+              lang === 'de'
+                ? 'Lese lokalen Granola-Cache…'
+                : 'Reading local Granola cache…',
+          });
+          try {
+            const resp = await callRpc<{
+              result: GranolaImportResult;
+              meetings: Meeting[];
+              folders: MeetingFolder[];
+              persons: Person[];
+            }>('import_local_granola_cache', { targetFolderId });
+            setData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    meetings: resp.meetings,
+                    folders: resp.folders,
+                    persons: resp.persons,
+                  }
+                : prev,
+            );
+            return resp.result;
+          } finally {
+            setGranolaImportProgress(null);
+          }
         }}
         onOpenMeeting={async (meetingId: string) => {
           const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
@@ -1785,6 +1922,33 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           setSelectedMeeting(detail);
           setActiveNav('meetings');
         }}
+      />
+
+      {/* Interactive Setup & Feature Walkthrough Guide (Non-Blocking Docked Assistant) */}
+      <SetupGuide
+        lang={lang}
+        open={setupGuideOpen}
+        data={data}
+        voiceTypingActive={Boolean(voiceTypingState?.active)}
+        onClose={(markDismissed) => {
+          setSetupGuideOpen(false);
+          if (markDismissed) {
+            try {
+              localStorage.setItem(SETUP_GUIDE_DISMISSED_KEY, '1');
+            } catch {
+              // ignore storage restrictions
+            }
+          }
+        }}
+        onNavigate={handleGuideNavigate}
+        onRequestPermission={async (kind) => {
+          const updated = await callRpc<PermissionStatus>('request_permission', { kind });
+          setData((prev) => (prev ? { ...prev, permissions: updated } : prev));
+        }}
+        onRefreshPermissions={refreshPermissions}
+        onToggleVoiceTyping={handleToggleSystemVoiceTyping}
+        onOpenGranolaImport={() => setGranolaImportOpen(true)}
+        onStartAdhocMeeting={handleStartAdhocMeeting}
       />
     </div>
   );

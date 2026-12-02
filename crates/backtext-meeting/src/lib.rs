@@ -1536,6 +1536,7 @@ mod tests {
             screenshare_count: 0,
             folder_ids: vec![],
             series_key: None,
+            duration_ms: None,
         };
         store.save_meeting(&mtg1).unwrap();
         store
@@ -1576,6 +1577,7 @@ mod tests {
             screenshare_count: 0,
             folder_ids: vec![],
             series_key: None,
+            duration_ms: None,
         };
         store.save_meeting(&mtg2).unwrap();
 
@@ -1690,6 +1692,7 @@ mod tests {
             screenshare_count: 0,
             folder_ids: vec![],
             series_key: None,
+            duration_ms: None,
         };
         store.save_meeting(&mtg).unwrap();
 

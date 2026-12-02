@@ -107,6 +107,168 @@ fn migrate_plaintext_to_sqlcipher(db_path: &Path, key_hex: &str) -> Result<()> {
     Ok(())
 }
 
+/// One-time fast backfill that maps legacy `memory_fts` rows (where `doc_id` is UNINDEXED)
+/// to their B-tree-indexed `rowid` in `memory_vectors.fts_rowid` in a single scan & transaction.
+fn backfill_memory_fts_rowids(conn: &Connection) -> Result<()> {
+    let needs_backfill: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_vectors WHERE fts_rowid IS NULL LIMIT 1)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !needs_backfill {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut sel = tx.prepare("SELECT rowid, doc_id FROM memory_fts")?;
+        let pairs: Vec<(i64, String)> = sel
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let mut upd = tx.prepare("UPDATE memory_vectors SET fts_rowid = ?1 WHERE doc_id = ?2")?;
+        for (rowid, doc_id) in pairs {
+            let _ = upd.execute(params![rowid, doc_id]);
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_memory_document_in_conn(
+    conn: &Connection,
+    doc_id: &str,
+    source_kind: &str,
+    title: &str,
+    body: &str,
+    snippet: &str,
+    timestamp: DateTime<Utc>,
+    project_tag: Option<&str>,
+    metadata: &serde_json::Value,
+) -> Result<()> {
+    let combined = format!("{title}\n{body}");
+    let embedding = embed_text_local_256(&combined);
+    let emb_blob = encode_f32_vec(&embedding);
+    let meta_str = serde_json::to_string(metadata)?;
+    let ts_str = timestamp.to_rfc3339();
+    let proj = project_tag.unwrap_or("");
+
+    // O(log N) lookup by primary key `doc_id` instead of scanning UNINDEXED FTS5 `doc_id`!
+    let existing: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT fts_rowid FROM memory_vectors WHERE doc_id = ?1",
+            params![doc_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+
+    match existing {
+        Some(Some(old_rowid)) => {
+            let _ = conn.execute("DELETE FROM memory_fts WHERE rowid = ?1", params![old_rowid]);
+        }
+        Some(None) => {
+            // Legacy row created before fts_rowid tracking
+            let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
+        }
+        None => {
+            // Brand new document — zero FTS5 delete needed!
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO memory_fts (doc_id, source_kind, title, body, project_tag)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![doc_id, source_kind, title, body, proj],
+    )?;
+    let new_fts_rowid = conn.last_insert_rowid();
+
+    conn.execute(
+        "INSERT INTO memory_vectors (doc_id, source_kind, title, snippet, timestamp, project_tag, metadata_json, embedding_blob, fts_rowid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(doc_id) DO UPDATE SET
+            source_kind = excluded.source_kind,
+            title = excluded.title,
+            snippet = excluded.snippet,
+            timestamp = excluded.timestamp,
+            project_tag = excluded.project_tag,
+            metadata_json = excluded.metadata_json,
+            embedding_blob = excluded.embedding_blob,
+            fts_rowid = excluded.fts_rowid",
+        params![
+            doc_id,
+            source_kind,
+            title,
+            snippet,
+            ts_str,
+            project_tag,
+            meta_str,
+            emb_blob,
+            new_fts_rowid
+        ],
+    )?;
+    Ok(())
+}
+
+/// Deletes a batch of `doc_id`s from `memory_fts` and `memory_vectors` in O(K log N)
+/// using the cached `fts_rowid` instead of K full-table FTS5 scans.
+fn delete_memory_docs_in_conn(conn: &Connection, doc_ids: &[String]) -> Result<()> {
+    if doc_ids.is_empty() {
+        return Ok(());
+    }
+    let mut legacy_missing: Vec<&str> = Vec::new();
+    {
+        let mut sel_rid = conn.prepare_cached("SELECT fts_rowid FROM memory_vectors WHERE doc_id = ?1")?;
+        let mut del_fts_rid = conn.prepare_cached("DELETE FROM memory_fts WHERE rowid = ?1")?;
+        let mut del_vec = conn.prepare_cached("DELETE FROM memory_vectors WHERE doc_id = ?1")?;
+
+        for doc_id in doc_ids {
+            let rid_opt: Option<Option<i64>> = sel_rid
+                .query_row(params![doc_id], |r| r.get::<_, Option<i64>>(0))
+                .optional()?;
+            match rid_opt {
+                Some(Some(rid)) => {
+                    let _ = del_fts_rid.execute(params![rid]);
+                    let _ = del_vec.execute(params![doc_id]);
+                }
+                Some(None) => {
+                    legacy_missing.push(doc_id.as_str());
+                    let _ = del_vec.execute(params![doc_id]);
+                }
+                None => {}
+            }
+        }
+    }
+
+    // Fallback for any rare legacy rows without fts_rowid: single chunked IN(...) delete
+    for chunk in legacy_missing.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("DELETE FROM memory_fts WHERE doc_id IN ({placeholders})");
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let _ = conn.execute(&sql, params_refs.as_slice());
+    }
+    Ok(())
+}
+
+fn compute_meeting_duration_ms(
+    started_at: DateTime<Utc>,
+    ended_at: Option<DateTime<Utc>>,
+    max_transcript_end_ms: Option<i64>,
+) -> Option<u64> {
+    if let Some(end) = ended_at {
+        let diff = (end - started_at).num_milliseconds();
+        if diff > 0 {
+            return Some(diff as u64);
+        }
+    }
+    max_transcript_end_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| ms as u64)
+}
+
 impl StorageEngine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
@@ -171,6 +333,13 @@ impl StorageEngine {
             "ALTER TABLE meeting_participants ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
             [],
         );
+        // Idempotent v1.8.0 schema migrations for O(log N) FTS5 deletes & indexed chat cleanup
+        let _ = conn.execute("ALTER TABLE memory_vectors ADD COLUMN fts_rowid INTEGER", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chat_meeting ON chat_messages(meeting_id)",
+            [],
+        );
+        backfill_memory_fts_rowids(&conn)?;
 
         let engine = Self {
             db_path,
@@ -205,6 +374,12 @@ impl StorageEngine {
             "ALTER TABLE meeting_participants ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
             [],
         );
+        let _ = conn.execute("ALTER TABLE memory_vectors ADD COLUMN fts_rowid INTEGER", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chat_meeting ON chat_messages(meeting_id)",
+            [],
+        );
+        backfill_memory_fts_rowids(&conn)?;
         let engine = Self {
             db_path: PathBuf::from(":memory:"),
             conn: Arc::new(Mutex::new(conn)),
@@ -228,26 +403,21 @@ impl StorageEngine {
     }
 
     fn ensure_defaults_seeded(&self) -> Result<()> {
-        // Always ensure built-in meeting templates exist (even when upgrading an existing v0.4.0 DB!)
-        let has_templates: bool = {
-            let conn = self.conn.lock();
-            conn.query_row("SELECT COUNT(*) FROM meeting_templates", [], |r| r.get::<_, i64>(0))? > 0
-        };
-        if !has_templates {
-            for tpl in seed::builtin_meeting_templates() {
+        // Always ensure every built-in meeting template exists (even when upgrading an existing DB!)
+        for tpl in seed::builtin_meeting_templates() {
+            if self.get_meeting_template(&tpl.id)?.is_none() {
                 self.upsert_meeting_template(&tpl)?;
             }
-        } else {
-            // Upgrade unmodified v0.5.0 'general' template to the compact v0.6.0 prompt
-            let legacy_general = "Gliedere die Notizen klar in:\n### Kernergebnisse & Entscheidungen\n### Besprochene Themen\n### Offene Fragen & Risiken\n### Action Items";
-            if let Some(existing_general) = self.get_meeting_template("general")? {
-                if existing_general.sections_prompt.trim() == legacy_general {
-                    if let Some(fresh) = seed::builtin_meeting_templates()
-                        .into_iter()
-                        .find(|t| t.id == "general")
-                    {
-                        self.upsert_meeting_template(&fresh)?;
-                    }
+        }
+        // Upgrade unmodified v0.5.0 'general' template to the compact v0.6.0 prompt
+        let legacy_general = "Gliedere die Notizen klar in:\n### Kernergebnisse & Entscheidungen\n### Besprochene Themen\n### Offene Fragen & Risiken\n### Action Items";
+        if let Some(existing_general) = self.get_meeting_template("general")? {
+            if existing_general.sections_prompt.trim() == legacy_general {
+                if let Some(fresh) = seed::builtin_meeting_templates()
+                    .into_iter()
+                    .find(|t| t.id == "general")
+                {
+                    self.upsert_meeting_template(&fresh)?;
                 }
             }
         }
@@ -355,34 +525,18 @@ impl StorageEngine {
         project_tag: Option<&str>,
         metadata: &serde_json::Value,
     ) -> Result<()> {
-        let combined = format!("{title}\n{body}");
-        let embedding = embed_text_local_256(&combined);
-        let emb_blob = encode_f32_vec(&embedding);
-        let meta_str = serde_json::to_string(metadata)?;
-        let ts_str = timestamp.to_rfc3339();
-        let proj = project_tag.unwrap_or("");
-
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id])?;
-        conn.execute(
-            "INSERT INTO memory_fts (doc_id, source_kind, title, body, project_tag)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![doc_id, source_kind, title, body, proj],
-        )?;
-        conn.execute(
-            "INSERT INTO memory_vectors (doc_id, source_kind, title, snippet, timestamp, project_tag, metadata_json, embedding_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(doc_id) DO UPDATE SET
-                source_kind = excluded.source_kind,
-                title = excluded.title,
-                snippet = excluded.snippet,
-                timestamp = excluded.timestamp,
-                project_tag = excluded.project_tag,
-                metadata_json = excluded.metadata_json,
-                embedding_blob = excluded.embedding_blob",
-            params![doc_id, source_kind, title, snippet, ts_str, project_tag, meta_str, emb_blob],
-        )?;
-        Ok(())
+        index_memory_document_in_conn(
+            &conn,
+            doc_id,
+            source_kind,
+            title,
+            body,
+            snippet,
+            timestamp,
+            project_tag,
+            metadata,
+        )
     }
 
     pub fn search_hybrid(
@@ -2072,47 +2226,43 @@ impl StorageEngine {
 
     pub fn delete_meeting(&self, meeting_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
         let thread_id = format!("meeting:{meeting_id}");
-        let seg_ids: Vec<String> = {
+
+        let mut doc_ids: Vec<String> = Vec::new();
+        {
             let mut stmt =
-                conn.prepare("SELECT id FROM transcript_segments WHERE meeting_id = ?1")?;
-            let rows = stmt
+                tx.prepare_cached("SELECT id FROM transcript_segments WHERE meeting_id = ?1")?;
+            for id in stmt
                 .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
                 .filter_map(|r| r.ok())
-                .collect();
-            rows
-        };
-        let frame_ids: Vec<String> = {
+            {
+                doc_ids.push(format!("transcript:{id}"));
+            }
+        }
+        {
             let mut stmt =
-                conn.prepare("SELECT id FROM screenshare_frames WHERE meeting_id = ?1")?;
-            let rows = stmt
+                tx.prepare_cached("SELECT id FROM screenshare_frames WHERE meeting_id = ?1")?;
+            for id in stmt
                 .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
                 .filter_map(|r| r.ok())
-                .collect();
-            rows
-        };
-
-        for sid in seg_ids {
-            let doc_id = format!("transcript:{sid}");
-            let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
-            let _ = conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id]);
+            {
+                doc_ids.push(format!("screenshare:{id}"));
+            }
         }
-        for fid in frame_ids {
-            let doc_id = format!("screenshare:{fid}");
-            let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
-            let _ = conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id]);
-        }
-        let mtg_doc = format!("meeting:{meeting_id}");
-        let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![mtg_doc]);
-        let _ = conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![mtg_doc]);
+        doc_ids.push(format!("meeting:{meeting_id}"));
 
-        let _ = conn.execute("DELETE FROM chat_messages WHERE thread_id = ?1 OR meeting_id = ?2", params![thread_id, meeting_id]);
-        let _ = conn.execute("DELETE FROM transcript_segments WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = conn.execute("DELETE FROM screenshare_frames WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = conn.execute("DELETE FROM meeting_participants WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = conn.execute("DELETE FROM meeting_folder_links WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = conn.execute("DELETE FROM meeting_note_revisions WHERE meeting_id = ?1", params![meeting_id]);
-        let affected = conn.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])?;
+        delete_memory_docs_in_conn(&tx, &doc_ids)?;
+
+        let _ = tx.execute("DELETE FROM chat_messages WHERE thread_id = ?1", params![thread_id]);
+        let _ = tx.execute("DELETE FROM chat_messages WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = tx.execute("DELETE FROM transcript_segments WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = tx.execute("DELETE FROM screenshare_frames WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = tx.execute("DELETE FROM meeting_participants WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = tx.execute("DELETE FROM meeting_folder_links WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = tx.execute("DELETE FROM meeting_note_revisions WHERE meeting_id = ?1", params![meeting_id]);
+        let affected = tx.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -2146,8 +2296,9 @@ impl StorageEngine {
     ) -> Result<()> {
         {
             let conn = self.conn.lock();
-            let old_ids: Vec<String> = {
-                let mut stmt = conn.prepare(
+            let tx = conn.unchecked_transaction()?;
+            let old_doc_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
                     "SELECT id FROM transcript_segments
                      WHERE meeting_id = ?1 AND channel = 'system' AND start_ms >= ?2",
                 )?;
@@ -2156,15 +2307,12 @@ impl StorageEngine {
                         r.get::<_, String>(0)
                     })?
                     .filter_map(|r| r.ok())
+                    .map(|sid| format!("transcript:{sid}"))
                     .collect();
                 rows
             };
-            for sid in old_ids {
-                let doc_id = format!("transcript:{sid}");
-                let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
-                let _ = conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id]);
-            }
-            conn.execute(
+            delete_memory_docs_in_conn(&tx, &old_doc_ids)?;
+            tx.execute(
                 "DELETE FROM transcript_segments
                  WHERE meeting_id = ?1 AND channel = 'system' AND start_ms >= ?2",
                 params![meeting_id, from_start_ms as i64],
@@ -2172,7 +2320,7 @@ impl StorageEngine {
             // Only remove stale auto-clustered participants on a fresh (from_start_ms == 0) pass.
             // When resuming an existing meeting, preserve all prior-session participants cleanly!
             if from_start_ms == 0 {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM meeting_participants
                      WHERE meeting_id = ?1
                        AND is_self = 0
@@ -2184,7 +2332,7 @@ impl StorageEngine {
                 if part.is_self {
                     continue;
                 }
-                conn.execute(
+                tx.execute(
                     "INSERT INTO meeting_participants (
                         meeting_id, speaker_label, display_name, person_id, email,
                         is_self, identification_source, confidence, talk_time_ms
@@ -2222,10 +2370,9 @@ impl StorageEngine {
                     ],
                 )?;
             }
+            tx.commit()?;
         }
-        for seg in new_segments {
-            self.insert_transcript_segment(seg)?;
-        }
+        self.insert_transcript_segments_batch(new_segments)?;
         // Recalculate exact cumulative talk_time_ms from all persisted segments for this meeting
         {
             let conn = self.conn.lock();
@@ -2255,8 +2402,9 @@ impl StorageEngine {
     ) -> Result<()> {
         {
             let conn = self.conn.lock();
-            let old_ids: Vec<String> = {
-                let mut stmt = conn.prepare(
+            let tx = conn.unchecked_transaction()?;
+            let old_doc_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
                     "SELECT id FROM transcript_segments
                      WHERE meeting_id = ?1 AND channel = 'mic' AND start_ms >= ?2",
                 )?;
@@ -2265,24 +2413,19 @@ impl StorageEngine {
                         r.get::<_, String>(0)
                     })?
                     .filter_map(|r| r.ok())
+                    .map(|sid| format!("transcript:{sid}"))
                     .collect();
                 rows
             };
-            for sid in old_ids {
-                let doc_id = format!("transcript:{sid}");
-                let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
-                let _ =
-                    conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id]);
-            }
-            conn.execute(
+            delete_memory_docs_in_conn(&tx, &old_doc_ids)?;
+            tx.execute(
                 "DELETE FROM transcript_segments
                  WHERE meeting_id = ?1 AND channel = 'mic' AND start_ms >= ?2",
                 params![meeting_id, from_start_ms as i64],
             )?;
+            tx.commit()?;
         }
-        for seg in new_segments {
-            self.insert_transcript_segment(seg)?;
-        }
+        self.insert_transcript_segments_batch(new_segments)?;
         {
             let conn = self.conn.lock();
             conn.execute(
@@ -2301,10 +2444,17 @@ impl StorageEngine {
         Ok(())
     }
 
-    pub fn insert_transcript_segment(&self, seg: &TranscriptSegment) -> Result<()> {
-        {
-            let conn = self.conn.lock();
-            conn.execute(
+    /// Inserts and indexes a batch of transcript segments inside a single SQLite transaction
+    /// (100x+ faster than per-segment autocommits for bulk imports and post-recording rebuilds).
+    pub fn insert_transcript_segments_batch(&self, segments: &[TranscriptSegment]) -> Result<()> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        for seg in segments {
+            tx.execute(
                 "INSERT OR REPLACE INTO transcript_segments (
                     id, meeting_id, speaker_label, speaker_name, person_id,
                     channel, start_ms, end_ms, text, confidence
@@ -2322,22 +2472,28 @@ impl StorageEngine {
                     seg.confidence,
                 ],
             )?;
+            index_memory_document_in_conn(
+                &tx,
+                &format!("transcript:{}", seg.id),
+                "transcript",
+                &format!("{} (Meeting-Zitat)", seg.speaker_name),
+                &seg.text,
+                &format!("{}: {}", seg.speaker_name, seg.text),
+                now,
+                None,
+                &serde_json::json!({
+                    "meeting_id": seg.meeting_id,
+                    "speaker": seg.speaker_name,
+                    "start_ms": seg.start_ms
+                }),
+            )?;
         }
-        self.index_memory_document(
-            &format!("transcript:{}", seg.id),
-            "transcript",
-            &format!("{} (Meeting-Zitat)", seg.speaker_name),
-            &seg.text,
-            &format!("{}: {}", seg.speaker_name, seg.text),
-            Utc::now(),
-            None,
-            &serde_json::json!({
-                "meeting_id": seg.meeting_id,
-                "speaker": seg.speaker_name,
-                "start_ms": seg.start_ms
-            }),
-        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn insert_transcript_segment(&self, seg: &TranscriptSegment) -> Result<()> {
+        self.insert_transcript_segments_batch(std::slice::from_ref(seg))
     }
 
     pub fn insert_screenshare_frame(&self, frame: &ScreenShareFrame) -> Result<()> {
@@ -2384,25 +2540,30 @@ impl StorageEngine {
                     started_at, ended_at, status, template_id, prep_brief,
                     raw_user_notes, executive_summary, enhanced_markdown, action_items_json,
                     (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
-                    (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id)
+                    (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id),
+                    (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
              FROM meetings
              ORDER BY started_at DESC",
         )?;
 
         let mut meetings: Vec<Meeting> = stmt
             .query_map([], |row| {
+                let started_at = parse_dt(&row.get::<_, String>(5)?);
                 let ended_str: Option<String> = row.get(6)?;
+                let ended_at = ended_str.map(|s| parse_dt(&s));
                 let actions_str: String = row.get(13)?;
                 let title: String = row.get(1)?;
                 let series_key = compute_series_key(&title);
+                let max_tr_end_ms: Option<i64> = row.get(16)?;
+                let duration_ms = compute_meeting_duration_ms(started_at, ended_at, max_tr_end_ms);
                 Ok(Meeting {
                     id: row.get(0)?,
                     title,
                     calendar_event_id: row.get(2)?,
                     detected_app: row.get(3)?,
                     project_tag: row.get(4)?,
-                    started_at: parse_dt(&row.get::<_, String>(5)?),
-                    ended_at: ended_str.map(|s| parse_dt(&s)),
+                    started_at,
+                    ended_at,
                     status: MeetingStatus::from_str(&row.get::<_, String>(7)?),
                     template_id: row.get(8)?,
                     prep_brief: row.get(9)?,
@@ -2415,25 +2576,141 @@ impl StorageEngine {
                     screenshare_count: row.get::<_, i64>(15)? as usize,
                     folder_ids: Vec::new(),
                     series_key,
+                    duration_ms,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        // Bulk-load participants and folder links in 2 queries instead of 2*N queries!
+        let mut participants_by_meeting: HashMap<String, Vec<MeetingParticipant>> = HashMap::new();
+        {
+            let mut p_stmt = conn.prepare(
+                "SELECT meeting_id, speaker_label, display_name, person_id, email, is_self,
+                        identification_source, confidence, talk_time_ms
+                 FROM meeting_participants
+                 ORDER BY is_self DESC, talk_time_ms DESC",
+            )?;
+            let rows = p_stmt.query_map([], |row| {
+                let mid: String = row.get(0)?;
+                Ok((
+                    mid,
+                    MeetingParticipant {
+                        speaker_label: row.get(1)?,
+                        display_name: row.get(2)?,
+                        person_id: row.get(3)?,
+                        email: row.get(4)?,
+                        is_self: row.get::<_, i64>(5)? != 0,
+                        identification_source: IdentificationSource::from_str(
+                            &row.get::<_, String>(6)?,
+                        ),
+                        confidence: row.get(7)?,
+                        talk_time_ms: row.get::<_, i64>(8)? as u64,
+                    },
+                ))
+            })?;
+            for pair in rows.filter_map(|r| r.ok()) {
+                participants_by_meeting
+                    .entry(pair.0)
+                    .or_default()
+                    .push(pair.1);
+            }
+        }
+
+        let mut folders_by_meeting: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut fl_stmt =
+                conn.prepare("SELECT meeting_id, folder_id FROM meeting_folder_links")?;
+            let rows = fl_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for pair in rows.filter_map(|r| r.ok()) {
+                folders_by_meeting.entry(pair.0).or_default().push(pair.1);
+            }
+        }
+
         for m in &mut meetings {
+            if let Some(parts) = participants_by_meeting.remove(&m.id) {
+                m.participants = parts;
+            }
+            if let Some(fids) = folders_by_meeting.remove(&m.id) {
+                m.folder_ids = fids;
+            }
+        }
+        Ok(meetings)
+    }
+
+    pub fn get_meeting_detail(&self, meeting_id: &str) -> Result<Option<MeetingDetail>> {
+        let conn = self.conn.lock();
+        let mut meeting = match conn
+            .query_row(
+                "SELECT id, title, calendar_event_id, detected_app, project_tag,
+                        started_at, ended_at, status, template_id, prep_brief,
+                        raw_user_notes, executive_summary, enhanced_markdown, action_items_json,
+                        (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
+                        (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id),
+                        (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
+                 FROM meetings
+                 WHERE id = ?1",
+                params![meeting_id],
+                |row| {
+                    let started_at = parse_dt(&row.get::<_, String>(5)?);
+                    let ended_str: Option<String> = row.get(6)?;
+                    let ended_at = ended_str.map(|s| parse_dt(&s));
+                    let actions_str: String = row.get(13)?;
+                    let title: String = row.get(1)?;
+                    let series_key = compute_series_key(&title);
+                    let max_tr_end_ms: Option<i64> = row.get(16)?;
+                    let duration_ms =
+                        compute_meeting_duration_ms(started_at, ended_at, max_tr_end_ms);
+                    Ok(Meeting {
+                        id: row.get(0)?,
+                        title,
+                        calendar_event_id: row.get(2)?,
+                        detected_app: row.get(3)?,
+                        project_tag: row.get(4)?,
+                        started_at,
+                        ended_at,
+                        status: MeetingStatus::from_str(&row.get::<_, String>(7)?),
+                        template_id: row.get(8)?,
+                        prep_brief: row.get(9)?,
+                        raw_user_notes: row.get(10)?,
+                        executive_summary: row.get(11)?,
+                        enhanced_markdown: row.get(12)?,
+                        action_items: serde_json::from_str(&actions_str).unwrap_or_default(),
+                        participants: Vec::new(),
+                        transcript_count: row.get::<_, i64>(14)? as usize,
+                        screenshare_count: row.get::<_, i64>(15)? as usize,
+                        folder_ids: Vec::new(),
+                        series_key,
+                        duration_ms,
+                    })
+                },
+            )
+            .optional()?
+        {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+
+        {
             let mut p_stmt = conn.prepare(
                 "SELECT speaker_label, display_name, person_id, email, is_self,
                         identification_source, confidence, talk_time_ms
-                 FROM meeting_participants WHERE meeting_id = ?1 ORDER BY is_self DESC, talk_time_ms DESC",
+                 FROM meeting_participants
+                 WHERE meeting_id = ?1
+                 ORDER BY is_self DESC, talk_time_ms DESC",
             )?;
-            m.participants = p_stmt
-                .query_map(params![m.id], |row| {
+            meeting.participants = p_stmt
+                .query_map(params![meeting_id], |row| {
                     Ok(MeetingParticipant {
                         speaker_label: row.get(0)?,
                         display_name: row.get(1)?,
                         person_id: row.get(2)?,
                         email: row.get(3)?,
                         is_self: row.get::<_, i64>(4)? != 0,
-                        identification_source: IdentificationSource::from_str(&row.get::<_, String>(5)?),
+                        identification_source: IdentificationSource::from_str(
+                            &row.get::<_, String>(5)?,
+                        ),
                         confidence: row.get(6)?,
                         talk_time_ms: row.get::<_, i64>(7)? as u64,
                     })
@@ -2443,21 +2720,12 @@ impl StorageEngine {
             let mut fl_stmt = conn.prepare(
                 "SELECT folder_id FROM meeting_folder_links WHERE meeting_id = ?1",
             )?;
-            m.folder_ids = fl_stmt
-                .query_map(params![m.id], |row| row.get::<_, String>(0))?
+            meeting.folder_ids = fl_stmt
+                .query_map(params![meeting_id], |row| row.get::<_, String>(0))?
                 .filter_map(|r| r.ok())
                 .collect();
         }
-        Ok(meetings)
-    }
 
-    pub fn get_meeting_detail(&self, meeting_id: &str) -> Result<Option<MeetingDetail>> {
-        let meetings = self.list_meetings()?;
-        let Some(meeting) = meetings.into_iter().find(|m| m.id == meeting_id) else {
-            return Ok(None);
-        };
-
-        let conn = self.conn.lock();
         let mut t_stmt = conn.prepare(
             "SELECT id, meeting_id, speaker_label, speaker_name, person_id,
                     channel, start_ms, end_ms, text, confidence
@@ -2728,27 +2996,26 @@ impl StorageEngine {
     pub fn purge_recent_context(&self, minutes: i64) -> Result<usize> {
         let cutoff = (Utc::now() - Duration::minutes(minutes)).to_rfc3339();
         let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
 
         let mut del_ids: Vec<String> = Vec::new();
         {
-            let mut s1 = conn.prepare("SELECT 'snapshot:' || id FROM context_snapshots WHERE captured_at >= ?1")?;
+            let mut s1 = tx.prepare("SELECT 'snapshot:' || id FROM context_snapshots WHERE captured_at >= ?1")?;
             del_ids.extend(s1.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
 
-            let mut s2 = conn.prepare("SELECT 'episode:' || id FROM context_episodes WHERE ended_at >= ?1")?;
+            let mut s2 = tx.prepare("SELECT 'episode:' || id FROM context_episodes WHERE ended_at >= ?1")?;
             del_ids.extend(s2.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
 
-            let mut s3 = conn.prepare("SELECT 'clipboard:' || id FROM clipboard_items WHERE captured_at >= ?1")?;
+            let mut s3 = tx.prepare("SELECT 'clipboard:' || id FROM clipboard_items WHERE captured_at >= ?1")?;
             del_ids.extend(s3.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
         }
 
-        let c1 = conn.execute("DELETE FROM context_snapshots WHERE captured_at >= ?1", params![cutoff])?;
-        let c2 = conn.execute("DELETE FROM context_episodes WHERE ended_at >= ?1", params![cutoff])?;
-        let c3 = conn.execute("DELETE FROM clipboard_items WHERE captured_at >= ?1", params![cutoff])?;
+        let c1 = tx.execute("DELETE FROM context_snapshots WHERE captured_at >= ?1", params![cutoff])?;
+        let c2 = tx.execute("DELETE FROM context_episodes WHERE ended_at >= ?1", params![cutoff])?;
+        let c3 = tx.execute("DELETE FROM clipboard_items WHERE captured_at >= ?1", params![cutoff])?;
 
-        for doc_id in &del_ids {
-            conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id])?;
-            conn.execute("DELETE FROM memory_vectors WHERE doc_id = ?1", params![doc_id])?;
-        }
+        delete_memory_docs_in_conn(&tx, &del_ids)?;
+        tx.commit()?;
         Ok(c1 + c2 + c3)
     }
 
@@ -3131,12 +3398,40 @@ impl StorageEngine {
     /// Removes the initial demo dataset while preserving user profile, recipes, templates, vocabulary, and privacy rules.
     pub fn clear_demo_data(&self) -> Result<usize> {
         let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut demo_doc_ids: Vec<String> = vec![
+            "meeting:mtg_arch_sync".into(),
+            "meeting:mtg_upcoming_velox".into(),
+            "meeting:mtg_arch_sync_prev".into(),
+            "episode:ep_mcp_spec".into(),
+            "episode:ep_recipes_design".into(),
+            "snapshot:snap_1".into(),
+            "snapshot:snap_2".into(),
+            "clipboard:clip_1".into(),
+            "clipboard:clip_2".into(),
+        ];
+        {
+            let mut s1 = tx.prepare(
+                "SELECT 'transcript:' || id FROM transcript_segments
+                 WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
+            )?;
+            demo_doc_ids.extend(s1.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+
+            let mut s2 = tx.prepare(
+                "SELECT 'screenshare:' || id FROM screenshare_frames
+                 WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
+            )?;
+            demo_doc_ids.extend(s2.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+        }
+        delete_memory_docs_in_conn(&tx, &demo_doc_ids)?;
+
         let mut removed = 0;
         for sql in [
             "DELETE FROM transcript_segments WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM screenshare_frames WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM meeting_participants WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM meeting_folder_links WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
+            "DELETE FROM meeting_note_revisions WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM meetings WHERE id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM meeting_folders WHERE id IN ('fld_product', 'fld_customers')",
             "DELETE FROM persons WHERE id IN ('per_anna', 'per_markus', 'per_clara')",
@@ -3144,16 +3439,15 @@ impl StorageEngine {
             "DELETE FROM context_snapshots WHERE id IN ('snap_1', 'snap_2')",
             "DELETE FROM clipboard_items WHERE id IN ('clip_1', 'clip_2')",
             "DELETE FROM learned_preferences WHERE id IN ('lp_1', 'lp_2', 'lp_3')",
-            "DELETE FROM memory_fts WHERE doc_id LIKE 'meeting:mtg_%' OR doc_id LIKE 'transcript:seg_%' OR doc_id LIKE 'screenshare:frame_%' OR doc_id LIKE 'episode:ep_%' OR doc_id LIKE 'snapshot:snap_%' OR doc_id LIKE 'clipboard:clip_%'",
-            "DELETE FROM memory_vectors WHERE doc_id LIKE 'meeting:mtg_%' OR doc_id LIKE 'transcript:seg_%' OR doc_id LIKE 'screenshare:frame_%' OR doc_id LIKE 'episode:ep_%' OR doc_id LIKE 'snapshot:snap_%' OR doc_id LIKE 'clipboard:clip_%'",
         ] {
-            removed += conn.execute(sql, [])?;
+            removed += tx.execute(sql, [])?;
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('demo_cleared', 'true', ?1)
              ON CONFLICT(key) DO UPDATE SET value_json = 'true', updated_at = excluded.updated_at",
             params![Utc::now().to_rfc3339()],
         )?;
+        tx.commit()?;
         Ok(removed)
     }
 
@@ -3284,6 +3578,7 @@ impl StorageEngine {
             screenshare_count: 0,
             folder_ids: vec![],
             series_key: compute_series_key(title),
+            duration_ms: compute_meeting_duration_ms(starts_at, ends_at, None),
         };
         self.save_meeting(&meeting)?;
         Ok(true)

@@ -22,6 +22,17 @@ pub fn builtin_meeting_templates() -> Vec<MeetingTemplate> {
             created_at: now,
         },
         MeetingTemplate {
+            id: "detailed".into(),
+            name_de: "Ausführliches Meeting".into(),
+            name_en: "Detailed Meeting".into(),
+            description_de: "Ausführliches, gut strukturiertes Protokoll mit Kontext, thematischen Abschnitten, Argumenten, Entscheidungen, offenen Fragen & Action Items.".into(),
+            description_en: "Comprehensive, structured minutes with context, topic-by-topic takeaways, rationale, decisions, open questions, and action items.".into(),
+            icon_key: "book-open".into(),
+            sections_prompt: "Erstelle ein AUSFÜHRLICHES, klar gegliedertes Meeting-Protokoll (nicht künstlich kürzen; alle wesentlichen Hintergründe, Argumente, Zahlen und Details erfassen):\n### Überblick & Kontext\n3–5 Sätze zu Anlass, Zielsetzung, beteiligten Perspektiven und Gesamtergebnis des Gesprächs.\n### Besprochene Themen im Detail\nGliedere den Gesprächsverlauf in sinnvolle Themen-Unterpunkte mit konkreten Details, genannten Fakten/Zahlen, zentralen Argumenten sowie [MM:SS]-Zeitstempeln und Sprecherbezug.\n### Entscheidungen & Begründungen\nAlle getroffenen Beschlüsse inklusive kurzer Begründung und abgewogener Alternativen.\n### Offene Fragen & Risiken\nUngeklärte Punkte, Abhängigkeiten, Risiken und Themen für das nächste Gespräch.\n### Action Items\nAlle vereinbarten Aufgaben mit Verantwortlichen, konkretem Kontext und Frist.".into(),
+            is_builtin: true,
+            created_at: now,
+        },
+        MeetingTemplate {
             id: "architecture".into(),
             name_de: "Architektur & Tech-Review".into(),
             name_en: "Architecture & Tech Review".into(),
@@ -608,6 +619,7 @@ pub fn initial_demo_dataset() -> SeedDataset {
         series_key: compute_series_key(
             "Architektur-Sync: Kontexterfassung, ScreenCaptureKit & MCP-Latenz",
         ),
+        duration_ms: Some(40 * 60 * 1000),
     };
 
     let m1_transcript = vec![
@@ -769,6 +781,7 @@ pub fn initial_demo_dataset() -> SeedDataset {
         screenshare_count: 0,
         folder_ids: vec!["fld_customers".into()],
         series_key: compute_series_key("MCP Workflow Check-in mit Clara Novak (Velox Labs)"),
+        duration_ms: None,
     };
 
     // Previous instance of the recurring Architecture Sync series (7 days ago)
@@ -842,6 +855,7 @@ pub fn initial_demo_dataset() -> SeedDataset {
         series_key: compute_series_key(
             "Architektur-Sync: Kontexterfassung, ScreenCaptureKit & MCP-Latenz (KW47)",
         ),
+        duration_ms: Some(35 * 60 * 1000),
     };
 
     let episodes = vec![

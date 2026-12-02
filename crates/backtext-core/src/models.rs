@@ -349,6 +349,8 @@ pub struct Meeting {
     pub folder_ids: Vec<String>,
     #[serde(default)]
     pub series_key: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

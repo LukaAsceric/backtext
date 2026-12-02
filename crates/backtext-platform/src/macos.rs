@@ -9,8 +9,10 @@ use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
 
 // ============================================================================
 // In-Process macOS CoreFoundation / ApplicationServices / CoreGraphics FFI
@@ -85,6 +87,11 @@ extern "C" {
         virtual_key: u16,
         key_down: u8,
     ) -> *const c_void;
+    fn CGEventKeyboardSetUnicodeString(
+        event: *const c_void,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
     fn CGEventSetFlags(event: *const c_void, flags: u64);
     fn CGEventPost(tap: u32, event: *const c_void);
 }
@@ -93,6 +100,7 @@ const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_VK_ANSI_V: u16 = 9;
+const K_VK_RETURN: u16 = 36;
 
 fn in_process_post_cmd_v() -> bool {
     unsafe {
@@ -118,6 +126,63 @@ fn in_process_post_cmd_v() -> bool {
             CFRelease(src);
         }
         ok
+    }
+}
+
+/// Clipboard-free fallback text insertion via CoreGraphics Unicode key events.
+fn in_process_type_unicode(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    unsafe {
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+        let mut posted_any = false;
+        let parts: Vec<&str> = text.split('\n').collect();
+        for (idx, part) in parts.iter().enumerate() {
+            let utf16: Vec<u16> = part.encode_utf16().collect();
+            for chunk in utf16.chunks(16) {
+                let kd = CGEventCreateKeyboardEvent(src, 0, 1);
+                let ku = CGEventCreateKeyboardEvent(src, 0, 0);
+                if !kd.is_null() && !ku.is_null() {
+                    CGEventSetFlags(kd, 0);
+                    CGEventSetFlags(ku, 0);
+                    CGEventKeyboardSetUnicodeString(kd, chunk.len(), chunk.as_ptr());
+                    CGEventKeyboardSetUnicodeString(ku, chunk.len(), chunk.as_ptr());
+                    CGEventPost(K_CG_HID_EVENT_TAP, kd);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ku);
+                    posted_any = true;
+                }
+                if !kd.is_null() {
+                    CFRelease(kd);
+                }
+                if !ku.is_null() {
+                    CFRelease(ku);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if idx + 1 < parts.len() {
+                let rd = CGEventCreateKeyboardEvent(src, K_VK_RETURN, 1);
+                let ru = CGEventCreateKeyboardEvent(src, K_VK_RETURN, 0);
+                if !rd.is_null() && !ru.is_null() {
+                    CGEventSetFlags(rd, 0);
+                    CGEventSetFlags(ru, 0);
+                    CGEventPost(K_CG_HID_EVENT_TAP, rd);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ru);
+                    posted_any = true;
+                }
+                if !rd.is_null() {
+                    CFRelease(rd);
+                }
+                if !ru.is_null() {
+                    CFRelease(ru);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+        posted_any
     }
 }
 
@@ -375,8 +440,65 @@ fn is_macos_default_mic_running() -> bool {
     }
 }
 
+struct WarmDictationWorker {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl WarmDictationWorker {
+    async fn spawn(bin: &PathBuf) -> Result<Self> {
+        let mut child = Command::new(bin)
+            .args(["dictation-daemon"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Failed to open dictation-daemon stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Failed to open dictation-daemon stdout"))?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        // Wait briefly for `{"type":"daemon_ready"}`
+        let ready = tokio::time::timeout(std::time::Duration::from_millis(2200), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    if v["type"].as_str() == Some("daemon_ready") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+
+        if !ready {
+            let _ = child.kill().await;
+            anyhow::bail!("dictation-daemon did not report daemon_ready in time");
+        }
+
+        Ok(Self {
+            child,
+            stdin,
+            lines,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
 pub struct MacOsPlatformSensors {
     sensor_bin: Option<PathBuf>,
+    dictation_worker: Arc<AsyncMutex<Option<WarmDictationWorker>>>,
 }
 
 impl Default for MacOsPlatformSensors {
@@ -388,7 +510,10 @@ impl Default for MacOsPlatformSensors {
 impl MacOsPlatformSensors {
     pub fn new() -> Self {
         let sensor_bin = Self::locate_sensor_binary();
-        Self { sensor_bin }
+        Self {
+            sensor_bin,
+            dictation_worker: Arc::new(AsyncMutex::new(None)),
+        }
     }
 
     fn locate_sensor_binary() -> Option<PathBuf> {
@@ -822,6 +947,22 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         Ok(DualAudioStreamSession::new(rx, stop_tx))
     }
 
+    async fn warmup_dictation(&self) {
+        let Some(bin) = self.sensor_bin.clone() else {
+            return;
+        };
+        let mut guard = self.dictation_worker.lock().await;
+        if let Some(ref mut w) = *guard {
+            if w.is_alive() {
+                return;
+            }
+            *guard = None;
+        }
+        if let Ok(worker) = WarmDictationWorker::spawn(&bin).await {
+            *guard = Some(worker);
+        }
+    }
+
     async fn start_dictation_capture(
         &self,
         out_wav_path: &str,
@@ -830,6 +971,190 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             anyhow::bail!("backtext-macos-sensor binary not found inside app bundle");
         };
         let wav_owned = out_wav_path.to_string();
+
+        // Fast path: reuse the pre-warmed persistent `dictation-daemon` (~20-45ms mic startup,
+        // zero process spawn / dyld overhead, instant frontmost target_app without AX/AppleScript!).
+        let mut worker_guard = self.dictation_worker.clone().lock_owned().await;
+        let need_spawn = match worker_guard.as_mut() {
+            Some(w) => !w.is_alive(),
+            None => true,
+        };
+        if need_spawn {
+            *worker_guard = WarmDictationWorker::spawn(&bin).await.ok();
+        }
+
+        if let Some(worker) = worker_guard.as_mut() {
+            let start_cmd = format!(
+                "{}\n",
+                serde_json::json!({ "cmd": "start", "wav_path": wav_owned })
+            );
+            if worker.stdin.write_all(start_cmd.as_bytes()).await.is_ok()
+                && worker.stdin.flush().await.is_ok()
+            {
+                let mut target_app: Option<String> = None;
+                let started_ok = tokio::time::timeout(
+                    std::time::Duration::from_millis(600),
+                    async {
+                        while let Ok(Some(line)) = worker.lines.next_line().await {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                                if v["type"].as_str() == Some("started") {
+                                    target_app = v["target_app"]
+                                        .as_str()
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    },
+                )
+                .await
+                .unwrap_or(false);
+
+                if started_ok {
+                    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+                    let (done_tx, done_rx) =
+                        tokio::sync::oneshot::channel::<DictationCaptureResult>();
+                    let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
+
+                    tokio::spawn(async move {
+                        let started = std::time::Instant::now();
+                        let mut worker_healthy = true;
+                        let mut was_cancelled = false;
+
+                        if let Some(worker) = worker_guard.as_mut() {
+                            loop {
+                                tokio::select! {
+                                    stop_res = &mut stop_rx => {
+                                        let cmd = match stop_res {
+                                            Ok(()) => "{\"cmd\":\"stop\"}\n",
+                                            Err(_) => {
+                                                was_cancelled = true;
+                                                "{\"cmd\":\"cancel\"}\n"
+                                            }
+                                        };
+                                        if worker.stdin.write_all(cmd.as_bytes()).await.is_err()
+                                            || worker.stdin.flush().await.is_err()
+                                        {
+                                            worker_healthy = false;
+                                        }
+                                        break;
+                                    }
+                                    line_res = worker.lines.next_line() => {
+                                        match line_res {
+                                            Ok(Some(line)) => {
+                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                                                    match v["type"].as_str() {
+                                                        Some("preview") => {
+                                                            if let Some(wp) = v["wav_path"].as_str() {
+                                                                let elapsed_ms = v["elapsed_ms"]
+                                                                    .as_u64()
+                                                                    .unwrap_or(started.elapsed().as_millis() as u64);
+                                                                let _ = preview_tx.send(
+                                                                    DictationPreviewEvent::AudioSnapshot {
+                                                                        wav_path: wp.to_string(),
+                                                                        elapsed_ms,
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                        Some("done") => {
+                                                            let ok = v["ok"].as_bool().unwrap_or(false);
+                                                            let res = DictationCaptureResult {
+                                                                wav_path: if ok {
+                                                                    v["wav_path"].as_str().map(|s| s.to_string())
+                                                                } else {
+                                                                    None
+                                                                },
+                                                                duration_ms: v["duration_ms"]
+                                                                    .as_u64()
+                                                                    .unwrap_or(started.elapsed().as_millis() as u64),
+                                                                simulated_text: None,
+                                                                error: v["error"].as_str().map(|s| s.to_string()),
+                                                            };
+                                                            drop(preview_tx);
+                                                            let _ = done_tx.send(res);
+                                                            return;
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) | Err(_) => {
+                                                worker_healthy = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        drop(preview_tx);
+                        let mut final_res = DictationCaptureResult {
+                            wav_path: None,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            simulated_text: None,
+                            error: None,
+                        };
+                        if worker_healthy {
+                            if let Some(worker) = worker_guard.as_mut() {
+                                let got_done = tokio::time::timeout(
+                                    std::time::Duration::from_millis(3200),
+                                    async {
+                                        while let Ok(Some(line)) = worker.lines.next_line().await {
+                                            if let Ok(v) =
+                                                serde_json::from_str::<serde_json::Value>(line.trim())
+                                            {
+                                                if v["type"].as_str() == Some("done") {
+                                                    let ok = !was_cancelled
+                                                        && v["ok"].as_bool().unwrap_or(false);
+                                                    final_res.wav_path = if ok {
+                                                        v["wav_path"].as_str().map(|s| s.to_string())
+                                                    } else {
+                                                        None
+                                                    };
+                                                    final_res.duration_ms = v["duration_ms"]
+                                                        .as_u64()
+                                                        .unwrap_or(final_res.duration_ms);
+                                                    final_res.error =
+                                                        v["error"].as_str().map(|s| s.to_string());
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                        false
+                                    },
+                                )
+                                .await
+                                .unwrap_or(false);
+                                if !got_done {
+                                    worker_healthy = false;
+                                }
+                            }
+                        }
+                        if !worker_healthy {
+                            if let Some(mut dead) = worker_guard.take() {
+                                let _ = dead.child.kill().await;
+                            }
+                        }
+                        let _ = done_tx.send(final_res);
+                    });
+
+                    return Ok(DictationCaptureSession::new(stop_tx, done_rx)
+                        .with_preview(preview_rx)
+                        .with_target_app(target_app));
+                }
+            }
+            // Reset broken worker before falling back to one-shot `record-dictation`
+            if let Some(mut dead) = worker_guard.take() {
+                let _ = dead.child.kill().await;
+            }
+        }
+        drop(worker_guard);
+
+        // Fallback: one-shot `record-dictation` subprocess
         let mut child = Command::new(bin)
             .args(["record-dictation", &wav_owned])
             .stdin(Stdio::piped())
@@ -922,66 +1247,89 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             return Ok(false);
         }
 
-        // Read existing clipboard text so we can restore it after pasting
-        let previous_clip = Command::new("/usr/bin/pbpaste")
-            .env("LANG", "en_US.UTF-8")
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout);
-
-        // Place dictated text into macOS pasteboard (UTF-8 safe for German umlauts)
-        let mut copy_child = Command::new("/usr/bin/pbcopy")
-            .env("LANG", "en_US.UTF-8")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = copy_child.stdin.take() {
-            stdin.write_all(text.as_bytes()).await?;
-            stdin.shutdown().await?;
-        }
-        let copy_status = copy_child.wait().await?;
-        if !copy_status.success() {
-            return Ok(false);
-        }
-
         // macOS TCC only allows CGEventPost(kCGHIDEventTap) into external apps (Word, Safari, etc.)
         // when the posting process itself holds Accessibility trust (`AXIsProcessTrusted()`).
-        // If not trusted yet, keep the dictated text in the clipboard so Cmd+V still works manually.
+        // CRITICAL: Never touch or overwrite the user's clipboard if Accessibility isn't granted!
         if !in_process_ax_trusted() {
             return Ok(false);
         }
 
-        // Wait briefly for clipboard propagation and any released global-hotkey modifiers
-        tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+        // Preferred path: `clipboard-guard` snapshots EVERY NSPasteboardItem and EVERY data type
+        // (text, PNG/TIFF images, files, RTF, HTML, or empty!) in RAM, writes our temporary text
+        // tagged with TransientType/AutoGeneratedType/ConcealedType so clipboard managers ignore it,
+        // and restores the exact original clipboard after Cmd+V completes (or on stdin EOF!).
+        if let Some(bin) = self.sensor_bin.clone() {
+            let mut guard_child = Command::new(bin)
+                .args(["clipboard-guard"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
 
-        let posted = tokio::task::spawn_blocking(in_process_post_cmd_v)
-            .await
-            .unwrap_or(false);
-
-        if posted {
-            // Microsoft Word, Safari, and Electron apps can take ~250-380ms to read NSPasteboard on Cmd+V
-            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-            if let Some(prev_bytes) = previous_clip {
-                if let Ok(mut restore_child) = Command::new("/usr/bin/pbcopy")
-                    .env("LANG", "en_US.UTF-8")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
+            if let (Some(mut stdin), Some(stdout)) =
+                (guard_child.stdin.take(), guard_child.stdout.take())
+            {
+                let mut lines = BufReader::new(stdout).lines();
+                let payload = format!("{}\n", serde_json::json!({ "text": text }));
+                if stdin.write_all(payload.as_bytes()).await.is_ok()
+                    && stdin.flush().await.is_ok()
                 {
-                    if let Some(mut stdin) = restore_child.stdin.take() {
-                        let _ = stdin.write_all(&prev_bytes).await;
+                    let ready = tokio::time::timeout(
+                        std::time::Duration::from_millis(1200),
+                        async {
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(line.trim())
+                                {
+                                    if v["ready"].as_bool() == Some(true) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        },
+                    )
+                    .await
+                    .unwrap_or(false);
+
+                    if ready {
+                        // Brief settle for clipboard propagation and any released global-hotkey modifiers
+                        tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+
+                        let posted = tokio::task::spawn_blocking(in_process_post_cmd_v)
+                            .await
+                            .unwrap_or(false);
+
+                        if posted {
+                            // Word, Safari, and Electron apps can take ~250-320ms to read NSPasteboard on Cmd+V
+                            tokio::time::sleep(std::time::Duration::from_millis(340)).await;
+                        }
+
+                        // Always trigger exact original clipboard restoration!
+                        let _ = stdin.write_all(b"restore\n").await;
+                        let _ = stdin.flush().await;
                         let _ = stdin.shutdown().await;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(1000),
+                            lines.next_line(),
+                        )
+                        .await;
+                        let _ = guard_child.wait().await;
+                        return Ok(posted);
                     }
-                    let _ = restore_child.wait().await;
                 }
+                let _ = stdin.shutdown().await;
             }
+            let _ = guard_child.kill().await;
         }
 
-        Ok(posted)
+        // Clipboard-free fallback when sensor binary is unavailable: direct CoreGraphics Unicode typing
+        let owned = text.to_string();
+        let typed = tokio::task::spawn_blocking(move || in_process_type_unicode(&owned))
+            .await
+            .unwrap_or(false);
+        Ok(typed)
     }
 
     async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {

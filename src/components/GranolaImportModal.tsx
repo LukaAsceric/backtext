@@ -11,9 +11,11 @@ import {
   X,
   ArrowRight,
   HardDrive,
+  Loader2,
 } from 'lucide-react';
 import type {
   GranolaImportFile,
+  GranolaImportProgressPayload,
   GranolaImportResult,
   Language,
   MeetingFolder,
@@ -24,6 +26,7 @@ interface GranolaImportModalProps {
   open: boolean;
   folders: MeetingFolder[];
   localGranolaCacheDetected?: boolean;
+  importProgress?: GranolaImportProgressPayload | null;
   onClose: () => void;
   onImportFiles: (
     files: GranolaImportFile[],
@@ -31,6 +34,16 @@ interface GranolaImportModalProps {
   ) => Promise<GranolaImportResult>;
   onImportLocalCache: (targetFolderId: string | null) => Promise<GranolaImportResult>;
   onOpenMeeting?: (meetingId: string) => void;
+}
+
+function yieldToPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => window.setTimeout(resolve, 0));
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
 }
 
 function arrayBufferToBase64(buf: ArrayBuffer): string {
@@ -43,10 +56,16 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(binary);
 }
 
-async function readSelectedFiles(fileList: FileList | File[]): Promise<GranolaImportFile[]> {
+async function readSelectedFiles(
+  fileList: FileList | File[],
+  onFileRead?: (index: number, total: number, fileName: string) => void,
+): Promise<GranolaImportFile[]> {
   const arr = Array.from(fileList);
   const out: GranolaImportFile[] = [];
-  for (const f of arr) {
+  for (let i = 0; i < arr.length; i++) {
+    const f = arr[i];
+    onFileRead?.(i + 1, arr.length, f.name);
+    await yieldToPaint();
     const lower = f.name.toLowerCase();
     if (lower.endsWith('.zip')) {
       const buf = await f.arrayBuffer();
@@ -72,6 +91,7 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
   open,
   folders,
   localGranolaCacheDetected = false,
+  importProgress = null,
   onClose,
   onImportFiles,
   onImportLocalCache,
@@ -81,6 +101,7 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
   const [targetFolderId, setTargetFolderId] = useState<string>('');
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [localPhaseMsg, setLocalPhaseMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<GranolaImportResult | null>(null);
 
@@ -91,14 +112,33 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
     setBusy(true);
     setError(null);
     setResult(null);
+    setLocalPhaseMsg(
+      lang === 'de'
+        ? `Lese ${fileList.length} Datei${fileList.length === 1 ? '' : 'en'}…`
+        : `Reading ${fileList.length} file${fileList.length === 1 ? '' : 's'}…`,
+    );
     try {
-      const payload = await readSelectedFiles(fileList);
+      await yieldToPaint();
+      const payload = await readSelectedFiles(fileList, (idx, total, fileName) => {
+        setLocalPhaseMsg(
+          lang === 'de'
+            ? `Lese Datei ${idx}/${total}: ${fileName}`
+            : `Reading file ${idx}/${total}: ${fileName}`,
+        );
+      });
+      setLocalPhaseMsg(
+        lang === 'de'
+          ? 'Starte Granola-Import im Hintergrund…'
+          : 'Starting Granola import in background…',
+      );
+      await yieldToPaint();
       const res = await onImportFiles(payload, targetFolderId || null);
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setLocalPhaseMsg(null);
       if (inputRef.current) {
         inputRef.current.value = '';
       }
@@ -109,15 +149,31 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
     setBusy(true);
     setError(null);
     setResult(null);
+    setLocalPhaseMsg(
+      lang === 'de'
+        ? 'Lese lokalen Granola-Cache…'
+        : 'Reading local Granola cache…',
+    );
     try {
+      await yieldToPaint();
       const res = await onImportLocalCache(targetFolderId || null);
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setLocalPhaseMsg(null);
     }
   };
+
+  const progressPct = Math.max(
+    4,
+    Math.min(100, importProgress?.progress_pct ?? (busy ? 5 : 0)),
+  );
+  const progressMessage =
+    importProgress?.message ||
+    localPhaseMsg ||
+    (lang === 'de' ? 'Importiere Granola-Meetings…' : 'Importing Granola meetings…');
 
   return (
     <div
@@ -199,16 +255,16 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
         {/* Dropzone */}
         <div
           id="granola-dropzone"
-          className={`granola-dropzone ${dragging ? 'is-dragging' : ''}`}
+          className={`granola-dropzone ${dragging ? 'is-dragging' : ''} ${busy ? 'is-busy' : ''}`}
           onDragOver={(e) => {
             e.preventDefault();
-            setDragging(true);
+            if (!busy) setDragging(true);
           }}
           onDragLeave={() => setDragging(false)}
           onDrop={(e) => {
             e.preventDefault();
             setDragging(false);
-            if (e.dataTransfer.files?.length) {
+            if (!busy && e.dataTransfer.files?.length) {
               void handleFiles(e.dataTransfer.files);
             }
           }}
@@ -227,12 +283,16 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
               }
             }}
           />
-          <Upload size={22} style={{ color: 'var(--accent-sage)' }} />
+          {busy ? (
+            <Loader2 size={22} className="spin-icon" style={{ color: 'var(--accent-sage)' }} />
+          ) : (
+            <Upload size={22} style={{ color: 'var(--accent-sage)' }} />
+          )}
           <div style={{ fontWeight: 600, fontSize: 13.5 }}>
             {busy
               ? lang === 'de'
-                ? 'Importiere Granola-Meetings…'
-                : 'Importing Granola meetings…'
+                ? 'Import läuft im Hintergrund…'
+                : 'Importing in background…'
               : lang === 'de'
                 ? 'Dateien hierher ziehen oder auswählen'
                 : 'Drop Granola export files here or browse'}
@@ -243,6 +303,49 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
               : 'Granola → Settings → Profile → Generate CSV · or .md / .json / .zip (multi-select supported)'}
           </div>
         </div>
+
+        {/* Live Non-Blocking Import Progress Card */}
+        {busy && (
+          <div className="granola-progress-card" id="granola-import-progress" aria-live="polite">
+            <div className="granola-progress-top">
+              <span className="granola-progress-msg">
+                <Loader2 size={13} className="spin-icon" style={{ color: 'var(--accent-sage)', flexShrink: 0 }} />
+                <span>{progressMessage}</span>
+              </span>
+              <span className="mono-ts" style={{ color: 'var(--accent-sage)', fontWeight: 600, flexShrink: 0 }}>
+                {progressPct}%
+              </span>
+            </div>
+            <div className="granola-progress-track">
+              <div
+                className="granola-progress-fill"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <div className="granola-progress-meta">
+              {importProgress?.current_title ? (
+                <span className="granola-progress-title" title={importProgress.current_title}>
+                  {importProgress.current_title}
+                </span>
+              ) : (
+                <span className="granola-progress-title">
+                  {lang === 'de' ? 'Verarbeite Einträge & Suchindex…' : 'Processing entries & search index…'}
+                </span>
+              )}
+              {importProgress && importProgress.total_meetings > 0 && (
+                <span className="mono-ts" style={{ flexShrink: 0 }}>
+                  {importProgress.current_meeting}/{importProgress.total_meetings}
+                  {importProgress.imported_segments > 0
+                    ? ` · ${importProgress.imported_segments} ${lang === 'de' ? 'Seg.' : 'seg.'}`
+                    : ''}
+                  {importProgress.skipped_duplicates > 0
+                    ? ` · ${importProgress.skipped_duplicates} ${lang === 'de' ? 'Dupl.' : 'dup.'}`
+                    : ''}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* 1-Click Local Granola Desktop Cache Detection (macOS) */}
         {localGranolaCacheDetected && (
@@ -269,8 +372,14 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
               disabled={busy}
               onClick={() => void handleLocalCache()}
             >
-              <Sparkles size={13} />
-              {lang === 'de' ? 'Direkt importieren' : 'Import Now'}
+              {busy ? <Loader2 size={13} className="spin-icon" /> : <Sparkles size={13} />}
+              {busy
+                ? lang === 'de'
+                  ? 'Importiert…'
+                  : 'Importing…'
+                : lang === 'de'
+                  ? 'Direkt importieren'
+                  : 'Import Now'}
             </button>
           </div>
         )}
