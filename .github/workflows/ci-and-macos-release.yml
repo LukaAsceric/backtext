@@ -299,6 +299,12 @@ jobs:
               -P "$APPLE_CERTIFICATE_PASSWORD" \
               -A -t cert -f pkcs12 \
               -k "$KEYCHAIN_PATH"
+
+            # Import Apple's Developer ID G2 Sub-CA intermediate certificate (required for all
+            # modern G2-issued Developer ID Application certificates on fresh macOS CI runners!)
+            curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN_PATH" -A || true
+
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             EXISTING_KEYCHAINS=$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
             security list-keychain -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
@@ -314,6 +320,10 @@ jobs:
             fi
 
             if [ -z "$SIGN_ID" ]; then
+              echo "=== Keychain diagnostic (all codesigning identities incl. untrusted) ==="
+              security find-identity -p codesigning "$KEYCHAIN_PATH" || true
+              echo "=== Certificates present in temporary keychain ==="
+              security find-certificate -a -c "" "$KEYCHAIN_PATH" | grep -E '"labl"|"issr"|"subj"' | head -n 40 || true
               echo "::error::Imported .p12 does not contain a valid 'Developer ID Application' codesigning identity."
               exit 1
             fi
@@ -578,6 +588,7 @@ jobs:
           fi
           rm -f \
             "$RUNNER_TEMP/cert.p12" \
+            "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
             "$RUNNER_TEMP/AuthKey.p8" \
             "$RUNNER_TEMP/signing_identity.txt" \
             "$RUNNER_TEMP/backtext-app-notarize.zip" \
