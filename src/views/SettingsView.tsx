@@ -92,7 +92,6 @@ interface SettingsViewProps {
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallUpdate: (downloadUrl: string, assetName?: string | null) => Promise<void>;
-  onSetupPersistentSigning: () => Promise<{ ok: boolean; ready: boolean; message: string }>;
   onRequestPermission: (kind: string) => Promise<void>;
   onRefreshPermissions: () => Promise<void>;
   onClearDemoData: () => Promise<void>;
@@ -290,7 +289,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onToggleAutostart,
   onCheckUpdates,
   onInstallUpdate,
-  onSetupPersistentSigning,
   onRequestPermission,
   onRefreshPermissions,
   onClearDemoData,
@@ -356,8 +354,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [signingBusy, setSigningBusy] = useState(false);
-  const [signingFeedback, setSigningFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [refreshingPerms, setRefreshingPerms] = useState(false);
 
   const updateInfo = localUpdateInfo ?? externalUpdateInfo;
@@ -2591,7 +2587,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <h2 className="section-heading">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                       <ShieldCheck size={15} />
-                      macOS Berechtigungen & Signatur
+                      {lang === 'de' ? 'macOS Berechtigungen' : 'macOS Permissions'}
                     </span>
                     <button
                       type="button"
@@ -2654,64 +2650,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
                   ))}
-
-                  <div
-                    className="transcript-row"
-                    id="persistent-signing-card"
-                    style={{ marginTop: 4, gap: 8, background: 'var(--bg-surface-subtle)' }}
-                  >
-                    <div className="transcript-meta">
-                      <strong style={{ fontSize: 12.8 }}>
-                        Dauerhafte Berechtigungen bei Updates
-                      </strong>
-                      <span
-                        className={`pill ${telemetry.persistent_signing_ready ? 'pill-sage' : 'pill-ochre'}`}
-                      >
-                        {telemetry.persistent_signing_ready ? 'Aktiv' : 'Einmalig einrichten'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      id="setup-persistent-signing-btn"
-                      className="btn"
-                      style={{ alignSelf: 'flex-start' }}
-                      disabled={signingBusy}
-                      onClick={async () => {
-                        setSigningBusy(true);
-                        setSigningFeedback(null);
-                        try {
-                          const res = await onSetupPersistentSigning();
-                          setSigningFeedback({ ok: res.ok, msg: res.message });
-                        } catch (err) {
-                          setSigningFeedback({
-                            ok: false,
-                            msg: err instanceof Error ? err.message : String(err),
-                          });
-                        } finally {
-                          setSigningBusy(false);
-                        }
-                      }}
-                    >
-                      <ShieldCheck size={13} />
-                      {signingBusy
-                        ? 'Richte ein…'
-                        : telemetry.persistent_signing_ready
-                          ? 'App neu signieren'
-                          : 'Signatur-Zertifikat einrichten'}
-                    </button>
-                    {signingFeedback && (
-                      <div
-                        className="mono-ts"
-                        style={{
-                          color: signingFeedback.ok
-                            ? 'var(--accent-sage)'
-                            : 'var(--accent-terracotta)',
-                        }}
-                      >
-                        {signingFeedback.msg}
-                      </div>
-                    )}
-                  </div>
                 </section>
               )}
             </div>

@@ -34,6 +34,93 @@ use std::collections::HashMap;
 // 1. Automatic Meeting Start & End State Machine
 // =============================================================================
 
+/// Maximum minutes BEFORE scheduled `starts_at` that an auto-started recording may attach.
+pub const SCHEDULED_MATCH_EARLY_TOLERANCE_MINS: i64 = 10;
+/// Maximum minutes AFTER scheduled `starts_at` that an auto-started recording may attach.
+pub const SCHEDULED_MATCH_LATE_TOLERANCE_MINS: i64 = 15;
+/// Maximum duration (in minutes) for a calendar event to be eligible as a matchable meeting
+/// (prevents all-day or 8h "Homeoffice" / "Fokuszeit" blocker entries from hijacking ad-hoc calls).
+pub const SCHEDULED_MATCH_MAX_DURATION_MINS: i64 = 360;
+
+/// Returns `true` strictly when `now` matches the scheduled meeting's **date and start time**
+/// within `[-10 min, +15 min]` of `starts_at`, the meeting has not already ended, and the event
+/// is not an all-day / multi-hour (> 6h) calendar blocker.
+pub fn scheduled_meeting_matches_time(
+    now: DateTime<Utc>,
+    starts_at: DateTime<Utc>,
+    ends_at: Option<DateTime<Utc>>,
+) -> bool {
+    let effective_end = ends_at.unwrap_or_else(|| starts_at + chrono::Duration::minutes(60));
+    let duration_secs = (effective_end - starts_at).num_seconds();
+    if duration_secs <= 0 || duration_secs > SCHEDULED_MATCH_MAX_DURATION_MINS * 60 {
+        return false;
+    }
+    if now >= effective_end {
+        return false;
+    }
+    let secs_from_start = (now - starts_at).num_seconds();
+    secs_from_start >= -(SCHEDULED_MATCH_EARLY_TOLERANCE_MINS * 60)
+        && secs_from_start <= SCHEDULED_MATCH_LATE_TOLERANCE_MINS * 60
+}
+
+fn title_has_meaningful_overlap(a: &str, b: &str) -> bool {
+    let normalize = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|tok| {
+                tok.chars().count() >= 3
+                    && !matches!(
+                        *tok,
+                        "microsoft"
+                            | "teams"
+                            | "zoom"
+                            | "google"
+                            | "meet"
+                            | "meeting"
+                            | "besprechung"
+                            | "call"
+                            | "anruf"
+                            | "browser"
+                            | "adhoc"
+                    )
+            })
+            .map(|t| t.to_string())
+            .collect()
+    };
+    let a_toks = normalize(a);
+    if a_toks.is_empty() {
+        return false;
+    }
+    let b_toks = normalize(b);
+    a_toks.iter().any(|t| b_toks.iter().any(|bt| bt == t))
+}
+
+/// Selects the single best-matching scheduled calendar event whose date & start time match `now`
+/// within the strict tolerance window (`[-10 min, +15 min]` of `starts_at`, before `ends_at`).
+/// When multiple meetings overlap the same start window, prefers a title overlap first and then
+/// the smallest absolute start-time difference.
+pub fn select_best_matching_calendar_event<'a>(
+    now: DateTime<Utc>,
+    events: &'a [CalendarMeetingEvent],
+    detected_title: Option<&str>,
+) -> Option<&'a CalendarMeetingEvent> {
+    let title_hint = detected_title.unwrap_or("").trim();
+    events
+        .iter()
+        .filter(|ev| scheduled_meeting_matches_time(now, ev.starts_at, Some(ev.ends_at)))
+        .min_by_key(|ev| {
+            let title_rank: u8 = if !title_hint.is_empty()
+                && title_has_meaningful_overlap(title_hint, &ev.title)
+            {
+                0
+            } else {
+                1
+            };
+            let delta_secs = (ev.starts_at - now).num_seconds().abs();
+            (title_rank, delta_secs)
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum DetectorPhase {
@@ -80,6 +167,7 @@ pub struct MeetingDetector {
     pub cooldown_grace_secs: i64,
     pub suppress_auto_until: Option<DateTime<Utc>>,
     pub auto_end_armed: bool,
+    pub observed_meeting_app: bool,
 }
 
 impl Default for MeetingDetector {
@@ -87,9 +175,10 @@ impl Default for MeetingDetector {
         Self {
             phase: DetectorPhase::Idle,
             candidate_hold_secs: 3,
-            cooldown_grace_secs: 35,
+            cooldown_grace_secs: 30,
             suppress_auto_until: None,
             auto_end_armed: false,
+            observed_meeting_app: false,
         }
     }
 }
@@ -122,15 +211,28 @@ impl MeetingDetector {
         calendar_events: &[CalendarMeetingEvent],
         auto_record: bool,
     ) -> DetectorTransition {
-        let matched_cal = calendar_events.iter().find(|ev| {
-            let mins_to_start = (ev.starts_at - now).num_minutes();
-            let mins_since_end = (now - ev.ends_at).num_minutes();
-            mins_to_start <= 10 && mins_since_end <= 15
-        });
+        let matched_cal = select_best_matching_calendar_event(
+            now,
+            calendar_events,
+            signal.detected_meeting_title.as_deref(),
+        );
 
         let confidence = Self::compute_signal_confidence(signal, matched_cal);
         let is_live_signal = confidence >= 0.75;
-        let has_external_call = signal.microphone_in_use || signal.detected_meeting_app.is_some();
+        if signal.detected_meeting_app.is_some()
+            && matches!(
+                self.phase,
+                DetectorPhase::Active { .. } | DetectorPhase::GraceCooldown { .. }
+            )
+        {
+            self.observed_meeting_app = true;
+        }
+        let has_external_call = if self.observed_meeting_app {
+            signal.detected_meeting_app.is_some()
+                || (signal.microphone_in_use && signal.has_call_controls_ui)
+        } else {
+            signal.microphone_in_use || signal.detected_meeting_app.is_some()
+        };
 
         let inferred_app = signal
             .detected_meeting_app
@@ -177,8 +279,12 @@ impl MeetingDetector {
                 }
                 if (now - since).num_seconds() >= self.candidate_hold_secs && auto_record {
                     self.auto_end_armed = true;
+                    self.observed_meeting_app = signal.detected_meeting_app.is_some();
+                    let final_title = matched_cal
+                        .map(|c| c.title.clone())
+                        .unwrap_or(title_hint);
                     return DetectorTransition::StartMeeting {
-                        title: title_hint,
+                        title: final_title,
                         app: app_hint,
                         calendar_event_id: matched_cal.map(|c| c.event_id.clone()),
                         confidence,
@@ -207,7 +313,7 @@ impl MeetingDetector {
                 started_at,
                 quiet_since,
             } => {
-                if is_live_signal || has_external_call {
+                if has_external_call || (!self.observed_meeting_app && is_live_signal) {
                     // Reconnected within grace window — seamlessly resume!
                     self.phase = DetectorPhase::Active {
                         meeting_id,
@@ -218,6 +324,7 @@ impl MeetingDetector {
                 if (now - quiet_since).num_seconds() >= self.cooldown_grace_secs {
                     self.phase = DetectorPhase::Idle;
                     self.auto_end_armed = false;
+                    self.observed_meeting_app = false;
                     return DetectorTransition::EndMeeting { meeting_id };
                 }
                 DetectorTransition::None
@@ -236,11 +343,13 @@ impl MeetingDetector {
     pub fn mark_idle(&mut self) {
         self.phase = DetectorPhase::Idle;
         self.auto_end_armed = false;
+        self.observed_meeting_app = false;
     }
 
     pub fn mark_manually_stopped(&mut self, now: DateTime<Utc>, suppress_secs: i64) {
         self.phase = DetectorPhase::Idle;
         self.auto_end_armed = false;
+        self.observed_meeting_app = false;
         self.suppress_auto_until = Some(now + chrono::Duration::seconds(suppress_secs));
     }
 }
@@ -403,6 +512,8 @@ impl SpeakerAttributionSession {
     }
 
     /// Updates a live cluster immediately after manual speaker assignment during an active call.
+    /// If another cluster in the active session is already mapped to the same `person_id`,
+    /// merges both live clusters automatically so future segments stay unified.
     pub fn mark_cluster_resolved(
         &mut self,
         label: &str,
@@ -412,12 +523,111 @@ impl SpeakerAttributionSession {
     ) {
         if let Some(c) = self.clusters.iter_mut().find(|c| c.label == label) {
             c.resolved_person = Some(ResolvedClusterIdentity {
-                person_id,
+                person_id: person_id.clone(),
                 display_name,
                 email,
                 is_self: false,
                 source: IdentificationSource::Manual,
                 confidence: 0.99,
+            });
+        }
+        if let Some(ref pid) = person_id {
+            let existing_other = self
+                .clusters
+                .iter()
+                .find(|c| {
+                    c.label != label
+                        && c.resolved_person
+                            .as_ref()
+                            .and_then(|r| r.person_id.as_deref())
+                            == Some(pid.as_str())
+                })
+                .map(|c| c.label.clone());
+            if let Some(target_label) = existing_other {
+                self.merge_clusters(label, &target_label);
+            }
+        }
+    }
+
+    /// Merges two live speaker clusters (`source_label` -> `target_label`) by combining
+    /// their centroids, sample counts, and talk times so subsequent segments unify cleanly.
+    pub fn merge_clusters(&mut self, source_label: &str, target_label: &str) {
+        if source_label == target_label || source_label == "SELF" {
+            return;
+        }
+        if let Some(src_talk) = self.talk_time_by_label.remove(source_label) {
+            *self
+                .talk_time_by_label
+                .entry(target_label.to_string())
+                .or_insert(0) += src_talk;
+        }
+
+        let Some(src_idx) = self.clusters.iter().position(|c| c.label == source_label) else {
+            return;
+        };
+
+        if target_label == "SELF" {
+            let self_display = format!("{} (Ich)", self.self_name);
+            let c = &mut self.clusters[src_idx];
+            c.label = "SELF".to_string();
+            c.resolved_person = Some(ResolvedClusterIdentity {
+                person_id: None,
+                display_name: self_display,
+                email: None,
+                is_self: true,
+                source: IdentificationSource::Manual,
+                confidence: 0.99,
+            });
+            return;
+        }
+
+        let Some(tgt_idx) = self.clusters.iter().position(|c| c.label == target_label) else {
+            // Target isn't a live cluster (e.g. a calendar participant); relabel source to target
+            self.clusters[src_idx].label = target_label.to_string();
+            return;
+        };
+        if src_idx == tgt_idx {
+            return;
+        }
+
+        let src_cluster = self.clusters.remove(src_idx);
+        let adjusted_tgt_idx = if src_idx < tgt_idx { tgt_idx - 1 } else { tgt_idx };
+
+        if let Some(tgt) = self.clusters.get_mut(adjusted_tgt_idx) {
+            let src_norm: f32 = src_cluster.centroid.iter().map(|x| x * x).sum();
+            let tgt_norm: f32 = tgt.centroid.iter().map(|x| x * x).sum();
+            if src_norm > 0.05
+                && tgt_norm > 0.05
+                && normalize_voiceprint_model(&src_cluster.voiceprint_model)
+                    == normalize_voiceprint_model(&tgt.voiceprint_model)
+                && src_cluster.centroid.len() == tgt.centroid.len()
+            {
+                let w_t = tgt.samples.max(1) as f32;
+                let w_s = src_cluster.samples.max(1) as f32;
+                let denom = w_t + w_s;
+                for (t_val, s_val) in tgt.centroid.iter_mut().zip(src_cluster.centroid.iter()) {
+                    *t_val = (*t_val * w_t + *s_val * w_s) / denom;
+                }
+                l2_normalize(&mut tgt.centroid);
+            }
+            tgt.samples = tgt.samples.saturating_add(src_cluster.samples);
+        }
+
+        // Remap chunk tags & last_remote_cluster_idx after removing src_idx
+        for idx in self.chunk_tag_to_cluster.values_mut() {
+            if *idx == src_idx {
+                *idx = adjusted_tgt_idx;
+            } else if *idx > src_idx {
+                *idx -= 1;
+            }
+        }
+        if let Some(last_idx) = self.last_remote_cluster_idx {
+            self.last_remote_cluster_idx = Some(if last_idx == src_idx {
+                adjusted_tgt_idx
+            } else if last_idx > src_idx {
+                last_idx - 1
+            } else {
+                last_idx
             });
         }
     }
@@ -1080,6 +1290,7 @@ pub struct ScreenShareDeduplicator {
     pub min_dhash_distance: u32,
     pub min_settle_ms: u64,
     last_saved_dhash: Option<u64>,
+    last_saved_at_ms: Option<u64>,
     pending_candidate: Option<(u64, u64)>, // (dhash, first_seen_ms)
 }
 
@@ -1089,12 +1300,41 @@ impl Default for ScreenShareDeduplicator {
             min_dhash_distance: 6,
             min_settle_ms: 1_500,
             last_saved_dhash: None,
+            last_saved_at_ms: None,
             pending_candidate: None,
         }
     }
 }
 
 impl ScreenShareDeduplicator {
+    /// Returns `true` for periodic (e.g. every 8s) meeting screen-share snapshots whenever
+    /// the frame is non-blank (`dhash != 0`), differs meaningfully from the last saved snapshot
+    /// (`dHash` Hamming distance >= `min_dhash_distance`), and respects `min_interval_ms`.
+    pub fn should_capture_periodic_frame(
+        &mut self,
+        current_dhash: u64,
+        elapsed_meeting_ms: u64,
+        min_interval_ms: u64,
+    ) -> bool {
+        if current_dhash == 0 {
+            return false;
+        }
+        if let Some(prev) = self.last_saved_dhash {
+            if dhash_hamming_distance(prev, current_dhash) < self.min_dhash_distance {
+                return false;
+            }
+        }
+        if let Some(last_ms) = self.last_saved_at_ms {
+            if elapsed_meeting_ms.saturating_sub(last_ms) < min_interval_ms {
+                return false;
+            }
+        }
+        self.last_saved_dhash = Some(current_dhash);
+        self.last_saved_at_ms = Some(elapsed_meeting_ms);
+        self.pending_candidate = None;
+        true
+    }
+
     /// Returns `true` only when a screen-share frame represents a genuinely new slide/view
     /// (`dHash` distance >= 6) AND has stabilized on screen for at least `min_settle_ms`.
     pub fn should_capture_frame(&mut self, current_dhash: u64, elapsed_meeting_ms: u64) -> bool {
@@ -1117,6 +1357,7 @@ impl ScreenShareDeduplicator {
                     false
                 } else if elapsed_meeting_ms.saturating_sub(first_seen_ms) >= self.min_settle_ms {
                     self.last_saved_dhash = Some(current_dhash);
+                    self.last_saved_at_ms = Some(elapsed_meeting_ms);
                     self.pending_candidate = None;
                     true
                 } else {
@@ -1188,6 +1429,7 @@ mod tests {
             cooldown_grace_secs: 30,
             suppress_auto_until: None,
             auto_end_armed: false,
+            observed_meeting_app: false,
         };
         let t0 = Utc::now();
         let active_sig = AudioEnvironmentSignal {
@@ -1228,6 +1470,139 @@ mod tests {
     }
 
     #[test]
+    fn detector_ends_teams_call_even_if_unrelated_background_mic_stays_active() {
+        let mut det = MeetingDetector {
+            phase: DetectorPhase::Idle,
+            candidate_hold_secs: 3,
+            cooldown_grace_secs: 25,
+            suppress_auto_until: None,
+            auto_end_armed: false,
+            observed_meeting_app: false,
+        };
+        let t0 = Utc::now();
+        let teams_sig = AudioEnvironmentSignal {
+            microphone_in_use: true,
+            system_audio_active: true,
+            detected_meeting_app: Some("Microsoft Teams".into()),
+            detected_meeting_title: Some("Weekly Sync".into()),
+            has_call_controls_ui: true,
+        };
+        assert!(matches!(
+            det.evaluate_tick(t0, &teams_sig, &[], true),
+            DetectorTransition::CandidateDetected { .. }
+        ));
+        assert!(matches!(
+            det.evaluate_tick(t0 + Duration::seconds(4), &teams_sig, &[], true),
+            DetectorTransition::StartMeeting { .. }
+        ));
+        det.mark_active("mtg_teams".into(), t0 + Duration::seconds(4));
+
+        // Teams call closes (`detected_meeting_app: None`), while an unrelated audio tool still holds mic
+        let unrelated_mic_sig = AudioEnvironmentSignal {
+            microphone_in_use: true,
+            system_audio_active: false,
+            detected_meeting_app: None,
+            detected_meeting_title: None,
+            has_call_controls_ui: false,
+        };
+        assert_eq!(
+            det.evaluate_tick(t0 + Duration::seconds(20), &unrelated_mic_sig, &[], true),
+            DetectorTransition::None
+        );
+        assert_eq!(
+            det.evaluate_tick(t0 + Duration::seconds(50), &unrelated_mic_sig, &[], true),
+            DetectorTransition::EndMeeting {
+                meeting_id: "mtg_teams".into()
+            }
+        );
+    }
+
+    #[test]
+    fn strict_scheduled_matching_requires_matching_date_and_start_time_tolerance() {
+        let now = Utc::now();
+        let mk_event = |id: &str, title: &str, start_offset_min: i64, dur_min: i64| CalendarMeetingEvent {
+            event_id: id.into(),
+            title: title.into(),
+            starts_at: now + Duration::minutes(start_offset_min),
+            ends_at: now + Duration::minutes(start_offset_min + dur_min),
+            conference_url: None,
+            attendees: vec![],
+        };
+
+        // 1. Within [-10m, +15m] of start & still running -> MATCH
+        assert!(scheduled_meeting_matches_time(
+            now,
+            now + Duration::minutes(8),
+            Some(now + Duration::minutes(38))
+        ));
+        assert!(scheduled_meeting_matches_time(
+            now,
+            now - Duration::minutes(12),
+            Some(now + Duration::minutes(48))
+        ));
+
+        // 2. Too early (> 10m before start) or too late (> 15m after start) -> REJECT
+        assert!(!scheduled_meeting_matches_time(
+            now,
+            now + Duration::minutes(15),
+            Some(now + Duration::minutes(45))
+        ));
+        assert!(!scheduled_meeting_matches_time(
+            now,
+            now - Duration::minutes(25),
+            Some(now + Duration::minutes(35))
+        ));
+
+        // 3. Already ended (even 1 min ago) -> REJECT
+        assert!(!scheduled_meeting_matches_time(
+            now,
+            now - Duration::minutes(14),
+            Some(now - Duration::minutes(1))
+        ));
+
+        // 4. Another day (same time tomorrow) -> REJECT
+        assert!(!scheduled_meeting_matches_time(
+            now,
+            now + Duration::hours(24),
+            Some(now + Duration::hours(25))
+        ));
+
+        // 5. All-day / 8h focus blocker -> REJECT
+        assert!(!scheduled_meeting_matches_time(
+            now,
+            now - Duration::minutes(5),
+            Some(now + Duration::hours(8))
+        ));
+
+        // 6. Overlapping candidates -> picks closest start time (or title match)
+        let events = vec![
+            mk_event("evt_past", "Finished Call", -35, 30),
+            mk_event("evt_allday", "Homeoffice", -5, 480),
+            mk_event("evt_far", "Later Sync", 30, 30),
+            mk_event("evt_close", "Sprint Review", -3, 45),
+            mk_event("evt_other", "Quick Check", 8, 30),
+        ];
+        let best = select_best_matching_calendar_event(now, &events, Some("Microsoft Teams")).unwrap();
+        assert_eq!(best.event_id, "evt_close");
+
+        let best_by_title = select_best_matching_calendar_event(now, &events, Some("Quick Check | Microsoft Teams")).unwrap();
+        assert_eq!(best_by_title.event_id, "evt_other");
+    }
+
+    #[test]
+    fn periodic_screenshare_deduplicator_captures_changes_and_rejects_blanks() {
+        let mut dedup = ScreenShareDeduplicator::default();
+        assert!(!dedup.should_capture_periodic_frame(0, 8_000, 6_000));
+        assert!(dedup.should_capture_periodic_frame(0xAAAA_BBBB_CCCC_DDDD, 8_000, 6_000));
+        // Nearly identical hash rejected
+        assert!(!dedup.should_capture_periodic_frame(0xAAAA_BBBB_CCCC_DDDC, 16_000, 6_000));
+        // Big visual change too soon (< 6s) rejected
+        assert!(!dedup.should_capture_periodic_frame(0x0000_FFFF_0000_FFFF, 10_000, 6_000));
+        // Big visual change after interval accepted
+        assert!(dedup.should_capture_periodic_frame(0x0000_FFFF_0000_FFFF, 16_000, 6_000));
+    }
+
+    #[test]
     fn detector_protects_manual_solo_notes_but_auto_ends_manually_started_calls() {
         let mut det = MeetingDetector {
             phase: DetectorPhase::Idle,
@@ -1235,6 +1610,7 @@ mod tests {
             cooldown_grace_secs: 20,
             suppress_auto_until: None,
             auto_end_armed: false,
+            observed_meeting_app: false,
         };
         let t0 = Utc::now();
         let quiet_sig = AudioEnvironmentSignal {

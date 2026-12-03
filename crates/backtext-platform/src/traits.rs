@@ -39,6 +39,10 @@ pub struct WindowScreenshotOcr {
     pub dhash_hex: String,
     pub ocr_text: String,
     pub image_data_url: Option<String>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub window_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +232,13 @@ pub trait PlatformSensors: Send + Sync {
         &self,
         include_image: bool,
     ) -> anyhow::Result<WindowScreenshotOcr>;
+    async fn capture_meeting_screenshot_ocr(
+        &self,
+        include_image: bool,
+        _preferred_app: Option<&str>,
+    ) -> anyhow::Result<WindowScreenshotOcr> {
+        self.capture_window_screenshot_ocr(include_image).await
+    }
     async fn observe_audio_environment(&self) -> anyhow::Result<AudioEnvironmentSignal>;
     async fn record_dual_audio_chunk(
         &self,

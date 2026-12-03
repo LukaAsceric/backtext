@@ -5,6 +5,7 @@ use backtext_context::{
 };
 use backtext_core::*;
 use backtext_meeting::{DetectorPhase, DetectorTransition, MeetingDetector};
+use backtext_platform::CalendarMeetingEvent;
 use chrono::Utc;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -118,11 +119,8 @@ pub fn spawn_background_daemon(controller: AppController) {
             let status = controller.current_capture_status();
             let perms = controller.sensors.check_permissions().await;
 
-            // Respect Pause mode, locked screen, and idle > 120s
-            if matches!(status, CaptureStatus::Paused { .. })
-                || perms.screen_locked
-                || perms.idle_seconds > 120
-            {
+            // Respect explicit Pause mode globally
+            if matches!(status, CaptureStatus::Paused { .. }) {
                 controller.update_telemetry(|t| {
                     t.ticks_processed = tick_count;
                     t.last_tick_at = Some(Utc::now());
@@ -131,8 +129,13 @@ pub fn spawn_background_daemon(controller: AppController) {
             }
 
             let is_recording_meeting = matches!(status, CaptureStatus::RecordingMeeting { .. });
+            // Ambient desktop/clipboard capture pauses when locked or idle > 120s,
+            // but Meeting-End Detection & Screen-Share Capture MUST keep running while a user
+            // passively watches a presentation or walks away after hanging up!
+            let allow_ambient_capture = !perms.screen_locked && perms.idle_seconds <= 120;
 
             // 1. Active Window Observation & 3-Stage Ambient Context Filter
+            if allow_ambient_capture {
             if let Ok(obs) = controller.sensors.observe_active_window().await {
                 let is_self_app = obs.app_bundle_id.eq_ignore_ascii_case("ai.backtext.desktop")
                     || obs.app_name.eq_ignore_ascii_case("backtext");
@@ -315,29 +318,57 @@ pub fn spawn_background_daemon(controller: AppController) {
                     }
                 }
             }
+            } // end if allow_ambient_capture
 
             // 3. Autonomous Bot-Free Meeting Start / End Detection & Screen-Share Capture
             if controller.take_manual_stop_flag() {
                 detector.mark_manually_stopped(Utc::now(), 90);
             }
 
-            // During active meetings, throttle browser/window audio-env polling to every 12s (3 ticks)
-            // and skip 4s EventKit calendar queries to keep CPU/GPU cool.
-            let should_poll_audio_env = !is_recording_meeting || tick_count % 3 == 0;
+            // During active meetings, poll audio-env & screen-share every 8s (2 ticks)
+            // so meeting-end transitions and Teams screen-share slides respond promptly.
+            let should_poll_audio_env = !is_recording_meeting || tick_count % 2 == 0;
             if should_poll_audio_env {
                 if let Ok(audio_sig) = controller.sensors.observe_audio_environment().await {
                     let profile = controller.storage.get_user_profile().unwrap_or_default();
                     let cal_events = if is_recording_meeting {
                         Vec::new()
                     } else {
-                        controller
+                        let mut events = controller
                             .sensors
                             .upcoming_calendar_events()
                             .await
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        let mut seen_ids: HashSet<String> =
+                            events.iter().map(|e| e.event_id.clone()).collect();
+                        if let Ok(scheduled_meetings) = controller.storage.list_meetings() {
+                            for m in scheduled_meetings
+                                .into_iter()
+                                .filter(|m| m.status == MeetingStatus::Scheduled && m.transcript_count == 0)
+                            {
+                                let ev_id = m
+                                    .calendar_event_id
+                                    .clone()
+                                    .unwrap_or_else(|| format!("scheduled::{}", m.id));
+                                if seen_ids.insert(ev_id.clone()) {
+                                    let ends_at = m.ended_at.unwrap_or_else(|| {
+                                        m.started_at + chrono::Duration::minutes(60)
+                                    });
+                                    events.push(CalendarMeetingEvent {
+                                        event_id: ev_id,
+                                        title: m.title,
+                                        starts_at: m.started_at,
+                                        ends_at,
+                                        conference_url: None,
+                                        attendees: vec![],
+                                    });
+                                }
+                            }
+                        }
+                        events
                     };
 
-                    // Sync detector with manually started meetings
+                    // Sync detector with manually started or externally stopped meetings
                     if let CaptureStatus::RecordingMeeting {
                         ref meeting_id,
                         started_at,
@@ -350,47 +381,67 @@ pub fn spawn_background_daemon(controller: AppController) {
                         ) {
                             detector.mark_active(meeting_id.clone(), started_at);
                         }
-                        // Capture deduplicated Screen-Share slides during active macOS meetings every ~12s
+                        // Capture deduplicated Screen-Captures during active macOS meetings every ~8s
+                        // (even while user watches passively without moving mouse, as long as screen isn't locked).
                         if cfg!(target_os = "macos")
-                            && tick_count % 3 == 0
                             && perms.screen_capture_granted
+                            && !perms.screen_locked
                         {
-                            let _ = controller.capture_live_screenshare_if_changed(meeting_id).await;
+                            let _ = controller
+                                .capture_live_screenshare_if_changed(
+                                    meeting_id,
+                                    audio_sig.detected_meeting_app.as_deref(),
+                                    false,
+                                )
+                                .await;
                         }
-                    } else if matches!(detector.phase, DetectorPhase::Active { .. }) {
+                    } else if matches!(
+                        detector.phase,
+                        DetectorPhase::Active { .. } | DetectorPhase::GraceCooldown { .. }
+                    ) {
                         detector.mark_idle();
                     }
 
+                    // Never auto-start a brand-new recording while screen is locked,
+                    // but always allow end detection on an active recording.
+                    let allow_auto_record = profile.auto_record_meetings && !perms.screen_locked;
                     let transition = detector.evaluate_tick(
                         Utc::now(),
                         &audio_sig,
                         &cal_events,
-                        profile.auto_record_meetings,
+                        allow_auto_record,
                     );
 
                     match transition {
                         DetectorTransition::StartMeeting {
                             title,
                             app,
+                            calendar_event_id,
                             confidence,
-                            ..
                         } => {
+                            let matched_scheduled = controller.find_matching_scheduled_meeting(
+                                Utc::now(),
+                                calendar_event_id.as_deref(),
+                                Some(&title),
+                            );
+                            let existing_id = matched_scheduled.as_ref().map(|m| m.id.clone());
                             if let Ok(detail) = controller.start_live_meeting(
-                                None,
+                                existing_id,
                                 Some(title.clone()),
                                 Some(app.clone()),
                             ) {
+                                let announced_title = detail.meeting.title.clone();
                                 detector.mark_active(detail.meeting.id.clone(), detail.meeting.started_at);
                                 controller.events.publish(BacktextEvent::MeetingDetected {
                                     meeting_id: detail.meeting.id.clone(),
-                                    title: title.clone(),
+                                    title: announced_title.clone(),
                                     detected_app: app,
                                     confidence,
                                 });
                                 if profile.consent_reminder_enabled {
                                     controller.events.publish(
                                         BacktextEvent::NativeNotificationRequested {
-                                            title: format!("Meeting erkannt: {title}"),
+                                            title: format!("Meeting erkannt: {announced_title}"),
                                             body: "Bot-freie Aufnahme gestartet. Bitte denke an die Einwilligung der Teilnehmer."
                                                 .to_string(),
                                             meeting_id: Some(detail.meeting.id.clone()),
