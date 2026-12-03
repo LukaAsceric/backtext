@@ -83,9 +83,7 @@ export function computeSetupReadiness(data: BootstrapPayload): SetupReadinessSum
   const hasOllama = data.ollama_models.length > 0;
   const aiDone = hasAnyLlmKey || hasCliSubscription || hasOllama;
 
-  const hasLocalSttModel =
-    data.whisper_models.some((m) => m.installed) ||
-    (data.nemotron_models ?? []).some((m) => m.installed);
+  const hasLocalSttModel = (data.nemotron_models ?? []).some((m) => m.installed);
   const hasCloudSttKey = Boolean(
     ai.deepgram_api_key_set ||
       ai.groq_api_key_set ||
@@ -122,6 +120,8 @@ export function computeSetupReadiness(data: BootstrapPayload): SetupReadinessSum
     openCoreCount: totalCoreCount - completedCoreCount,
   };
 }
+
+export type SetupGuideCloseMode = 'later' | 'dismiss' | 'session';
 
 interface SetupGuideStepDef {
   id: SetupStepId;
@@ -199,20 +199,19 @@ const SETUP_STEPS: SetupGuideStepDef[] = [
     id: 'stt',
     nav: 'settings',
     settingsTab: 'local',
-    settingsSubTab: 'crispasr',
     targetSelectors: ['#stt-provider-select', '#settings-nemotron-local-card'],
     titleDe: 'Spracherkennung (Speech-to-Text)',
     titleEn: 'Speech-to-Text Engine',
     subtitleDe: '100 % lokal auf dem Mac oder via Cloud-STT',
     subtitleEn: '100% local on your Mac or via Cloud STT',
     bodyDe:
-      'backtext transkribiert Meetings und Voice Typing entweder komplett lokal (Nemotron / Whisper auf Apple Silicon) oder extrem schnell über Cloud-STT (Deepgram, Groq, OpenAI).',
+      'backtext transkribiert Meetings und Voice Typing entweder komplett lokal über High-Accuracy Metal (Fluid / Parakeet / Cohere / Nemotron) oder extrem schnell über Cloud-STT (Deepgram, Groq, OpenAI).',
     bodyEn:
-      'backtext transcribes meetings and Voice Typing either 100% locally (Nemotron / Whisper on Apple Silicon) or via fast Cloud STT (Deepgram, Groq, OpenAI).',
+      'backtext transcribes meetings and Voice Typing either 100% locally via High-Accuracy Metal (Fluid / Parakeet / Cohere / Nemotron) or via fast Cloud STT (Deepgram, Groq, OpenAI).',
     actionPromptDe:
-      'Wähle im markierten Menü deinen STT-Provider und lade bei Bedarf ein lokales Sprachmodell herunter.',
+      'Wähle im markierten Menü deinen STT-Provider und lade bei Bedarf ein lokales High-Accuracy-Modell herunter.',
     actionPromptEn:
-      'Select your preferred STT provider in the highlighted selector and download a local model if desired.',
+      'Select your preferred STT provider in the highlighted selector and download a local High-Accuracy model if desired.',
   },
   {
     id: 'voice_typing',
@@ -274,7 +273,7 @@ interface SetupGuideProps {
   open: boolean;
   data: BootstrapPayload;
   voiceTypingActive: boolean;
-  onClose: (markDismissed: boolean) => void;
+  onClose: (mode: SetupGuideCloseMode) => void;
   onNavigate: (nav: GuideNavKey, settingsTab?: SettingsTab, settingsSubTab?: string) => void;
   onRequestPermission: (kind: string) => Promise<void>;
   onRefreshPermissions: () => Promise<void>;
@@ -415,7 +414,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
           type="button"
           className="icon-ghost-btn"
           style={{ opacity: 1 }}
-          onClick={() => onClose(true)}
+          onClick={() => onClose('session')}
           aria-label={lang === 'de' ? 'Setup-Guide schließen' : 'Close setup guide'}
         >
           <X size={13} />
@@ -480,7 +479,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             className="icon-ghost-btn"
             style={{ opacity: 1 }}
             title={lang === 'de' ? 'Schließen' : 'Close'}
-            onClick={() => onClose(true)}
+            onClick={() => onClose('session')}
           >
             <X size={15} />
           </button>
@@ -682,17 +681,10 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             <button
               type="button"
               className="mini-btn active-choice"
-              onClick={() => onNavigate('settings', 'local', 'crispasr')}
+              onClick={() => onNavigate('settings', 'local')}
             >
               <Mic size={11} />
-              {lang === 'de' ? 'Nemotron / Lokal' : 'Nemotron / Local'}
-            </button>
-            <button
-              type="button"
-              className="mini-btn"
-              onClick={() => onNavigate('settings', 'local', 'whisper')}
-            >
-              {lang === 'de' ? 'Whisper-Modelle' : 'Whisper Models'}
+              {lang === 'de' ? 'High-Accuracy (Metal)' : 'High-Accuracy (Metal)'}
             </button>
             <button
               type="button"
@@ -783,7 +775,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
               style={{ fontSize: 12, padding: '6px 10px' }}
               onClick={() => {
                 void onStartAdhocMeeting();
-                onClose(true);
+                onClose('dismiss');
               }}
             >
               <ExternalLink size={13} />
@@ -801,13 +793,35 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
 
       {/* Footer Navigation */}
       <div className="setup-guide-footer">
-        <button
-          type="button"
-          className="mini-btn"
-          onClick={() => onClose(true)}
-        >
-          {lang === 'de' ? 'Später' : 'Later'}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+          <button
+            type="button"
+            id="setup-guide-later-btn"
+            className="mini-btn"
+            title={
+              lang === 'de'
+                ? 'Jetzt schließen — öffnet sich beim nächsten App-Start erneut'
+                : 'Close for now — re-opens on next app launch'
+            }
+            onClick={() => onClose('later')}
+          >
+            {lang === 'de' ? 'Später' : 'Later'}
+          </button>
+          <button
+            type="button"
+            id="setup-guide-dismiss-btn"
+            className="mini-btn"
+            style={{ opacity: 0.72 }}
+            title={
+              lang === 'de'
+                ? 'Nicht mehr automatisch anzeigen (jederzeit unter Einstellungen → System erreichbar)'
+                : 'Do not show automatically again (always available under Settings → System)'
+            }
+            onClick={() => onClose('dismiss')}
+          >
+            {lang === 'de' ? 'Nicht mehr zeigen' : "Don't show again"}
+          </button>
+        </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           {stepIndex > 0 && (
@@ -851,7 +865,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
               id="setup-guide-finish-btn"
               className="btn btn-primary"
               style={{ fontSize: 12, padding: '6px 12px' }}
-              onClick={() => onClose(true)}
+              onClick={() => onClose('dismiss')}
             >
               <Check size={13} />
               {lang === 'de' ? 'Fertig' : 'Finish'}

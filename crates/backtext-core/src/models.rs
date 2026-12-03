@@ -861,8 +861,8 @@ fn default_voice_typing_polish_style() -> String {
 impl Default for AiProviderSettings {
     fn default() -> Self {
         Self {
-            stt_provider: "local_whisper".to_string(),
-            stt_model: "whisper-large-v3-turbo (Apple Metal)".to_string(),
+            stt_provider: "local_nemotron".to_string(),
+            stt_model: "High-Accuracy Metal (Fluid / Parakeet / Nemotron)".to_string(),
             whisper_model_id: default_whisper_model_id(),
             nemotron_model_id: default_nemotron_model_id(),
             openrouter_stt_model: default_openrouter_stt_model(),

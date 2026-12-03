@@ -110,8 +110,6 @@ async fn codesign_app_bundle(app_path: &std::path::Path, identity: &str) -> Resu
     for helper in [
         "backtext-macos-sensor",
         "backtext-mcp",
-        "whisper-cli",
-        "whisper-server",
         "crispasr",
     ] {
         let p = macos_dir.join(helper);

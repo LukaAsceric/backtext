@@ -28,6 +28,7 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<McpSubTab>('policy');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
 
   const copyText = (key: string, val: string) => {
     navigator.clipboard?.writeText(val).catch(() => {});
@@ -215,13 +216,22 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
       )}
 
       {subTab === 'audit' && (
-        <section className="surface-sheet" id="mcp-audit-log-section">
+        <section className="surface-sheet mcp-audit-sheet" id="mcp-audit-log-section">
           <div className="section-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
               <Activity size={15} />
               {lang === 'de' ? 'Echtzeit MCP-Audit-Log' : 'Real-Time MCP Audit Log'}
             </span>
-            <span className="mono-ts">{auditLogs.length} Einträge</span>
+            <span className="mono-ts">
+              {auditLogs.length}{' '}
+              {lang === 'de'
+                ? auditLogs.length === 1
+                  ? 'Eintrag'
+                  : 'Einträge'
+                : auditLogs.length === 1
+                  ? 'entry'
+                  : 'entries'}
+            </span>
           </div>
 
           {auditLogs.length === 0 ? (
@@ -231,42 +241,85 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
                 : 'No MCP tool calls recorded yet. Connected AI agent requests will appear here in real time.'}
             </div>
           ) : (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Zeit</th>
-                  <th>Client</th>
-                  <th>Transport</th>
-                  <th>Tool</th>
-                  <th>Abfrage</th>
-                  <th>Latenz</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {auditLogs.slice(0, 15).map((log) => (
-                  <tr key={log.id}>
-                    <td className="mono-ts">
-                      {new Date(log.created_at).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })}
-                    </td>
-                    <td>{log.client_name}</td>
-                    <td className="mono-ts">{log.transport}</td>
-                    <td className="mono-ts">{log.tool_name}</td>
-                    <td>{log.query_summary}</td>
-                    <td className="mono-ts">{log.duration_ms} ms</td>
-                    <td>
-                      <span className={`pill ${log.allowed ? 'pill-sage' : 'pill-terracotta'}`}>
-                        {log.allowed ? 'Erlaubt' : 'Blockiert'}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="mcp-audit-list" role="list">
+              {auditLogs.map((log) => {
+                const isExpanded = expandedLogId === log.id;
+                const dt = new Date(log.created_at);
+                const now = new Date();
+                const isSameDay =
+                  dt.getFullYear() === now.getFullYear() &&
+                  dt.getMonth() === now.getMonth() &&
+                  dt.getDate() === now.getDate();
+                const shortTime = isSameDay
+                  ? dt.toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })
+                  : `${dt.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${dt.toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}`;
+                return (
+                  <div
+                    key={log.id}
+                    role="listitem"
+                    className={`mcp-audit-row ${isExpanded ? 'is-expanded' : ''}`}
+                    onClick={() =>
+                      setExpandedLogId((prev) => (prev === log.id ? null : log.id))
+                    }
+                    title={
+                      log.query_summary
+                        ? lang === 'de'
+                          ? 'Klicken zum Auf-/Zuklappen der vollständigen Abfrage'
+                          : 'Click to expand/collapse full query'
+                        : undefined
+                    }
+                  >
+                    <div className="mcp-audit-row-top">
+                      <div className="mcp-audit-row-left">
+                        <span
+                          className={`mcp-audit-dot ${log.allowed ? 'is-allowed' : 'is-blocked'}`}
+                          aria-hidden="true"
+                        />
+                        <code className="mcp-audit-tool">{log.tool_name}</code>
+                        <span
+                          className="mcp-audit-client"
+                          title={`${log.client_name} (${log.transport})`}
+                        >
+                          {log.client_name}
+                          <span className="mcp-audit-transport">{log.transport}</span>
+                        </span>
+                      </div>
+                      <div className="mcp-audit-row-right">
+                        <span className="mcp-audit-latency">{log.duration_ms} ms</span>
+                        <span className="mcp-audit-time" title={dt.toLocaleString()}>
+                          {shortTime}
+                        </span>
+                        <span
+                          className={`pill ${log.allowed ? 'pill-sage' : 'pill-terracotta'}`}
+                          style={{ padding: '2px 8px', fontSize: 10.8 }}
+                        >
+                          {log.allowed
+                            ? lang === 'de'
+                              ? 'Erlaubt'
+                              : 'Allowed'
+                            : lang === 'de'
+                              ? 'Blockiert'
+                              : 'Blocked'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {log.query_summary && (
+                      <div className="mcp-audit-query">
+                        <code>{log.query_summary}</code>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </section>
       )}

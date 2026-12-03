@@ -3569,6 +3569,9 @@ impl StorageEngine {
         let mut settings: AiProviderSettings = opt
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if settings.stt_provider == "local_whisper" {
+            settings.stt_provider = "local_nemotron".to_string();
+        }
         settings.openai_api_key_set = self.secrets.has_secret(secrets::KEY_OPENAI);
         settings.anthropic_api_key_set = self.secrets.has_secret(secrets::KEY_ANTHROPIC);
         settings.gemini_api_key_set = self.secrets.has_secret(secrets::KEY_GEMINI);
@@ -4770,6 +4773,22 @@ mod tests {
         assert_eq!(self_part.talk_time_ms, 15_000);
         let s3 = merged.transcript.iter().find(|s| s.id == "s3").unwrap();
         assert_eq!(s3.speaker_label, "SELF");
+    }
+
+    #[test]
+    fn legacy_local_whisper_settings_auto_migrate_to_local_nemotron() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let mut settings = AiProviderSettings::default();
+        assert_eq!(settings.stt_provider, "local_nemotron");
+
+        settings.stt_provider = "local_whisper".into();
+        store.save_ai_settings(&settings).unwrap();
+
+        let loaded = store.get_ai_settings().unwrap();
+        assert_eq!(
+            loaded.stt_provider, "local_nemotron",
+            "Legacy local_whisper provider must transparently migrate to local_nemotron"
+        );
     }
 }
 

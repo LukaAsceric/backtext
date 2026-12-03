@@ -13,7 +13,6 @@ import {
   Square,
   PanelLeftClose,
   PanelLeftOpen,
-  Compass,
 } from 'lucide-react';
 import type {
   AiProviderSettings,
@@ -35,7 +34,6 @@ import type {
   MeetingParticipant,
   MeetingTemplate,
   MemorySearchHit,
-  NeuralVoiceprintModelStatus,
   PermissionStatus,
   Person,
   PrivacyRule,
@@ -82,6 +80,7 @@ import {
   SETUP_GUIDE_DISMISSED_KEY,
   computeSetupReadiness,
   type GuideNavKey,
+  type SetupGuideCloseMode,
 } from './components/SetupGuide';
 
 type NavKey =
@@ -136,17 +135,18 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     (localStorage.getItem('backtext-theme') as 'light' | 'dark') || 'light',
   );
 
-  // Auto-open the interactive Setup Guide once on first run when core setup steps are still open
+  // Auto-open the interactive Setup Guide on first run (when steps are open) or when deferred via "Später"
   useEffect(() => {
     if (!data || isHoverStandalone || setupGuideAutoChecked) return;
     setSetupGuideAutoChecked(true);
-    let dismissed = false;
+    let storedState: string | null = null;
     try {
-      dismissed = localStorage.getItem(SETUP_GUIDE_DISMISSED_KEY) === '1';
+      storedState = localStorage.getItem(SETUP_GUIDE_DISMISSED_KEY);
     } catch {
-      dismissed = false;
+      storedState = null;
     }
-    if (!dismissed && computeSetupReadiness(data).openCoreCount > 0) {
+    if (storedState === '1') return;
+    if (storedState === 'later' || computeSetupReadiness(data).openCoreCount > 0) {
       setSetupGuideOpen(true);
     }
   }, [data, isHoverStandalone, setupGuideAutoChecked]);
@@ -522,7 +522,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   const lang: Language = data.profile.ui_language ?? 'de';
   const status: CaptureStatus = data.capture_status;
-  const setupReadiness = computeSetupReadiness(data);
   const globalStreamText = streamingByThread['global:workspace'] ?? null;
   const meetingStreamText = selectedMeeting
     ? (streamingByThread[`meeting:${selectedMeeting.meeting.id}`] ?? null)
@@ -883,37 +882,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         </nav>
 
         <div className="sidebar-footer">
-          <button
-            type="button"
-            id="nav-setup-guide"
-            title={
-              lang === 'de'
-                ? setupReadiness.openCoreCount > 0
-                  ? `Setup-Guide (${setupReadiness.openCoreCount} offen)`
-                  : 'Setup-Guide öffnen'
-                : setupReadiness.openCoreCount > 0
-                  ? `Setup Guide (${setupReadiness.openCoreCount} open)`
-                  : 'Open Setup Guide'
-            }
-            className={`nav-item sidebar-guide-btn ${setupGuideOpen ? 'selected' : ''}`}
-            onClick={() => setSetupGuideOpen((v) => !v)}
-          >
-            <span className="nav-item-left">
-              <Compass size={15} />
-              <span className="nav-label-text">
-                {lang === 'de' ? 'Setup-Guide' : 'Setup Guide'}
-              </span>
-            </span>
-            {setupReadiness.openCoreCount > 0 && (
-              <span
-                className="nav-badge"
-                style={{ background: 'var(--accent-ochre)', color: '#fff' }}
-              >
-                {setupReadiness.openCoreCount}
-              </span>
-            )}
-          </button>
-
           <button
             type="button"
             id="nav-settings"
@@ -1483,7 +1451,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             permissions={data.permissions}
             telemetry={data.telemetry}
             aiSettings={data.ai_settings}
-            whisperModels={data.whisper_models}
             nemotronModels={data.nemotron_models ?? []}
             ollamaModels={data.ollama_models}
             calendarFeeds={data.calendar_feeds}
@@ -1522,19 +1489,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onFetchProviderModels={(provider) =>
               callRpc<string[]>('list_provider_models', { provider })
             }
-            onDownloadWhisperModel={async (modelId) => {
-              const info = await callRpc<WhisperModelInfo>('download_whisper_model', { modelId });
-              setData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      whisper_models: prev.whisper_models.map((m) =>
-                        m.id === info.id ? info : m,
-                      ),
-                    }
-                  : prev,
-              );
-            }}
             onDownloadNemotronModel={async (modelId) => {
               const info = await callRpc<WhisperModelInfo>('download_nemotron_model', { modelId });
               setData((prev) =>
@@ -1547,15 +1501,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                     }
                   : prev,
               );
-            }}
-            onDownloadNeuralVoiceprintModels={async () => {
-              const status = await callRpc<NeuralVoiceprintModelStatus>(
-                'download_neural_voiceprint_models',
-                {},
-              );
-              const telemetry = await callRpc<DaemonTelemetry>('get_daemon_telemetry');
-              setData((prev) => (prev ? { ...prev, telemetry } : prev));
-              return status;
             }}
             onSetGlobalShortcut={async (shortcut) => {
               const display = await setNativeGlobalShortcut(shortcut);
@@ -1825,6 +1770,63 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 {voiceTypingState.text}
               </div>
             )}
+            <div
+              className="dictation-hud-style-bar"
+              style={{ width: '100%' }}
+              role="radiogroup"
+              aria-label={lang === 'de' ? 'Feinschliff-Stil' : 'Polish Style'}
+            >
+              <span className="dictation-hud-style-label">
+                <Sparkles size={11} />
+                {lang === 'de' ? 'Feinschliff' : 'Polish'}
+              </span>
+              <div className="dictation-hud-style-pills">
+                {(
+                  [
+                    ['off', lang === 'de' ? 'Aus' : 'Off'],
+                    ['minimal', 'Minimal'],
+                    ['clean', lang === 'de' ? 'Klar' : 'Clean'],
+                    ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullets'],
+                    ...(data.ai_settings.voice_typing_custom_prompt?.trim() ||
+                    data.ai_settings.voice_typing_polish_style === 'custom'
+                      ? ([['custom', lang === 'de' ? 'Eigener' : 'Custom']] as const)
+                      : []),
+                  ] as const
+                ).map(([choice, label]) => {
+                  const curMode =
+                    data.ai_settings.voice_typing_polish_mode ||
+                    (data.ai_settings.voice_typing_ai_polish === false ? 'off' : 'router');
+                  const curStyle = data.ai_settings.voice_typing_polish_style || 'minimal';
+                  const active = curMode === 'off' ? choice === 'off' : curStyle === choice;
+                  return (
+                    <button
+                      key={choice}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`dictation-hud-style-pill ${active ? 'active' : ''}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={async () => {
+                        const params =
+                          choice === 'off'
+                            ? { mode: 'off' }
+                            : {
+                                style: choice,
+                                ...(curMode === 'off' ? { mode: 'router' } : {}),
+                              };
+                        const saved = await callRpc<AiProviderSettings>(
+                          'set_voice_typing_polish',
+                          params,
+                        );
+                        setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         )}
 
@@ -1941,14 +1943,16 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         open={setupGuideOpen}
         data={data}
         voiceTypingActive={Boolean(voiceTypingState?.active)}
-        onClose={(markDismissed) => {
+        onClose={(mode: SetupGuideCloseMode) => {
           setSetupGuideOpen(false);
-          if (markDismissed) {
-            try {
+          try {
+            if (mode === 'dismiss') {
               localStorage.setItem(SETUP_GUIDE_DISMISSED_KEY, '1');
-            } catch {
-              // ignore storage restrictions
+            } else if (mode === 'later') {
+              localStorage.setItem(SETUP_GUIDE_DISMISSED_KEY, 'later');
             }
+          } catch {
+            // ignore storage restrictions
           }
         }}
         onNavigate={handleGuideNavigate}

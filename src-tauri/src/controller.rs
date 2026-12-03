@@ -3569,23 +3569,16 @@ impl AppController {
                 let prev = self.storage.get_ai_settings().ok();
                 let mut settings: AiProviderSettings =
                     serde_json::from_value(args.get("settings").cloned().unwrap_or_default())?;
+                if settings.stt_provider == "local_whisper" {
+                    settings.stt_provider = "local_nemotron".to_string();
+                }
                 settings.voice_typing_trigger_mode =
                     normalize_voice_typing_trigger_mode(&settings.voice_typing_trigger_mode)
                         .to_string();
                 self.storage.save_ai_settings(&settings)?;
                 let mode_str = settings.voice_typing_trigger_mode.clone();
                 self.update_telemetry(|t| t.voice_typing_trigger_mode = mode_str);
-                if settings.stt_provider != "local_whisper"
-                    || prev
-                        .as_ref()
-                        .map(|p| {
-                            p.whisper_model_id != settings.whisper_model_id
-                                || p.stt_language != settings.stt_language
-                        })
-                        .unwrap_or(false)
-                {
-                    stop_whisper_server().await;
-                }
+                stop_whisper_server().await;
                 if settings.stt_provider != "local_nemotron"
                     || prev
                         .as_ref()
@@ -3597,6 +3590,37 @@ impl AppController {
                 {
                     stop_crispasr_server().await;
                 }
+                Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
+            }
+            "set_voice_typing_polish" => {
+                let mut settings = self.storage.get_ai_settings()?;
+                if let Some(mode) = args.get("mode").and_then(|v| v.as_str()) {
+                    let norm_mode = match mode.trim() {
+                        "off" => "off",
+                        "local_ollama" => "local_ollama",
+                        _ => "router",
+                    };
+                    settings.voice_typing_polish_mode = norm_mode.to_string();
+                    settings.voice_typing_ai_polish = norm_mode != "off";
+                }
+                if let Some(style) = args.get("style").and_then(|v| v.as_str()) {
+                    let norm_style = match style.trim() {
+                        "clean" => "clean",
+                        "bullets" => "bullets",
+                        "custom" => "custom",
+                        _ => "minimal",
+                    };
+                    settings.voice_typing_polish_style = norm_style.to_string();
+                    // Selecting an active style while polish was turned off automatically re-enables polish
+                    if args.get("mode").is_none()
+                        && (!settings.voice_typing_ai_polish
+                            || settings.voice_typing_polish_mode == "off")
+                    {
+                        settings.voice_typing_ai_polish = true;
+                        settings.voice_typing_polish_mode = "router".to_string();
+                    }
+                }
+                self.storage.save_ai_settings(&settings)?;
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
             }
             "invoke_mcp_inspector" => {
@@ -4554,6 +4578,51 @@ mod tests {
             .expect("Scheduled meeting within 6 minutes of start must match");
         assert_eq!(matched.calendar_event_id.as_deref(), Some("evt_now"));
         assert_eq!(matched.title, "Product Sync");
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[tokio::test]
+    async fn set_voice_typing_polish_updates_style_and_reenables_when_off() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "backtext_polish_test_{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+
+        // Turn polish off
+        let res = ctrl
+            .dispatch_rpc("set_voice_typing_polish", serde_json::json!({ "mode": "off" }))
+            .await
+            .unwrap();
+        let s: AiProviderSettings = serde_json::from_value(res).unwrap();
+        assert_eq!(s.voice_typing_polish_mode, "off");
+        assert!(!s.voice_typing_ai_polish);
+
+        // Selecting a style while off must re-enable polish with router mode and set style
+        let res = ctrl
+            .dispatch_rpc(
+                "set_voice_typing_polish",
+                serde_json::json!({ "style": "bullets" }),
+            )
+            .await
+            .unwrap();
+        let s: AiProviderSettings = serde_json::from_value(res).unwrap();
+        assert_eq!(s.voice_typing_polish_mode, "router");
+        assert!(s.voice_typing_ai_polish);
+        assert_eq!(s.voice_typing_polish_style, "bullets");
+
+        // Switching style directly while active preserves mode
+        let res = ctrl
+            .dispatch_rpc(
+                "set_voice_typing_polish",
+                serde_json::json!({ "style": "clean" }),
+            )
+            .await
+            .unwrap();
+        let s: AiProviderSettings = serde_json::from_value(res).unwrap();
+        assert_eq!(s.voice_typing_polish_mode, "router");
+        assert_eq!(s.voice_typing_polish_style, "clean");
 
         let _ = std::fs::remove_file(&tmp_db);
     }

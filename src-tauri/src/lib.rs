@@ -752,8 +752,8 @@ pub fn run() {
                                             let scale = mon.scale_factor();
                                             let w_size = hud.outer_size().unwrap_or_else(|_| {
                                                 tauri::PhysicalSize::new(
-                                                    (476.0 * scale) as u32,
-                                                    (132.0 * scale) as u32,
+                                                    (504.0 * scale) as u32,
+                                                    (172.0 * scale) as u32,
                                                 )
                                             });
                                             let x = m_pos.x
