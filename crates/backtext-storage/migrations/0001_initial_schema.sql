@@ -299,3 +299,30 @@ CREATE TABLE IF NOT EXISTS meeting_note_revisions (
 
 CREATE INDEX IF NOT EXISTS idx_note_revisions_meeting ON meeting_note_revisions(meeting_id, version_number DESC);
 
+-- v1.8.4 Lossless Speaker Merge Undo History (restores segments, participants & voiceprints)
+CREATE TABLE IF NOT EXISTS speaker_merge_history (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    source_label TEXT NOT NULL,
+    target_label TEXT NOT NULL,
+    source_display_name TEXT NOT NULL,
+    target_display_name TEXT NOT NULL,
+    source_participant_json TEXT NOT NULL,
+    target_participant_before_json TEXT NOT NULL,
+    source_voiceprint_blob BLOB,
+    source_voiceprint_model TEXT,
+    target_voiceprint_before_blob BLOB,
+    target_voiceprint_before_model TEXT,
+    moved_segments_json TEXT NOT NULL DEFAULT '[]',
+    target_person_id TEXT,
+    target_person_vp_existed INTEGER NOT NULL DEFAULT 0,
+    target_person_vp_before_blob BLOB,
+    target_person_vp_before_model TEXT,
+    target_person_vp_before_samples INTEGER NOT NULL DEFAULT 0,
+    target_person_vp_before_confidence REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_speaker_merge_history_meeting
+    ON speaker_merge_history(meeting_id, created_at DESC);
+

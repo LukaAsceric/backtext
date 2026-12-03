@@ -113,6 +113,17 @@ interface MeetingWorkspaceProps {
     sourceSpeakerLabel: string,
     targetSpeakerLabel: string,
   ) => Promise<void>;
+  onUndoSpeakerMerge?: (meetingId: string, mergeId: string) => Promise<void>;
+  onReassignTranscriptSegments?: (
+    meetingId: string,
+    segmentIds: string[],
+    opts: {
+      personName?: string;
+      email?: string;
+      company?: string;
+      targetSpeakerLabel?: string;
+    },
+  ) => Promise<void>;
   onCaptureScreenShare?: (meetingId: string) => Promise<boolean>;
   onAddParticipant: (
     meetingId: string,
@@ -316,6 +327,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onToggleActionItem,
   onAssignSpeaker,
   onMergeSpeakers,
+  onUndoSpeakerMerge,
+  onReassignTranscriptSegments,
   onCaptureScreenShare,
   onAddParticipant,
   onRemoveParticipant,
@@ -343,9 +356,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [enhancedSaveState, setEnhancedSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [mergingSpeakerLabel, setMergingSpeakerLabel] = useState<string | null>(null);
+  const [undoingMergeId, setUndoingMergeId] = useState<string | null>(null);
   const [capturingScreen, setCapturingScreen] = useState(false);
 
   const noteRevisions: MeetingNoteRevision[] = selectedDetail?.note_revisions ?? [];
+  const speakerMerges = selectedDetail?.speaker_merges ?? [];
   const previewRevision = useMemo(
     () => (previewRevisionId ? noteRevisions.find((r) => r.id === previewRevisionId) ?? null : null),
     [noteRevisions, previewRevisionId],
@@ -374,6 +389,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   });
 
   const [editingTranscriptTurnKey, setEditingTranscriptTurnKey] = useState<string | null>(null);
+  const [transcriptEditScope, setTranscriptEditScope] = useState<'speaker' | 'turn'>('speaker');
   const [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
@@ -1581,6 +1597,56 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     })}
                   </div>
 
+                  {speakerMerges.length > 0 && onUndoSpeakerMerge && (
+                    <div className="speaker-merge-undo-box" id="speaker-merge-undo-list">
+                      <div className="speaker-merge-undo-title">
+                        {lang === 'de'
+                          ? 'Zusammenführungen rückgängig machen'
+                          : 'Undo speaker merges'}
+                      </div>
+                      {speakerMerges.map((mrg) => (
+                        <div key={mrg.id} className="speaker-merge-undo-row">
+                          <span
+                            className="speaker-merge-undo-label"
+                            title={`${mrg.source_display_name} → ${mrg.target_display_name}`}
+                          >
+                            <strong>{mrg.source_display_name}</strong> →{' '}
+                            <strong>{mrg.target_display_name}</strong>
+                            {mrg.segment_count > 0 && (
+                              <span className="mono-ts" style={{ marginLeft: 5 }}>
+                                ({mrg.segment_count})
+                              </span>
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            id={`undo-speaker-merge-btn-${mrg.id}`}
+                            className="mini-btn"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
+                            disabled={undoingMergeId === mrg.id}
+                            onClick={async () => {
+                              setUndoingMergeId(mrg.id);
+                              try {
+                                await onUndoSpeakerMerge(current.id, mrg.id);
+                              } finally {
+                                setUndoingMergeId(null);
+                              }
+                            }}
+                          >
+                            <RotateCcw size={11} />
+                            {undoingMergeId === mrg.id
+                              ? lang === 'de'
+                                ? 'Stelle wieder her…'
+                                : 'Restoring…'
+                              : lang === 'de'
+                                ? 'Rückgängig'
+                                : 'Undo'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Single Searchable & Creatable Combobox to Add Another Participant */}
                   <div
                     style={{
@@ -2084,6 +2150,63 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
               {activeTab === 'transcript' && (
                 <div className="transcript-list">
+                  {speakerMerges.length > 0 && onUndoSpeakerMerge && (
+                    <div
+                      className="speaker-merge-undo-box"
+                      id="transcript-merge-undo-bar"
+                      style={{ marginTop: 0, marginBottom: 10 }}
+                    >
+                      <div className="speaker-merge-undo-title">
+                        {lang === 'de'
+                          ? 'Zusammengeführte Sprecher (1-Klick-Rückgängig inkl. Stimmprofil)'
+                          : 'Merged speakers (1-click undo incl. voiceprint)'}
+                      </div>
+                      {speakerMerges.map((mrg) => (
+                        <div key={mrg.id} className="speaker-merge-undo-row">
+                          <span className="speaker-merge-undo-label">
+                            <strong>{mrg.source_display_name}</strong> →{' '}
+                            <strong>{mrg.target_display_name}</strong>
+                            {mrg.segment_count > 0 && (
+                              <span className="mono-ts" style={{ marginLeft: 5 }}>
+                                ({mrg.segment_count}{' '}
+                                {lang === 'de'
+                                  ? mrg.segment_count === 1
+                                    ? 'Abschnitt'
+                                    : 'Abschnitte'
+                                  : mrg.segment_count === 1
+                                    ? 'segment'
+                                    : 'segments'}
+                                )
+                              </span>
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
+                            disabled={undoingMergeId === mrg.id}
+                            onClick={async () => {
+                              setUndoingMergeId(mrg.id);
+                              try {
+                                await onUndoSpeakerMerge(current.id, mrg.id);
+                              } finally {
+                                setUndoingMergeId(null);
+                              }
+                            }}
+                          >
+                            <RotateCcw size={11} />
+                            {undoingMergeId === mrg.id
+                              ? lang === 'de'
+                                ? 'Stelle wieder her…'
+                                : 'Restoring…'
+                              : lang === 'de'
+                                ? 'Rückgängig'
+                                : 'Undo'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {selectedDetail.transcript.length === 0 && (
                     <div style={{ color: 'var(--text-secondary)', fontSize: 13.5, padding: '18px 4px' }}>
                       {isLive
@@ -2140,6 +2263,12 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       const turnHasHighlight = turn.segments.some(
                         (s) => s.id === highlightedSegmentId,
                       );
+                      const isMicTurn = turn.channel === 'microphone';
+                      const canEditWholeSpeaker = !isMicTurn && turn.speaker_label !== 'SELF';
+                      const canEditSingleTurn = Boolean(onReassignTranscriptSegments);
+                      const canClickSpeaker = canEditWholeSpeaker || canEditSingleTurn;
+                      const effectiveScope: 'speaker' | 'turn' =
+                        canEditWholeSpeaker ? transcriptEditScope : 'turn';
                       return (
                         <div
                           key={turn.key}
@@ -2147,37 +2276,109 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                         >
                           <div className="transcript-meta">
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
-                              {editingTranscriptTurnKey === turn.key && turn.channel !== 'microphone' ? (
-                                <div style={{ width: 280, maxWidth: '100%' }}>
+                              {editingTranscriptTurnKey === turn.key && canClickSpeaker ? (
+                                <div className="transcript-reassign-box">
+                                  <div className="transcript-reassign-scope-bar">
+                                    {canEditWholeSpeaker && canEditSingleTurn ? (
+                                      <div className="transcript-reassign-scope-pills" role="radiogroup">
+                                        <button
+                                          type="button"
+                                          id={`transcript-scope-speaker-${turn.key}`}
+                                          className={`dictation-hud-style-pill ${effectiveScope === 'speaker' ? 'active' : ''}`}
+                                          onClick={() => setTranscriptEditScope('speaker')}
+                                        >
+                                          {lang === 'de' ? 'Gesamter Sprecher' : 'All turns'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          id={`transcript-scope-turn-${turn.key}`}
+                                          className={`dictation-hud-style-pill ${effectiveScope === 'turn' ? 'active' : ''}`}
+                                          onClick={() => setTranscriptEditScope('turn')}
+                                        >
+                                          {lang === 'de' ? 'Nur dieser Abschnitt' : 'Only this section'}
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <span className="transcript-reassign-hint" style={{ fontWeight: 600 }}>
+                                        {lang === 'de' ? 'Nur diesen Abschnitt zuordnen' : 'Reassign only this section'}
+                                      </span>
+                                    )}
+
+                                    {effectiveScope === 'turn' &&
+                                      turn.speaker_label !== 'SELF' &&
+                                      onReassignTranscriptSegments && (
+                                        <button
+                                          type="button"
+                                          id={`transcript-reassign-self-${turn.key}`}
+                                          className="mini-btn"
+                                          style={{ fontSize: 11, padding: '2px 7px' }}
+                                          onClick={async () => {
+                                            setEditingTranscriptTurnKey(null);
+                                            await onReassignTranscriptSegments(
+                                              current.id,
+                                              turn.segments.map((s) => s.id),
+                                              { targetSpeakerLabel: 'SELF' },
+                                            );
+                                          }}
+                                        >
+                                          {lang === 'de' ? '→ Ich' : '→ Me'}
+                                        </button>
+                                      )}
+                                  </div>
+
                                   <PersonCombobox
                                     id={`transcript-speaker-combo-${turn.key}`}
                                     lang={lang}
                                     compact
                                     autoFocus
                                     persons={persons}
-                                    currentName={turn.speaker_name}
+                                    currentName={effectiveScope === 'speaker' ? turn.speaker_name : ''}
                                     placeholder={
                                       lang === 'de'
                                         ? 'Person suchen oder neu anlegen…'
                                         : 'Search or create person…'
                                     }
                                     createActionLabel={
-                                      lang === 'de'
-                                        ? 'Neu anlegen & Stimme lernen'
-                                        : 'Create & learn voice'
+                                      effectiveScope === 'turn'
+                                        ? lang === 'de'
+                                          ? 'Neu anlegen & nur Abschnitt zuordnen'
+                                          : 'Create & assign section only'
+                                        : lang === 'de'
+                                          ? 'Neu anlegen & Stimme lernen'
+                                          : 'Create & learn voice'
                                     }
                                     onSelect={async (sel) => {
                                       setEditingTranscriptTurnKey(null);
-                                      await onAssignSpeaker(
-                                        current.id,
-                                        turn.speaker_label,
-                                        sel.fullName,
-                                        sel.email,
-                                        sel.company,
-                                      );
+                                      if (effectiveScope === 'turn' && onReassignTranscriptSegments) {
+                                        await onReassignTranscriptSegments(
+                                          current.id,
+                                          turn.segments.map((s) => s.id),
+                                          {
+                                            personName: sel.fullName,
+                                            email: sel.email,
+                                            company: sel.company,
+                                          },
+                                        );
+                                      } else {
+                                        await onAssignSpeaker(
+                                          current.id,
+                                          turn.speaker_label,
+                                          sel.fullName,
+                                          sel.email,
+                                          sel.company,
+                                        );
+                                      }
                                     }}
                                     onCancel={() => setEditingTranscriptTurnKey(null)}
                                   />
+
+                                  {effectiveScope === 'turn' && (
+                                    <div className="transcript-reassign-hint">
+                                      {lang === 'de'
+                                        ? 'Ändert nur diesen Abschnitt — Stimmprofile bleiben unverändert.'
+                                        : 'Updates only this section — stored voiceprints stay untouched.'}
+                                    </div>
+                                  )}
                                 </div>
                               ) : (
                                 <button
@@ -2189,23 +2390,24 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                                     display: 'inline-flex',
                                     alignItems: 'center',
                                     gap: 5,
-                                    cursor: turn.channel === 'microphone' ? 'default' : 'pointer',
+                                    cursor: canClickSpeaker ? 'pointer' : 'default',
                                   }}
                                   title={
-                                    turn.channel === 'microphone'
+                                    !canClickSpeaker
                                       ? undefined
                                       : lang === 'de'
-                                        ? 'Klicken, um Sprecher einer Person zuzuordnen'
-                                        : 'Click to assign speaker to a person'
+                                        ? 'Klicken, um Sprecher oder nur diesen Abschnitt zuzuordnen'
+                                        : 'Click to assign speaker or reassign only this section'
                                   }
                                   onClick={() => {
-                                    if (turn.channel !== 'microphone') {
+                                    if (canClickSpeaker) {
+                                      setTranscriptEditScope(canEditWholeSpeaker ? 'speaker' : 'turn');
                                       setEditingTranscriptTurnKey(turn.key);
                                     }
                                   }}
                                 >
                                   <span>{turn.speaker_name}</span>
-                                  {turn.channel !== 'microphone' && (
+                                  {canClickSpeaker && (
                                     <Pencil size={10} style={{ opacity: 0.55 }} />
                                   )}
                                 </button>

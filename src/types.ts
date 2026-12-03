@@ -299,12 +299,24 @@ export interface MeetingNoteRevision {
   created_at: string;
 }
 
+export interface SpeakerMergeRecord {
+  id: string;
+  meeting_id: string;
+  source_label: string;
+  target_label: string;
+  source_display_name: string;
+  target_display_name: string;
+  segment_count: number;
+  created_at: string;
+}
+
 export interface MeetingDetail {
   meeting: Meeting;
   transcript: TranscriptSegment[];
   screenshares: ScreenShareFrame[];
   chat_messages: ChatMessage[];
   note_revisions?: MeetingNoteRevision[];
+  speaker_merges?: SpeakerMergeRecord[];
 }
 
 export interface ContextSnapshot {
