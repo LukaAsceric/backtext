@@ -33,7 +33,6 @@ import type {
   McpAuditEntry,
   McpClientConfigSnippets,
   McpGovernancePolicy,
-  NeuralVoiceprintModelStatus,
   PermissionStatus,
   PrivacyShieldState,
   ProviderTestResult,
@@ -59,7 +58,6 @@ interface SettingsViewProps {
   permissions: PermissionStatus;
   telemetry: DaemonTelemetry;
   aiSettings: AiProviderSettings;
-  whisperModels: WhisperModelInfo[];
   nemotronModels: WhisperModelInfo[];
   ollamaModels: string[];
   calendarFeeds: CalendarFeedConfig[];
@@ -77,9 +75,7 @@ interface SettingsViewProps {
   onDeleteApiKey: (provider: string) => Promise<void>;
   onTestProvider: (provider: string) => Promise<ProviderTestResult>;
   onFetchProviderModels: (provider: string) => Promise<string[]>;
-  onDownloadWhisperModel: (modelId: string) => Promise<void>;
   onDownloadNemotronModel: (modelId: string) => Promise<void>;
-  onDownloadNeuralVoiceprintModels: () => Promise<NeuralVoiceprintModelStatus>;
   onSetGlobalShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingTriggerMode: (mode: 'toggle' | 'hold') => Promise<'toggle' | 'hold'>;
@@ -256,7 +252,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   permissions,
   telemetry,
   aiSettings,
-  whisperModels,
   nemotronModels,
   ollamaModels,
   calendarFeeds,
@@ -274,9 +269,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDeleteApiKey,
   onTestProvider,
   onFetchProviderModels,
-  onDownloadWhisperModel,
   onDownloadNemotronModel,
-  onDownloadNeuralVoiceprintModels,
   onSetGlobalShortcut,
   onSetVoiceTypingShortcut,
   onSetVoiceTypingTriggerMode,
@@ -303,18 +296,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onAddPrivacyRule,
   onDeletePrivacyRule,
 }) => {
-  const normalizeAiSettings = (src: AiProviderSettings): AiProviderSettings =>
-    src.llm_provider === 'gemini_cli'
-      ? {
-          ...src,
-          llm_provider: 'antigravity_cli',
-          llm_model: src.llm_model === 'gemini-2.5-pro' ? 'default' : src.llm_model,
-        }
-      : src;
+  const normalizeAiSettings = (src: AiProviderSettings): AiProviderSettings => {
+    let next = src;
+    if (next.llm_provider === 'gemini_cli') {
+      next = {
+        ...next,
+        llm_provider: 'antigravity_cli',
+        llm_model: next.llm_model === 'gemini-2.5-pro' ? 'default' : next.llm_model,
+      };
+    }
+    if (next.stt_provider === 'local_whisper') {
+      next = {
+        ...next,
+        stt_provider: 'local_nemotron',
+      };
+    }
+    return next;
+  };
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'ai');
   const [aiSubTab, setAiSubTab] = useState<'router' | 'keys' | 'subscriptions'>('router');
-  const [audioSubTab, setAudioSubTab] = useState<'crispasr' | 'whisper' | 'voiceprints'>('crispasr');
   const [shortcutsSubTab, setShortcutsSubTab] = useState<'triggers' | 'polish'>('triggers');
   const [meetingsSubTab, setMeetingsSubTab] = useState<'recording' | 'calendar'>('recording');
   const [systemSubTab, setSystemSubTab] = useState<'updates' | 'permissions'>('updates');
@@ -335,10 +336,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [fetchingModels, setFetchingModels] = useState(false);
 
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
-  const [downloadingNeuralVp, setDownloadingNeuralVp] = useState(false);
-  const [neuralVpFeedback, setNeuralVpFeedback] = useState<{ ok: boolean; msg: string } | null>(
-    null,
-  );
   const [shortcutFeedback, setShortcutFeedback] = useState<{ ok: boolean; msg: string } | null>(
     null,
   );
@@ -363,12 +360,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!initialSubTab) return;
     if (initialSubTab === 'router' || initialSubTab === 'keys' || initialSubTab === 'subscriptions') {
       setAiSubTab(initialSubTab);
-    } else if (
-      initialSubTab === 'crispasr' ||
-      initialSubTab === 'whisper' ||
-      initialSubTab === 'voiceprints'
-    ) {
-      setAudioSubTab(initialSubTab);
     } else if (initialSubTab === 'triggers' || initialSubTab === 'polish') {
       setShortcutsSubTab(initialSubTab);
     } else if (initialSubTab === 'recording' || initialSubTab === 'calendar') {
@@ -889,8 +880,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="settings-inline-callout">
                     <span style={{ fontSize: 12.2, color: 'var(--text-secondary)' }}>
                       {lang === 'de'
-                        ? 'Spracherkennung, lokale Metal-Modelle & Stimmprofile findest du gebündelt unter „Spracherkennung“.'
-                        : 'Speech-to-text engines, local Metal models & voiceprints live in “Transcription”.'}
+                        ? 'Spracherkennung und lokale High-Accuracy Metal-Modelle findest du gebündelt unter „Spracherkennung“.'
+                        : 'Speech-to-text engines and local High-Accuracy Metal models live in “Transcription”.'}
                     </span>
                     <button
                       type="button"
@@ -1294,7 +1285,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <option value="local_nemotron">
                         Lokal: High-Accuracy Metal (Fluid / Parakeet / Cohere / Nemotron)
                       </option>
-                      <option value="local_whisper">Lokal: Whisper.cpp (Metal)</option>
                       <option value="openrouter_nemotron">
                         Cloud: Nemotron 3.5 (30B · OpenRouter)
                       </option>
@@ -1397,329 +1387,103 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </section>
 
-              {/* Zwischenebene Sub-Tabs for Local Model Downloads */}
-              <div className="settings-subtab-bar" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  id="audio-subtab-crispasr"
-                  aria-selected={audioSubTab === 'crispasr'}
-                  className={`settings-subtab-btn ${audioSubTab === 'crispasr' ? 'active' : ''}`}
-                  onClick={() => setAudioSubTab('crispasr')}
-                >
-                  <Sparkles size={13} />
-                  {lang === 'de' ? 'High-Accuracy (Metal)' : 'High-Accuracy (Metal)'}
-                  <span className="mono-ts">{nemotronModels.length}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  id="audio-subtab-whisper"
-                  aria-selected={audioSubTab === 'whisper'}
-                  className={`settings-subtab-btn ${audioSubTab === 'whisper' ? 'active' : ''}`}
-                  onClick={() => setAudioSubTab('whisper')}
-                >
-                  <Mic size={13} />
-                  Whisper.cpp (Metal)
-                  <span className="mono-ts">{whisperModels.length}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  id="audio-subtab-voiceprints"
-                  aria-selected={audioSubTab === 'voiceprints'}
-                  className={`settings-subtab-btn ${audioSubTab === 'voiceprints' ? 'active' : ''}`}
-                  onClick={() => setAudioSubTab('voiceprints')}
-                >
-                  <AudioLines size={13} />
-                  {lang === 'de' ? 'Stimmprofile (CoreML)' : 'Voiceprints (CoreML)'}
-                  <span
-                    className={`pill ${telemetry.neural_voiceprints_ready ? 'pill-sage' : 'pill-ochre'}`}
-                    style={{ padding: '1px 6px', fontSize: 10 }}
-                  >
-                    {telemetry.neural_voiceprints_ready ? 'Bereit' : 'Laden'}
+              <section className="surface-sheet settings-card" id="settings-nemotron-local-card">
+                <h2 className="section-heading">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                    <Sparkles size={15} />
+                    {lang === 'de'
+                      ? 'Lokale High-Accuracy ASR-Modelle (Apple Metal)'
+                      : 'Local High-Accuracy ASR Models (Apple Metal)'}
                   </span>
-                </button>
-              </div>
+                  <span
+                    id="crispasr-status-pill"
+                    className={`pill ${telemetry.crispasr_detected ? 'pill-sage' : 'pill-ochre'}`}
+                  >
+                    {telemetry.crispasr_detected
+                      ? lang === 'de'
+                        ? 'Apple Metal bereit'
+                        : 'Apple Metal ready'
+                      : 'crispasr fehlt'}
+                  </span>
+                </h2>
+                <p className="settings-section-hint">
+                  {lang === 'de'
+                    ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine.'
+                    : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine.'}
+                </p>
 
-              {audioSubTab === 'crispasr' && (
-                <section className="surface-sheet settings-card" id="settings-nemotron-local-card">
-                  <h2 className="section-heading">
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                      <Sparkles size={15} />
-                      {lang === 'de'
-                        ? 'Lokale High-Accuracy ASR-Modelle (Apple Metal)'
-                        : 'Local High-Accuracy ASR Models (Apple Metal)'}
-                    </span>
-                    <span
-                      id="crispasr-status-pill"
-                      className={`pill ${telemetry.crispasr_detected ? 'pill-sage' : 'pill-ochre'}`}
-                    >
-                      {telemetry.crispasr_detected
-                        ? lang === 'de'
-                          ? 'Apple Metal bereit'
-                          : 'Apple Metal ready'
-                        : 'crispasr fehlt'}
-                    </span>
-                  </h2>
-                  <p className="settings-section-hint">
-                    {lang === 'de'
-                      ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine.'
-                      : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine.'}
-                  </p>
-
-                  {nemotronModels.map((m) => {
-                    const isSelected =
-                      aiForm.stt_provider === 'local_nemotron' &&
-                      (aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16') === m.id;
-                    return (
-                      <div key={m.id} className="transcript-row">
-                        <div
-                          className="transcript-meta"
-                          style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
-                        >
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <strong style={{ fontSize: 13 }}>{m.name}</strong>
-                            <div className="mono-ts">
-                              {formatSizeMb(m.size_mb)} · {m.language_support}
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
-                            {m.installed ? (
-                              isSelected ? (
-                                <span className="pill pill-sage">
-                                  <CheckCircle2 size={11} />
-                                  Aktiv
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  id={`activate-crispasr-${m.id}`}
-                                  className="mini-btn"
-                                  onClick={() =>
-                                    void saveAiPatch({
-                                      stt_provider: 'local_nemotron',
-                                      nemotron_model_id: m.id,
-                                    })
-                                  }
-                                >
-                                  Aktivieren
-                                </button>
-                              )
-                            ) : (
-                              <button
-                                type="button"
-                                id={`download-crispasr-${m.id}`}
-                                className="btn"
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                                disabled={downloadingModelId !== null}
-                                onClick={async () => {
-                                  setDownloadingModelId(m.id);
-                                  try {
-                                    await onDownloadNemotronModel(m.id);
-                                    await saveAiPatch({
-                                      stt_provider: 'local_nemotron',
-                                      nemotron_model_id: m.id,
-                                    });
-                                  } finally {
-                                    setDownloadingModelId(null);
-                                  }
-                                }}
-                              >
-                                <Download size={13} />
-                                <span>
-                                  {downloadingModelId === m.id || m.downloading
-                                    ? `${m.progress_pct}%…`
-                                    : 'Laden'}
-                                </span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </section>
-              )}
-
-              {audioSubTab === 'whisper' && (
-                <section className="surface-sheet settings-card">
-                  <h2 className="section-heading">
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                      <Mic size={15} />
-                      Whisper.cpp (Apple Metal)
-                    </span>
-                    <span
-                      className={`pill ${telemetry.whisper_cli_detected ? 'pill-sage' : 'pill-ochre'}`}
-                    >
-                      {telemetry.whisper_server_detected
-                        ? 'Warm-Server aktiv'
-                        : telemetry.whisper_cli_detected
-                          ? 'Metal bereit'
-                          : 'Nicht gefunden'}
-                    </span>
-                  </h2>
-                  <p className="settings-section-hint">
-                    {lang === 'de'
-                      ? 'Bewährte 99-Sprachen-Alternative mit starkem Fachglossar-Prompting und 574 MB Footprint.'
-                      : 'Battle-tested 99-language fallback with strong vocabulary prompting and a compact 574 MB footprint.'}
-                  </p>
-
-                  {whisperModels.map((m) => {
-                    const isSelected =
-                      aiForm.stt_provider === 'local_whisper' && aiForm.whisper_model_id === m.id;
-                    return (
-                      <div key={m.id} className="transcript-row">
-                        <div
-                          className="transcript-meta"
-                          style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
-                        >
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <strong style={{ fontSize: 13 }}>{m.name}</strong>
-                            <div className="mono-ts">
-                              {formatSizeMb(m.size_mb)} · {m.language_support}
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
-                            {m.installed ? (
-                              isSelected ? (
-                                <span className="pill pill-sage">
-                                  <CheckCircle2 size={11} />
-                                  Aktiv
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="mini-btn"
-                                  onClick={() =>
-                                    void saveAiPatch({
-                                      stt_provider: 'local_whisper',
-                                      whisper_model_id: m.id,
-                                    })
-                                  }
-                                >
-                                  Aktivieren
-                                </button>
-                              )
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                                disabled={downloadingModelId !== null}
-                                onClick={async () => {
-                                  setDownloadingModelId(m.id);
-                                  try {
-                                    await onDownloadWhisperModel(m.id);
-                                    await saveAiPatch({
-                                      stt_provider: 'local_whisper',
-                                      whisper_model_id: m.id,
-                                    });
-                                  } finally {
-                                    setDownloadingModelId(null);
-                                  }
-                                }}
-                              >
-                                <Download size={13} />
-                                <span>
-                                  {downloadingModelId === m.id || m.downloading
-                                    ? `${m.progress_pct}%…`
-                                    : 'Laden'}
-                                </span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </section>
-              )}
-
-              {audioSubTab === 'voiceprints' && (
-                <section className="surface-sheet settings-card" id="settings-diarization-status">
-                  <h2 className="section-heading">
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                      <AudioLines size={15} />
-                      {lang === 'de'
-                        ? 'Neuronale Stimmprofile (WeSpeaker ResNet34)'
-                        : 'Neural Speaker Embeddings (WeSpeaker ResNet34)'}
-                    </span>
-                    <span
-                      id="neural-voiceprint-status-pill"
-                      className={`pill ${telemetry.neural_voiceprints_ready ? 'pill-sage' : 'pill-ochre'}`}
-                    >
-                      {telemetry.neural_voiceprints_ready
-                        ? telemetry.neural_voiceprint_backend || 'CoreML bereit'
-                        : lang === 'de'
-                          ? 'Modell nicht geladen (~26 MB)'
-                          : 'Not downloaded (~26 MB)'}
-                    </span>
-                  </h2>
-                  <p className="settings-section-hint">
-                    {lang === 'de'
-                      ? 'Erkennt wiederkehrende Sprecher automatisch anhand echter neuronaler 256-D-Stimm-Embeddings über Apple CoreML — 100 % lokal auf dem Gerät.'
-                      : 'Automatically recognizes recurring speakers using 256-D neural voice embeddings via Apple CoreML — 100% on-device.'}
-                  </p>
-
-                  {!telemetry.neural_voiceprints_ready && (
-                    <div>
-                      <button
-                        type="button"
-                        id="download-neural-voiceprint-btn"
-                        className="btn btn-primary"
-                        disabled={downloadingNeuralVp}
-                        onClick={async () => {
-                          setDownloadingNeuralVp(true);
-                          setNeuralVpFeedback(null);
-                          try {
-                            const status = await onDownloadNeuralVoiceprintModels();
-                            setNeuralVpFeedback({
-                              ok: status.installed,
-                              msg: status.installed
-                                ? lang === 'de'
-                                  ? `WeSpeaker ResNet34 bereit (${status.size_mb} MB · ${status.backend}).`
-                                  : `WeSpeaker ResNet34 ready (${status.size_mb} MB · ${status.backend}).`
-                                : lang === 'de'
-                                  ? 'Download unvollständig.'
-                                  : 'Download incomplete.',
-                            });
-                          } catch (err) {
-                            setNeuralVpFeedback({
-                              ok: false,
-                              msg: err instanceof Error ? err.message : String(err),
-                            });
-                          } finally {
-                            setDownloadingNeuralVp(false);
-                          }
-                        }}
+                {nemotronModels.map((m) => {
+                  const isSelected =
+                    aiForm.stt_provider === 'local_nemotron' &&
+                    (aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16') === m.id;
+                  return (
+                    <div key={m.id} className="transcript-row">
+                      <div
+                        className="transcript-meta"
+                        style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
                       >
-                        <Download size={13} />
-                        {downloadingNeuralVp
-                          ? lang === 'de'
-                            ? 'Lade WeSpeaker CoreML (~26 MB)…'
-                            : 'Downloading WeSpeaker CoreML (~26 MB)…'
-                          : lang === 'de'
-                            ? 'WeSpeaker CoreML-Modell laden (~26 MB)'
-                            : 'Download WeSpeaker CoreML (~26 MB)'}
-                      </button>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <strong style={{ fontSize: 13 }}>{m.name}</strong>
+                          <div className="mono-ts">
+                            {formatSizeMb(m.size_mb)} · {m.language_support}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+                          {m.installed ? (
+                            isSelected ? (
+                              <span className="pill pill-sage">
+                                <CheckCircle2 size={11} />
+                                Aktiv
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                id={`activate-crispasr-${m.id}`}
+                                className="mini-btn"
+                                onClick={() =>
+                                  void saveAiPatch({
+                                    stt_provider: 'local_nemotron',
+                                    nemotron_model_id: m.id,
+                                  })
+                                }
+                              >
+                                Aktivieren
+                              </button>
+                            )
+                          ) : (
+                            <button
+                              type="button"
+                              id={`download-crispasr-${m.id}`}
+                              className="btn"
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                              disabled={downloadingModelId !== null}
+                              onClick={async () => {
+                                setDownloadingModelId(m.id);
+                                try {
+                                  await onDownloadNemotronModel(m.id);
+                                  await saveAiPatch({
+                                    stt_provider: 'local_nemotron',
+                                    nemotron_model_id: m.id,
+                                  });
+                                } finally {
+                                  setDownloadingModelId(null);
+                                }
+                              }}
+                            >
+                              <Download size={13} />
+                              <span>
+                                {downloadingModelId === m.id || m.downloading
+                                  ? `${m.progress_pct}%…`
+                                  : 'Laden'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  )}
-
-                  {neuralVpFeedback && (
-                    <div
-                      className="mono-ts"
-                      style={{
-                        color: neuralVpFeedback.ok
-                          ? 'var(--accent-sage)'
-                          : 'var(--accent-terracotta)',
-                      }}
-                    >
-                      {neuralVpFeedback.msg}
-                    </div>
-                  )}
-                </section>
-              )}
+                  );
+                })}
+              </section>
             </div>
           )}
 

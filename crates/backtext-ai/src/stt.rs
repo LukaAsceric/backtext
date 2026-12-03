@@ -13,23 +13,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
-const WHISPER_SERVER_PORT: u16 = 39422;
 const CRISPASR_SERVER_PORT: u16 = 39423;
 pub const OPENROUTER_STT_URL: &str = "https://openrouter.ai/api/v1/audio/transcriptions";
 pub const DEFAULT_OPENROUTER_NEMOTRON_MODEL: &str = "nvidia/nemotron-3.5-transcribe";
-
-struct WhisperServerProc {
-    model_path: PathBuf,
-    language: String,
-    ready: bool,
-    child: Child,
-}
-
-static WHISPER_SERVER_STATE: OnceLock<AsyncMutex<Option<WhisperServerProc>>> = OnceLock::new();
-
-fn whisper_server_lock() -> &'static AsyncMutex<Option<WhisperServerProc>> {
-    WHISPER_SERVER_STATE.get_or_init(|| AsyncMutex::new(None))
-}
 
 struct CrispasrServerProc {
     backend: String,
@@ -642,14 +628,8 @@ pub fn detect_whisper_cli_path() -> Option<PathBuf> {
     None
 }
 
-/// Gracefully shuts down the persistent local `whisper-server` (e.g. when a meeting finishes)
-/// so zero GPU/RAM is consumed while idle.
-pub async fn stop_whisper_server() {
-    let mut guard = whisper_server_lock().lock().await;
-    if let Some(mut proc) = guard.take() {
-        let _ = proc.child.kill().await;
-    }
-}
+/// Legacy no-op kept for API compatibility (local Whisper.cpp server was removed in favor of CrispASR Metal).
+pub async fn stop_whisper_server() {}
 
 /// Directory storing local NVIDIA Nemotron 3.5 ASR GGUF models (`~/.backtext-data/models/nemotron`).
 pub fn nemotron_models_directory() -> PathBuf {
@@ -1027,90 +1007,6 @@ async fn ensure_crispasr_server_running(
     bail!("Timed out waiting for crispasr {backend} server to load model")
 }
 
-/// Ensures `whisper-server` is running warm in Apple Metal for `model_path` and `language`.
-/// Keeps the 574MB GGML model resident across chunks instead of cold-loading 30x/minute.
-async fn ensure_whisper_server_running(
-    http: &reqwest::Client,
-    server_bin: &Path,
-    model_path: &Path,
-    language: &str,
-) -> Result<String> {
-    let mut guard = whisper_server_lock().lock().await;
-    let base_url = format!("http://127.0.0.1:{WHISPER_SERVER_PORT}");
-    let inference_url = format!("{base_url}/inference");
-
-    let mut already_spawned = false;
-    if let Some(ref mut proc) = *guard {
-        let alive = matches!(proc.child.try_wait(), Ok(None));
-        if alive && proc.model_path == model_path && proc.language == language {
-            if proc.ready {
-                return Ok(inference_url);
-            }
-            already_spawned = true;
-        } else {
-            let _ = proc.child.kill().await;
-            *guard = None;
-        }
-    }
-
-    if !already_spawned {
-        let child = Command::new(server_bin)
-            .args([
-                "-m",
-                &model_path.display().to_string(),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &WHISPER_SERVER_PORT.to_string(),
-                "-t",
-                "4",
-                "-l",
-                language,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-
-        *guard = Some(WhisperServerProc {
-            model_path: model_path.to_path_buf(),
-            language: language.to_string(),
-            ready: false,
-            child,
-        });
-    }
-
-    // Wait up to 15s for Metal model load to complete
-    for _ in 0..60 {
-        if let Ok(resp) = http
-            .get(&base_url)
-            .timeout(std::time::Duration::from_millis(450))
-            .send()
-            .await
-        {
-            if resp.status().as_u16() < 500 {
-                if let Some(ref mut proc) = *guard {
-                    proc.ready = true;
-                }
-                return Ok(inference_url);
-            }
-        }
-        if let Some(ref mut proc) = *guard {
-            if !matches!(proc.child.try_wait(), Ok(None)) {
-                *guard = None;
-                bail!("whisper-server exited unexpectedly during model load");
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-
-    if let Some(mut proc) = guard.take() {
-        let _ = proc.child.kill().await;
-    }
-    bail!("Timed out waiting for whisper-server to load model")
-}
-
 /// Lists available verified local Apple-Metal CrispASR GGUF models
 /// (Fluid Speech Pro 0.63B, Parakeet Ultra 0.6B, Cohere Transcribe 2B, Nemotron 3.5 ASR 0.6B).
 pub fn list_nemotron_models() -> Vec<WhisperModelInfo> {
@@ -1228,7 +1124,7 @@ pub fn stt_readiness_status(settings: &AiProviderSettings, vault: &SecretVault) 
         "openrouter_nemotron" if vault.has_secret(KEY_OPENROUTER) => {
             return (true, "OpenRouter: Nemotron 3.5 Transcribe (30B)".into());
         }
-        "local_nemotron" => {
+        "local_nemotron" | "local_whisper" => {
             let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
             let bin_ok = detect_crispasr_binary_path().is_some();
             let model_path = nemotron_models_directory().join(format!("{}.gguf", spec.id));
@@ -1261,26 +1157,6 @@ pub fn stt_readiness_status(settings: &AiProviderSettings, vault: &SecretVault) 
         _ => {}
     }
 
-    let server_ok = detect_whisper_server_path().is_some();
-    let cli_ok = server_ok || detect_whisper_cli_path().is_some();
-    let model_path = models_directory().join(format!("{}.bin", settings.whisper_model_id));
-    let model_ok = model_path.exists()
-        && std::fs::metadata(&model_path)
-            .map(|m| m.len() > 1_000_000)
-            .unwrap_or(false);
-
-    if cli_ok && model_ok {
-        return (
-            true,
-            format!(
-                "Lokal: {} (Apple Metal{}){}",
-                settings.whisper_model_id,
-                if server_ok { " · Warm-Server" } else { "" },
-                post_suffix,
-            ),
-        );
-    }
-
     if vault.has_secret(KEY_OPENROUTER) {
         return (
             true,
@@ -1297,27 +1173,23 @@ pub fn stt_readiness_status(settings: &AiProviderSettings, vault: &SecretVault) 
         return (true, "Groq Whisper (Fallback)".into());
     }
 
-    if settings.stt_provider == "local_nemotron" {
-        let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+    let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+    if detect_crispasr_binary_path().is_some() {
         return (
             false,
             format!(
-                "Audio wird mitgeschnitten · Lade in Einstellungen → Lokale Modelle {} (oder hinterlege OpenRouter/Deepgram/OpenAI).",
+                "Audio wird mitgeschnitten · Lade in Einstellungen → Spracherkennung {} (oder hinterlege OpenRouter/Deepgram/OpenAI/Groq).",
                 spec.short_label
             ),
         );
     }
 
-    if cli_ok && !model_ok {
-        return (
-            false,
-            "Audio wird mitgeschnitten · Lade in Einstellungen → Lokale Modelle ein Whisper-, Parakeet-, Fluid-, Cohere- oder Nemotron-Modell (oder hinterlege OpenRouter/Deepgram/OpenAI/Groq).".into(),
-        );
-    }
-
     (
         false,
-        "Audio wird lokal gespeichert · Für Live-Transkription bitte lokales Modell in Einstellungen laden oder OpenRouter/Deepgram/OpenAI/Groq-Key hinterlegen.".into(),
+        format!(
+            "Audio wird lokal gespeichert · Für Live-Transkription bitte {} in Einstellungen → Spracherkennung laden oder einen Cloud-STT-Key hinterlegen.",
+            spec.short_label
+        ),
     )
 }
 
@@ -1477,7 +1349,7 @@ pub async fn transcribe_wav_file(
                 .await;
             }
         }
-        "local_nemotron" => {
+        "local_nemotron" | "local_whisper" => {
             let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
             let model_path = nemotron_models_directory().join(format!("{}.gguf", spec.id));
             let server_lang =
@@ -1560,35 +1432,38 @@ pub async fn transcribe_wav_file(
         _ => {}
     }
 
-    // Local Apple Metal Whisper: prefer persistent warm whisper-server (zero 574MB GPU reloads!)
-    let model_path = models_directory().join(format!("{}.bin", settings.whisper_model_id));
-    if model_path.exists() {
-        if let Some(server_bin) = detect_whisper_server_path() {
-            if let Ok(endpoint) =
-                ensure_whisper_server_running(http, &server_bin, &model_path, &language).await
+    // Fallback to any installed local High-Accuracy Metal (crispasr) model before cloud keys
+    if let Some(crispasr_bin) = detect_crispasr_binary_path() {
+        let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+        let model_path = nemotron_models_directory().join(format!("{}.gguf", spec.id));
+        if model_path.exists() {
+            let server_lang =
+                resolve_crispasr_backend_language(spec.backend, &language, profile_lang_code);
+            if let Ok(endpoint) = ensure_crispasr_server_running(
+                http,
+                &crispasr_bin,
+                spec.backend,
+                &model_path,
+                &server_lang,
+                spec.disable_lid,
+            )
+            .await
             {
-                if let Ok(utts) = transcribe_via_whisper_server(
+                if let Ok(utts) = transcribe_via_crispasr_server(
                     http,
                     &endpoint,
+                    spec.backend,
                     wav_path,
                     vocabulary_prompt,
-                    &language,
+                    &server_lang,
+                    spec.supports_hotwords,
+                    spec.disable_lid,
                 )
                 .await
                 {
                     return Ok(utts);
                 }
             }
-        }
-        if let Some(cli) = detect_whisper_cli_path() {
-            return transcribe_local_whisper_cli(
-                &cli,
-                &model_path,
-                wav_path,
-                vocabulary_prompt,
-                &language,
-            )
-            .await;
         }
     }
 
@@ -1619,108 +1494,6 @@ pub async fn transcribe_wav_file(
     }
 
     Ok(Vec::new())
-}
-
-async fn transcribe_via_whisper_server(
-    http: &reqwest::Client,
-    endpoint: &str,
-    wav_path: &Path,
-    vocabulary_prompt: &str,
-    language: &str,
-) -> Result<Vec<TranscribedUtterance>> {
-    let bytes = tokio::fs::read(wav_path).await?;
-    let file_part = reqwest::multipart::Part::bytes(bytes)
-        .file_name("chunk.wav")
-        .mime_str("audio/wav")?;
-
-    let mut form = reqwest::multipart::Form::new()
-        .part("file", file_part)
-        .text("temperature", "0.0")
-        .text("temperature_inc", "0.2")
-        .text("split_on_word", "true")
-        .text("response_format", "verbose_json")
-        .text("prompt", vocabulary_prompt.to_string());
-    if language != "auto" {
-        form = form.text("language", language.to_string());
-    }
-
-    let resp = http
-        .post(endpoint)
-        .multipart(form)
-        .timeout(std::time::Duration::from_secs(28))
-        .send()
-        .await?
-        .error_for_status()?;
-
-    let v: serde_json::Value = resp.json().await?;
-    let mut out = Vec::new();
-    if let Some(segs) = v["segments"].as_array() {
-        for seg in segs {
-            if seg["no_speech_prob"].as_f64().unwrap_or(0.0) > 0.72 {
-                continue;
-            }
-            if split_whisper_segment_with_words(seg, &mut out) {
-                continue;
-            }
-            let raw_text = seg["text"].as_str().unwrap_or("");
-            let start_ms = (seg["start"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
-            let end_ms = (seg["end"].as_f64().unwrap_or(0.0) * 1000.0) as u64;
-            push_or_stitch_whisper_segment(&mut out, raw_text, start_ms, end_ms, 0.94);
-        }
-    } else if let Some(text) = v["text"].as_str() {
-        push_or_stitch_whisper_segment(&mut out, text, 0, 4000, 0.93);
-    }
-    Ok(split_utterances_into_sentences(out))
-}
-
-async fn transcribe_local_whisper_cli(
-    cli_path: &Path,
-    model_path: &Path,
-    wav_path: &Path,
-    vocabulary_prompt: &str,
-    language: &str,
-) -> Result<Vec<TranscribedUtterance>> {
-    let out_prefix = wav_path.with_extension("whisper");
-    let status = Command::new(cli_path)
-        .args([
-            "-m",
-            &model_path.display().to_string(),
-            "-f",
-            &wav_path.display().to_string(),
-            "-t",
-            "4",
-            "-l",
-            language,
-            "--prompt",
-            vocabulary_prompt,
-            "-oj",
-            "-of",
-            &out_prefix.display().to_string(),
-        ])
-        .output()
-        .await?;
-
-    if !status.status.success() {
-        bail!(
-            "whisper-cli failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-    }
-
-    let json_path = PathBuf::from(format!("{}.json", out_prefix.display()));
-    let raw = tokio::fs::read_to_string(&json_path).await?;
-    let _ = tokio::fs::remove_file(&json_path).await;
-    let parsed: serde_json::Value = serde_json::from_str(&raw)?;
-    let mut out = Vec::new();
-    if let Some(arr) = parsed["transcription"].as_array() {
-        for item in arr {
-            let raw_text = item["text"].as_str().unwrap_or("");
-            let start_ms = item["offsets"]["from"].as_u64().unwrap_or(0);
-            let end_ms = item["offsets"]["to"].as_u64().unwrap_or(start_ms + 3000);
-            push_or_stitch_whisper_segment(&mut out, raw_text, start_ms, end_ms, 0.94);
-        }
-    }
-    Ok(split_utterances_into_sentences(out))
 }
 
 async fn transcribe_deepgram(

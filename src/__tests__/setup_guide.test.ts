@@ -176,4 +176,26 @@ describe('computeSetupReadiness', () => {
     expect(res.openCoreCount).toBe(0);
     expect(res.completedCoreCount).toBe(5);
   });
+
+  it('does not treat legacy whisper_models as active local STT readiness', () => {
+    const res = computeSetupReadiness(
+      makeMinimalBootstrap({
+        whisper_models: [
+          {
+            id: 'small',
+            name: 'Whisper Small',
+            size_mb: 488,
+            language_support: 'de/en',
+            download_url: '',
+            installed: true,
+            local_path: '/tmp/ggml-small.bin',
+            downloading: false,
+            progress_pct: 100,
+          },
+        ],
+        nemotron_models: [],
+      }),
+    );
+    expect(res.sttDone).toBe(false);
+  });
 });

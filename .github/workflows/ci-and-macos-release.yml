@@ -178,44 +178,6 @@ jobs:
           ./macos-sensor/build/backtext-macos-sensor permissions
           ./macos-sensor/build/backtext-macos-sensor watch-hotkey --hover none --voice none | grep -q '"event":"idle"'
 
-      - name: Cache Self-Contained Apple Silicon Metal whisper-cli & whisper-server
-        id: cache-whisper
-        uses: actions/cache@v4
-        with:
-          path: |
-            macos-sensor/build/whisper-cli
-            macos-sensor/build/whisper-server
-          key: whisper-cpp-arm64-metal-dep13-v1.9.6
-
-      - name: Build Self-Contained Apple Silicon Metal whisper-cli & whisper-server (Static, Embedded Metal)
-        if: steps.cache-whisper.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch v1.9.6 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp
-          cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_METAL=ON \
-            -DGGML_METAL_EMBED_LIBRARY=ON \
-            -DWHISPER_BUILD_TESTS=OFF \
-            -DWHISPER_BUILD_EXAMPLES=ON \
-            -DWHISPER_BUILD_SERVER=ON
-          cmake --build /tmp/whisper.cpp/build --target whisper-cli whisper-server -j
-          mkdir -p macos-sensor/build
-          cp /tmp/whisper.cpp/build/bin/whisper-cli macos-sensor/build/whisper-cli
-          cp /tmp/whisper.cpp/build/bin/whisper-server macos-sensor/build/whisper-server
-          chmod 755 macos-sensor/build/whisper-cli macos-sensor/build/whisper-server
-
-      - name: Verify Bundled Metal whisper binaries
-        run: |
-          chmod 755 macos-sensor/build/whisper-cli macos-sensor/build/whisper-server
-          file macos-sensor/build/whisper-cli macos-sensor/build/whisper-server
-          otool -L macos-sensor/build/whisper-cli
-          otool -L macos-sensor/build/whisper-server
-          ./macos-sensor/build/whisper-cli --help | head -n 5
-          ./macos-sensor/build/whisper-server --help | head -n 5
-
       - name: Cache Self-Contained Apple Silicon Metal crispasr (NVIDIA Nemotron 3.5 ASR 0.6B)
         id: cache-crispasr
         uses: actions/cache@v4
@@ -357,7 +319,7 @@ jobs:
           echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
           echo "notarize_enabled=$NOTARIZE_ENABLED" >> "$GITHUB_OUTPUT"
 
-      - name: Bundle macOS Helpers + Metal whisper-server + Metal crispasr, Sign & Smoke-Test on Apple Silicon
+      - name: Bundle macOS Helpers + Metal crispasr, Sign & Smoke-Test on Apple Silicon
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
           KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
@@ -365,30 +327,22 @@ jobs:
           APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
           MCP_BIN="target/aarch64-apple-darwin/release/backtext-mcp"
           SENSOR_BIN="macos-sensor/build/backtext-macos-sensor"
-          WHISPER_BIN="macos-sensor/build/whisper-cli"
-          WHISPER_SRV="macos-sensor/build/whisper-server"
           CRISPASR_BIN="macos-sensor/build/crispasr"
           ENTITLEMENTS="src-tauri/entitlements.plist"
 
           cp "$MCP_BIN" "$APP_DIR/Contents/MacOS/backtext-mcp"
           cp "$SENSOR_BIN" "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
-          cp "$WHISPER_BIN" "$APP_DIR/Contents/MacOS/whisper-cli"
-          cp "$WHISPER_SRV" "$APP_DIR/Contents/MacOS/whisper-server"
           cp "$CRISPASR_BIN" "$APP_DIR/Contents/MacOS/crispasr"
           chmod 755 \
             "$APP_DIR/Contents/MacOS/backtext-desktop" \
             "$APP_DIR/Contents/MacOS/backtext-mcp" \
             "$APP_DIR/Contents/MacOS/backtext-macos-sensor" \
-            "$APP_DIR/Contents/MacOS/whisper-cli" \
-            "$APP_DIR/Contents/MacOS/whisper-server" \
             "$APP_DIR/Contents/MacOS/crispasr"
 
           echo "=== Verifying arm64 Mach-O architectures ==="
           file "$APP_DIR/Contents/MacOS/backtext-desktop"
           file "$APP_DIR/Contents/MacOS/backtext-mcp"
           file "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
-          file "$APP_DIR/Contents/MacOS/whisper-cli"
-          file "$APP_DIR/Contents/MacOS/whisper-server"
           file "$APP_DIR/Contents/MacOS/crispasr"
 
           xattr -cr "$APP_DIR"
@@ -405,7 +359,7 @@ jobs:
             done
 
             # Sign all bundled helper binaries + main executable with Hardened Runtime & entitlements
-            for bin_name in backtext-mcp backtext-macos-sensor whisper-cli whisper-server crispasr backtext-desktop; do
+            for bin_name in backtext-mcp backtext-macos-sensor crispasr backtext-desktop; do
               codesign --force --options runtime --timestamp \
                 --entitlements "$ENTITLEMENTS" \
                 --keychain "$KEYCHAIN_PATH" \
@@ -427,15 +381,13 @@ jobs:
             echo "=== Applying deep ad-hoc code signature for Apple Silicon AMFI ==="
             codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-mcp"
             codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
-            codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-cli"
-            codesign --force --sign - "$APP_DIR/Contents/MacOS/whisper-server"
             codesign --force --sign - "$APP_DIR/Contents/MacOS/crispasr"
             codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
             codesign --force --deep --sign - "$APP_DIR"
             codesign --verify --deep --strict --verbose=2 "$APP_DIR"
           fi
 
-          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal whisper-server, Metal crispasr & CoreML WeSpeaker on arm64 ==="
+          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal crispasr & CoreML WeSpeaker on arm64 ==="
           CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" &
           APP_PID=$!
           HEALTH_OK=0
@@ -445,15 +397,13 @@ jobs:
               echo "$HEALTH" | grep -q '"db_encrypted":true'
               TEL=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
               echo "Telemetry: $TEL"
-              echo "$TEL" | grep -q '"whisper_cli_detected":true'
-              echo "$TEL" | grep -q '"whisper_server_detected":true'
               echo "$TEL" | grep -q '"crispasr_detected":true'
               echo "$TEL" | grep -q '"speakrs_detected":true'
               echo "$TEL" | grep -q '"neural_voiceprint_backend":"Apple CoreML (WeSpeaker ResNet34)"'
               if [ "$SIGNING_MODE" = "developer_id" ]; then
                 echo "$TEL" | grep -q '"persistent_signing_ready":true'
               fi
-              echo "macOS arm64 startup + SQLCipher + Metal whisper-server + Metal crispasr + CoreML WeSpeaker smoke-test PASSED!"
+              echo "macOS arm64 startup + SQLCipher + Metal crispasr + CoreML WeSpeaker smoke-test PASSED!"
               HEALTH_OK=1
               break
             fi

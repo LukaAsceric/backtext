@@ -2,6 +2,15 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.3 — High-Accuracy-Fokus, Live-Feinschliff im Diktat-HUD, Privacy-Ausnahmen & neues MCP-Audit-Log
+
+- **Whisper.cpp (Apple Metal) entfernt:** Lokale Transkription nutzt jetzt durchgehend die deutlich stärkere **High-Accuracy-Metal-Engine** (Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5). Bestehende `local_whisper`-Konfigurationen werden beim Laden automatisch migriert; `whisper-cli` & `whisper-server` wurden aus Einstellungen, Setup-Guide, Updater und macOS-Bundle entfernt (Cloud-STT via OpenAI/Groq/Deepgram/OpenRouter bleibt unverändert verfügbar).
+- **Aufgeräumte Spracherkennung:** Der nicht abschaltbare Unterpunkt „Stimmprofile (CoreML)“ sowie die dadurch überflüssige Unter-Tab-Leiste unter **Einstellungen → Spracherkennung** wurden entfernt.
+- **Setup-Guide mit „Später“-Wiedervorlage:** Der Setup-Guide öffnet sich beim ersten Start automatisch; ein Klick auf **„Später“** schließt ihn nur für die aktuelle Sitzung, sodass er beim nächsten App-Start erneut startet (über **„Nicht mehr zeigen“** oder **„Fertig“** dauerhaft ausblendbar). Aus der linken Navigationsleiste entfernt — jederzeit startbar unter **Einstellungen → System**.
+- **Feinschliff-Stil direkt im Diktat-Pop-Up (auch während der Aufnahme):** Im schwebenden Diktat-HUD (und im Web-Fallback) lässt sich der gewünschte Stil (`Aus`, `Minimal`, `Klar`, `Stichpunkte` und ggf. `Eigener`) jetzt elegant mit einem Klick direkt vor oder **während der laufenden Sprachaufnahme** umschalten, ohne den Fokus in der aktiven App zu verlieren.
+- **Privacy Shield „Alle Apps, mit Ausnahmen“:** Zeigt in den Listen *Apps* und *Websites* jetzt explizit nur noch die ausgeschlossenen Ausnahmen an. Neue Ausnahmen lassen sich per 1-Klick-Schnellauswahl unter **+ Ausnahme hinzufügen** oder direkt über die Suchleiste hinzufügen.
+- **Neugestaltetes MCP-Audit-Log:** Ersetzt die überlaufende Tabelle durch einen klaren, strukturierten 2-Zeilen-Audit-Feed mit kontrastreichem Tool-Badge, einzeiligem Client-/Transport-Tag, rechtsbündiger Latenz/Zeit/Status-Anzeige, allen Protokolleinträgen und Klick zum Aufklappen langer Abfragen.
+
 ## v1.8.2 — Zuverlässige Meeting-Ende-Erkennung, Teams Screen-Captures & Sprecher-Merge
 
 - **Zuverlässige Meeting-Ende-Erkennung:** Behebt zwei Bugs, durch die Aufnahmen nach Meeting-Ende weiterliefen (`observe_audio_environment` überschreibt die CoreAudio-Prozessprüfung nicht mehr mit dem eigenen Mikrofon-Stream, und der Daemon-Loop pausiert bei Idle/gesperrtem Bildschirm nicht mehr die Meeting-Ende-Erkennung). Zusätzlich werden macOS-Audio-Systemdaemons ignoriert, Browser-Tab-Checks auf tatsächlich mikrofon-aktive Browser beschränkt und beendete Calls auch bei laufenden Hintergrund-Audio-Apps sauber nach 30 Sek. beendet.

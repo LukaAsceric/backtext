@@ -2487,10 +2487,10 @@ html.hud-window #root {
 
 .dictation-hud-card {
   width: 100%;
-  max-width: 452px;
+  max-width: 480px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
   padding: 9px 11px;
   border-radius: 15px;
   background: rgba(255, 255, 255, 0.96);
@@ -2700,14 +2700,14 @@ html.hud-window #root {
 .dictation-hud-caption {
   -webkit-app-region: no-drag;
   user-select: text;
-  height: 54px;
+  height: 52px;
   overflow-y: auto;
   border-radius: 10px;
   background: var(--bg-surface-subtle);
   border: 1px solid var(--border-subtle);
   padding: 7px 10px;
   font-size: 12.2px;
-  line-height: 1.44;
+  line-height: 1.42;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -2734,6 +2734,78 @@ html.hud-window #root {
   border-radius: 1px;
   background: var(--accent-terracotta);
   animation: hud-caret-blink 1s ease-in-out infinite;
+}
+
+.dictation-hud-style-bar {
+  -webkit-app-region: no-drag;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+  min-height: 24px;
+}
+
+.dictation-hud-style-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.6px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+}
+
+.dictation-hud-style-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.dictation-hud-style-pill {
+  -webkit-app-region: no-drag;
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10.8px;
+  font-weight: 500;
+  line-height: 1.15;
+  padding: 3.5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.dictation-hud-style-pill:hover:not(:disabled):not(.active) {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.dictation-hud-style-pill.active {
+  background: var(--accent-ink);
+  color: var(--text-inverse);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+[data-theme='dark'] .dictation-hud-style-pill.active {
+  background: rgba(255, 255, 255, 0.92);
+  color: #14161a;
+}
+
+.dictation-hud-style-pill:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 @keyframes hud-caret-blink {
@@ -4094,6 +4166,208 @@ html.hud-window #root {
   color: var(--text-secondary);
 }
 
+.privacy-inline-add-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.privacy-inline-add-panel .privacy-inline-add-form {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.privacy-quickpick-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.privacy-quickpick-label {
+  font-size: 11.4px;
+  color: var(--text-tertiary);
+}
+
+.privacy-quickpick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.privacy-list-divider {
+  padding: 7px 16px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+  background: var(--bg-surface-subtle);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* ============================================================================
+   MCP Real-Time Audit Log Feed (Non-Overflowing 2-Line Rows)
+   ============================================================================ */
+
+.mcp-audit-sheet {
+  overflow: hidden;
+  min-width: 0;
+}
+
+.mcp-audit-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  max-height: 580px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-surface);
+}
+
+.mcp-audit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.mcp-audit-row:last-child {
+  border-bottom: none;
+}
+
+.mcp-audit-row:hover {
+  background: var(--bg-surface-subtle);
+}
+
+.mcp-audit-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mcp-audit-row-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.mcp-audit-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mcp-audit-dot.is-allowed {
+  background: var(--accent-sage);
+}
+
+.mcp-audit-dot.is-blocked {
+  background: var(--accent-terracotta);
+}
+
+.mcp-audit-tool {
+  font-family: var(--font-mono);
+  font-size: 11.8px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 2px 7px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mcp-audit-client {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.mcp-audit-transport {
+  font-family: var(--font-mono);
+  font-size: 10.4px;
+  color: var(--text-tertiary);
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.mcp-audit-row-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.mcp-audit-latency {
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.mcp-audit-time {
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.mcp-audit-query {
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mcp-audit-row.is-expanded .mcp-audit-query {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: visible;
+  text-overflow: unset;
+  color: var(--text-primary);
+}
+
 /* ============================================================================
    Granola Export Importer Modal
    ============================================================================ */
@@ -4795,17 +5069,6 @@ html.hud-window #root {
 /* ==========================================================================
    Granola Live Import Progress & Interactive Setup Guide
    ========================================================================== */
-
-.sidebar-guide-btn {
-  width: 100%;
-  padding: 0 10px;
-  border: 1px solid transparent;
-}
-
-.sidebar-guide-btn:hover,
-.sidebar-guide-btn.selected {
-  border-color: var(--border-subtle);
-}
 
 .granola-dropzone.is-busy {
   cursor: wait;

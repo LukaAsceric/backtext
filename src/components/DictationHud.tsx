@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Loader2, X, AlertCircle } from 'lucide-react';
+import { CheckCircle2, Loader2, Sparkles, X, AlertCircle } from 'lucide-react';
 import type { VoiceTypingStatePayload } from '../types';
 import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
+
+type PolishChoice = 'off' | 'minimal' | 'clean' | 'bullets' | 'custom';
 
 function formatSttEngineLabel(provider?: string | null, localModelId?: string | null): string {
   switch (provider) {
     case 'local_nemotron':
+    case 'local_whisper':
       switch (localModelId) {
         case 'fluid-speech-pro-q8_0':
           return 'Fluid Speech Pro';
@@ -24,9 +27,8 @@ function formatSttEngineLabel(provider?: string | null, localModelId?: string | 
       return 'Groq';
     case 'openai_audio':
       return 'OpenAI';
-    case 'local_whisper':
     default:
-      return 'Whisper';
+      return 'High-Accuracy';
   }
 }
 
@@ -50,7 +52,7 @@ function syncThemeFromStorage(): void {
  * Global floating non-activating Dictation HUD window (`index.html?window=dictation`).
  * Design B — "Granola Floating Caption Card": floats cleanly above all macOS apps
  * (Word, Safari, Slack, Cursor) without stealing keyboard focus, displaying a live
- * streaming transcription preview with clear Cancel and Insert actions.
+ * streaming transcription preview, live Polish Style selector, and clear Cancel/Insert actions.
  */
 export const DictationHud: React.FC = () => {
   const [state, setState] = useState<VoiceTypingStatePayload>({
@@ -64,8 +66,14 @@ export const DictationHud: React.FC = () => {
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [shortcutLabel, setShortcutLabel] = useState<string>('⌥⇧ D');
   const [triggerMode, setTriggerMode] = useState<'toggle' | 'hold'>('toggle');
-  const [engineLabel, setEngineLabel] = useState<string>('Whisper');
+  const [engineLabel, setEngineLabel] = useState<string>('High-Accuracy');
+  const [polishMode, setPolishMode] = useState<'off' | 'router' | 'local_ollama'>('router');
+  const [polishStyle, setPolishStyle] = useState<'minimal' | 'clean' | 'bullets' | 'custom'>(
+    'minimal',
+  );
+  const [hasCustomPrompt, setHasCustomPrompt] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<boolean>(false);
+  const lastActivePolishModeRef = useRef<'router' | 'local_ollama'>('router');
   const captionRef = useRef<HTMLDivElement | null>(null);
 
   const refreshMetadata = () => {
@@ -86,6 +94,10 @@ export const DictationHud: React.FC = () => {
       stt_provider?: string;
       nemotron_model_id?: string;
       voice_typing_trigger_mode?: string;
+      voice_typing_ai_polish?: boolean;
+      voice_typing_polish_mode?: string;
+      voice_typing_polish_style?: string;
+      voice_typing_custom_prompt?: string;
     }>('get_ai_settings')
       .then((ai) => {
         if (ai?.stt_provider) {
@@ -94,6 +106,27 @@ export const DictationHud: React.FC = () => {
         if (ai?.voice_typing_trigger_mode === 'hold' || ai?.voice_typing_trigger_mode === 'toggle') {
           setTriggerMode(ai.voice_typing_trigger_mode);
         }
+        const rawMode = ai?.voice_typing_polish_mode;
+        const resolvedMode: 'off' | 'router' | 'local_ollama' =
+          rawMode === 'off' || rawMode === 'router' || rawMode === 'local_ollama'
+            ? rawMode
+            : ai?.voice_typing_ai_polish === false
+              ? 'off'
+              : 'router';
+        setPolishMode(resolvedMode);
+        if (resolvedMode !== 'off') {
+          lastActivePolishModeRef.current = resolvedMode;
+        }
+        const rawStyle = ai?.voice_typing_polish_style;
+        if (
+          rawStyle === 'minimal' ||
+          rawStyle === 'clean' ||
+          rawStyle === 'bullets' ||
+          rawStyle === 'custom'
+        ) {
+          setPolishStyle(rawStyle);
+        }
+        setHasCustomPrompt(Boolean(ai?.voice_typing_custom_prompt?.trim()));
       })
       .catch(() => {});
   };
@@ -118,7 +151,7 @@ export const DictationHud: React.FC = () => {
           setBusyAction(false);
 
           if (payload.active && payload.text === null) {
-            // Fresh dictation session started — reset timer & preview and re-sync theme/engine
+            // Fresh dictation session started — reset timer & preview and re-sync theme/engine/polish
             setLiveText('');
             setElapsedSec(0);
             refreshMetadata();
@@ -165,6 +198,21 @@ export const DictationHud: React.FC = () => {
       captionRef.current.scrollTop = captionRef.current.scrollHeight;
     }
   }, [liveText]);
+
+  const handleSelectPolish = (choice: PolishChoice) => {
+    if (choice === 'off') {
+      setPolishMode('off');
+      void callRpc('set_voice_typing_polish', { mode: 'off' }).catch(() => {});
+      return;
+    }
+    const nextMode = polishMode === 'off' ? lastActivePolishModeRef.current : polishMode;
+    setPolishMode(nextMode);
+    setPolishStyle(choice);
+    void callRpc('set_voice_typing_polish', {
+      mode: nextMode,
+      style: choice,
+    }).catch(() => {});
+  };
 
   const handleInsert = async () => {
     if (busyAction || !state.active) return;
@@ -236,6 +284,21 @@ export const DictationHud: React.FC = () => {
         : triggerMode === 'hold'
           ? 'Sprich jetzt — Taste loslassen zum Einfügen…'
           : 'Sprich jetzt — Live-Vorschau erscheint sofort…';
+
+  const activeChoice: PolishChoice = polishMode === 'off' ? 'off' : polishStyle;
+  const polishOptions: Array<{ id: PolishChoice; label: string; title: string }> = [
+    { id: 'off', label: 'Aus', title: 'Rohtext ohne KI-Feinschliff einfügen' },
+    { id: 'minimal', label: 'Minimal', title: 'Nur Satzzeichen & Füllwörter bereinigen' },
+    { id: 'clean', label: 'Klar', title: 'Klar & professionell ausformulieren' },
+    { id: 'bullets', label: 'Stichpunkte', title: 'Als kompakte Stichpunkte strukturieren' },
+  ];
+  if (hasCustomPrompt || polishStyle === 'custom') {
+    polishOptions.push({
+      id: 'custom',
+      label: 'Eigener',
+      title: 'Eigenen Feinschliff-Prompt aus den Einstellungen verwenden',
+    });
+  }
 
   return (
     <div className="dictation-hud-root" id="global-dictation-hud">
@@ -320,7 +383,41 @@ export const DictationHud: React.FC = () => {
             </span>
           )}
         </div>
+
+        <div
+          className="dictation-hud-style-bar"
+          id="hud-polish-style-bar"
+          role="radiogroup"
+          aria-label="Feinschliff-Stil"
+        >
+          <span className="dictation-hud-style-label">
+            <Sparkles size={11} />
+            Feinschliff
+          </span>
+          <div className="dictation-hud-style-pills">
+            {polishOptions.map((opt) => {
+              const isSelected = activeChoice === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  id={`hud-polish-style-${opt.id}`}
+                  className={`dictation-hud-style-pill ${isSelected ? 'active' : ''}`}
+                  disabled={isProcessing}
+                  title={opt.title}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSelectPolish(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </div>
   );
 };
+
