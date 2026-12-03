@@ -11,6 +11,13 @@ on:
         description: "Bestehendes GitHub Release für diese Version überschreiben"
         type: boolean
         default: false
+      macos_runner:
+        description: "GitHub Actions macOS Apple-Silicon Runner-Pool"
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -116,7 +123,7 @@ jobs:
     name: Build Signed Apple Silicon (M1–M5) ${{ needs.prepare.outputs.tag }} .dmg & .app.zip
     needs: [prepare]
     if: needs.prepare.outputs.should_build_macos == 'true'
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
       # so Cargo never recompiles vendored OpenSSL / SQLCipher twice.
