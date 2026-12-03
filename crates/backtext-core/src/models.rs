@@ -462,6 +462,18 @@ pub struct MeetingNoteRevision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerMergeRecord {
+    pub id: String,
+    pub meeting_id: String,
+    pub source_label: String,
+    pub target_label: String,
+    pub source_display_name: String,
+    pub target_display_name: String,
+    pub segment_count: usize,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingDetail {
     pub meeting: Meeting,
     pub transcript: Vec<TranscriptSegment>,
@@ -469,6 +481,8 @@ pub struct MeetingDetail {
     pub chat_messages: Vec<ChatMessage>,
     #[serde(default)]
     pub note_revisions: Vec<MeetingNoteRevision>,
+    #[serde(default)]
+    pub speaker_merges: Vec<SpeakerMergeRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

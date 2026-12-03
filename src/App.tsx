@@ -1225,6 +1225,35 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setData((prev) => (prev ? { ...prev, persons: res.persons } : prev));
               await refreshBootstrap(meetingId);
             }}
+            onUndoSpeakerMerge={async (meetingId, mergeId) => {
+              const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
+                'undo_speaker_merge',
+                { meetingId, mergeId },
+              );
+              if (res.detail) {
+                setSelectedMeeting(res.detail);
+              }
+              setData((prev) => (prev ? { ...prev, persons: res.persons } : prev));
+              await refreshBootstrap(meetingId);
+            }}
+            onReassignTranscriptSegments={async (meetingId, segmentIds, opts) => {
+              const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
+                'reassign_transcript_segments_speaker',
+                {
+                  meetingId,
+                  segmentIds,
+                  personName: opts.personName,
+                  email: opts.email,
+                  company: opts.company,
+                  targetSpeakerLabel: opts.targetSpeakerLabel,
+                },
+              );
+              if (res.detail) {
+                setSelectedMeeting(res.detail);
+              }
+              setData((prev) => (prev ? { ...prev, persons: res.persons } : prev));
+              await refreshBootstrap(meetingId);
+            }}
             onCaptureScreenShare={async (meetingId) => {
               const res = await callRpc<{ captured: boolean; detail: MeetingDetail | null }>(
                 'capture_meeting_screenshare',
@@ -1328,6 +1357,10 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onDeletePerson={async (personId) => {
               const persons = await callRpc<Person[]>('delete_person', { personId });
+              setData((prev) => (prev ? { ...prev, persons } : prev));
+            }}
+            onResetPersonVoiceprint={async (personId) => {
+              const persons = await callRpc<Person[]>('reset_person_voiceprint', { personId });
               setData((prev) => (prev ? { ...prev, persons } : prev));
             }}
             onChatWithPerson={(person) => {

@@ -2,6 +2,12 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.4 — 1-Klick-Rückgängig für Sprecher-Merges, Abschnitts-Zuordnung & Stimmprofil-Reset
+
+- **1-Klick-„Rückgängig“ für Sprecher-Merges:** Vor jedem manuellen Zusammenführen sowie vor jedem automatischen Namens-Merge speichert backtext einen vollständigen Vorher-Snapshot (Teilnehmer, alle ursprünglichen Transkript-Zuordnungen, Cluster-Stimmprofile und Personen-Voiceprint). Ein versehentlicher Merge lässt sich sowohl direkt im **Teilnehmer-Popover** als auch oben im **Transkript-Tab** jederzeit verlustfrei rückgängig machen.
+- **Einzelne Transkript-Abschnitte umhängen:** Beim Klick auf ein Sprecher-Badge im Transkript kannst du jetzt zwischen **„Gesamter Sprecher“** und **„Nur dieser Abschnitt“** (inkl. 1-Klick-**„→ Ich“**) umschalten. Einzelabschnitte lassen sich so einer anderen Person zuweisen, ohne gespeicherte Stimmprofile zu verändern — auch für fälschlich zugeordnete „Ich“-Abschnitte.
+- **„Stimmprofil zurücksetzen“ unter *Personen & Projekte*:** Neuer Button direkt neben dem Voiceprint-Status einer Person, der nur das gelernte Stimmprofil zurücksetzt und alle Kontaktdaten sowie die gesamte Meeting-Historie vollständig erhält.
+
 ## v1.8.3 — High-Accuracy-Fokus, Live-Feinschliff im Diktat-HUD, Privacy-Ausnahmen & neues MCP-Audit-Log
 
 - **Whisper.cpp (Apple Metal) entfernt:** Lokale Transkription nutzt jetzt durchgehend die deutlich stärkere **High-Accuracy-Metal-Engine** (Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5). Bestehende `local_whisper`-Konfigurationen werden beim Laden automatisch migriert; `whisper-cli` & `whisper-server` wurden aus Einstellungen, Setup-Guide, Updater und macOS-Bundle entfernt (Cloud-STT via OpenAI/Groq/Deepgram/OpenRouter bleibt unverändert verfügbar).

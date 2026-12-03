@@ -3,8 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
 import { PrivacyShieldView } from '../views/PrivacyShieldView';
 import { McpAndPrivacyView } from '../views/McpAndPrivacyView';
+import { PeopleAndProjectsView } from '../views/PeopleAndProjectsView';
 import { SetupGuide, type SetupGuideCloseMode } from '../components/SetupGuide';
-import type { BootstrapPayload, PrivacyShieldState } from '../types';
+import type { BootstrapPayload, Person, PrivacyShieldState } from '../types';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -361,3 +362,58 @@ describe('SetupGuide Später vs Nicht mehr zeigen close modes', () => {
     container.remove();
   });
 });
+
+describe('PeopleAndProjectsView Reset Voiceprint control', () => {
+  it('shows Reset Voiceprint button when voiceprint samples exist and invokes callback', async () => {
+    const resetIds: string[] = [];
+    const person: Person = {
+      id: 'per_clara',
+      full_name: 'Clara Test',
+      email: 'clara@firma.de',
+      company: 'Firma GmbH',
+      role_notes: 'Lead',
+      voiceprint_samples: 2,
+      voiceprint_confidence: 0.94,
+      voiceprint_model: 'wespeaker_v2',
+      meeting_count: 3,
+      open_commitments: [],
+      last_seen_at: '2026-12-03T00:00:00Z',
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <PeopleAndProjectsView
+          lang="de"
+          persons={[person]}
+          projects={[]}
+          meetings={[]}
+          episodes={[]}
+          onUpsertPerson={async () => {}}
+          onDeletePerson={async () => {}}
+          onResetPersonVoiceprint={async (id) => {
+            resetIds.push(id);
+          }}
+          onChatWithPerson={vi.fn()}
+          onChatWithCompany={vi.fn()}
+          onOpenMeeting={vi.fn()}
+        />,
+      );
+    });
+
+    const resetBtn = container.querySelector<HTMLButtonElement>('#reset-person-voiceprint-btn');
+    expect(resetBtn).not.toBeNull();
+
+    await act(async () => {
+      resetBtn?.click();
+    });
+    expect(resetIds).toEqual(['per_clara']);
+
+    act(() => root.unmount());
+    container.remove();
+  });
+});
+

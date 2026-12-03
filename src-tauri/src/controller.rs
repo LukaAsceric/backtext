@@ -2830,6 +2830,61 @@ impl AppController {
                     "persons": persons
                 }))
             }
+            "undo_speaker_merge" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let merge_id = args.get("mergeId").and_then(|v| v.as_str()).unwrap_or("");
+                let detail = self.storage.undo_speaker_merge(mid, merge_id)?;
+                let persons = self.storage.list_persons()?;
+                Ok(serde_json::json!({
+                    "detail": detail,
+                    "persons": persons
+                }))
+            }
+            "reassign_transcript_segments_speaker" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let segment_ids: Vec<String> = args
+                    .get("segmentIds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let person_name = args
+                    .get("personName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let email = args
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let company = args
+                    .get("company")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_speaker_label = args
+                    .get("targetSpeakerLabel")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let detail = self.storage.reassign_transcript_segments_speaker(
+                    mid,
+                    &segment_ids,
+                    person_name,
+                    email,
+                    company,
+                    target_speaker_label,
+                )?;
+                let persons = self.storage.list_persons()?;
+                Ok(serde_json::json!({
+                    "detail": detail,
+                    "persons": persons
+                }))
+            }
             "capture_meeting_screenshare" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let preferred_app = args
@@ -2945,6 +3000,11 @@ impl AppController {
                         .or_else(|| Some(Utc::now())),
                 };
                 self.storage.upsert_person(&person)?;
+                Ok(serde_json::to_value(self.storage.list_persons()?)?)
+            }
+            "reset_person_voiceprint" => {
+                let pid = args.get("personId").and_then(|v| v.as_str()).unwrap_or("");
+                self.storage.reset_person_voiceprint(pid)?;
                 Ok(serde_json::to_value(self.storage.list_persons()?)?)
             }
             "delete_person" => {

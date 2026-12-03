@@ -9,6 +9,7 @@ import {
   Mail,
   MessageSquare,
   Pencil,
+  RotateCcw,
   Search,
   Trash2,
   UserPlus,
@@ -39,6 +40,7 @@ interface PeopleAndProjectsViewProps {
   episodes: ContextEpisode[];
   onUpsertPerson: (input: PersonUpsertInput) => Promise<void>;
   onDeletePerson: (personId: string) => Promise<void>;
+  onResetPersonVoiceprint?: (personId: string) => Promise<void>;
   onChatWithPerson: (person: Person) => void;
   onChatWithCompany: (companyName: string, meetingIds: string[]) => void;
   onOpenMeeting: (meetingId: string) => void;
@@ -86,6 +88,7 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
   episodes,
   onUpsertPerson,
   onDeletePerson,
+  onResetPersonVoiceprint,
   onChatWithPerson,
   onChatWithCompany,
   onOpenMeeting,
@@ -106,6 +109,8 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
   const [companyTouched, setCompanyTouched] = useState(false);
   const [derivedHint, setDerivedHint] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [resettingVpId, setResettingVpId] = useState<string | null>(null);
+  const [vpResetBannerFor, setVpResetBannerFor] = useState<string | null>(null);
 
   const personMeetingsMap = useMemo(() => {
     const map = new Map<string, Meeting[]>();
@@ -628,6 +633,50 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
                           ? 'Kein Stimmprofil'
                           : 'No voiceprint'}
                     </span>
+                    {selectedPerson.voiceprint_samples > 0 && onResetPersonVoiceprint && (
+                      <button
+                        type="button"
+                        id="reset-person-voiceprint-btn"
+                        className="mini-btn"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        disabled={resettingVpId === selectedPerson.id}
+                        title={
+                          lang === 'de'
+                            ? 'Löscht nur das gelernte Stimmprofil — Kontakt & Meeting-Historie bleiben erhalten'
+                            : 'Clears only the learned voiceprint — contact & meeting history stay intact'
+                        }
+                        onClick={async () => {
+                          setResettingVpId(selectedPerson.id);
+                          try {
+                            await onResetPersonVoiceprint(selectedPerson.id);
+                            setVpResetBannerFor(selectedPerson.id);
+                            window.setTimeout(() => {
+                              setVpResetBannerFor((prev) =>
+                                prev === selectedPerson.id ? null : prev,
+                              );
+                            }, 3500);
+                          } finally {
+                            setResettingVpId(null);
+                          }
+                        }}
+                      >
+                        <RotateCcw size={11} />
+                        {resettingVpId === selectedPerson.id
+                          ? lang === 'de'
+                            ? 'Setze zurück…'
+                            : 'Resetting…'
+                          : lang === 'de'
+                            ? 'Stimmprofil zurücksetzen'
+                            : 'Reset voiceprint'}
+                      </button>
+                    )}
+                    {vpResetBannerFor === selectedPerson.id && (
+                      <span className="pill pill-sage" style={{ fontSize: 10.8 }}>
+                        {lang === 'de'
+                          ? 'Stimmprofil zurückgesetzt'
+                          : 'Voiceprint reset'}
+                      </span>
+                    )}
                   </div>
                 </div>
 

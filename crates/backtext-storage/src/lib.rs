@@ -1597,6 +1597,9 @@ impl StorageEngine {
             p
         };
 
+        // Capture the person's pre-assignment voiceprint so an accidental auto-merge can be undone losslessly.
+        let person_vp_before = self.capture_person_voiceprint_snapshot(&person.id)?;
+
         // Only update learned voiceprint centroid with genuine audio embeddings
         // and NEVER average vectors from incompatible model spaces (`dsp_v1` vs `wespeaker_v2`).
         if let Some((ref new_vec, ref incoming_model)) = resolved_embedding {
@@ -1641,6 +1644,17 @@ impl StorageEngine {
             } else {
                 (other_label, speaker_label.to_string())
             };
+
+            // Save full pre-merge snapshot (segments, both participants, cluster voiceprints & person voiceprint)
+            // so accidental auto-merges can be undone with 1 click.
+            let _ = self.record_speaker_merge_snapshot(
+                meeting_id,
+                &drop_label,
+                &keep_label,
+                Some(&person.full_name),
+                Some((person.id.as_str(), person_vp_before)),
+            );
+
             let merged_talk_ms = other_talk_ms.saturating_add(source_talk_ms);
             let merged_email = person.email.clone().or(other_email);
 
@@ -1716,10 +1730,228 @@ impl StorageEngine {
             .unwrap_or(person))
     }
 
+    fn capture_person_voiceprint_snapshot(
+        &self,
+        person_id: &str,
+    ) -> Result<Option<(Option<Vec<u8>>, String, i64, f64)>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT voiceprint_blob, voiceprint_model, voiceprint_samples, voiceprint_confidence
+             FROM persons WHERE id = ?1",
+            params![person_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn record_speaker_merge_snapshot(
+        &self,
+        meeting_id: &str,
+        source_label: &str,
+        target_label: &str,
+        target_display_override: Option<&str>,
+        person_vp_before: Option<(&str, Option<(Option<Vec<u8>>, String, i64, f64)>)>,
+    ) -> Result<Option<String>> {
+        #[derive(serde::Serialize)]
+        struct ParticipantSnapshot {
+            speaker_label: String,
+            display_name: String,
+            person_id: Option<String>,
+            email: Option<String>,
+            is_self: bool,
+            identification_source: String,
+            confidence: f64,
+            talk_time_ms: i64,
+        }
+        #[derive(serde::Serialize)]
+        struct SegmentSnapshot {
+            id: String,
+            speaker_label: String,
+            speaker_name: String,
+            person_id: Option<String>,
+        }
+
+        let conn = self.conn.lock();
+        let src_row: Option<(ParticipantSnapshot, Option<Vec<u8>>, Option<String>)> = conn
+            .query_row(
+                "SELECT speaker_label, display_name, person_id, email, is_self,
+                        identification_source, confidence, talk_time_ms,
+                        voiceprint_blob, voiceprint_model
+                 FROM meeting_participants
+                 WHERE meeting_id = ?1 AND speaker_label = ?2",
+                params![meeting_id, source_label],
+                |r| {
+                    Ok((
+                        ParticipantSnapshot {
+                            speaker_label: r.get(0)?,
+                            display_name: r.get(1)?,
+                            person_id: r.get(2)?,
+                            email: r.get(3)?,
+                            is_self: r.get::<_, i64>(4)? != 0,
+                            identification_source: r.get(5)?,
+                            confidence: r.get(6)?,
+                            talk_time_ms: r.get(7)?,
+                        },
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let tgt_row: Option<(ParticipantSnapshot, Option<Vec<u8>>, Option<String>)> = conn
+            .query_row(
+                "SELECT speaker_label, display_name, person_id, email, is_self,
+                        identification_source, confidence, talk_time_ms,
+                        voiceprint_blob, voiceprint_model
+                 FROM meeting_participants
+                 WHERE meeting_id = ?1 AND speaker_label = ?2",
+                params![meeting_id, target_label],
+                |r| {
+                    Ok((
+                        ParticipantSnapshot {
+                            speaker_label: r.get(0)?,
+                            display_name: r.get(1)?,
+                            person_id: r.get(2)?,
+                            email: r.get(3)?,
+                            is_self: r.get::<_, i64>(4)? != 0,
+                            identification_source: r.get(5)?,
+                            confidence: r.get(6)?,
+                            talk_time_ms: r.get(7)?,
+                        },
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (Some((src_snap, src_vp_blob, src_vp_model)), Some((tgt_snap, tgt_vp_blob, tgt_vp_model))) =
+            (src_row, tgt_row)
+        else {
+            return Ok(None);
+        };
+
+        let mut seg_stmt = conn.prepare(
+            "SELECT id, speaker_label, speaker_name, person_id
+             FROM transcript_segments
+             WHERE meeting_id = ?1 AND (speaker_label = ?2 OR speaker_label = ?3)",
+        )?;
+        let seg_snaps: Vec<SegmentSnapshot> = seg_stmt
+            .query_map(params![meeting_id, source_label, target_label], |r| {
+                Ok(SegmentSnapshot {
+                    id: r.get(0)?,
+                    speaker_label: r.get(1)?,
+                    speaker_name: r.get(2)?,
+                    person_id: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(seg_stmt);
+
+        let id = format!("mrg_{}", uuid::Uuid::new_v4().simple());
+        let src_display = src_snap.display_name.clone();
+        let tgt_display = target_display_override
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| tgt_snap.display_name.clone());
+        let src_json = serde_json::to_string(&src_snap)?;
+        let tgt_json = serde_json::to_string(&tgt_snap)?;
+        let segs_json = serde_json::to_string(&seg_snaps)?;
+
+        let (target_pid, vp_existed, vp_blob, vp_model, vp_samples, vp_conf) = match person_vp_before {
+            Some((pid, Some((blob, model, samples, conf)))) => {
+                (Some(pid.to_string()), 1i64, blob, Some(model), samples, conf)
+            }
+            Some((pid, None)) => (Some(pid.to_string()), 0i64, None, None, 0i64, 0.0f64),
+            None => (None, 0i64, None, None, 0i64, 0.0f64),
+        };
+
+        conn.execute(
+            "INSERT INTO speaker_merge_history (
+                id, meeting_id, source_label, target_label,
+                source_display_name, target_display_name,
+                source_participant_json, target_participant_before_json,
+                source_voiceprint_blob, source_voiceprint_model,
+                target_voiceprint_before_blob, target_voiceprint_before_model,
+                moved_segments_json,
+                target_person_id, target_person_vp_existed,
+                target_person_vp_before_blob, target_person_vp_before_model,
+                target_person_vp_before_samples, target_person_vp_before_confidence,
+                created_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+             )",
+            params![
+                id,
+                meeting_id,
+                source_label,
+                target_label,
+                src_display,
+                tgt_display,
+                src_json,
+                tgt_json,
+                src_vp_blob,
+                src_vp_model,
+                tgt_vp_blob,
+                tgt_vp_model,
+                segs_json,
+                target_pid,
+                vp_existed,
+                vp_blob,
+                vp_model,
+                vp_samples,
+                vp_conf,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+
+        Ok(Some(id))
+    }
+
+    pub fn list_speaker_merge_history(&self, meeting_id: &str) -> Result<Vec<SpeakerMergeRecord>> {
+        #[derive(serde::Deserialize)]
+        struct SegLite {
+            speaker_label: String,
+        }
+
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, meeting_id, source_label, target_label,
+                    source_display_name, target_display_name,
+                    moved_segments_json, created_at
+             FROM speaker_merge_history
+             WHERE meeting_id = ?1
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![meeting_id], |r| {
+                let src_label: String = r.get(2)?;
+                let segs_json: String = r.get(6)?;
+                let moved_count = serde_json::from_str::<Vec<SegLite>>(&segs_json)
+                    .map(|v| v.iter().filter(|s| s.speaker_label == src_label).count())
+                    .unwrap_or(0);
+                Ok(SpeakerMergeRecord {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    source_label: src_label,
+                    target_label: r.get(3)?,
+                    source_display_name: r.get(4)?,
+                    target_display_name: r.get(5)?,
+                    segment_count: moved_count,
+                    created_at: parse_dt(&r.get::<_, String>(7)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Explicitly merges two detected speaker clusters in the same meeting (`source_label` -> `target_label`).
     /// Works for merging anonymous clusters (e.g. `SPK_2` -> `SPK_1`), merging into an identified person,
     /// or merging a falsely split remote cluster into `SELF` ("Ich"). Consolidates transcript segments,
-    /// sums talk time, blends cluster voiceprints, and trains the target person's voiceprint if linked.
+    /// sums talk time, blends cluster voiceprints, trains the target person's voiceprint if linked,
+    /// and saves a lossless undo snapshot in `speaker_merge_history`.
     pub fn merge_meeting_speakers(
         &self,
         meeting_id: &str,
@@ -1765,6 +1997,25 @@ impl StorageEngine {
 
         let src_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, source_label)?;
         let tgt_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, target_label)?;
+
+        let person_vp_before = if !target_is_self {
+            if let Some(ref pid) = target_person_id {
+                Some((pid.as_str(), self.capture_person_voiceprint_snapshot(pid)?))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Record full lossless undo snapshot before mutating participants, segments, or person voiceprint.
+        let _ = self.record_speaker_merge_snapshot(
+            meeting_id,
+            source_label,
+            target_label,
+            None,
+            person_vp_before,
+        );
 
         // If merging into an enrolled Person, teach their voiceprint profile the merged cluster's
         // acoustic centroid so future calls won't split their voice again.
@@ -1822,6 +2073,421 @@ impl StorageEngine {
         }
 
         self.get_meeting_detail(meeting_id)
+    }
+
+    /// Losslessly reverses a previous speaker merge (explicit or automatic), restoring the original
+    /// speaker participant, transcript segment attributions, cluster voiceprints, and target person's
+    /// pre-merge voiceprint centroid.
+    pub fn undo_speaker_merge(
+        &self,
+        meeting_id: &str,
+        merge_id: &str,
+    ) -> Result<Option<MeetingDetail>> {
+        #[derive(serde::Deserialize)]
+        struct ParticipantSnapshot {
+            speaker_label: String,
+            display_name: String,
+            person_id: Option<String>,
+            email: Option<String>,
+            is_self: bool,
+            identification_source: String,
+            confidence: f64,
+            talk_time_ms: i64,
+        }
+        #[derive(serde::Deserialize)]
+        struct SegmentSnapshot {
+            id: String,
+            speaker_label: String,
+            speaker_name: String,
+            person_id: Option<String>,
+        }
+
+        {
+            let conn = self.conn.lock();
+            let row: Option<(
+                String,
+                String,
+                Option<Vec<u8>>,
+                Option<String>,
+                Option<Vec<u8>>,
+                Option<String>,
+                String,
+                Option<String>,
+                i64,
+                Option<Vec<u8>>,
+                Option<String>,
+                i64,
+                f64,
+            )> = conn
+                .query_row(
+                    "SELECT source_participant_json, target_participant_before_json,
+                            source_voiceprint_blob, source_voiceprint_model,
+                            target_voiceprint_before_blob, target_voiceprint_before_model,
+                            moved_segments_json,
+                            target_person_id, target_person_vp_existed,
+                            target_person_vp_before_blob, target_person_vp_before_model,
+                            target_person_vp_before_samples, target_person_vp_before_confidence
+                     FROM speaker_merge_history
+                     WHERE id = ?1 AND meeting_id = ?2",
+                    params![merge_id, meeting_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let Some((
+                src_json,
+                tgt_json,
+                src_vp_blob,
+                src_vp_model,
+                tgt_vp_blob,
+                tgt_vp_model,
+                segs_json,
+                target_pid,
+                vp_existed,
+                vp_blob,
+                vp_model,
+                vp_samples,
+                vp_conf,
+            )) = row
+            else {
+                drop(conn);
+                return self.get_meeting_detail(meeting_id);
+            };
+
+            let src_snap: ParticipantSnapshot = serde_json::from_str(&src_json)?;
+            let tgt_snap: ParticipantSnapshot = serde_json::from_str(&tgt_json)?;
+            let seg_snaps: Vec<SegmentSnapshot> = serde_json::from_str(&segs_json)?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO meeting_participants (
+                    meeting_id, speaker_label, display_name, person_id, email,
+                    is_self, identification_source, confidence, talk_time_ms,
+                    voiceprint_blob, voiceprint_model
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    meeting_id,
+                    src_snap.speaker_label,
+                    src_snap.display_name,
+                    src_snap.person_id,
+                    src_snap.email,
+                    src_snap.is_self as i64,
+                    src_snap.identification_source,
+                    src_snap.confidence,
+                    src_snap.talk_time_ms,
+                    src_vp_blob,
+                    src_vp_model.unwrap_or_else(|| VOICEPRINT_MODEL_DSP.to_string()),
+                ],
+            )?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO meeting_participants (
+                    meeting_id, speaker_label, display_name, person_id, email,
+                    is_self, identification_source, confidence, talk_time_ms,
+                    voiceprint_blob, voiceprint_model
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    meeting_id,
+                    tgt_snap.speaker_label,
+                    tgt_snap.display_name,
+                    tgt_snap.person_id,
+                    tgt_snap.email,
+                    tgt_snap.is_self as i64,
+                    tgt_snap.identification_source,
+                    tgt_snap.confidence,
+                    tgt_snap.talk_time_ms,
+                    tgt_vp_blob,
+                    tgt_vp_model.unwrap_or_else(|| VOICEPRINT_MODEL_DSP.to_string()),
+                ],
+            )?;
+
+            for seg in seg_snaps {
+                conn.execute(
+                    "UPDATE transcript_segments
+                     SET speaker_label = ?3, speaker_name = ?4, person_id = ?5
+                     WHERE id = ?1 AND meeting_id = ?2",
+                    params![
+                        seg.id,
+                        meeting_id,
+                        seg.speaker_label,
+                        seg.speaker_name,
+                        seg.person_id,
+                    ],
+                )?;
+            }
+
+            if vp_existed != 0 {
+                if let Some(pid) = target_pid {
+                    let _ = conn.execute(
+                        "UPDATE persons
+                         SET voiceprint_blob = ?2,
+                             voiceprint_model = ?3,
+                             voiceprint_samples = ?4,
+                             voiceprint_confidence = ?5
+                         WHERE id = ?1",
+                        params![
+                            pid,
+                            vp_blob,
+                            vp_model.unwrap_or_else(default_voiceprint_model),
+                            vp_samples,
+                            vp_conf,
+                        ],
+                    );
+                }
+            }
+
+            conn.execute(
+                "DELETE FROM speaker_merge_history WHERE id = ?1 AND meeting_id = ?2",
+                params![merge_id, meeting_id],
+            )?;
+        }
+
+        self.get_meeting_detail(meeting_id)
+    }
+
+    /// Reassigns ONLY the specified transcript segment IDs in a meeting to a different speaker/person
+    /// (or `"SELF"`), without altering any stored voiceprints. Recalculates talk times for all
+    /// participants in the meeting and prunes empty auto-clustered speakers that have 0 segments left.
+    pub fn reassign_transcript_segments_speaker(
+        &self,
+        meeting_id: &str,
+        segment_ids: &[String],
+        person_name: Option<&str>,
+        person_email: Option<&str>,
+        company: Option<&str>,
+        target_speaker_label: Option<&str>,
+    ) -> Result<Option<MeetingDetail>> {
+        if segment_ids.is_empty() {
+            return self.get_meeting_detail(meeting_id);
+        }
+
+        let target_lbl_clean = target_speaker_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let person_name_clean = person_name.map(str::trim).filter(|s| !s.is_empty());
+
+        let (resolved_label, resolved_name, resolved_person_id): (String, String, Option<String>) =
+            if target_lbl_clean == Some("SELF") {
+                let profile = self.get_user_profile()?;
+                let display_name = if profile.display_name.trim().is_empty() {
+                    "Ich".to_string()
+                } else {
+                    profile.display_name
+                };
+                {
+                    let conn = self.conn.lock();
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM meeting_participants WHERE meeting_id = ?1 AND speaker_label = 'SELF')",
+                            params![meeting_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0;
+                    if !exists {
+                        conn.execute(
+                            "INSERT INTO meeting_participants (
+                                meeting_id, speaker_label, display_name, person_id, email,
+                                is_self, identification_source, confidence, talk_time_ms
+                             ) VALUES (?1, 'SELF', ?2, NULL, ?3, 1, 'mic_self', 1.0, 0)",
+                            params![meeting_id, display_name, profile.email],
+                        )?;
+                    }
+                }
+                ("SELF".to_string(), display_name, None)
+            } else if let Some(lbl) = target_lbl_clean {
+                let existing: Option<(String, Option<String>)> = {
+                    let conn = self.conn.lock();
+                    conn.query_row(
+                        "SELECT display_name, person_id FROM meeting_participants
+                         WHERE meeting_id = ?1 AND speaker_label = ?2",
+                        params![meeting_id, lbl],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                };
+                let Some((disp, pid)) = existing else {
+                    return self.get_meeting_detail(meeting_id);
+                };
+                (lbl.to_string(), disp, pid)
+            } else if let Some(name) = person_name_clean {
+                let clean_email = person_email.map(str::trim).filter(|s| !s.is_empty());
+                let clean_company = company.map(str::trim).filter(|s| !s.is_empty());
+                let existing_person = self
+                    .list_persons()?
+                    .into_iter()
+                    .find(|p| p.full_name.eq_ignore_ascii_case(name));
+                let person = if let Some(mut p) = existing_person {
+                    p.last_seen_at = Some(Utc::now());
+                    if clean_email.is_some() && p.email.is_none() {
+                        p.email = clean_email.map(|s| s.to_string());
+                    }
+                    if clean_company.is_some() && p.company.is_none() {
+                        p.company = clean_company.map(|s| s.to_string());
+                    }
+                    self.upsert_person(&p)?;
+                    p
+                } else {
+                    let p = Person {
+                        id: format!("per_{}", uuid::Uuid::new_v4().simple()),
+                        full_name: name.to_string(),
+                        email: clean_email.map(|s| s.to_string()),
+                        company: clean_company.map(|s| s.to_string()),
+                        role_notes: "Aus Transkript-Abschnitt zugeordnet.".into(),
+                        voiceprint_samples: 0,
+                        voiceprint_confidence: 0.0,
+                        voiceprint_model: default_voiceprint_model(),
+                        meeting_count: 1,
+                        open_commitments: vec![],
+                        last_seen_at: Some(Utc::now()),
+                    };
+                    self.upsert_person(&p)?;
+                    p
+                };
+
+                // Reuse existing participant label in this meeting for the same person if present;
+                // otherwise create a fresh participant entry without touching any voiceprints.
+                let existing_label: Option<String> = {
+                    let conn = self.conn.lock();
+                    conn.query_row(
+                        "SELECT speaker_label FROM meeting_participants
+                         WHERE meeting_id = ?1 AND person_id = ?2 AND is_self = 0
+                         ORDER BY talk_time_ms DESC, speaker_label ASC
+                         LIMIT 1",
+                        params![meeting_id, person.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                };
+                let label = if let Some(lbl) = existing_label {
+                    lbl
+                } else {
+                    let new_lbl = format!(
+                        "SPK_M_{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    );
+                    let conn = self.conn.lock();
+                    conn.execute(
+                        "INSERT INTO meeting_participants (
+                            meeting_id, speaker_label, display_name, person_id, email,
+                            is_self, identification_source, confidence, talk_time_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 'manual', 0.99, 0)",
+                        params![
+                            meeting_id,
+                            new_lbl,
+                            person.full_name,
+                            person.id,
+                            person.email,
+                        ],
+                    )?;
+                    new_lbl
+                };
+                (label, person.full_name, Some(person.id))
+            } else {
+                return self.get_meeting_detail(meeting_id);
+            };
+
+        {
+            let conn = self.conn.lock();
+            for seg_id in segment_ids {
+                conn.execute(
+                    "UPDATE transcript_segments
+                     SET speaker_label = ?3, speaker_name = ?4, person_id = ?5
+                     WHERE id = ?1 AND meeting_id = ?2",
+                    params![
+                        seg_id,
+                        meeting_id,
+                        resolved_label,
+                        resolved_name,
+                        resolved_person_id,
+                    ],
+                )?;
+            }
+
+            // Recompute accurate talk_time_ms for all participants in this meeting
+            let mut sum_stmt = conn.prepare(
+                "SELECT speaker_label, COALESCE(SUM(MAX(0, end_ms - start_ms)), 0), COUNT(*)
+                 FROM transcript_segments
+                 WHERE meeting_id = ?1
+                 GROUP BY speaker_label",
+            )?;
+            let mut stats: HashMap<String, (i64, i64)> = HashMap::new();
+            let rows = sum_stmt.query_map(params![meeting_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })?;
+            for r in rows.flatten() {
+                stats.insert(r.0, (r.1, r.2));
+            }
+            drop(sum_stmt);
+
+            let mut p_stmt = conn.prepare(
+                "SELECT speaker_label, is_self, identification_source
+                 FROM meeting_participants
+                 WHERE meeting_id = ?1",
+            )?;
+            let parts: Vec<(String, bool, String)> = p_stmt
+                .query_map(params![meeting_id], |r| {
+                    Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(p_stmt);
+
+            for (lbl, is_self, source) in parts {
+                let (talk_ms, seg_count) = stats.get(&lbl).copied().unwrap_or((0, 0));
+                if !is_self && seg_count == 0 && source == "unidentified_cluster" {
+                    conn.execute(
+                        "DELETE FROM meeting_participants
+                         WHERE meeting_id = ?1 AND speaker_label = ?2 AND is_self = 0",
+                        params![meeting_id, lbl],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE meeting_participants
+                         SET talk_time_ms = ?3
+                         WHERE meeting_id = ?1 AND speaker_label = ?2",
+                        params![meeting_id, lbl, talk_ms],
+                    )?;
+                }
+            }
+        }
+
+        self.get_meeting_detail(meeting_id)
+    }
+
+    /// Clears a person's learned voiceprint embedding without deleting the person,
+    /// their contact metadata, or any meeting/transcript history.
+    pub fn reset_person_voiceprint(&self, person_id: &str) -> Result<Option<Person>> {
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE persons
+                 SET voiceprint_blob = NULL,
+                     voiceprint_samples = 0,
+                     voiceprint_confidence = 0.0,
+                     voiceprint_model = ?2
+                 WHERE id = ?1",
+                params![person_id, default_voiceprint_model()],
+            )?;
+        }
+        Ok(self
+            .list_persons()?
+            .into_iter()
+            .find(|p| p.id == person_id))
     }
 
     pub fn delete_person(&self, person_id: &str) -> Result<bool> {
@@ -2507,6 +3173,7 @@ impl StorageEngine {
         let _ = tx.execute("DELETE FROM meeting_participants WHERE meeting_id = ?1", params![meeting_id]);
         let _ = tx.execute("DELETE FROM meeting_folder_links WHERE meeting_id = ?1", params![meeting_id]);
         let _ = tx.execute("DELETE FROM meeting_note_revisions WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = tx.execute("DELETE FROM speaker_merge_history WHERE meeting_id = ?1", params![meeting_id]);
         let affected = tx.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])?;
         tx.commit()?;
         Ok(affected > 0)
@@ -3020,12 +3687,14 @@ impl StorageEngine {
 
         let chat_messages = self.list_chat_messages(&format!("meeting:{meeting_id}"))?;
         let note_revisions = self.list_meeting_note_revisions(meeting_id)?;
+        let speaker_merges = self.list_speaker_merge_history(meeting_id)?;
         Ok(Some(MeetingDetail {
             meeting,
             transcript,
             screenshares,
             chat_messages,
             note_revisions,
+            speaker_merges,
         }))
     }
 
@@ -4788,6 +5457,264 @@ mod tests {
         assert_eq!(
             loaded.stt_provider, "local_nemotron",
             "Legacy local_whisper provider must transparently migrate to local_nemotron"
+        );
+    }
+
+    #[test]
+    fn speaker_merge_undo_restores_segments_participants_and_person_voiceprint() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let mid = "mtg_undo_merge_test";
+        let now = Utc::now();
+        store
+            .save_meeting(&Meeting {
+                id: mid.into(),
+                title: "Undo Merge Test".into(),
+                calendar_event_id: None,
+                detected_app: "Microsoft Teams".into(),
+                project_tag: None,
+                started_at: now,
+                ended_at: None,
+                status: MeetingStatus::Completed,
+                template_id: "general".into(),
+                prep_brief: None,
+                raw_user_notes: String::new(),
+                executive_summary: String::new(),
+                enhanced_markdown: String::new(),
+                action_items: vec![],
+                participants: vec![
+                    MeetingParticipant {
+                        speaker_label: "SPK_1".into(),
+                        display_name: "Sprecher 1".into(),
+                        person_id: None,
+                        email: None,
+                        is_self: false,
+                        identification_source: IdentificationSource::UnidentifiedCluster,
+                        confidence: 0.72,
+                        talk_time_ms: 15_000,
+                    },
+                    MeetingParticipant {
+                        speaker_label: "SPK_2".into(),
+                        display_name: "Sprecher 2".into(),
+                        person_id: None,
+                        email: None,
+                        is_self: false,
+                        identification_source: IdentificationSource::UnidentifiedCluster,
+                        confidence: 0.70,
+                        talk_time_ms: 12_000,
+                    },
+                ],
+                transcript_count: 0,
+                screenshare_count: 0,
+                folder_ids: vec![],
+                series_key: None,
+                duration_ms: None,
+            })
+            .unwrap();
+
+        let mut vp1 = vec![0.0f32; EMBEDDING_DIM];
+        vp1[3] = 1.0;
+        let mut vp2 = vec![0.0f32; EMBEDDING_DIM];
+        vp2[44] = 1.0;
+        store
+            .save_meeting_participant_voiceprint_with_model(mid, "SPK_1", &vp1, VOICEPRINT_MODEL_NEURAL)
+            .unwrap();
+        store
+            .save_meeting_participant_voiceprint_with_model(mid, "SPK_2", &vp2, VOICEPRINT_MODEL_NEURAL)
+            .unwrap();
+
+        for (id, lbl, name, start, end) in [
+            ("u1", "SPK_1", "Sprecher 1", 0, 15_000),
+            ("u2", "SPK_2", "Sprecher 2", 16_000, 28_000),
+        ] {
+            store
+                .insert_transcript_segment(&TranscriptSegment {
+                    id: id.into(),
+                    meeting_id: mid.into(),
+                    speaker_label: lbl.into(),
+                    speaker_name: name.into(),
+                    person_id: None,
+                    channel: AudioChannel::System,
+                    start_ms: start,
+                    end_ms: end,
+                    text: format!("Text von {lbl}"),
+                    confidence: 0.92,
+                })
+                .unwrap();
+        }
+
+        // Assign SPK_1 to Clara -> Clara gets pure vp1 (1 sample)
+        let clara = store
+            .assign_speaker_identity_with_model(mid, "SPK_1", "Clara Test", Some("clara@test.de"), None)
+            .unwrap();
+        assert_eq!(clara.voiceprint_samples, 1);
+
+        // Accidentally merge SPK_2 (different voice vp2!) into SPK_1 (Clara)
+        let merged = store.merge_meeting_speakers(mid, "SPK_2", "SPK_1").unwrap().unwrap();
+        assert_eq!(merged.meeting.participants.len(), 1);
+        assert_eq!(merged.speaker_merges.len(), 1);
+        assert_eq!(merged.speaker_merges[0].source_label, "SPK_2");
+        assert_eq!(merged.speaker_merges[0].segment_count, 1);
+        let clara_contaminated = store
+            .list_persons()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == clara.id)
+            .unwrap();
+        assert_eq!(clara_contaminated.voiceprint_samples, 2);
+
+        // Undo merge -> restores SPK_2, segment u2, talk_time_ms, AND Clara's clean 1-sample voiceprint!
+        let merge_id = merged.speaker_merges[0].id.clone();
+        let restored = store.undo_speaker_merge(mid, &merge_id).unwrap().unwrap();
+        assert!(restored.speaker_merges.is_empty());
+        assert_eq!(restored.meeting.participants.len(), 2);
+        let p2 = restored
+            .meeting
+            .participants
+            .iter()
+            .find(|p| p.speaker_label == "SPK_2")
+            .expect("SPK_2 must be restored");
+        assert_eq!(p2.talk_time_ms, 12_000);
+        let seg_u2 = restored.transcript.iter().find(|s| s.id == "u2").unwrap();
+        assert_eq!(seg_u2.speaker_label, "SPK_2");
+        assert_eq!(seg_u2.speaker_name, "Sprecher 2");
+
+        let clara_restored = store
+            .list_persons()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == clara.id)
+            .unwrap();
+        assert_eq!(
+            clara_restored.voiceprint_samples, 1,
+            "Person voiceprint samples must be restored to pre-merge state"
+        );
+        let (clara_vp_after, _) = store
+            .list_person_voiceprints()
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.id == clara.id)
+            .map(|(p, v)| (v, p))
+            .unwrap();
+        assert!(
+            cosine_similarity(&clara_vp_after, &vp1) > 0.99,
+            "Restored voiceprint must match pure pre-merge vp1"
+        );
+
+        // Reset person voiceprint -> clears only voiceprint, keeps contact & meeting link!
+        let after_reset = store.reset_person_voiceprint(&clara.id).unwrap().unwrap();
+        assert_eq!(after_reset.full_name, "Clara Test");
+        assert_eq!(after_reset.email.as_deref(), Some("clara@test.de"));
+        assert_eq!(after_reset.voiceprint_samples, 0);
+        assert_eq!(after_reset.voiceprint_confidence, 0.0);
+        assert!(
+            !store
+                .list_person_voiceprints()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.id == clara.id),
+            "Reset person must no longer appear in active voiceprints"
+        );
+    }
+
+    #[test]
+    fn reassign_single_transcript_segment_preserves_other_segments_and_voiceprints() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let mid = "mtg_reassign_seg_test";
+        let now = Utc::now();
+        store
+            .save_meeting(&Meeting {
+                id: mid.into(),
+                title: "Segment Reassign Test".into(),
+                calendar_event_id: None,
+                detected_app: "Zoom".into(),
+                project_tag: None,
+                started_at: now,
+                ended_at: None,
+                status: MeetingStatus::Completed,
+                template_id: "general".into(),
+                prep_brief: None,
+                raw_user_notes: String::new(),
+                executive_summary: String::new(),
+                enhanced_markdown: String::new(),
+                action_items: vec![],
+                participants: vec![MeetingParticipant {
+                    speaker_label: "SPK_1".into(),
+                    display_name: "Sprecher 1".into(),
+                    person_id: None,
+                    email: None,
+                    is_self: false,
+                    identification_source: IdentificationSource::UnidentifiedCluster,
+                    confidence: 0.75,
+                    talk_time_ms: 20_000,
+                }],
+                transcript_count: 0,
+                screenshare_count: 0,
+                folder_ids: vec![],
+                series_key: None,
+                duration_ms: None,
+            })
+            .unwrap();
+
+        for (id, start, end) in [("seg_a", 0, 10_000), ("seg_b", 11_000, 21_000)] {
+            store
+                .insert_transcript_segment(&TranscriptSegment {
+                    id: id.into(),
+                    meeting_id: mid.into(),
+                    speaker_label: "SPK_1".into(),
+                    speaker_name: "Sprecher 1".into(),
+                    person_id: None,
+                    channel: AudioChannel::System,
+                    start_ms: start,
+                    end_ms: end,
+                    text: format!("Abschnitt {id}"),
+                    confidence: 0.9,
+                })
+                .unwrap();
+        }
+
+        // Move ONLY seg_b to "Jonas Berg" -> seg_a stays SPK_1, Jonas gets 0 voiceprint samples & 10s talk time!
+        let updated = store
+            .reassign_transcript_segments_speaker(
+                mid,
+                &["seg_b".to_string()],
+                Some("Jonas Berg"),
+                Some("jonas@firma.de"),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        let seg_a = updated.transcript.iter().find(|s| s.id == "seg_a").unwrap();
+        let seg_b = updated.transcript.iter().find(|s| s.id == "seg_b").unwrap();
+        assert_eq!(seg_a.speaker_label, "SPK_1");
+        assert_eq!(seg_b.speaker_name, "Jonas Berg");
+        assert_ne!(seg_b.speaker_label, "SPK_1");
+
+        let spk1 = updated
+            .meeting
+            .participants
+            .iter()
+            .find(|p| p.speaker_label == "SPK_1")
+            .unwrap();
+        let jonas_part = updated
+            .meeting
+            .participants
+            .iter()
+            .find(|p| p.display_name == "Jonas Berg")
+            .unwrap();
+        assert_eq!(spk1.talk_time_ms, 10_000);
+        assert_eq!(jonas_part.talk_time_ms, 10_000);
+
+        let jonas_person = store
+            .list_persons()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.full_name == "Jonas Berg")
+            .unwrap();
+        assert_eq!(
+            jonas_person.voiceprint_samples, 0,
+            "Single-segment reassignment must not contaminate voiceprints"
         );
     }
 }
