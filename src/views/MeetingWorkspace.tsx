@@ -29,6 +29,8 @@ import {
   Minimize2,
   RotateCcw,
   Upload,
+  Merge,
+  Camera,
 } from 'lucide-react';
 import type {
   ChatScope,
@@ -106,6 +108,12 @@ interface MeetingWorkspaceProps {
     email?: string,
     company?: string,
   ) => Promise<void>;
+  onMergeSpeakers: (
+    meetingId: string,
+    sourceSpeakerLabel: string,
+    targetSpeakerLabel: string,
+  ) => Promise<void>;
+  onCaptureScreenShare?: (meetingId: string) => Promise<boolean>;
   onAddParticipant: (
     meetingId: string,
     displayName: string,
@@ -307,6 +315,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onStartScopedChat,
   onToggleActionItem,
   onAssignSpeaker,
+  onMergeSpeakers,
+  onCaptureScreenShare,
   onAddParticipant,
   onRemoveParticipant,
   onRunMeetingChat,
@@ -332,6 +342,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [draftTitle, setDraftTitle] = useState('');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [enhancedSaveState, setEnhancedSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [mergingSpeakerLabel, setMergingSpeakerLabel] = useState<string | null>(null);
+  const [capturingScreen, setCapturingScreen] = useState(false);
 
   const noteRevisions: MeetingNoteRevision[] = selectedDetail?.note_revisions ?? [];
   const previewRevision = useMemo(
@@ -1408,11 +1420,30 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     </button>
                   </div>
 
+                  {current.participants.filter((p) => !p.is_self).length >= 2 && (
+                    <div
+                      style={{
+                        fontSize: 11.4,
+                        color: 'var(--text-tertiary)',
+                        marginBottom: 8,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {lang === 'de'
+                        ? 'Tipp: Gleiche Person mehrfach erkannt? Weise beiden denselben Namen zu oder klicke auf das Zusammenführen-Symbol — das Stimmprofil lernt automatisch mit.'
+                        : 'Tip: Same person split into multiple speakers? Assign the same name to both or click the Merge button — their voiceprint learns automatically.'}
+                    </div>
+                  )}
+
                   <div className="speaker-assign-list">
                     {current.participants.map((p) => {
                       const isUnidentified =
                         !p.is_self && p.identification_source === 'unidentified_cluster';
                       const talkHint = p.talk_time_ms >= 1000 ? formatDurationMs(p.talk_time_ms) : null;
+                      const mergeTargets = current.participants.filter(
+                        (other) => other.speaker_label !== p.speaker_label,
+                      );
+                      const isMergingThis = mergingSpeakerLabel === p.speaker_label;
                       return (
                         <div
                           key={p.speaker_label}
@@ -1440,45 +1471,109 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                               </span>
                             </div>
                           ) : (
-                            <div className="speaker-assign-control">
-                              <PersonCombobox
-                                id={`speaker-assign-combo-${p.speaker_label}`}
-                                lang={lang}
-                                compact
-                                persons={persons}
-                                currentName={isUnidentified ? '' : p.display_name}
-                                currentPersonId={p.person_id}
-                                placeholder={
-                                  isUnidentified
-                                    ? lang === 'de'
-                                      ? `${p.display_name} einer Person zuordnen…`
-                                      : `Assign ${p.display_name} to a person…`
-                                    : lang === 'de'
-                                      ? 'Person suchen oder neu anlegen…'
-                                      : 'Search or create person…'
-                                }
-                                createActionLabel={
-                                  lang === 'de' ? 'Neu anlegen & Stimme lernen' : 'Create & learn voice'
-                                }
-                                onSelect={async (sel) => {
-                                  await onAssignSpeaker(
-                                    current.id,
-                                    p.speaker_label,
-                                    sel.fullName,
-                                    sel.email,
-                                    sel.company,
-                                  );
-                                }}
-                              />
-                              <button
-                                type="button"
-                                className="icon-ghost-btn"
-                                style={{ opacity: 0.72, flexShrink: 0 }}
-                                title={lang === 'de' ? 'Aus Meeting entfernen' : 'Remove from meeting'}
-                                onClick={() => onRemoveParticipant(current.id, p.speaker_label)}
-                              >
-                                <X size={13} />
-                              </button>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minWidth: 0 }}>
+                              <div className="speaker-assign-control">
+                                <PersonCombobox
+                                  id={`speaker-assign-combo-${p.speaker_label}`}
+                                  lang={lang}
+                                  compact
+                                  persons={persons}
+                                  currentName={isUnidentified ? '' : p.display_name}
+                                  currentPersonId={p.person_id}
+                                  placeholder={
+                                    isUnidentified
+                                      ? lang === 'de'
+                                        ? `${p.display_name} einer Person zuordnen…`
+                                        : `Assign ${p.display_name} to a person…`
+                                      : lang === 'de'
+                                        ? 'Person suchen oder neu anlegen…'
+                                        : 'Search or create person…'
+                                  }
+                                  createActionLabel={
+                                    lang === 'de' ? 'Neu anlegen & Stimme lernen' : 'Create & learn voice'
+                                  }
+                                  onSelect={async (sel) => {
+                                    setMergingSpeakerLabel(null);
+                                    await onAssignSpeaker(
+                                      current.id,
+                                      p.speaker_label,
+                                      sel.fullName,
+                                      sel.email,
+                                      sel.company,
+                                    );
+                                  }}
+                                />
+                                {mergeTargets.length > 0 && (
+                                  <button
+                                    type="button"
+                                    id={`merge-speaker-btn-${p.speaker_label}`}
+                                    className={`icon-ghost-btn ${isMergingThis ? 'active' : ''}`}
+                                    style={{
+                                      opacity: isMergingThis ? 1 : 0.78,
+                                      flexShrink: 0,
+                                      color: isMergingThis ? 'var(--accent-sage)' : undefined,
+                                    }}
+                                    title={
+                                      lang === 'de'
+                                        ? 'Mit anderem Sprecher zusammenführen'
+                                        : 'Merge with another speaker'
+                                    }
+                                    onClick={() =>
+                                      setMergingSpeakerLabel((prev) =>
+                                        prev === p.speaker_label ? null : p.speaker_label,
+                                      )
+                                    }
+                                  >
+                                    <Merge size={13} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="icon-ghost-btn"
+                                  style={{ opacity: 0.72, flexShrink: 0 }}
+                                  title={lang === 'de' ? 'Aus Meeting entfernen' : 'Remove from meeting'}
+                                  onClick={() => onRemoveParticipant(current.id, p.speaker_label)}
+                                >
+                                  <X size={13} />
+                                </button>
+                              </div>
+
+                              {isMergingThis && mergeTargets.length > 0 && (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    alignItems: 'center',
+                                    gap: 5,
+                                    padding: '6px 8px',
+                                    borderRadius: 6,
+                                    background: 'var(--bg-surface-subtle)',
+                                    border: '1px solid var(--border-subtle)',
+                                  }}
+                                >
+                                  <span style={{ fontSize: 11.2, color: 'var(--text-tertiary)', marginRight: 2 }}>
+                                    {lang === 'de' ? 'Zusammenführen mit:' : 'Merge into:'}
+                                  </span>
+                                  {mergeTargets.map((target) => (
+                                    <button
+                                      key={target.speaker_label}
+                                      type="button"
+                                      className="mini-btn"
+                                      style={{ fontSize: 11.4, padding: '3px 8px' }}
+                                      onClick={async () => {
+                                        setMergingSpeakerLabel(null);
+                                        await onMergeSpeakers(
+                                          current.id,
+                                          p.speaker_label,
+                                          target.speaker_label,
+                                        );
+                                      }}
+                                    >
+                                      {target.display_name}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1618,8 +1713,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   }}
                   placeholder={
                     lang === 'de'
-                      ? 'Notiere einfach deine Stichpunkte während des Gesprächs…\n\nbacktext erkennt Listen automatisch, unterstützt Bilder per ⌘V / Drag & Drop und verdichtet deine Notizen danach mit Transkript & Folien.'
-                      : 'Jot rough thoughts freely during the call…\n\nbacktext auto-formats lists, supports pasted/dropped images, and enhances your notes with transcript & slide facts afterward.'
+                      ? 'Notiere einfach deine Stichpunkte während des Gesprächs…\n\nbacktext erkennt Listen automatisch, unterstützt Bilder per ⌘V / Drag & Drop und verdichtet deine Notizen danach mit Transkript & Screen-Captures.'
+                      : 'Jot rough thoughts freely during the call…\n\nbacktext auto-formats lists, supports pasted/dropped images, and enhances your notes with transcript & screen capture facts afterward.'
                   }
                 />
               )}
@@ -2162,11 +2257,52 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
               {activeTab === 'slides' && (
                 <div>
+                  {isLive && onCaptureScreenShare && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 10,
+                        marginBottom: 12,
+                      }}
+                    >
+                      <span style={{ fontSize: 12.2, color: 'var(--text-tertiary)' }}>
+                        {lang === 'de'
+                          ? 'Geteilte Bildschirme (Teams, Zoom, Meet) werden alle ~8 Sek. automatisch bei Änderungen erfasst.'
+                          : 'Shared screens (Teams, Zoom, Meet) are automatically captured every ~8s when content changes.'}
+                      </span>
+                      <button
+                        type="button"
+                        id="capture-screenshare-now-btn"
+                        className="mini-btn"
+                        disabled={capturingScreen}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}
+                        onClick={async () => {
+                          setCapturingScreen(true);
+                          try {
+                            await onCaptureScreenShare(current.id);
+                          } finally {
+                            setCapturingScreen(false);
+                          }
+                        }}
+                      >
+                        <Camera size={12} />
+                        {capturingScreen
+                          ? lang === 'de'
+                            ? 'Erfasse…'
+                            : 'Capturing…'
+                          : lang === 'de'
+                            ? 'Jetzt erfassen'
+                            : 'Capture now'}
+                      </button>
+                    </div>
+                  )}
                   {selectedDetail.screenshares.length === 0 ? (
-                    <div style={{ color: 'var(--text-secondary)', fontSize: 13.5, padding: '18px 4px' }}>
+                    <div style={{ color: 'var(--text-secondary)', fontSize: 13.5, padding: '18px 4px', lineHeight: 1.5 }}>
                       {lang === 'de'
-                        ? 'Noch keine geteilten Folien für dieses Meeting erfasst.'
-                        : 'No shared slides captured for this meeting yet.'}
+                        ? 'Noch keine Screen-Captures für dieses Meeting erfasst. Geteilte Bildschirme und Präsentationen in Teams, Zoom oder Meet werden während der Aufnahme automatisch als Einzelbilder inkl. OCR gespeichert.'
+                        : 'No screen captures recorded for this meeting yet. Shared screens and slides in Teams, Zoom, or Meet are automatically captured as snapshots with OCR during recording.'}
                     </div>
                   ) : (
                     <div className="slides-grid">
@@ -2182,11 +2318,13 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                             </div>
                             <div className="mono-ts">
                               <Monitor size={11} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                              {frame.presenter_name ?? 'Screen Share'}
+                              {frame.presenter_name ?? 'Screen-Capture'}
                             </div>
-                            <div style={{ fontSize: 12.2, color: 'var(--text-secondary)', marginTop: 4 }}>
-                              {frame.ocr_text}
-                            </div>
+                            {frame.ocr_text.trim().length > 0 && (
+                              <div style={{ fontSize: 12.2, color: 'var(--text-secondary)', marginTop: 4 }}>
+                                {frame.ocr_text}
+                              </div>
+                            )}
                           </div>
                         </div>
                       ))}

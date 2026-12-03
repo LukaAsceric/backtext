@@ -1246,6 +1246,27 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setSelectedMeeting(detail);
               await refreshBootstrap(meetingId);
             }}
+            onMergeSpeakers={async (meetingId, sourceSpeakerLabel, targetSpeakerLabel) => {
+              const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
+                'merge_meeting_speakers',
+                { meetingId, sourceSpeakerLabel, targetSpeakerLabel },
+              );
+              if (res.detail) {
+                setSelectedMeeting(res.detail);
+              }
+              setData((prev) => (prev ? { ...prev, persons: res.persons } : prev));
+              await refreshBootstrap(meetingId);
+            }}
+            onCaptureScreenShare={async (meetingId) => {
+              const res = await callRpc<{ captured: boolean; detail: MeetingDetail | null }>(
+                'capture_meeting_screenshare',
+                { meetingId },
+              );
+              if (res.detail) {
+                setSelectedMeeting(res.detail);
+              }
+              return res.captured;
+            }}
             onAddParticipant={async (meetingId, displayName, email, personId, company) => {
               const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
                 'add_meeting_participant',
@@ -1615,16 +1636,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 error: null,
               });
               await callRpc('install_update', { downloadUrl, assetName });
-            }}
-            onSetupPersistentSigning={async () => {
-              const resp = await callRpc<{
-                result: { ok: boolean; ready: boolean; message: string };
-                telemetry: BootstrapPayload['telemetry'];
-              }>('setup_persistent_signing');
-              if (resp.telemetry) {
-                setData((prev) => (prev ? { ...prev, telemetry: resp.telemetry } : prev));
-              }
-              return resp.result;
             }}
             onRequestPermission={async (kind) => {
               const updated = await callRpc<PermissionStatus>('request_permission', { kind });

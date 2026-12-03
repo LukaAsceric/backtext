@@ -769,6 +769,14 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                     .to_string(),
                 ocr_text: v["ocr_text"].as_str().unwrap_or("").to_string(),
                 image_data_url: v["image_data_url"].as_str().map(|s| s.to_string()),
+                app_name: v["app_name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                window_title: v["window_title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
             });
         }
         Ok(WindowScreenshotOcr {
@@ -777,13 +785,62 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             dhash_hex: "0000000000000000".into(),
             ocr_text: String::new(),
             image_data_url: None,
+            app_name: None,
+            window_title: None,
+        })
+    }
+
+    async fn capture_meeting_screenshot_ocr(
+        &self,
+        include_image: bool,
+        preferred_app: Option<&str>,
+    ) -> Result<WindowScreenshotOcr> {
+        let mut args: Vec<&str> = vec!["capture-window-ocr", "--meeting"];
+        if include_image {
+            args.push("--image");
+        }
+        if let Some(app) = preferred_app.filter(|s| !s.trim().is_empty()) {
+            args.push("--preferred-app");
+            args.push(app);
+        }
+        if let Some(v) = self.run_sensor_json(&args).await {
+            return Ok(WindowScreenshotOcr {
+                ok: v["ok"].as_bool().unwrap_or(false),
+                dhash_u64: v["dhash_u64"].as_u64().unwrap_or(0),
+                dhash_hex: v["dhash_hex"]
+                    .as_str()
+                    .unwrap_or("0000000000000000")
+                    .to_string(),
+                ocr_text: v["ocr_text"].as_str().unwrap_or("").to_string(),
+                image_data_url: v["image_data_url"].as_str().map(|s| s.to_string()),
+                app_name: v["app_name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                window_title: v["window_title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            });
+        }
+        Ok(WindowScreenshotOcr {
+            ok: false,
+            dhash_u64: 0,
+            dhash_hex: "0000000000000000".into(),
+            ocr_text: String::new(),
+            image_data_url: None,
+            app_name: None,
+            window_title: None,
         })
     }
 
     async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
         if let Some(v) = self.run_sensor_json(&["audio-env"]).await {
-            let mic_active = v["microphone_in_use"].as_bool().unwrap_or(false)
-                || is_macos_default_mic_running();
+            // IMPORTANT: Trust `audio-env`'s per-process CoreAudio external-mic check directly!
+            // Never OR with `is_macos_default_mic_running()` here, because backtext's own
+            // `stream-dual-audio` recorder keeps the default mic running for the entire meeting,
+            // which would otherwise permanently block automatic meeting-end detection.
+            let mic_active = v["microphone_in_use"].as_bool().unwrap_or(false);
             let detected_meeting_app = v["detected_meeting_app"]
                 .as_str()
                 .filter(|s| !s.is_empty())

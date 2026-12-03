@@ -19,9 +19,9 @@ use backtext_meeting::{
     extract_best_voiceprint_256, extract_best_voiceprint_for_window,
     extract_best_voiceprint_from_wav, neural_voiceprint_model_status,
     preferred_neural_backend_label, read_wav_and_spans, recluster_windows_session_normalized,
-    run_inprocess_neural_diarization, run_speakrs_diarization, suppress_speaker_echo_in_mic,
-    warm_neural_embedding_model, write_wav_pcm16, DiarizationWindow, ScreenShareDeduplicator,
-    SpeakerAttributionSession,
+    run_inprocess_neural_diarization, run_speakrs_diarization, scheduled_meeting_matches_time,
+    suppress_speaker_echo_in_mic, warm_neural_embedding_model, write_wav_pcm16,
+    DiarizationWindow, ScreenShareDeduplicator, SpeakerAttributionSession,
 };
 use backtext_platform::{
     default_platform_sensors, fetch_and_parse_ics_url, DictationCaptureSession,
@@ -60,6 +60,7 @@ struct RawSystemUtterance {
 struct LiveMeetingRuntime {
     attribution: SpeakerAttributionSession,
     screenshare_dedup: ScreenShareDeduplicator,
+    screenshare_saved_count: usize,
     sim_step: usize,
     started_at: chrono::DateTime<Utc>,
     session_offset_ms: u64,
@@ -92,6 +93,7 @@ impl LiveMeetingRuntime {
                 calendar_attendees.clone(),
             ),
             screenshare_dedup: ScreenShareDeduplicator::default(),
+            screenshare_saved_count: 0,
             sim_step: 0,
             started_at,
             session_offset_ms: 0,
@@ -485,6 +487,45 @@ impl AppController {
         next
     }
 
+    /// Finds a scheduled (`MeetingStatus::Scheduled`, unrecorded) meeting in storage ONLY if its
+    /// date and start time strictly match `now` within the `[-10 min, +15 min]` tolerance window
+    /// (and the meeting has not already ended and is not an all-day / >6h calendar blocker).
+    pub fn find_matching_scheduled_meeting(
+        &self,
+        now: chrono::DateTime<Utc>,
+        calendar_event_id: Option<&str>,
+        detected_title: Option<&str>,
+    ) -> Option<Meeting> {
+        let meetings = self.storage.list_meetings().ok()?;
+        let cal_id = calendar_event_id.map(str::trim).filter(|s| !s.is_empty());
+        let title_low = detected_title.unwrap_or("").trim().to_lowercase();
+
+        meetings
+            .into_iter()
+            .filter(|m| {
+                m.status == MeetingStatus::Scheduled
+                    && m.transcript_count == 0
+                    && scheduled_meeting_matches_time(now, m.started_at, m.ended_at)
+            })
+            .min_by_key(|m| {
+                let cal_rank: u8 = match (cal_id, m.calendar_event_id.as_deref()) {
+                    (Some(a), Some(b)) if a == b => 0,
+                    _ => 1,
+                };
+                let title_rank: u8 = if !title_low.is_empty()
+                    && !m.title.trim().is_empty()
+                    && (title_low.contains(&m.title.trim().to_lowercase())
+                        || m.title.trim().to_lowercase().contains(&title_low))
+                {
+                    0
+                } else {
+                    1
+                };
+                let delta_secs = (m.started_at - now).num_seconds().abs();
+                (cal_rank, title_rank, delta_secs)
+            })
+    }
+
     pub fn start_live_meeting(
         &self,
         existing_meeting_id: Option<String>,
@@ -530,8 +571,18 @@ impl AppController {
                     append_rolling_tail(&mut prior_mic_tail, &last_mic.text);
                 }
                 let mut m = detail.meeting;
+                let was_scheduled = m.status == MeetingStatus::Scheduled;
                 m.status = MeetingStatus::Live;
                 m.ended_at = None;
+                if was_scheduled {
+                    if let Some(app_name) = detected_app
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        m.detected_app = app_name.to_string();
+                    }
+                }
                 // Only update started_at when recording a scheduled/empty meeting for the first time;
                 // when resuming an already-transcribed meeting, preserve its original start timestamp.
                 if !has_prior_transcript {
@@ -802,11 +853,27 @@ impl AppController {
         });
     }
 
-    /// Captures a real macOS ScreenCaptureKit screenshot during a live meeting, checks dHash
-    /// stability via `ScreenShareDeduplicator`, runs Apple Vision OCR, and persists new slides.
-    pub async fn capture_live_screenshare_if_changed(&self, meeting_id: &str) -> Result<bool> {
-        let shot = self.sensors.capture_window_screenshot_ocr(true).await?;
-        if !shot.ok || shot.ocr_text.trim().len() < 12 {
+    /// Captures a targeted macOS ScreenCaptureKit screenshot of the active meeting window
+    /// (Teams Desktop, Teams Browser/PWA, Zoom, Meet, or frontmost presentation) during a live
+    /// meeting, deduplicates via `ScreenShareDeduplicator`, runs Apple Vision OCR, and persists
+    /// new Screen-Captures with accurate meeting timestamps.
+    pub async fn capture_live_screenshare_if_changed(
+        &self,
+        meeting_id: &str,
+        preferred_app: Option<&str>,
+        force: bool,
+    ) -> Result<bool> {
+        const MAX_AUTO_SCREENSHARES_PER_MEETING: usize = 120;
+        const MAX_MANUAL_SCREENSHARES_PER_MEETING: usize = 200;
+
+        let shot = self
+            .sensors
+            .capture_meeting_screenshot_ocr(true, preferred_app)
+            .await?;
+        if !shot.ok
+            || shot.dhash_u64 == 0
+            || (shot.image_data_url.is_none() && shot.ocr_text.trim().len() < 6)
+        {
             return Ok(false);
         }
 
@@ -815,36 +882,81 @@ impl AppController {
             let Some(rt) = sessions.get_mut(meeting_id) else {
                 return Ok(false);
             };
-            rt.elapsed_ms = rt.elapsed_ms.saturating_add(4_000);
-            let _ = rt.screenshare_dedup.should_capture_frame(shot.dhash_u64, rt.elapsed_ms);
-            if !rt
-                .screenshare_dedup
-                .should_capture_frame(shot.dhash_u64, rt.elapsed_ms + 1_600)
+            let max_frames = if force {
+                MAX_MANUAL_SCREENSHARES_PER_MEETING
+            } else {
+                MAX_AUTO_SCREENSHARES_PER_MEETING
+            };
+            if rt.screenshare_saved_count >= max_frames {
+                return Ok(false);
+            }
+            let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
+            let real_elapsed_ms = rt.session_offset_ms.saturating_add(wall_ms);
+            if !force
+                && !rt
+                    .screenshare_dedup
+                    .should_capture_periodic_frame(shot.dhash_u64, real_elapsed_ms, 6_000)
             {
                 return Ok(false);
             }
-            rt.elapsed_ms
+            rt.screenshare_saved_count += 1;
+            real_elapsed_ms
         };
 
-        let first_line = shot
+        let presenter_banner = shot.ocr_text.lines().map(|l| l.trim()).find(|l| {
+            let low = l.to_lowercase();
+            l.len() >= 6
+                && l.len() <= 96
+                && (low.contains("teilt den bildschirm")
+                    || low.contains("präsentiert")
+                    || low.contains("is sharing")
+                    || low.contains("is presenting"))
+        });
+
+        let first_ocr_line = shot
             .ocr_text
             .lines()
             .map(|l| l.trim())
-            .find(|l| l.len() >= 4)
+            .find(|l| l.chars().count() >= 4 && Some(*l) != presenter_banner);
+
+        let slide_title = first_ocr_line
+            .or_else(|| {
+                shot.window_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("Geteilter Bildschirm")
             .chars()
             .take(72)
             .collect::<String>();
 
+        let source_label = if let Some(banner) = presenter_banner {
+            banner.to_string()
+        } else {
+            match (
+                shot.app_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                shot.window_title.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(app), Some(win)) => {
+                    let short_win: String = win.chars().take(48).collect();
+                    format!("{app} — {short_win}")
+                }
+                (Some(app), None) => app.to_string(),
+                (None, Some(win)) => win.chars().take(56).collect(),
+                (None, None) => "Screen-Capture (macOS Vision OCR)".into(),
+            }
+        };
+
         let frame = ScreenShareFrame {
             id: format!("frame_{}", uuid::Uuid::new_v4().simple()),
             meeting_id: meeting_id.to_string(),
             captured_at_ms: elapsed_ms,
-            presenter_name: Some("Screen Share (macOS Vision OCR)".into()),
+            presenter_name: Some(source_label),
             dhash_hex: shot.dhash_hex,
             image_data_url: shot.image_data_url,
             ocr_text: shot.ocr_text,
-            slide_title: first_line,
+            slide_title,
         };
         self.storage.insert_screenshare_frame(&frame)?;
         self.events.publish(BacktextEvent::ScreenShareCaptured(frame));
@@ -2693,6 +2805,47 @@ impl AppController {
                 }
                 Ok(serde_json::to_value(self.storage.get_meeting_detail(mid)?)?)
             }
+            "merge_meeting_speakers" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let source_label = args
+                    .get("sourceSpeakerLabel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target_label = args
+                    .get("targetSpeakerLabel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let detail = self
+                    .storage
+                    .merge_meeting_speakers(mid, source_label, target_label)?;
+                {
+                    let mut sessions = self.live_sessions.lock();
+                    if let Some(rt) = sessions.get_mut(mid) {
+                        rt.attribution.merge_clusters(source_label, target_label);
+                    }
+                }
+                let persons = self.storage.list_persons()?;
+                Ok(serde_json::json!({
+                    "detail": detail,
+                    "persons": persons
+                }))
+            }
+            "capture_meeting_screenshare" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let preferred_app = args
+                    .get("preferredApp")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let captured = self
+                    .capture_live_screenshare_if_changed(mid, preferred_app, true)
+                    .await?;
+                let detail = self.storage.get_meeting_detail(mid)?;
+                Ok(serde_json::json!({
+                    "captured": captured,
+                    "detail": detail
+                }))
+            }
             "add_meeting_participant" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let name = args
@@ -4331,6 +4484,80 @@ mod tests {
         assert_eq!(normalize_voice_typing_trigger_mode("toggle"), "toggle");
         assert_eq!(normalize_voice_typing_trigger_mode("anything"), "toggle");
     }
+
+    #[test]
+    fn find_matching_scheduled_meeting_enforces_strict_date_and_time_tolerance() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "bt_sched_match_{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+        let now = Utc::now();
+
+        // Scheduled meeting on ANOTHER day (tomorrow same time) -> MUST NOT match
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_tomorrow",
+                "Weekly Sync",
+                now + Duration::hours(24),
+                Some(now + Duration::hours(25)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        // Scheduled meeting 2 hours later today -> MUST NOT match
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_later_today",
+                "Weekly Sync",
+                now + Duration::hours(2),
+                Some(now + Duration::hours(3)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        // Scheduled meeting that already ended 5 minutes ago -> MUST NOT match
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_ended",
+                "Weekly Sync",
+                now - Duration::minutes(35),
+                Some(now - Duration::minutes(5)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        // None of the out-of-window meetings may match even with identical title!
+        assert!(
+            ctrl.find_matching_scheduled_meeting(now, None, Some("Weekly Sync"))
+                .is_none(),
+            "Meetings outside date/time tolerance must NEVER be matched"
+        );
+
+        // Add a meeting starting in 6 minutes (inside [-10m, +15m] tolerance) -> MUST match!
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_now",
+                "Product Sync",
+                now + Duration::minutes(6),
+                Some(now + Duration::minutes(36)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        let matched = ctrl
+            .find_matching_scheduled_meeting(now, Some("evt_now"), Some("Microsoft Teams"))
+            .expect("Scheduled meeting within 6 minutes of start must match");
+        assert_eq!(matched.calendar_event_id.as_deref(), Some("evt_now"));
+        assert_eq!(matched.title, "Product Sync");
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
 }
+
 
 

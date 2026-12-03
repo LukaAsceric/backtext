@@ -125,8 +125,8 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
               [
                 'allow_screenshare_ocr',
                 lang === 'de'
-                  ? 'Screen-Sharing-Folien & OCR freigeben (get_meeting_screenshots)'
-                  : 'Expose screenshare slides & OCR (get_meeting_screenshots)',
+                  ? 'Screen-Captures & OCR freigeben (get_meeting_screenshots)'
+                  : 'Expose screen captures & OCR (get_meeting_screenshots)',
               ],
               [
                 'allow_clipboard',

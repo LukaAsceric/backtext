@@ -360,7 +360,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
                   <span className="mono-ts">
-                    {m.transcript_count} Segmente · {m.screenshare_count} Folien · {m.action_items.length} Actions
+                    {m.transcript_count} {lang === 'de' ? 'Segmente' : 'Segments'} · {m.screenshare_count} Screens · {m.action_items.length} Actions
                   </span>
                   <div style={{ display: 'flex', gap: 6 }}>
                     {m.status === 'scheduled' && (

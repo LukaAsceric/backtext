@@ -2,6 +2,15 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.2 — Zuverlässige Meeting-Ende-Erkennung, Teams Screen-Captures & Sprecher-Merge
+
+- **Zuverlässige Meeting-Ende-Erkennung:** Behebt zwei Bugs, durch die Aufnahmen nach Meeting-Ende weiterliefen (`observe_audio_environment` überschreibt die CoreAudio-Prozessprüfung nicht mehr mit dem eigenen Mikrofon-Stream, und der Daemon-Loop pausiert bei Idle/gesperrtem Bildschirm nicht mehr die Meeting-Ende-Erkennung). Zusätzlich werden macOS-Audio-Systemdaemons ignoriert, Browser-Tab-Checks auf tatsächlich mikrofon-aktive Browser beschränkt und beendete Calls auch bei laufenden Hintergrund-Audio-Apps sauber nach 30 Sek. beendet.
+- **Teams Screen-Captures (Desktop, Browser & Web-App/PWA):** Erfasst gezielt das aktive Teams-Meeting-, Browser- oder PWA-Fenster (sowie Zoom, Meet, Webex & Slack Huddle) per 3-stufigem ScreenCaptureKit — auch wenn du in `backtext` Notizen schreibst oder passiv zusiehst, inkl. optionalem **„Jetzt erfassen“**-Button im Live-Meeting.
+- **Doppelte Sprecher zusammenführen:** Wenn eine reale Person in mehrere Sprecher-Cluster aufgeteilt wurde, verschmelzen diese jetzt automatisch beim Zuweisen desselben Namens — oder per neuem **Zusammenführen-Button** im Teilnehmer-Popover (auch für anonyme Cluster wie `Sprecher 2 → Sprecher 1` oder `→ Ich`). Transkript-Blöcke, Sprechzeiten und Stimmprofile (Voiceprints) werden sauber zusammengeführt.
+- **Klarerer Reiter „Screen-Captures“:** Der bisherige Reiter „Folien“ auf der Meeting-Detail-Seite heißt jetzt **Screen-Captures** (EN: *Screen Captures*), passend zu geteilten Bildschirmen, Live-Demos und Präsentationen.
+- **Strikter Datums- & Uhrzeit-Abgleich für geplante Termine:** Automatisch gestartete Aufnahmen werden nur noch dann einem geplanten Kalender-Termin (EventKit & ICS) zugeordnet, wenn Datum und Startzeit innerhalb einer engen Toleranz (`-10 Min.` bis `+15 Min.`) liegen und der Termin noch läuft (keine Zuordnung zu ganztägigen Blockern oder Terminen anderer Tage/Uhrzeiten).
+- **Aufgeräumte Berechtigungen:** Der seit der offiziellen Apple-Developer-ID-Signierung & Notarisierung überflüssige Punkt „App neu signieren“ wurde aus **Einstellungen → System → Berechtigungen** entfernt.
+
 ## v1.8.1 — Apple Developer ID Signierung & Notarisierung (Gatekeeper- & MDM-kompatibel)
 
 - **Offiziell von Apple signiert & notarisiert:** Sowohl `backtext.app` (inkl. aller eingebetteten Helfer-Binaries `backtext-macos-sensor`, `backtext-mcp`, `whisper-cli`, `whisper-server` & `crispasr`) als auch die `.dmg` sind jetzt mit Apple **Developer ID Application**, Hardened Runtime und Apple Notarization + Stapling versehen.

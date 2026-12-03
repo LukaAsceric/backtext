@@ -141,6 +141,8 @@ impl PlatformSensors for SimulatorPlatformSensors {
             dhash_hex: format!("{:016x}", w.dhash_u64),
             ocr_text: w.visible_text,
             image_data_url: None,
+            app_name: Some(w.app_name),
+            window_title: Some(w.window_title),
         })
     }
 

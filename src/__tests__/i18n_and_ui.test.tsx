@@ -25,5 +25,7 @@ describe('backtext i18n and formatting utilities', () => {
     expect(t('en', 'settings')).toBe('Settings');
     expect(t('de', 'notepadTab')).toBe('Notizen');
     expect(t('de', 'enhancedTab')).toBe('KI-Notizen');
+    expect(t('de', 'slidesTab')).toBe('Screen-Captures');
+    expect(t('en', 'slidesTab')).toBe('Screen Captures');
   });
 });

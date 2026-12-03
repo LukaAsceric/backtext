@@ -1441,10 +1441,113 @@ impl StorageEngine {
         )
     }
 
+    /// Merges a verified voiceprint embedding into a Person's stored centroid while strictly
+    /// preserving model-space separation (`wespeaker_v2` vs legacy `dsp_v1`).
+    fn merge_person_voiceprint_centroid(
+        &self,
+        person_id: &str,
+        new_vec: &[f32],
+        incoming_model: &str,
+    ) -> Result<()> {
+        let norm_sq: f32 = new_vec.iter().map(|x| x * x).sum();
+        if new_vec.is_empty() || norm_sq <= 0.05 {
+            return Ok(());
+        }
+        let incoming_norm = normalize_voiceprint_model(incoming_model);
+        let current_vp = self
+            .list_person_voiceprints()?
+            .into_iter()
+            .find(|(p, _)| p.id == person_id);
+
+        match current_vp {
+            Some((existing_p, old_vec)) => {
+                let existing_norm = normalize_voiceprint_model(&existing_p.voiceprint_model);
+                if existing_norm == incoming_norm {
+                    let merged = update_voiceprint_centroid(
+                        &old_vec,
+                        existing_p.voiceprint_samples.max(1),
+                        new_vec,
+                    );
+                    let new_count = existing_p.voiceprint_samples + 1;
+                    let base_conf = if incoming_norm == VOICEPRINT_MODEL_NEURAL {
+                        0.90
+                    } else {
+                        0.82
+                    };
+                    let conf = (base_conf + (new_count as f32 * 0.015)).min(0.99);
+                    self.save_person_voiceprint_with_model(
+                        person_id,
+                        &merged,
+                        incoming_norm,
+                        new_count,
+                        conf,
+                    )?;
+                } else if incoming_norm == VOICEPRINT_MODEL_NEURAL {
+                    // Cleanly upgrade legacy DSP profile to superior neural WeSpeaker ResNet34!
+                    self.save_person_voiceprint_with_model(
+                        person_id,
+                        new_vec,
+                        VOICEPRINT_MODEL_NEURAL,
+                        1,
+                        0.91,
+                    )?;
+                }
+                // else: person already has neural `wespeaker_v2`, ignore legacy `dsp_v1` fallback
+            }
+            None => {
+                let init_conf = if incoming_norm == VOICEPRINT_MODEL_NEURAL {
+                    0.91
+                } else {
+                    0.84
+                };
+                self.save_person_voiceprint_with_model(
+                    person_id,
+                    new_vec,
+                    incoming_norm,
+                    1,
+                    init_conf,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Combines two meeting-level cluster voiceprints safely (averaging within the same model
+    /// family, upgrading legacy DSP to neural, never downgrading neural to DSP).
+    fn blend_cluster_voiceprints(
+        target_vp: Option<(Vec<f32>, String)>,
+        source_vp: Option<(Vec<f32>, String)>,
+    ) -> Option<(Vec<f32>, String)> {
+        match (target_vp, source_vp) {
+            (Some((t_vec, t_model)), Some((s_vec, s_model))) => {
+                let tm = normalize_voiceprint_model(&t_model);
+                let sm = normalize_voiceprint_model(&s_model);
+                if tm == sm && t_vec.len() == s_vec.len() {
+                    let mut blended: Vec<f32> = t_vec
+                        .iter()
+                        .zip(s_vec.iter())
+                        .map(|(a, b)| (a + b) * 0.5)
+                        .collect();
+                    l2_normalize(&mut blended);
+                    Some((blended, tm.to_string()))
+                } else if sm == VOICEPRINT_MODEL_NEURAL {
+                    Some((s_vec, VOICEPRINT_MODEL_NEURAL.to_string()))
+                } else {
+                    Some((t_vec, tm.to_string()))
+                }
+            }
+            (Some(t), None) => Some(t),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    }
+
     /// Model-aware speaker identity assignment:
     /// - Same model (`wespeaker_v2` + `wespeaker_v2` or `dsp_v1` + `dsp_v1`): merges centroid cleanly.
     /// - Legacy `dsp_v1` upgraded by neural `wespeaker_v2`: cleanly replaces DSP vector with neural vector.
     /// - Existing neural `wespeaker_v2` never downgraded by a fallback `dsp_v1` vector.
+    /// - If another speaker cluster in the same meeting already belongs to this person,
+    ///   automatically merges both clusters (segments, talk time, and voiceprint) into one participant!
     pub fn assign_speaker_identity_with_model(
         &self,
         meeting_id: &str,
@@ -1496,72 +1599,107 @@ impl StorageEngine {
 
         // Only update learned voiceprint centroid with genuine audio embeddings
         // and NEVER average vectors from incompatible model spaces (`dsp_v1` vs `wespeaker_v2`).
-        if let Some((new_vec, incoming_model)) = resolved_embedding {
-            let incoming_norm = normalize_voiceprint_model(&incoming_model);
-            let current_vp = self
-                .list_person_voiceprints()?
-                .into_iter()
-                .find(|(p, _)| p.id == person.id);
-
-            match current_vp {
-                Some((existing_p, old_vec)) => {
-                    let existing_norm = normalize_voiceprint_model(&existing_p.voiceprint_model);
-                    if existing_norm == incoming_norm {
-                        let merged = update_voiceprint_centroid(
-                            &old_vec,
-                            existing_p.voiceprint_samples.max(1),
-                            &new_vec,
-                        );
-                        let new_count = existing_p.voiceprint_samples + 1;
-                        let base_conf = if incoming_norm == VOICEPRINT_MODEL_NEURAL {
-                            0.90
-                        } else {
-                            0.82
-                        };
-                        let conf = (base_conf + (new_count as f32 * 0.015)).min(0.99);
-                        self.save_person_voiceprint_with_model(
-                            &person.id,
-                            &merged,
-                            incoming_norm,
-                            new_count,
-                            conf,
-                        )?;
-                    } else if incoming_norm == VOICEPRINT_MODEL_NEURAL {
-                        // Cleanly upgrade legacy DSP profile to superior neural WeSpeaker ResNet34!
-                        self.save_person_voiceprint_with_model(
-                            &person.id,
-                            &new_vec,
-                            VOICEPRINT_MODEL_NEURAL,
-                            1,
-                            0.91,
-                        )?;
-                    }
-                    // else: person already has neural `wespeaker_v2`, ignore legacy `dsp_v1` fallback
-                }
-                None => {
-                    let init_conf = if incoming_norm == VOICEPRINT_MODEL_NEURAL {
-                        0.91
-                    } else {
-                        0.84
-                    };
-                    self.save_person_voiceprint_with_model(
-                        &person.id,
-                        &new_vec,
-                        incoming_norm,
-                        1,
-                        init_conf,
-                    )?;
-                }
-            }
+        if let Some((ref new_vec, ref incoming_model)) = resolved_embedding {
+            self.merge_person_voiceprint_centroid(&person.id, new_vec, incoming_model)?;
         }
 
-        {
+        // Check whether another participant cluster in this meeting already maps to the same person.
+        // If so, automatically unify them into one participant + unified speaker_label so fragmented
+        // clusters collapse cleanly into a single speaker turn stream.
+        let other_existing: Option<(String, i64, Option<String>)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT speaker_label, talk_time_ms, email FROM meeting_participants
+                 WHERE meeting_id = ?1 AND person_id = ?2 AND speaker_label != ?3 AND is_self = 0
+                 ORDER BY talk_time_ms DESC, speaker_label ASC
+                 LIMIT 1",
+                params![meeting_id, person.id, speaker_label],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        };
+
+        if let Some((other_label, other_talk_ms, other_email)) = other_existing {
+            let source_talk_ms: i64 = {
+                let conn = self.conn.lock();
+                conn.query_row(
+                    "SELECT talk_time_ms FROM meeting_participants
+                     WHERE meeting_id = ?1 AND speaker_label = ?2",
+                    params![meeting_id, speaker_label],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+            };
+            let other_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, &other_label)?;
+            let blended_vp = Self::blend_cluster_voiceprints(other_vp, resolved_embedding.clone());
+
+            // Keep whichever speaker_label owns real talk time (so e.g. assigning `SPK_1` absorbs
+            // a 0ms `CAL_1` calendar placeholder without churning live cluster labels).
+            let (keep_label, drop_label) = if other_talk_ms == 0 && source_talk_ms > 0 {
+                (speaker_label.to_string(), other_label)
+            } else {
+                (other_label, speaker_label.to_string())
+            };
+            let merged_talk_ms = other_talk_ms.saturating_add(source_talk_ms);
+            let merged_email = person.email.clone().or(other_email);
+
+            {
+                let conn = self.conn.lock();
+                conn.execute(
+                    "UPDATE meeting_participants
+                     SET display_name = ?3, person_id = ?4, email = COALESCE(email, ?5),
+                         identification_source = 'manual', confidence = 0.99, talk_time_ms = ?6
+                     WHERE meeting_id = ?1 AND speaker_label = ?2",
+                    params![
+                        meeting_id,
+                        keep_label,
+                        person.full_name,
+                        person.id,
+                        merged_email,
+                        merged_talk_ms,
+                    ],
+                )?;
+                conn.execute(
+                    "UPDATE transcript_segments
+                     SET speaker_label = ?3, speaker_name = ?4, person_id = ?5
+                     WHERE meeting_id = ?1 AND (speaker_label = ?2 OR speaker_label = ?3)",
+                    params![
+                        meeting_id,
+                        drop_label,
+                        keep_label,
+                        person.full_name,
+                        person.id,
+                    ],
+                )?;
+                conn.execute(
+                    "DELETE FROM meeting_participants
+                     WHERE meeting_id = ?1 AND speaker_label = ?2 AND is_self = 0",
+                    params![meeting_id, drop_label],
+                )?;
+            }
+            if let Some((ref vec, ref model)) = blended_vp {
+                let _ = self.save_meeting_participant_voiceprint_with_model(
+                    meeting_id,
+                    &keep_label,
+                    vec,
+                    model,
+                );
+            }
+        } else {
             let conn = self.conn.lock();
             conn.execute(
                 "UPDATE meeting_participants
-                 SET display_name = ?3, person_id = ?4, identification_source = 'manual', confidence = 0.99
+                 SET display_name = ?3, person_id = ?4, email = COALESCE(email, ?5),
+                     identification_source = 'manual', confidence = 0.99
                  WHERE meeting_id = ?1 AND speaker_label = ?2",
-                params![meeting_id, speaker_label, person.full_name, person.id],
+                params![
+                    meeting_id,
+                    speaker_label,
+                    person.full_name,
+                    person.id,
+                    person.email,
+                ],
             )?;
             conn.execute(
                 "UPDATE transcript_segments
@@ -1576,6 +1714,114 @@ impl StorageEngine {
             .into_iter()
             .find(|p| p.id == person.id)
             .unwrap_or(person))
+    }
+
+    /// Explicitly merges two detected speaker clusters in the same meeting (`source_label` -> `target_label`).
+    /// Works for merging anonymous clusters (e.g. `SPK_2` -> `SPK_1`), merging into an identified person,
+    /// or merging a falsely split remote cluster into `SELF` ("Ich"). Consolidates transcript segments,
+    /// sums talk time, blends cluster voiceprints, and trains the target person's voiceprint if linked.
+    pub fn merge_meeting_speakers(
+        &self,
+        meeting_id: &str,
+        source_label: &str,
+        target_label: &str,
+    ) -> Result<Option<MeetingDetail>> {
+        if source_label.trim().is_empty()
+            || target_label.trim().is_empty()
+            || source_label == target_label
+            || source_label == "SELF"
+        {
+            return self.get_meeting_detail(meeting_id);
+        }
+
+        let (src_exists, src_talk_ms, src_email): (bool, i64, Option<String>) = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT talk_time_ms, email FROM meeting_participants
+                 WHERE meeting_id = ?1 AND speaker_label = ?2 AND is_self = 0",
+                params![meeting_id, source_label],
+                |r| Ok((true, r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((false, 0, None))
+        };
+        if !src_exists {
+            return self.get_meeting_detail(meeting_id);
+        }
+
+        let target_row: Option<(String, Option<String>, bool)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT display_name, person_id, is_self FROM meeting_participants
+                 WHERE meeting_id = ?1 AND speaker_label = ?2",
+                params![meeting_id, target_label],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+            )
+            .optional()?
+        };
+        let Some((target_display_name, target_person_id, target_is_self)) = target_row else {
+            return self.get_meeting_detail(meeting_id);
+        };
+
+        let src_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, source_label)?;
+        let tgt_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, target_label)?;
+
+        // If merging into an enrolled Person, teach their voiceprint profile the merged cluster's
+        // acoustic centroid so future calls won't split their voice again.
+        if !target_is_self {
+            if let (Some(ref pid), Some((ref vec, ref model))) = (&target_person_id, &src_vp) {
+                let _ = self.merge_person_voiceprint_centroid(pid, vec, model);
+            }
+        }
+
+        let seg_speaker_name = if target_is_self {
+            self.get_user_profile()
+                .map(|p| p.display_name)
+                .unwrap_or_else(|_| target_display_name.clone())
+        } else {
+            target_display_name.clone()
+        };
+
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE meeting_participants
+                 SET talk_time_ms = talk_time_ms + ?3,
+                     email = COALESCE(email, ?4)
+                 WHERE meeting_id = ?1 AND speaker_label = ?2",
+                params![meeting_id, target_label, src_talk_ms, src_email],
+            )?;
+            conn.execute(
+                "UPDATE transcript_segments
+                 SET speaker_label = ?3, speaker_name = ?4, person_id = ?5
+                 WHERE meeting_id = ?1 AND speaker_label = ?2",
+                params![
+                    meeting_id,
+                    source_label,
+                    target_label,
+                    seg_speaker_name,
+                    target_person_id,
+                ],
+            )?;
+            conn.execute(
+                "DELETE FROM meeting_participants
+                 WHERE meeting_id = ?1 AND speaker_label = ?2 AND is_self = 0",
+                params![meeting_id, source_label],
+            )?;
+        }
+
+        if !target_is_self {
+            if let Some((ref vec, ref model)) = Self::blend_cluster_voiceprints(tgt_vp, src_vp) {
+                let _ = self.save_meeting_participant_voiceprint_with_model(
+                    meeting_id,
+                    target_label,
+                    vec,
+                    model,
+                );
+            }
+        }
+
+        self.get_meeting_detail(meeting_id)
     }
 
     pub fn delete_person(&self, person_id: &str) -> Result<bool> {
@@ -4383,7 +4629,150 @@ mod tests {
             .expect("Neural WeSpeaker probe at ~0.65 must match Anna");
         assert_eq!(matched.0.id, "per_anna");
     }
+
+    #[test]
+    fn duplicate_speakers_auto_merge_on_same_person_and_explicit_merge() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let now = Utc::now();
+        let mid = "mtg_merge_speakers";
+        let meeting = Meeting {
+            id: mid.into(),
+            title: "Speaker Merge Test".into(),
+            calendar_event_id: None,
+            detected_app: "Microsoft Teams".into(),
+            project_tag: None,
+            started_at: now,
+            ended_at: Some(now + chrono::Duration::minutes(15)),
+            status: MeetingStatus::Completed,
+            template_id: "general".into(),
+            prep_brief: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![
+                MeetingParticipant {
+                    speaker_label: "SELF".into(),
+                    display_name: "Luka (Ich)".into(),
+                    person_id: None,
+                    email: None,
+                    is_self: true,
+                    identification_source: IdentificationSource::MicSelf,
+                    confidence: 1.0,
+                    talk_time_ms: 10_000,
+                },
+                MeetingParticipant {
+                    speaker_label: "SPK_1".into(),
+                    display_name: "Sprecher 1".into(),
+                    person_id: None,
+                    email: None,
+                    is_self: false,
+                    identification_source: IdentificationSource::UnidentifiedCluster,
+                    confidence: 0.72,
+                    talk_time_ms: 25_000,
+                },
+                MeetingParticipant {
+                    speaker_label: "SPK_2".into(),
+                    display_name: "Sprecher 2".into(),
+                    person_id: None,
+                    email: None,
+                    is_self: false,
+                    identification_source: IdentificationSource::UnidentifiedCluster,
+                    confidence: 0.70,
+                    talk_time_ms: 15_000,
+                },
+                MeetingParticipant {
+                    speaker_label: "SPK_3".into(),
+                    display_name: "Sprecher 3".into(),
+                    person_id: None,
+                    email: None,
+                    is_self: false,
+                    identification_source: IdentificationSource::UnidentifiedCluster,
+                    confidence: 0.68,
+                    talk_time_ms: 5_000,
+                },
+            ],
+            transcript_count: 0,
+            screenshare_count: 0,
+            duration_ms: Some(900_000),
+            folder_ids: vec![],
+            series_key: None,
+        };
+        store.save_meeting(&meeting).unwrap();
+
+        let mut vp1 = vec![0.0f32; EMBEDDING_DIM];
+        vp1[5] = 0.8;
+        vp1[12] = 0.6;
+        l2_normalize(&mut vp1);
+        let mut vp2 = vec![0.0f32; EMBEDDING_DIM];
+        vp2[5] = 0.6;
+        vp2[12] = 0.8;
+        l2_normalize(&mut vp2);
+        store
+            .save_meeting_participant_voiceprint_with_model(mid, "SPK_1", &vp1, VOICEPRINT_MODEL_NEURAL)
+            .unwrap();
+        store
+            .save_meeting_participant_voiceprint_with_model(mid, "SPK_2", &vp2, VOICEPRINT_MODEL_NEURAL)
+            .unwrap();
+
+        for (id, lbl, name, start, end) in [
+            ("s1", "SPK_1", "Sprecher 1", 0, 10_000),
+            ("s2", "SPK_2", "Sprecher 2", 11_000, 20_000),
+            ("s3", "SPK_3", "Sprecher 3", 21_000, 26_000),
+        ] {
+            store
+                .insert_transcript_segment(&TranscriptSegment {
+                    id: id.into(),
+                    meeting_id: mid.into(),
+                    speaker_label: lbl.into(),
+                    speaker_name: name.into(),
+                    person_id: None,
+                    channel: AudioChannel::System,
+                    start_ms: start,
+                    end_ms: end,
+                    text: format!("Beitrag von {lbl}"),
+                    confidence: 0.9,
+                })
+                .unwrap();
+        }
+
+        // 1. Assign SPK_1 and SPK_2 to the same person -> must auto-merge into ONE participant + combined talk_time + 2 voiceprint samples!
+        let p1 = store
+            .assign_speaker_identity_with_model(mid, "SPK_1", "Max Mustermann", Some("max@firma.de"), None)
+            .unwrap();
+        let p2 = store
+            .assign_speaker_identity_with_model(mid, "SPK_2", "Max Mustermann", Some("max@firma.de"), None)
+            .unwrap();
+        assert_eq!(p1.id, p2.id);
+        assert_eq!(p2.voiceprint_samples, 2);
+
+        let detail = store.get_meeting_detail(mid).unwrap().unwrap();
+        let max_parts: Vec<_> = detail
+            .meeting
+            .participants
+            .iter()
+            .filter(|p| p.person_id.as_deref() == Some(p1.id.as_str()))
+            .collect();
+        assert_eq!(max_parts.len(), 1, "Duplicate clusters for the same person must merge into 1 participant");
+        assert_eq!(max_parts[0].talk_time_ms, 40_000);
+        let max_segs: Vec<_> = detail
+            .transcript
+            .iter()
+            .filter(|s| s.speaker_label == max_parts[0].speaker_label)
+            .collect();
+        assert_eq!(max_segs.len(), 2);
+        assert!(max_segs.iter().all(|s| s.speaker_name == "Max Mustermann"));
+
+        // 2. Explicitly merge SPK_3 into SELF -> updates segment to SELF and sums talk_time into SELF
+        let merged = store.merge_meeting_speakers(mid, "SPK_3", "SELF").unwrap().unwrap();
+        assert!(!merged.meeting.participants.iter().any(|p| p.speaker_label == "SPK_3"));
+        let self_part = merged.meeting.participants.iter().find(|p| p.speaker_label == "SELF").unwrap();
+        assert_eq!(self_part.talk_time_ms, 15_000);
+        let s3 = merged.transcript.iter().find(|s| s.id == "s3").unwrap();
+        assert_eq!(s3.speaker_label, "SELF");
+    }
 }
+
 
 
 
