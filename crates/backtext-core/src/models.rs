@@ -616,6 +616,15 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatThreadSummary {
+    pub thread_id: String,
+    pub title: String,
+    pub meeting_id: Option<String>,
+    pub message_count: usize,
+    pub last_message_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrivacyRule {
     pub id: String,
     pub kind: String,
@@ -763,6 +772,8 @@ pub struct AiProviderSettings {
     pub openrouter_stt_model: String,
     #[serde(default)]
     pub nemotron_post_transcribe: bool,
+    #[serde(default)]
+    pub llm_transcript_polish: bool,
     #[serde(default = "default_stt_max_chunk_secs")]
     pub stt_max_chunk_secs: u32,
     #[serde(default = "default_stt_language")]
@@ -881,6 +892,7 @@ impl Default for AiProviderSettings {
             nemotron_model_id: default_nemotron_model_id(),
             openrouter_stt_model: default_openrouter_stt_model(),
             nemotron_post_transcribe: false,
+            llm_transcript_polish: false,
             stt_max_chunk_secs: default_stt_max_chunk_secs(),
             stt_language: default_stt_language(),
             default_meeting_template_id: default_meeting_template_id(),

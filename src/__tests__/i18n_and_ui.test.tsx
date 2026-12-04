@@ -5,8 +5,10 @@ describe('backtext i18n and formatting utilities', () => {
   it('supports German default and switchable English labels', () => {
     expect(t('de', 'statusActive')).toBe('Kontext aktiv');
     expect(t('en', 'statusActive')).toBe('Context Active');
-    expect(t('de', 'todayTitle')).toContain('Hintergrund');
-    expect(t('en', 'todayTitle')).toContain('background');
+    expect(t('de', 'today')).toBe('Heute');
+    expect(t('en', 'today')).toBe('Today');
+    expect(t('de', 'people')).toBe('Kontakte');
+    expect(t('en', 'people')).toBe('Contacts');
   });
 
   it('formats transcript and slide timestamps cleanly', () => {

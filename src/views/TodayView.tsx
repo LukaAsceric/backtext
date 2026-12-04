@@ -1,29 +1,22 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Mic,
-  Search,
   ArrowRight,
   Layers,
   Calendar,
-  CheckCircle2,
-  ShieldCheck,
+  CheckSquare,
+  Square,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
 import type {
-  ChatMessage,
-  ChatScope,
   ContextEpisode,
   DaemonTelemetry,
   Language,
   Meeting,
-  MemorySearchHit,
   PermissionStatus,
-  Recipe,
 } from '../types';
 import { t } from '../lib/i18n';
-import { RecipeChatBar } from '../components/RecipeChatBar';
-import { FormattedMarkdown } from '../components/FormattedMarkdown';
 
 interface TodayViewProps {
   lang: Language;
@@ -31,21 +24,45 @@ interface TodayViewProps {
   telemetry: DaemonTelemetry;
   meetings: Meeting[];
   episodes: ContextEpisode[];
-  recipes: Recipe[];
-  globalMessages: ChatMessage[];
-  chatScope?: { scope: ChatScope; label: string } | null;
-  onClearChatScope?: () => void;
-  streamingText?: string | null;
-  chatBusy: boolean;
   onStartAdhocMeeting: () => Promise<void>;
   onStartScheduledMeeting: (meetingId: string) => Promise<void>;
   onOpenMeeting: (meetingId: string) => void;
-  onSearchMemory: (query: string) => Promise<MemorySearchHit[]>;
-  onRunGlobalChat: (input: string, recipeSlug?: string) => Promise<void>;
+  onToggleActionItem?: (meetingId: string, actionId: string) => Promise<void>;
+  onOpenContext?: () => void;
   onRequestPermission: (kind: string) => Promise<void>;
   onRefreshPermissions: () => Promise<void>;
   onClearDemoData: () => Promise<void>;
   onSyncCalendars: () => Promise<void>;
+}
+
+function stripMarkdownToLine(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return raw
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/[#*_`>~]+/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatCompactMeetingTime(iso: string, lang: Language): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const now = new Date();
+  const isToday =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  const timeStr = dt.toLocaleTimeString(lang === 'de' ? 'de-DE' : 'en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  if (isToday) return timeStr;
+  const dateStr = dt.toLocaleDateString(lang === 'de' ? 'de-DE' : 'en-US', {
+    day: '2-digit',
+    month: '2-digit',
+  });
+  return `${dateStr} · ${timeStr}`;
 }
 
 export const TodayView: React.FC<TodayViewProps> = ({
@@ -54,34 +71,19 @@ export const TodayView: React.FC<TodayViewProps> = ({
   telemetry,
   meetings,
   episodes,
-  recipes,
-  globalMessages,
-  chatScope,
-  onClearChatScope,
-  streamingText,
-  chatBusy,
   onStartAdhocMeeting,
   onStartScheduledMeeting,
   onOpenMeeting,
-  onSearchMemory,
-  onRunGlobalChat,
+  onToggleActionItem,
+  onOpenContext,
   onRequestPermission,
   onRefreshPermissions,
   onClearDemoData,
   onSyncCalendars,
 }) => {
-  const [query, setQuery] = useState('');
-  const [hits, setHits] = useState<MemorySearchHit[] | null>(null);
-  const [searching, setSearching] = useState(false);
   const [syncingCal, setSyncingCal] = useState(false);
   const [checkingPerms, setCheckingPerms] = useState(false);
-  const chatSectionRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (chatScope && chatSectionRef.current) {
-      chatSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    }
-  }, [chatScope]);
+  const [togglingActionKey, setTogglingActionKey] = useState<string | null>(null);
 
   const missingPermissions =
     !permissions.screen_capture_granted ||
@@ -89,26 +91,75 @@ export const TodayView: React.FC<TodayViewProps> = ({
     !permissions.accessibility_granted ||
     !permissions.calendar_granted;
 
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!query.trim()) {
-      setHits(null);
-      return;
+  const todayHeading = useMemo(() => {
+    const formatted = new Date().toLocaleDateString(lang === 'de' ? 'de-DE' : 'en-US', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+    });
+    return formatted.charAt(0).toUpperCase() + formatted.slice(1);
+  }, [lang]);
+
+  // Prioritize live meetings, then upcoming scheduled meetings, then newest completed meetings
+  const focusMeetings = useMemo(() => {
+    const rank = (m: Meeting) =>
+      m.status === 'live' ? 0 : m.status === 'scheduled' ? 1 : m.status === 'candidate' ? 2 : 3;
+    return [...meetings]
+      .sort((a, b) => {
+        const rd = rank(a) - rank(b);
+        if (rd !== 0) return rd;
+        if (a.status === 'scheduled' && b.status === 'scheduled') {
+          return a.started_at.localeCompare(b.started_at);
+        }
+        return b.started_at.localeCompare(a.started_at);
+      })
+      .slice(0, 6);
+  }, [meetings]);
+
+  // Aggregate open (uncompleted) action items across meetings
+  const openActionItems = useMemo(() => {
+    const items: Array<{
+      meetingId: string;
+      meetingTitle: string;
+      actionId: string;
+      task: string;
+      owner: string;
+    }> = [];
+    const sorted = [...meetings].sort((a, b) => b.started_at.localeCompare(a.started_at));
+    for (const m of sorted) {
+      for (const act of m.action_items ?? []) {
+        if (!act.completed) {
+          items.push({
+            meetingId: m.id,
+            meetingTitle: m.title,
+            actionId: act.id,
+            task: act.task,
+            owner: act.owner,
+          });
+        }
+      }
     }
-    setSearching(true);
-    try {
-      const res = await onSearchMemory(query);
-      setHits(res);
-    } finally {
-      setSearching(false);
-    }
-  };
+    return items.slice(0, 8);
+  }, [meetings]);
+
+  const todayEpisodesCount = useMemo(() => {
+    const now = new Date();
+    const todayCount = episodes.filter((ep) => {
+      const dt = new Date(ep.ended_at);
+      return (
+        dt.getFullYear() === now.getFullYear() &&
+        dt.getMonth() === now.getMonth() &&
+        dt.getDate() === now.getDate()
+      );
+    }).length;
+    return todayCount > 0 ? todayCount : episodes.length;
+  }, [episodes]);
 
   return (
-    <div className="page-container">
+    <div className="page-container today-page-calm">
       <header className="page-header">
         <div>
-          <h1 className="page-title">{t(lang, 'todayTitle')}</h1>
+          <h1 className="page-title">{todayHeading}</h1>
           <p className="page-subtitle">{t(lang, 'todaySubtitle')}</p>
         </div>
         <div className="header-actions">
@@ -141,149 +192,83 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </div>
       </header>
 
-      {/* Onboarding Permissions, Daemon Telemetry & Clean-Start Strip */}
-      <section className="surface-sheet" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span className="pill pill-sage">
-              <ShieldCheck size={12} />
-              {telemetry.loop_running
-                ? lang === 'de'
-                  ? 'Kontext-Sensor aktiv'
-                  : 'Context Sensor Active'
-                : lang === 'de'
-                  ? 'Bereit'
-                  : 'Ready'}
-            </span>
-            {telemetry.last_window_app && (
-              <span className="mono-ts">
-                {lang === 'de' ? 'Zuletzt gesehen:' : 'Last seen:'} {telemetry.last_window_app}
+      {/* Conditional slim alert strip ONLY when permissions are missing or demo data is present */}
+      {(missingPermissions || telemetry.demo_data_present) && (
+        <section
+          className="surface-sheet today-notice-strip"
+          id="today-notice-strip"
+        >
+          {missingPermissions && (
+            <div className="today-notice-row">
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {lang === 'de'
+                  ? 'macOS Berechtigungen vervollständigen:'
+                  : 'Complete macOS permissions:'}
               </span>
-            )}
-          </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                {(
+                  [
+                    ['screen', 'ScreenCaptureKit', permissions.screen_capture_granted],
+                    ['microphone', 'Mikrofon', permissions.microphone_granted],
+                    ['accessibility', 'Bedienungshilfen', permissions.accessibility_granted],
+                    ['calendar', 'Kalender', permissions.calendar_granted],
+                  ] as const
+                ).map(([kind, label, ok]) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    className={`mini-btn ${ok ? '' : 'active-choice'}`}
+                    onClick={() => onRequestPermission(kind)}
+                  >
+                    {ok ? '✓ ' : '+ '}
+                    {label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={checkingPerms}
+                  onClick={async () => {
+                    setCheckingPerms(true);
+                    try {
+                      await onRefreshPermissions();
+                    } finally {
+                      setCheckingPerms(false);
+                    }
+                  }}
+                >
+                  <RefreshCw size={10} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                  {checkingPerms ? '…' : lang === 'de' ? 'Prüfen' : 'Re-check'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {telemetry.demo_data_present && (
-            <button
-              type="button"
-              id="clear-demo-data-btn"
-              className="mini-btn"
-              onClick={onClearDemoData}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-            >
-              <Trash2 size={11} />
-              {lang === 'de' ? 'Beispieldaten leeren & sauber starten' : 'Clear Demo Data'}
-            </button>
-          )}
-        </div>
-
-        {missingPermissions && (
-          <div
-            style={{
-              paddingTop: 10,
-              borderTop: '1px solid var(--border-subtle)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: 10,
-            }}
-          >
-            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-              {lang === 'de'
-                ? 'macOS Berechtigungen für automatische Kontexterfassung & bot-freie Meetings:'
-                : 'macOS Permissions for Ambient Capture & Bot-Free Calls:'}
-            </span>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              {(
-                [
-                  ['screen', 'ScreenCaptureKit', permissions.screen_capture_granted],
-                  ['microphone', 'Mikrofon', permissions.microphone_granted],
-                  ['accessibility', 'Bedienungshilfen', permissions.accessibility_granted],
-                  ['calendar', 'Kalender (EventKit)', permissions.calendar_granted],
-                ] as const
-              ).map(([kind, label, ok]) => (
-                <button
-                  key={kind}
-                  type="button"
-                  className={`mini-btn ${ok ? '' : 'active-choice'}`}
-                  onClick={() => onRequestPermission(kind)}
-                >
-                  {ok ? '✓ ' : '+ '}
-                  {label}
-                </button>
-              ))}
+            <div className="today-notice-row">
+              <span style={{ fontSize: 12.4, color: 'var(--text-secondary)' }}>
+                {lang === 'de'
+                  ? 'Beispieldaten sind aktiv.'
+                  : 'Sample demo data is currently loaded.'}
+              </span>
               <button
                 type="button"
+                id="clear-demo-data-btn"
                 className="mini-btn"
-                disabled={checkingPerms}
-                onClick={async () => {
-                  setCheckingPerms(true);
-                  try {
-                    await onRefreshPermissions();
-                  } finally {
-                    setCheckingPerms(false);
-                  }
-                }}
+                onClick={onClearDemoData}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
               >
-                <RefreshCw size={10} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-                {checkingPerms ? '…' : lang === 'de' ? 'Neu prüfen' : 'Re-check'}
+                <Trash2 size={11} />
+                {lang === 'de' ? 'Beispieldaten leeren' : 'Clear Demo Data'}
               </button>
             </div>
-          </div>
-        )}
-      </section>
-
-      {/* Hybrid Memory Search */}
-      <section className="surface-sheet" style={{ padding: '14px 18px' }}>
-        <form onSubmit={handleSearch} style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <Search size={17} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
-          <input
-            id="global-memory-search-input"
-            className="input-field"
-            style={{ border: 'none', padding: '4px 2px', background: 'transparent' }}
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              if (!e.target.value.trim()) setHits(null);
-            }}
-            placeholder={t(lang, 'searchPlaceholder')}
-          />
-          {query && (
-            <button type="submit" className="btn" disabled={searching}>
-              {searching ? '…' : lang === 'de' ? 'Suchen' : 'Search'}
-            </button>
           )}
-        </form>
+        </section>
+      )}
 
-        {hits && (
-          <div style={{ marginTop: 12, borderTop: '1px solid var(--border-subtle)', paddingTop: 12 }}>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-              {hits.length}{' '}
-              {lang === 'de'
-                ? 'Treffer (Hybrid BM25 + Vektor-RRF)'
-                : 'results (Hybrid BM25 + Vector RRF)'}
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {hits.map((h) => (
-                <div key={h.id} className="transcript-row">
-                  <div className="transcript-meta">
-                    <span style={{ fontWeight: 600 }}>{h.title}</span>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                      <span className="pill pill-sage">{h.source_kind}</span>
-                      <span className="mono-ts">{Math.round(h.score * 100)}% Match</span>
-                    </div>
-                  </div>
-                  <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{h.snippet}</div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </section>
-
-      <div className="two-col-grid">
-        {/* Upcoming, Live & Recent Meetings with Pre-Meeting Briefs */}
-        <section className="surface-sheet">
+      {/* Calm 2-Column Focus Grid: Compact Meetings (Left) + Open Action Items & Context Link (Right) */}
+      <div className="today-focus-grid">
+        <section className="surface-sheet" id="today-meetings-card">
           <h2 className="section-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <Calendar size={15} />
@@ -292,169 +277,185 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <span className="mono-ts">{meetings.length}</span>
           </h2>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {meetings.length === 0 && (
-              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                {lang === 'de'
-                  ? 'Noch keine Meetings aufgezeichnet. Starte ein Ad-hoc Meeting oder synchronisiere deinen Kalender.'
-                  : 'No meetings yet. Start an ad-hoc call or sync your calendar.'}
-              </div>
-            )}
-            {meetings.slice(0, 4).map((m) => (
-              <div
-                key={m.id}
-                style={{
-                  padding: '14px 15px',
-                  borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--border-subtle)',
-                  background: 'var(--bg-surface-subtle)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start' }}>
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 14.5 }}>{m.title}</div>
-                    <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                      {m.detected_app} · {m.participants.map((p) => p.display_name).join(', ')}
-                    </div>
-                  </div>
-                  <span
-                    className={`pill ${
-                      m.status === 'live'
-                        ? 'pill-terracotta'
-                        : m.status === 'scheduled'
-                          ? 'pill-ochre'
-                          : 'pill-sage'
-                    }`}
-                  >
-                    {m.status === 'live'
-                      ? 'LIVE'
-                      : m.status === 'scheduled'
-                        ? lang === 'de'
-                          ? 'Geplant'
-                          : 'Scheduled'
-                        : lang === 'de'
-                          ? 'Aufgezeichnet'
-                          : 'Recorded'}
-                  </span>
-                </div>
-
-                {(m.prep_brief || m.executive_summary) && (
+          {focusMeetings.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)', padding: '6px 0' }}>
+              {lang === 'de'
+                ? 'Noch keine Meetings vorhanden. Starte ein neues Meeting oder gleiche deinen Kalender ab.'
+                : 'No meetings yet. Start a new meeting or sync your calendar.'}
+            </div>
+          ) : (
+            <div className="today-meeting-list">
+              {focusMeetings.map((m) => {
+                const preview = stripMarkdownToLine(
+                  m.status === 'scheduled'
+                    ? m.prep_brief
+                    : m.executive_summary || m.prep_brief,
+                );
+                const timeLabel = formatCompactMeetingTime(m.started_at, lang);
+                const participantCount = m.participants.length;
+                return (
                   <div
-                    style={{
-                      fontSize: 12.8,
-                      color: 'var(--text-secondary)',
-                      background: 'var(--bg-surface)',
-                      padding: '9px 11px',
-                      borderRadius: 6,
-                      border: '1px solid var(--border-subtle)',
+                    key={m.id}
+                    className="today-meeting-row"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onOpenMeeting(m.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onOpenMeeting(m.id);
+                      }
                     }}
                   >
-                    <FormattedMarkdown
-                      text={(m.status === 'scheduled' ? m.prep_brief : m.executive_summary || m.prep_brief) ?? ''}
-                    />
-                  </div>
-                )}
+                    <div className="today-meeting-main">
+                      <div className="today-meeting-top">
+                        {timeLabel && <span className="mono-ts">{timeLabel}</span>}
+                        <span
+                          className={`pill ${
+                            m.status === 'live'
+                              ? 'pill-terracotta'
+                              : m.status === 'scheduled'
+                                ? 'pill-ochre'
+                                : 'pill-sage'
+                          }`}
+                        >
+                          {m.status === 'live'
+                            ? 'LIVE'
+                            : m.status === 'scheduled'
+                              ? lang === 'de'
+                                ? 'Geplant'
+                                : 'Scheduled'
+                              : lang === 'de'
+                                ? 'Aufgezeichnet'
+                                : 'Recorded'}
+                        </span>
+                        {m.detected_app && (
+                          <span className="mono-ts">{m.detected_app}</span>
+                        )}
+                        {participantCount > 0 && (
+                          <span className="mono-ts">
+                            · {participantCount}{' '}
+                            {participantCount === 1
+                              ? lang === 'de'
+                                ? 'Teilnehmer'
+                                : 'person'
+                              : lang === 'de'
+                                ? 'Teilnehmer'
+                                : 'people'}
+                          </span>
+                        )}
+                      </div>
 
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
-                  <span className="mono-ts">
-                    {m.transcript_count} {lang === 'de' ? 'Segmente' : 'Segments'} · {m.screenshare_count} Screens · {m.action_items.length} Actions
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {m.status === 'scheduled' && (
-                      <button
-                        type="button"
-                        className="btn btn-recording"
-                        style={{ padding: '5px 10px', fontSize: 12 }}
-                        onClick={() => onStartScheduledMeeting(m.id)}
-                      >
-                        <Mic size={13} />
-                        {m.transcript_count > 0 ? t(lang, 'resumeRecording') : t(lang, 'startBotFree')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ padding: '5px 10px', fontSize: 12 }}
-                      onClick={() => onOpenMeeting(m.id)}
+                      <div className="today-meeting-title">{m.title}</div>
+
+                      {preview && <div className="today-meeting-preview">{preview}</div>}
+                    </div>
+
+                    <div
+                      className="today-meeting-actions"
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      {t(lang, 'openWorkspace')}
-                      <ArrowRight size={13} />
-                    </button>
+                      {m.status === 'scheduled' && (
+                        <button
+                          type="button"
+                          className="btn btn-recording"
+                          style={{ padding: '5px 10px', fontSize: 12 }}
+                          onClick={() => onStartScheduledMeeting(m.id)}
+                        >
+                          <Mic size={12} />
+                          {m.transcript_count > 0
+                            ? t(lang, 'resumeRecording')
+                            : t(lang, 'startBotFree')}
+                        </button>
+                      )}
+                      <span className="today-row-arrow" aria-hidden="true">
+                        <ArrowRight size={14} />
+                      </span>
+                    </div>
                   </div>
-                </div>
-              </div>
-            ))}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
 
-        {/* Compacted Ambient Work Episodes */}
-        <section className="surface-sheet">
+        <section className="surface-sheet today-actions-card" id="today-actions-card">
           <h2 className="section-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <Layers size={15} />
-              {t(lang, 'recentEpisodes')}
+              <CheckSquare size={15} />
+              {lang === 'de' ? 'Offene Aufgaben' : 'Open Action Items'}
             </span>
-            <span className="pill pill-sage">Auto-Filtered</span>
+            <span className="mono-ts">{openActionItems.length}</span>
           </h2>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-            {episodes.length === 0 && (
-              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+          {openActionItems.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)', padding: '6px 0' }}>
+              {lang === 'de'
+                ? 'Alles erledigt – keine offenen Action Items aus deinen letzten Meetings.'
+                : 'All clear — no open action items from your recent meetings.'}
+            </div>
+          ) : (
+            <div className="today-action-list">
+              {openActionItems.map((item) => {
+                const key = `${item.meetingId}:${item.actionId}`;
+                const busy = togglingActionKey === key;
+                return (
+                  <div key={key} className="today-action-row">
+                    <button
+                      type="button"
+                      className="today-action-check"
+                      disabled={busy || !onToggleActionItem}
+                      title={lang === 'de' ? 'Als erledigt markieren' : 'Mark complete'}
+                      onClick={async () => {
+                        if (!onToggleActionItem) return;
+                        setTogglingActionKey(key);
+                        try {
+                          await onToggleActionItem(item.meetingId, item.actionId);
+                        } finally {
+                          setTogglingActionKey(null);
+                        }
+                      }}
+                    >
+                      <Square size={15} />
+                    </button>
+                    <div className="today-action-body">
+                      <div className="today-action-text">{item.task}</div>
+                      <div className="today-action-meta">
+                        {item.owner && <span className="mono-ts">{item.owner}</span>}
+                        <button
+                          type="button"
+                          className="today-action-meeting-link"
+                          onClick={() => onOpenMeeting(item.meetingId)}
+                        >
+                          {item.meetingTitle}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Subtle single-line bridge to Context Memory instead of duplicating full episode cards */}
+          <div className="today-context-footer">
+            <button
+              type="button"
+              id="today-open-context-btn"
+              className="today-context-link"
+              onClick={onOpenContext}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                <Layers size={14} />
                 {lang === 'de'
-                  ? 'Der Hintergrund-Daemon verdichtet deine aktiven Fenster automatisch zu Episoden.'
-                  : 'The background daemon automatically compacts active work into episodes.'}
-              </div>
-            )}
-            {episodes.slice(0, 5).map((ep) => (
-              <div key={ep.id} className="transcript-row">
-                <div className="transcript-meta">
-                  <span style={{ fontWeight: 600, fontSize: 13.5 }}>{ep.title}</span>
-                  <span className="mono-ts">
-                    {new Date(ep.ended_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </div>
-                <div style={{ fontSize: 12.8, color: 'var(--text-secondary)' }}>{ep.summary}</div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 3 }}>
-                  {ep.project_tag && (
-                    <span className="pill pill-sage">
-                      <CheckCircle2 size={11} />
-                      {ep.project_tag}
-                    </span>
-                  )}
-                  {ep.primary_apps.map((app) => (
-                    <span key={app} className="pill pill-neutral">
-                      {app}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
+                  ? `${todayEpisodesCount} ${todayEpisodesCount === 1 ? 'Arbeits-Episode' : 'Arbeits-Episoden'} im Kontext-Gedächtnis`
+                  : `${todayEpisodesCount} ${todayEpisodesCount === 1 ? 'work episode' : 'work episodes'} in Context Memory`}
+              </span>
+              <ArrowRight size={13} />
+            </button>
           </div>
         </section>
       </div>
-
-      {/* Workspace-wide Chat & Multi-Meeting / Folder / Person Scoped Chat */}
-      <section ref={chatSectionRef} className="surface-sheet">
-        <RecipeChatBar
-          lang={lang}
-          scopeFilter="all"
-          scopeChip={
-            chatScope && onClearChatScope
-              ? { label: chatScope.label, onClear: onClearChatScope }
-              : null
-          }
-          autoFocus={Boolean(chatScope)}
-          recipes={recipes}
-          messages={globalMessages}
-          onOpenMeeting={onOpenMeeting}
-          streamingText={streamingText}
-          busy={chatBusy}
-          onExecute={onRunGlobalChat}
-        />
-      </section>
     </div>
   );
 };

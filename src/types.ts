@@ -286,6 +286,14 @@ export interface ChatMessage {
   created_at: string;
 }
 
+export interface ChatThreadSummary {
+  thread_id: string;
+  title: string;
+  meeting_id: string | null;
+  message_count: number;
+  last_message_at: string;
+}
+
 export interface MeetingNoteRevision {
   id: string;
   meeting_id: string;
@@ -423,6 +431,7 @@ export interface AiProviderSettings {
   nemotron_model_id?: string;
   openrouter_stt_model?: string;
   nemotron_post_transcribe?: boolean;
+  llm_transcript_polish?: boolean;
   stt_max_chunk_secs: number;
   stt_language?: 'profile' | 'de' | 'en' | 'auto' | string;
   llm_provider: string;
