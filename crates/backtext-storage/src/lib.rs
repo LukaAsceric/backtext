@@ -3409,6 +3409,63 @@ impl StorageEngine {
         self.insert_transcript_segments_batch(std::slice::from_ref(seg))
     }
 
+    /// Updates only the text of existing transcript segments (preserving IDs, speakers, channels,
+    /// timestamps, and voiceprint assignments) and refreshes their hybrid search index entries.
+    pub fn update_transcript_segment_texts(
+        &self,
+        meeting_id: &str,
+        updates: &[(String, String)],
+    ) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now();
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut updated_count = 0usize;
+        for (seg_id, new_text) in updates {
+            let trimmed = new_text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let meta: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT speaker_name, start_ms, text FROM transcript_segments
+                     WHERE id = ?1 AND meeting_id = ?2",
+                    params![seg_id, meeting_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((speaker_name, start_ms, prev_text)) = meta {
+                if prev_text.trim() == trimmed {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE transcript_segments SET text = ?1 WHERE id = ?2 AND meeting_id = ?3",
+                    params![trimmed, seg_id, meeting_id],
+                )?;
+                index_memory_document_in_conn(
+                    &tx,
+                    &format!("transcript:{seg_id}"),
+                    "transcript",
+                    &format!("{speaker_name} (Meeting-Zitat)"),
+                    trimmed,
+                    &format!("{speaker_name}: {trimmed}"),
+                    now,
+                    None,
+                    &serde_json::json!({
+                        "meeting_id": meeting_id,
+                        "speaker": speaker_name,
+                        "start_ms": start_ms.max(0) as u64
+                    }),
+                )?;
+                updated_count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated_count)
+    }
+
     pub fn insert_screenshare_frame(&self, frame: &ScreenShareFrame) -> Result<()> {
         {
             let conn = self.conn.lock();
@@ -4071,6 +4128,77 @@ impl StorageEngine {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(msgs)
+    }
+
+    pub fn list_chat_threads(&self, limit: usize) -> Result<Vec<ChatThreadSummary>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "WITH grouped AS (
+                SELECT
+                    thread_id,
+                    MAX(meeting_id) AS meeting_id,
+                    COUNT(*) AS msg_count,
+                    MAX(created_at) AS last_at
+                FROM chat_messages
+                GROUP BY thread_id
+             )
+             SELECT
+                g.thread_id,
+                g.meeting_id,
+                g.msg_count,
+                g.last_at,
+                (
+                    SELECT u.content FROM chat_messages u
+                    WHERE u.thread_id = g.thread_id AND u.role = 'user'
+                    ORDER BY u.created_at ASC LIMIT 1
+                ) AS first_user_msg,
+                m.title AS meeting_title
+             FROM grouped g
+             LEFT JOIN meetings m ON m.id = g.meeting_id
+             ORDER BY g.last_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |row| {
+                let thread_id: String = row.get(0)?;
+                let meeting_id: Option<String> = row.get(1)?;
+                let msg_count: i64 = row.get(2)?;
+                let last_at: String = row.get(3)?;
+                let first_user_msg: Option<String> = row.get(4)?;
+                let meeting_title: Option<String> = row.get(5)?;
+                let raw_title = if let Some(mt) = meeting_title.filter(|s| !s.trim().is_empty()) {
+                    mt
+                } else if let Some(um) = first_user_msg.filter(|s| !s.trim().is_empty()) {
+                    let clean: String = um.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if clean.chars().count() > 54 {
+                        format!("{}…", clean.chars().take(54).collect::<String>())
+                    } else {
+                        clean
+                    }
+                } else if thread_id == "global:workspace" {
+                    "Workspace".to_string()
+                } else {
+                    thread_id.clone()
+                };
+                Ok(ChatThreadSummary {
+                    thread_id,
+                    title: raw_title,
+                    meeting_id,
+                    message_count: msg_count.max(0) as usize,
+                    last_message_at: parse_dt(&last_at),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_chat_thread(&self, thread_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM chat_messages WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------

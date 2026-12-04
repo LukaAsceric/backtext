@@ -1111,18 +1111,18 @@ pub async fn download_nemotron_model(
 
 /// Returns `(ready, human_status)` describing which live STT engine will transcribe recorded audio.
 pub fn stt_readiness_status(settings: &AiProviderSettings, vault: &SecretVault) -> (bool, String) {
-    let post_suffix = if settings.nemotron_post_transcribe
-        && settings.stt_provider != "openrouter_nemotron"
-        && vault.has_secret(KEY_OPENROUTER)
-    {
-        " + Nemotron 30B Nachbearbeitung"
+    let post_suffix = if settings.llm_transcript_polish {
+        " + KI-Transkript-Korrektur"
     } else {
         ""
     };
 
     match settings.stt_provider.as_str() {
         "openrouter_nemotron" if vault.has_secret(KEY_OPENROUTER) => {
-            return (true, "OpenRouter: Nemotron 3.5 Transcribe (30B)".into());
+            return (
+                true,
+                format!("OpenRouter: Nemotron 3.5 Transcribe (30B){post_suffix}"),
+            );
         }
         "local_nemotron" | "local_whisper" => {
             let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
@@ -2156,13 +2156,17 @@ mod tests {
         assert!(ready);
         assert!(label.contains("Nemotron 3.5 Transcribe"));
 
-        // Post-transcribe badge appears when paired with a non-openrouter provider
-        vault.set_secret(KEY_DEEPGRAM, "dg-test-key").unwrap();
+        // Post-meeting LLM transcript polish badge works independently of OpenRouter
+        let dg_only_vault = SecretVault::open_ephemeral();
+        dg_only_vault.set_secret(KEY_DEEPGRAM, "dg-test-key").unwrap();
         cfg.stt_provider = "deepgram".into();
-        cfg.nemotron_post_transcribe = true;
-        let (ready2, label2) = stt_readiness_status(&cfg, &vault);
+        cfg.llm_transcript_polish = true;
+        let (ready2, label2) = stt_readiness_status(&cfg, &dg_only_vault);
         assert!(ready2);
-        assert!(label2.contains("Nemotron 30B Nachbearbeitung"), "label was: {label2}");
+        assert!(
+            label2.contains("KI-Transkript-Korrektur"),
+            "label was: {label2}"
+        );
 
         // Empty vault + local Fluid Speech Pro surfaces specific model hint
         let empty_vault = SecretVault::open_ephemeral();

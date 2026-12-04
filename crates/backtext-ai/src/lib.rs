@@ -757,6 +757,134 @@ impl HybridAiEngine {
         Ok(out)
     }
 
+    /// Post-meeting transcript correction pass using the user's configured standard LLM provider
+    /// (Anthropic, OpenAI, Gemini, OpenRouter, PrimaLabs, Ollama, or local CLI) — zero audio upload.
+    /// Fixes speech recognition mistakes, domain glossary terms, participant/company names,
+    /// capitalization, and punctuation while strictly preserving segment IDs, speaker labels,
+    /// and timestamps.
+    pub async fn polish_meeting_transcript(
+        &self,
+        storage: &StorageEngine,
+        meeting_id: &str,
+    ) -> Result<usize> {
+        let ai_settings = storage.get_ai_settings()?;
+        if !ai_settings.llm_transcript_polish {
+            return Ok(0);
+        }
+        let Some(detail) = storage.get_meeting_detail(meeting_id)? else {
+            return Ok(0);
+        };
+        if detail.transcript.is_empty() {
+            return Ok(0);
+        }
+
+        let profile = storage.get_user_profile()?;
+        let vocab = storage.list_vocabulary()?;
+        let persons = storage.list_persons().unwrap_or_default();
+
+        let mut glossary_items: Vec<String> = vocab
+            .iter()
+            .take(80)
+            .map(|v| {
+                if v.category.trim().is_empty() {
+                    v.term.clone()
+                } else {
+                    format!("{} ({})", v.term, v.category)
+                }
+            })
+            .collect();
+        for p in &detail.meeting.participants {
+            let name = p.display_name.trim();
+            if !name.is_empty() && !glossary_items.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+                glossary_items.push(name.to_string());
+            }
+            if let Some(pid) = p.person_id.as_deref() {
+                if let Some(person) = persons.iter().find(|x| x.id == pid) {
+                    if let Some(comp) = person.company.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                        if !glossary_items.iter().any(|g| g.eq_ignore_ascii_case(comp)) {
+                            glossary_items.push(comp.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let lang_code = profile.preferred_output_language.as_code();
+        let sys_prompt = format!(
+            "Du bist ein präziser Transkript-Korrektor für Meeting-Aufzeichnungen.\n\
+             Aufgabe: Korrigiere ausschließlich offensichtliche Spracherkennungsfehler (Hörfehler), \
+             Fachbegriffe aus dem Glossar, Personen-/Firmennamen, Groß-/Kleinschreibung und Zeichensetzung.\n\
+             STRIKTE REGELN:\n\
+             1. Verändere NIEMALS Bedeutung, Sprache, Sprecher oder Reihenfolge.\n\
+             2. Fasse NICHTS zusammen, lasse KEINE Segmente weg, füge KEINE neuen Aussagen hinzu.\n\
+             3. Gib AUSSCHLIESSLICH ein gültiges JSON-Array im Format [{{\"i\":0,\"text\":\"...\"}}] zurück – ohne Markdown-Erklärung.\n\
+             Meeting: {}\n\
+             Sprache: {}\n\
+             Glossar & Namen: {}",
+            detail.meeting.title,
+            lang_code,
+            glossary_items.join(", ")
+        );
+
+        let mut all_updates: Vec<(String, String)> = Vec::new();
+        const BATCH_MAX_SEGMENTS: usize = 35;
+        const BATCH_MAX_CHARS: usize = 6_000;
+
+        let mut cursor = 0usize;
+        while cursor < detail.transcript.len() {
+            let mut batch_end = cursor;
+            let mut char_sum = 0usize;
+            while batch_end < detail.transcript.len() && (batch_end - cursor) < BATCH_MAX_SEGMENTS {
+                let len = detail.transcript[batch_end].text.chars().count();
+                if batch_end > cursor && char_sum + len > BATCH_MAX_CHARS {
+                    break;
+                }
+                char_sum += len;
+                batch_end += 1;
+            }
+            let slice = &detail.transcript[cursor..batch_end];
+            let originals: Vec<&str> = slice.iter().map(|s| s.text.as_str()).collect();
+            let user_prompt = slice
+                .iter()
+                .enumerate()
+                .map(|(idx, seg)| {
+                    format!(
+                        "[{}] ({}): {}",
+                        idx,
+                        seg.speaker_name,
+                        seg.text.replace('\n', " ").trim()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let outcome = providers::stream_completion(
+                &self.http,
+                &ai_settings,
+                storage.secrets(),
+                &sys_prompt,
+                &user_prompt,
+                None,
+            )
+            .await;
+
+            if let Some((raw_json, _provider)) = outcome.result {
+                for (local_idx, cleaned) in parse_polished_transcript_batch(&raw_json, &originals) {
+                    let seg = &slice[local_idx];
+                    if cleaned.trim() != seg.text.trim() {
+                        all_updates.push((seg.id.clone(), cleaned));
+                    }
+                }
+            }
+            cursor = batch_end;
+        }
+
+        if all_updates.is_empty() {
+            return Ok(0);
+        }
+        storage.update_transcript_segment_texts(meeting_id, &all_updates)
+    }
+
     /// Executes a contextual chat prompt or `/` Recipe with live token streaming over `EventBus`.
     pub async fn run_chat_or_recipe_streaming(
         &self,
@@ -788,6 +916,30 @@ impl HybridAiEngine {
         explicit_recipe_slug: Option<&str>,
         scope: Option<ChatScope>,
     ) -> Result<ChatMessage> {
+        self.run_chat_or_recipe_with_thread_streaming(
+            storage,
+            events,
+            meeting_id,
+            user_input,
+            explicit_recipe_slug,
+            scope,
+            None,
+        )
+        .await
+    }
+
+    /// Executes a contextual chat prompt or `/` Recipe with optional explicit `thread_id_override`
+    /// so the Unified Command & Chat Dock can maintain clean multi-thread conversations.
+    pub async fn run_chat_or_recipe_with_thread_streaming(
+        &self,
+        storage: &StorageEngine,
+        events: Option<&EventBus>,
+        meeting_id: Option<&str>,
+        user_input: &str,
+        explicit_recipe_slug: Option<&str>,
+        scope: Option<ChatScope>,
+        thread_id_override: Option<&str>,
+    ) -> Result<ChatMessage> {
         let profile = storage.get_user_profile()?;
         let vocab = storage.list_vocabulary()?;
         let prefs = storage.list_learned_preferences()?;
@@ -816,9 +968,16 @@ impl HybridAiEngine {
             s.folder_id.is_some() || s.person_id.is_some() || !s.meeting_ids.is_empty()
         }).unwrap_or(false);
 
-        let thread_id = match meeting_id {
-            Some(mid) if !scope_is_multi => format!("meeting:{mid}"),
-            _ => "global:workspace".to_string(),
+        let thread_id = if let Some(explicit) = thread_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            explicit.to_string()
+        } else {
+            match meeting_id {
+                Some(mid) if !scope_is_multi => format!("meeting:{mid}"),
+                _ => "global:workspace".to_string(),
+            }
         };
 
         let user_msg = ChatMessage {
@@ -1715,6 +1874,58 @@ fn synthesize_local_assistant_reply(
     response
 }
 
+/// Parses a JSON array `[{"i": 0, "text": "..."}]` returned by an LLM transcript polish pass.
+/// Handles markdown code fences or prose wrappers and guards against empty or runaway edits so
+/// the original local transcript is never damaged.
+pub fn parse_polished_transcript_batch(raw: &str, originals: &[&str]) -> Vec<(usize, String)> {
+    let trimmed = raw.trim();
+    let json_slice = if let (Some(start), Some(end)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if end > start {
+            &trimmed[start..=end]
+        } else {
+            return Vec::new();
+        }
+    } else {
+        return Vec::new();
+    };
+
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json_slice)
+    else {
+        return Vec::new();
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(idx) = item.get("i").and_then(|v| v.as_u64()).map(|v| v as usize) else {
+            continue;
+        };
+        if idx >= originals.len() || !seen.insert(idx) {
+            continue;
+        }
+        let Some(text) = item.get("text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let orig_chars = originals[idx].trim().chars().count().max(1);
+        let new_chars = cleaned.chars().count();
+        // Guard against accidental summarization/deletion or hallucinated expansion
+        let ratio_ok = if orig_chars <= 40 {
+            new_chars <= 140
+        } else {
+            let ratio = (new_chars as f64) / (orig_chars as f64);
+            (0.4..=2.2).contains(&ratio)
+        };
+        if ratio_ok {
+            out.push((idx, cleaned.to_string()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1888,5 +2099,63 @@ mod tests {
         );
         assert!(stripped.contains("[Bild: Diagramm]"));
         assert!(!stripped.contains("data:image/jpeg"));
+    }
+
+    #[tokio::test]
+    async fn transcript_polish_parser_guards_edits_and_custom_chat_threads_list_cleanly() {
+        let originals = [
+            "wir nutzen we speaker resnet vierunddreißig und back text",
+            "das ist ein sehr langer absatz über unsere produktarchitektur und das quartalsbudget für das nächste jahr",
+        ];
+        let raw = r#"```json
+        [
+          {"i": 0, "text": "Wir nutzen WeSpeaker ResNet34 und backtext."},
+          {"i": 1, "text": "Kurz."},
+          {"i": 99, "text": "Out of bounds"}
+        ]
+        ```"#;
+        let parsed = parse_polished_transcript_batch(raw, &originals);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, 0);
+        assert_eq!(parsed[0].1, "Wir nutzen WeSpeaker ResNet34 und backtext.");
+
+        // Verify storage atomic update preserves speaker/timestamps and custom chat threads work
+        let store = StorageEngine::open_in_memory().unwrap();
+        let detail = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+        let first_seg = detail.transcript[0].clone();
+        let changed = store
+            .update_transcript_segment_texts(
+                "mtg_arch_sync",
+                &[(first_seg.id.clone(), "Korrigierter Fachbegriff: ScreenCaptureKit.".into())],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let updated = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+        assert_eq!(updated.transcript[0].id, first_seg.id);
+        assert_eq!(updated.transcript[0].speaker_label, first_seg.speaker_label);
+        assert_eq!(updated.transcript[0].start_ms, first_seg.start_ms);
+        assert_eq!(
+            updated.transcript[0].text,
+            "Korrigierter Fachbegriff: ScreenCaptureKit."
+        );
+
+        let engine = HybridAiEngine::new();
+        let reply = engine
+            .run_chat_or_recipe_with_thread_streaming(
+                &store,
+                None,
+                None,
+                "Was steht heute an?",
+                None,
+                None,
+                Some("chat:test_thread_1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.thread_id, "chat:test_thread_1");
+        let threads = store.list_chat_threads(20).unwrap();
+        assert!(threads.iter().any(|t| t.thread_id == "chat:test_thread_1" && t.message_count >= 2));
+        store.delete_chat_thread("chat:test_thread_1").unwrap();
+        assert!(store.list_chat_messages("chat:test_thread_1").unwrap().is_empty());
     }
 }

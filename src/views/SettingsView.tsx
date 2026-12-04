@@ -1345,46 +1345,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
 
-                {/* Optional Nemotron 30B Post-Recording Studio Pass */}
-                {aiForm.stt_provider !== 'openrouter_nemotron' && (
-                  <label
-                    htmlFor="nemotron-post-transcribe-toggle"
-                    id="nemotron-post-transcribe-card"
-                    className="settings-toggle-row"
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                        <strong style={{ fontSize: 12.6 }}>
+                {/* Optional Provider-Agnostic LLM Post-Recording Transcript Polish */}
+                {(() => {
+                  const providerLabels: Record<string, string> = {
+                    hybrid_auto: lang === 'de' ? 'Standard-KI' : 'Default AI',
+                    claude_cli: 'Claude CLI',
+                    codex_cli: 'Codex CLI',
+                    antigravity_cli: 'Antigravity CLI',
+                    openrouter: 'OpenRouter',
+                    primalabs: 'PrimaLabs',
+                    anthropic: 'Anthropic',
+                    openai: 'OpenAI',
+                    gemini: 'Gemini',
+                    local_ollama: 'Ollama',
+                  };
+                  const p = aiForm.llm_provider || 'hybrid_auto';
+                  const hasAnyKey =
+                    aiForm.openrouter_api_key_set ||
+                    aiForm.anthropic_api_key_set ||
+                    aiForm.openai_api_key_set ||
+                    aiForm.gemini_api_key_set ||
+                    aiForm.primalabs_api_key_set;
+                  const llmReady =
+                    p === 'local_ollama' ||
+                    p === 'claude_cli' ||
+                    p === 'codex_cli' ||
+                    p === 'antigravity_cli' ||
+                    (p === 'openrouter' && aiForm.openrouter_api_key_set) ||
+                    (p === 'anthropic' && aiForm.anthropic_api_key_set) ||
+                    (p === 'openai' && aiForm.openai_api_key_set) ||
+                    (p === 'gemini' && aiForm.gemini_api_key_set) ||
+                    (p === 'primalabs' && aiForm.primalabs_api_key_set) ||
+                    (p === 'hybrid_auto' && hasAnyKey);
+                  const providerLabel = providerLabels[p] || p;
+                  return (
+                    <label
+                      htmlFor="llm-transcript-polish-toggle"
+                      id="llm-transcript-polish-card"
+                      className="settings-toggle-row"
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 12.6 }}>
+                            {lang === 'de'
+                              ? 'KI-Transkript-Korrektur nach Meeting-Ende'
+                              : 'AI Transcript Polish after Meeting'}
+                          </strong>
+                          <span className={`pill ${llmReady ? 'pill-sage' : 'pill-neutral'}`}>
+                            {llmReady
+                              ? `${providerLabel} ${lang === 'de' ? 'bereit' : 'ready'}`
+                              : lang === 'de'
+                                ? 'KI-Provider nötig'
+                                : 'AI provider required'}
+                          </span>
+                        </div>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
                           {lang === 'de'
-                            ? 'Nemotron 3.5 Nachbearbeitung nach Meeting-Ende (30B · OpenRouter)'
-                            : 'Nemotron 3.5 Post-Recording Pass (30B · OpenRouter)'}
-                        </strong>
-                        <span
-                          className={`pill ${
-                            aiForm.openrouter_api_key_set ? 'pill-sage' : 'pill-neutral'
-                          }`}
-                        >
-                          {aiForm.openrouter_api_key_set
-                            ? 'OpenRouter bereit'
-                            : 'OpenRouter Key nötig'}
-                        </span>
+                            ? 'Korrigiert nach Aufnahmeende Fachbegriffe, Namen, Zeichensetzung und Hörfehler im Transkript über dein konfiguriertes Standard-LLM (inkl. Fachglossar, ohne Audio-Upload).'
+                            : 'Refines glossary terms, speaker names, punctuation, and recognition typos after stopping using your configured default LLM (no audio upload).'}
+                        </div>
                       </div>
-                      <div className="mono-ts" style={{ marginTop: 2 }}>
-                        {lang === 'de'
-                          ? 'Live lokal transkribieren — nach Aufnahmeende veredelt Nemotron 30B das gesamte Audio inkl. Fachglossar (~6 ct/Std.).'
-                          : 'Transcribe locally live, then refine full audio with Nemotron 30B + glossary after stopping.'}
-                      </div>
-                    </div>
-                    <input
-                      id="nemotron-post-transcribe-toggle"
-                      type="checkbox"
-                      checked={Boolean(aiForm.nemotron_post_transcribe)}
-                      onChange={(e) =>
-                        void saveAiPatch({ nemotron_post_transcribe: e.target.checked })
-                      }
-                    />
-                  </label>
-                )}
+                      <input
+                        id="llm-transcript-polish-toggle"
+                        type="checkbox"
+                        checked={Boolean(aiForm.llm_transcript_polish)}
+                        onChange={(e) =>
+                          void saveAiPatch({ llm_transcript_polish: e.target.checked })
+                        }
+                      />
+                    </label>
+                  );
+                })()}
               </section>
 
               <section className="surface-sheet settings-card" id="settings-nemotron-local-card">

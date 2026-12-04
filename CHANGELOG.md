@@ -2,6 +2,13 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.5 — Ruhige Heute-Ansicht, einheitliche Kontakte, Unified KI-Dock (⌘K) & LLM-Transkript-Korrektur
+
+- **Entschlackte „Heute“-Ansicht:** Doppelte Sensor-Statusbox, separate Suchkarte und unterer Chat-Block wurden entfernt. Die Startseite fokussiert sich jetzt ruhig auf kompakte, anklickbare Meeting-Zeilen, direkt abhakbare offene Action Items und einen dezenten Link ins *Kontext-Gedächtnis*.
+- **Vereinfachte & einheitliche „Kontakte“-Ansicht:** Sidebar und Seitentitel heißen durchgehend **Kontakte** (EN: *Contacts*). Die bisherigen Tabs (`Personen`, `Firmen`, `Projekte`) wurden durch eine einzige, direkt nach Firma gruppierte und durchsuchbare Liste ersetzt — mit direktem Personen- und Firmen-Dossier rechts.
+- **Übergreifendes Unified KI- & Such-Dock (`⌘K`):** Ein einziges schwebendes Bottom-Dock ersetzt den separaten Chat auf *Heute* sowie die untere Leiste in *Meetings* und teilt sich Design & Bedienung 1:1 mit dem systemweiten Hover-Assistenten. Es erkennt automatisch den aktuellen Kontext (`Meeting`, `Person`, `Firma` oder `Workspace`), vereint KI-Chat (`/rewrite`, *In KI-Notizen übernehmen*, Multi-Thread-Verlauf) mit der lokalen Hybrid-Suche und öffnet Personen-, Firmen- oder Ordner-Chats direkt über der aktuellen Seite ohne Seitenwechsel.
+- **Provider-unabhängige LLM-Transkript-Korrektur nach Meeting-Ende:** Ersetzt die OpenRouter-/Nemotron-30B-Nachbearbeitung durch eine optionale **KI-Transkript-Korrektur**, die nach der Diarisierung und vor der Zusammenfassung über dein ohnehin konfiguriertes Standard-LLM (Anthropic, OpenAI, Gemini, OpenRouter, PrimaLabs, Ollama oder CLI) läuft — inkl. Fachglossar & Teilnehmernamen, ohne Audio-Upload und unter vollständigem Erhalt aller Sprecher-Zuordnungen und Zeitstempel.
+
 ## v1.8.4 — 1-Klick-Rückgängig für Sprecher-Merges, Abschnitts-Zuordnung & Stimmprofil-Reset
 
 - **1-Klick-„Rückgängig“ für Sprecher-Merges:** Vor jedem manuellen Zusammenführen sowie vor jedem automatischen Namens-Merge speichert backtext einen vollständigen Vorher-Snapshot (Teilnehmer, alle ursprünglichen Transkript-Zuordnungen, Cluster-Stimmprofile und Personen-Voiceprint). Ein versehentlicher Merge lässt sich sowohl direkt im **Teilnehmer-Popover** als auch oben im **Transkript-Tab** jederzeit verlustfrei rückgängig machen.

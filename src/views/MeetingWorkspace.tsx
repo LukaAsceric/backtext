@@ -41,11 +41,9 @@ import type {
   MeetingNoteRevision,
   MeetingTemplate,
   Person,
-  Recipe,
   RecordingAudioLevel,
 } from '../types';
 import { formatDurationMs, sourceBadgeLabel, t } from '../lib/i18n';
-import { RecipeChatBar } from '../components/RecipeChatBar';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { RichNotepad } from '../components/RichNotepad';
 import { PersonCombobox } from '../components/PersonCombobox';
@@ -72,8 +70,8 @@ interface MeetingWorkspaceProps {
   persons: Person[];
   selectedDetail: MeetingDetail | null;
   recordingLevel: RecordingAudioLevel | null;
-  recipes: Recipe[];
-  streamingText?: string | null;
+  jumpToTranscriptSignal?: { segmentId: string; nonce: number } | null;
+  switchToEnhancedNonce?: number;
   busy: boolean;
   navCollapsed: boolean;
   onSetNavCollapsed: (collapsed: boolean) => void;
@@ -133,7 +131,6 @@ interface MeetingWorkspaceProps {
     company?: string,
   ) => Promise<void>;
   onRemoveParticipant: (meetingId: string, speakerLabel: string) => Promise<void>;
-  onRunMeetingChat: (meetingId: string, input: string, recipeSlug?: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenGranolaImport?: () => void;
 }
@@ -296,8 +293,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   persons,
   selectedDetail,
   recordingLevel,
-  recipes,
-  streamingText,
+  jumpToTranscriptSignal,
+  switchToEnhancedNonce,
   busy,
   navCollapsed,
   onSetNavCollapsed,
@@ -332,7 +329,6 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onCaptureScreenShare,
   onAddParticipant,
   onRemoveParticipant,
-  onRunMeetingChat,
   onOpenSettings,
   onOpenGranolaImport,
 }) => {
@@ -534,6 +530,18 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       setHighlightedSegmentId((prev) => (prev === segmentId ? null : prev));
     }, 3400);
   };
+
+  useEffect(() => {
+    if (jumpToTranscriptSignal?.segmentId) {
+      handleJumpToTranscript(jumpToTranscriptSignal.segmentId);
+    }
+  }, [jumpToTranscriptSignal?.segmentId, jumpToTranscriptSignal?.nonce]);
+
+  useEffect(() => {
+    if (switchToEnhancedNonce && switchToEnhancedNonce > 0) {
+      setActiveTab('enhanced');
+    }
+  }, [switchToEnhancedNonce]);
 
   // Filtered + chronologically grouped meetings for sidebar
   const groupedMeetings = useMemo(() => {
@@ -2535,26 +2543,6 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                 </div>
               )}
             </div>
-
-            {/* Granola-Style Anchored Bottom AI Chat & / Recipes Bar (supports /rewrite & Apply to Notes) */}
-            <RecipeChatBar
-              lang={lang}
-              meetingId={current.id}
-              scopeFilter="single_meeting"
-              compact
-              recipes={recipes}
-              messages={selectedDetail.chat_messages}
-              transcript={selectedDetail.transcript}
-              onJumpToTranscript={handleJumpToTranscript}
-              onApplyToNotes={async (md) => {
-                await onSaveEnhancedNotes(current.id, md);
-                setDraftEnhanced(md);
-                setActiveTab('enhanced');
-              }}
-              streamingText={streamingText}
-              busy={busy}
-              onExecute={(inp, slug) => onRunMeetingChat(current.id, inp, slug)}
-            />
           </section>
         ) : (
           <section

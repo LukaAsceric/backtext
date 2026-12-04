@@ -21,6 +21,7 @@ import type {
   CaptureStatus,
   ChatMessage,
   ChatScope,
+  ChatThreadSummary,
   DaemonTelemetry,
   DictationEntry,
   GranolaImportFile,
@@ -68,11 +69,15 @@ import { t } from './lib/i18n';
 import { TodayView } from './views/TodayView';
 import { MeetingWorkspace } from './views/MeetingWorkspace';
 import { ContextTimelineView } from './views/ContextTimelineView';
-import { PeopleAndProjectsView } from './views/PeopleAndProjectsView';
+import {
+  PeopleAndProjectsView,
+  type ActiveContactSelection,
+} from './views/PeopleAndProjectsView';
 import { RecipesStudioView } from './views/RecipesStudioView';
 import { PersonalizationView } from './views/PersonalizationView';
 import { SettingsView, type SettingsTab } from './views/SettingsView';
 import { HoverModal } from './components/HoverModal';
+import { UnifiedCommandDock } from './components/UnifiedCommandDock';
 import { DictationHud } from './components/DictationHud';
 import { GranolaImportModal } from './components/GranolaImportModal';
 import {
@@ -124,6 +129,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [recordingLevel, setRecordingLevel] = useState<RecordingAudioLevel | null>(null);
   const [globalMessages, setGlobalMessages] = useState<ChatMessage[]>([]);
   const [chatScope, setChatScope] = useState<{ scope: ChatScope; label: string } | null>(null);
+  const [dockOpen, setDockOpen] = useState(false);
+  const [dockMode, setDockMode] = useState<'chat' | 'search'>('chat');
+  const [dockThreads, setDockThreads] = useState<ChatThreadSummary[]>([]);
+  const [workspaceThreadId, setWorkspaceThreadId] = useState<string>('global:workspace');
+  const [dockThreadOverride, setDockThreadOverride] = useState<string | null>(null);
+  const [scopeBroadened, setScopeBroadened] = useState(false);
+  const [activeContactContext, setActiveContactContext] =
+    useState<ActiveContactSelection>(null);
+  const [jumpToTranscriptSignal, setJumpToTranscriptSignal] = useState<{
+    segmentId: string;
+    nonce: number;
+  } | null>(null);
+  const [switchToEnhancedNonce, setSwitchToEnhancedNonce] = useState(0);
   const [voiceTypingState, setVoiceTypingState] = useState<VoiceTypingStatePayload | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateInstallProgressPayload | null>(null);
@@ -134,6 +152,15 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     (localStorage.getItem('backtext-theme') as 'light' | 'dark') || 'light',
   );
+
+  // Reset temporary scope overrides smoothly when switching pages or active meeting
+  useEffect(() => {
+    setScopeBroadened(false);
+    setDockThreadOverride(null);
+    if (activeNav !== 'people') {
+      setActiveContactContext(null);
+    }
+  }, [activeNav, selectedMeeting?.meeting.id]);
 
   // Auto-open the interactive Setup Guide on first run (when steps are open) or when deferred via "Später"
   useEffect(() => {
@@ -202,15 +229,25 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     }
   }, []);
 
+  const refreshChatThreads = useCallback(async () => {
+    try {
+      const list = await callRpc<ChatThreadSummary[]>('list_chat_threads', { limit: 24 });
+      setDockThreads(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const refreshBootstrap = useCallback(
     async (preferredMeetingId?: string) => {
       try {
         const boot = await callRpc<BootstrapPayload>('get_bootstrap');
         setData(boot);
         const globalMsgs = await callRpc<ChatMessage[]>('get_chat_messages', {
-          threadId: 'global:workspace',
+          threadId: workspaceThreadId,
         });
         setGlobalMessages(globalMsgs);
+        void refreshChatThreads();
 
         const targetId =
           preferredMeetingId ??
@@ -231,7 +268,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     },
-    [selectedMeeting?.meeting.id],
+    [selectedMeeting?.meeting.id, workspaceThreadId, refreshChatThreads],
   );
 
   useEffect(() => {
@@ -522,12 +559,72 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   const lang: Language = data.profile.ui_language ?? 'de';
   const status: CaptureStatus = data.capture_status;
-  const globalStreamText = streamingByThread['global:workspace'] ?? null;
-  const meetingStreamText = selectedMeeting
-    ? (streamingByThread[`meeting:${selectedMeeting.meeting.id}`] ?? null)
-    : null;
   const defaultTemplateId = data.ai_settings.default_meeting_template_id || 'general';
   const meetingContentWidth = data.profile.meeting_content_width ?? 'standard';
+
+  // Derive active Unified Command & Chat Dock context automatically from the current screen
+  const activeDockContext: {
+    meetingId: string | null;
+    scope?: ChatScope;
+    label: string;
+    isScoped: boolean;
+  } = (() => {
+    if (chatScope) {
+      return {
+        meetingId: null,
+        scope: chatScope.scope,
+        label: chatScope.label,
+        isScoped: true,
+      };
+    }
+    if (!scopeBroadened && activeNav === 'meetings' && selectedMeeting) {
+      const shortTitle =
+        selectedMeeting.meeting.title.length > 36
+          ? `${selectedMeeting.meeting.title.slice(0, 35)}…`
+          : selectedMeeting.meeting.title;
+      return {
+        meetingId: selectedMeeting.meeting.id,
+        label: shortTitle,
+        isScoped: true,
+      };
+    }
+    if (!scopeBroadened && activeNav === 'people' && activeContactContext) {
+      if (activeContactContext.kind === 'person') {
+        return {
+          meetingId: null,
+          scope: { person_id: activeContactContext.person.id },
+          label: activeContactContext.person.full_name,
+          isScoped: true,
+        };
+      }
+      if (activeContactContext.meetingIds.length > 0) {
+        return {
+          meetingId: null,
+          scope: { meeting_ids: activeContactContext.meetingIds },
+          label: activeContactContext.name,
+          isScoped: true,
+        };
+      }
+    }
+    return {
+      meetingId: null,
+      label: lang === 'de' ? 'Gesamter Workspace' : 'Entire Workspace',
+      isScoped: false,
+    };
+  })();
+
+  const useMeetingThread =
+    Boolean(activeDockContext.meetingId) &&
+    !dockThreadOverride &&
+    !chatScope;
+  const activeDockThreadId = useMeetingThread
+    ? `meeting:${activeDockContext.meetingId}`
+    : (dockThreadOverride ?? workspaceThreadId);
+  const dockMessages = useMeetingThread
+    ? (selectedMeeting?.chat_messages ?? [])
+    : globalMessages;
+  const dockStreamText = streamingByThread[activeDockThreadId] ?? null;
+  const globalStreamText = streamingByThread[workspaceThreadId] ?? null;
 
   const handleGuideNavigate = (
     nav: GuideNavKey,
@@ -600,15 +697,89 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       await callRpc<ChatMessage>('run_chat_or_recipe', {
         input,
         recipeSlug,
+        threadId: workspaceThreadId,
         scope: chatScope?.scope,
       });
       const updated = await callRpc<ChatMessage[]>('get_chat_messages', {
-        threadId: 'global:workspace',
+        threadId: workspaceThreadId,
       });
       setGlobalMessages(updated);
+      await refreshChatThreads();
       await refreshBootstrap();
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRunUnifiedChat = async (input: string, recipeSlug?: string) => {
+    setBusy(true);
+    try {
+      const targetMeetingId = activeDockContext.meetingId ?? undefined;
+      const targetThreadId = activeDockThreadId;
+      await callRpc<ChatMessage>('run_chat_or_recipe', {
+        meetingId: targetMeetingId,
+        input,
+        recipeSlug,
+        scope: activeDockContext.scope,
+        threadId: targetThreadId,
+      });
+      if (targetMeetingId && useMeetingThread) {
+        await refreshBootstrap(targetMeetingId);
+      } else {
+        const updated = await callRpc<ChatMessage[]>('get_chat_messages', {
+          threadId: targetThreadId,
+        });
+        setGlobalMessages(updated);
+        await refreshBootstrap(targetMeetingId);
+      }
+      await refreshChatThreads();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectDockThread = async (threadId: string) => {
+    const chosen = dockThreads.find((th) => th.thread_id === threadId);
+    if (chosen?.meeting_id) {
+      const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+        meetingId: chosen.meeting_id,
+      });
+      if (detail) {
+        setSelectedMeeting(detail);
+        setChatScope(null);
+        setScopeBroadened(false);
+        setDockThreadOverride(null);
+        setActiveNav('meetings');
+      }
+      return;
+    }
+    const msgs = await callRpc<ChatMessage[]>('get_chat_messages', { threadId });
+    setWorkspaceThreadId(threadId);
+    setDockThreadOverride(threadId);
+    setGlobalMessages(msgs);
+    setChatScope(null);
+    setScopeBroadened(true);
+  };
+
+  const handleNewDockThread = () => {
+    const freshId = `chat:${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    setWorkspaceThreadId(freshId);
+    setDockThreadOverride(freshId);
+    setGlobalMessages([]);
+  };
+
+  const handleDeleteDockThread = async (threadId: string) => {
+    const nextThreads = await callRpc<ChatThreadSummary[]>('delete_chat_thread', {
+      threadId,
+    });
+    setDockThreads(nextThreads);
+    if (workspaceThreadId === threadId || dockThreadOverride === threadId) {
+      setWorkspaceThreadId('global:workspace');
+      setDockThreadOverride(null);
+      const msgs = await callRpc<ChatMessage[]>('get_chat_messages', {
+        threadId: 'global:workspace',
+      });
+      setGlobalMessages(msgs);
     }
   };
 
@@ -915,12 +1086,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             telemetry={data.telemetry}
             meetings={data.meetings}
             episodes={data.episodes}
-            recipes={data.recipes}
-            globalMessages={globalMessages}
-            chatScope={chatScope}
-            onClearChatScope={() => setChatScope(null)}
-            streamingText={globalStreamText}
-            chatBusy={busy}
             onStartAdhocMeeting={handleStartAdhocMeeting}
             onStartScheduledMeeting={handleStartScheduledMeeting}
             onOpenMeeting={async (id) => {
@@ -930,10 +1095,26 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setSelectedMeeting(detail);
               setActiveNav('meetings');
             }}
-            onSearchMemory={(query) =>
-              callRpc<MemorySearchHit[]>('search_memory', { query })
-            }
-            onRunGlobalChat={handleRunGlobalChat}
+            onToggleActionItem={async (meetingId, actionId) => {
+              const detail = await callRpc<MeetingDetail>('toggle_action_item', {
+                meetingId,
+                actionId,
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      meetings: prev.meetings.map((m) =>
+                        m.id === meetingId ? detail.meeting : m,
+                      ),
+                    }
+                  : prev,
+              );
+              if (selectedMeeting?.meeting.id === meetingId) {
+                setSelectedMeeting(detail);
+              }
+            }}
+            onOpenContext={() => setActiveNav('context')}
             onRequestPermission={async (kind) => {
               const updated = await callRpc<PermissionStatus>('request_permission', { kind });
               setData((prev) => (prev ? { ...prev, permissions: updated } : prev));
@@ -962,8 +1143,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             persons={data.persons}
             selectedDetail={selectedMeeting}
             recordingLevel={recordingLevel}
-            recipes={data.recipes}
-            streamingText={meetingStreamText}
+            jumpToTranscriptSignal={jumpToTranscriptSignal}
+            switchToEnhancedNonce={switchToEnhancedNonce}
             busy={busy}
             navCollapsed={navCollapsed}
             onSetNavCollapsed={setNavCollapsed}
@@ -1194,7 +1375,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onStartScopedChat={(scope, label) => {
               setChatScope({ scope, label });
-              setActiveNav('today');
+              setScopeBroadened(false);
+              setDockMode('chat');
+              setDockOpen(true);
             }}
             onToggleActionItem={async (meetingId, actionId) => {
               const detail = await callRpc<MeetingDetail>('toggle_action_item', {
@@ -1202,6 +1385,16 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 actionId,
               });
               setSelectedMeeting(detail);
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      meetings: prev.meetings.map((m) =>
+                        m.id === meetingId ? detail.meeting : m,
+                      ),
+                    }
+                  : prev,
+              );
             }}
             onAssignSpeaker={async (meetingId, speakerLabel, personName, email, company) => {
               const detail = await callRpc<MeetingDetail>('assign_speaker', {
@@ -1283,19 +1476,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 setSelectedMeeting(detail);
               }
             }}
-            onRunMeetingChat={async (meetingId, input, recipeSlug) => {
-              setBusy(true);
-              try {
-                await callRpc<ChatMessage>('run_chat_or_recipe', {
-                  meetingId,
-                  input,
-                  recipeSlug,
-                });
-                await refreshBootstrap(meetingId);
-              } finally {
-                setBusy(false);
-              }
-            }}
             onOpenSettings={() => setActiveNav('settings')}
             onOpenGranolaImport={() => setGranolaImportOpen(true)}
           />
@@ -1342,9 +1522,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           <PeopleAndProjectsView
             lang={lang}
             persons={data.persons}
-            projects={data.profile.active_projects}
             meetings={data.meetings}
-            episodes={data.episodes}
             onUpsertPerson={async (input) => {
               const persons = await callRpc<Person[]>('upsert_person', {
                 id: input.id,
@@ -1363,19 +1541,24 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               const persons = await callRpc<Person[]>('reset_person_voiceprint', { personId });
               setData((prev) => (prev ? { ...prev, persons } : prev));
             }}
+            onActiveContextChange={setActiveContactContext}
             onChatWithPerson={(person) => {
               setChatScope({
                 scope: { person_id: person.id },
-                label: `${lang === 'de' ? 'Person' : 'Person'}: ${person.full_name}`,
+                label: person.full_name,
               });
-              setActiveNav('today');
+              setScopeBroadened(false);
+              setDockMode('chat');
+              setDockOpen(true);
             }}
             onChatWithCompany={(companyName, meetingIds) => {
               setChatScope({
                 scope: { meeting_ids: meetingIds },
-                label: `${lang === 'de' ? 'Firma' : 'Company'}: ${companyName}`,
+                label: companyName,
               });
-              setActiveNav('today');
+              setScopeBroadened(false);
+              setDockMode('chat');
+              setDockOpen(true);
             }}
             onOpenMeeting={async (id) => {
               const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
@@ -1862,6 +2045,68 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             </div>
           </div>
         )}
+
+      {/* App-Wide Unified Floating Command & Chat Dock (Variant C · ⌘K) */}
+      <UnifiedCommandDock
+        lang={lang}
+        open={dockOpen}
+        onOpenChange={setDockOpen}
+        mode={dockMode}
+        onModeChange={setDockMode}
+        scopeLabel={activeDockContext.label}
+        isScoped={activeDockContext.isScoped}
+        onClearScope={() => {
+          setChatScope(null);
+          setScopeBroadened(true);
+        }}
+        meetingId={activeDockContext.meetingId}
+        transcript={
+          activeDockContext.meetingId && selectedMeeting?.meeting.id === activeDockContext.meetingId
+            ? selectedMeeting.transcript
+            : undefined
+        }
+        onJumpToTranscript={
+          activeDockContext.meetingId
+            ? (segmentId) => {
+                setJumpToTranscriptSignal({ segmentId, nonce: Date.now() });
+              }
+            : undefined
+        }
+        onOpenMeeting={async (id) => {
+          const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+            meetingId: id,
+          });
+          setSelectedMeeting(detail);
+          setActiveNav('meetings');
+        }}
+        onOpenContext={() => setActiveNav('context')}
+        onApplyToNotes={
+          activeDockContext.meetingId
+            ? async (markdown) => {
+                const mid = activeDockContext.meetingId!;
+                const detail = await callRpc<MeetingDetail>('update_meeting_enhanced_notes', {
+                  meetingId: mid,
+                  enhancedMarkdown: markdown,
+                });
+                setSelectedMeeting(detail);
+                setSwitchToEnhancedNonce((n) => n + 1);
+                setDockOpen(false);
+                await refreshBootstrap(mid);
+              }
+            : undefined
+        }
+        recipes={data.recipes}
+        messages={dockMessages}
+        threads={dockThreads}
+        activeThreadId={activeDockThreadId}
+        onSelectThread={handleSelectDockThread}
+        onNewThread={handleNewDockThread}
+        onDeleteThread={handleDeleteDockThread}
+        streamingText={dockStreamText}
+        busy={busy}
+        onExecuteChat={handleRunUnifiedChat}
+        onSearchMemory={(query) => callRpc<MemorySearchHit[]>('search_memory', { query })}
+      />
 
       {/* In-window Hover Overlay Modal (for Web Preview & In-Window ⌥ Space) */}
       <HoverModal

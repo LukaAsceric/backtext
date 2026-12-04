@@ -38,6 +38,7 @@ interface RecipeChatBarProps {
   compact?: boolean;
   minimalHover?: boolean;
   hoverContextSlot?: React.ReactNode;
+  placeholderOverride?: string;
   autoFocus?: boolean;
   focusSignal?: number;
   recipes: Recipe[];
@@ -59,6 +60,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   compact = false,
   minimalHover = false,
   hoverContextSlot,
+  placeholderOverride,
   autoFocus = false,
   focusSignal = 0,
   recipes,
@@ -843,9 +845,10 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                     ? lang === 'de'
                       ? 'Sprich jetzt — Enter zum Übernehmen, Esc zum Abbrechen…'
                       : 'Speak now — Enter to insert, Esc to cancel…'
-                    : lang === 'de'
-                      ? 'Frag backtext etwas…'
-                      : 'Ask backtext anything…'
+                    : placeholderOverride ||
+                      (lang === 'de'
+                        ? 'Frag backtext etwas…'
+                        : 'Ask backtext anything…')
               }
               disabled={isWaitingForAi}
               autoComplete="off"
