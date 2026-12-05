@@ -27,7 +27,7 @@ struct JSONOut {
     }
 }
 
-func jsonNullable(_ value: String?) -> Any {
+func jsonNullable<T>(_ value: T?) -> Any {
     if let v = value {
         return v
     }
