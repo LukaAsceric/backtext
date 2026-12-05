@@ -50,3 +50,9 @@ backtext-platform.workspace = true
 backtext-meeting.workspace = true
 backtext-ai.workspace = true
 backtext-mcp.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[dev-dependencies]
+async-trait.workspace = true

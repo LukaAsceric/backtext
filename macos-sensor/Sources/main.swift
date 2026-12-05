@@ -27,7 +27,7 @@ struct JSONOut {
     }
 }
 
-func jsonNullable(_ value: String?) -> Any {
+func jsonNullable<T>(_ value: T?) -> Any {
     if let v = value {
         return v
     }
@@ -2119,13 +2119,16 @@ func handleRecordDictation(outPath: String) {
     sigTermSrc.setEventHandler { requestStop() }
     sigTermSrc.resume()
 
-    let targetApp = NSWorkspace.shared.frontmostApplication?.localizedName
+    let frontApp = NSWorkspace.shared.frontmostApplication
+    let targetApp = frontApp?.localizedName
+    let targetPid = frontApp.map { Int($0.processIdentifier) }
     let micRec = ContinuousMicRecorder()
     micRec.start()
     let startedPayload: [String: Any] = [
         "type": "started",
         "mic_active": micRec.isRunning,
         "target_app": jsonNullable(targetApp),
+        "target_pid": jsonNullable(targetPid),
         "error": jsonNullable(micRec.errorMessage)
     ]
     JSONOut.emit(startedPayload)
@@ -2304,12 +2307,15 @@ func handleDictationDaemon() {
         activeCancelRequested = false
         cond.unlock()
 
-        let targetApp = NSWorkspace.shared.frontmostApplication?.localizedName
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let targetApp = frontApp?.localizedName
+        let targetPid = frontApp.map { Int($0.processIdentifier) }
         micRec.start()
         let startedPayload: [String: Any] = [
             "type": "started",
             "mic_active": micRec.isRunning,
             "target_app": jsonNullable(targetApp),
+            "target_pid": jsonNullable(targetPid),
             "error": jsonNullable(micRec.errorMessage)
         ]
         JSONOut.emit(startedPayload)

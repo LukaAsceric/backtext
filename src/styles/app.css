@@ -5794,12 +5794,26 @@ html.hud-window #root {
   position: fixed;
   inset: 0;
   z-index: 68;
-  background: hsla(218, 20%, 8%, 0.16);
-  backdrop-filter: blur(2px);
+  background: hsla(218, 20%, 8%, 0.18);
+  backdrop-filter: blur(0px);
+  -webkit-backdrop-filter: blur(0px);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    backdrop-filter 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    -webkit-backdrop-filter 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.unified-dock-backdrop.is-visible {
+  opacity: 1;
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  pointer-events: auto;
 }
 
 [data-theme='dark'] .unified-dock-backdrop {
-  background: rgba(0, 0, 0, 0.38);
+  background: rgba(0, 0, 0, 0.42);
 }
 
 .unified-dock-layer {
@@ -5810,6 +5824,7 @@ html.hud-window #root {
   z-index: 70;
   display: flex;
   justify-content: center;
+  align-items: flex-end;
   padding: 0 20px;
   pointer-events: none;
   transition: left 210ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -5829,6 +5844,7 @@ html.hud-window #root {
 
 /* Collapsed Quiet Floating Pill */
 .unified-dock-pill {
+  position: relative;
   pointer-events: auto;
   width: min(560px, 100%);
   display: flex;
@@ -5840,7 +5856,26 @@ html.hud-window #root {
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: 0 12px 32px hsla(218, 24%, 10%, 0.14), 0 2px 6px hsla(218, 20%, 10%, 0.06);
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transform-origin: bottom center;
+  transition:
+    opacity 220ms cubic-bezier(0.16, 1, 0.3, 1) 45ms,
+    transform 260ms cubic-bezier(0.16, 1, 0.3, 1) 45ms,
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+  will-change: opacity, transform;
+}
+
+.unified-dock-pill.is-hidden {
+  position: absolute;
+  bottom: 0;
+  opacity: 0;
+  transform: translateY(10px) scale(0.95);
+  pointer-events: none;
+  transition:
+    opacity 150ms cubic-bezier(0.4, 0, 1, 1),
+    transform 180ms cubic-bezier(0.4, 0, 1, 1);
 }
 
 [data-theme='dark'] .unified-dock-pill {
@@ -5941,7 +5976,8 @@ html.hud-window #root {
 
 /* Expanded Floating Sheet (1:1 visual kinship with HoverModal) */
 .unified-dock-sheet {
-  pointer-events: auto;
+  position: relative;
+  pointer-events: none;
   width: min(680px, 100%);
   display: flex;
   flex-direction: column;
@@ -5951,7 +5987,24 @@ html.hud-window #root {
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: 0 22px 54px hsla(220, 30%, 5%, 0.26), 0 0 0 1px hsla(220, 20%, 100%, 0.04) inset;
-  transition: width var(--transition-fast);
+  opacity: 0;
+  transform: translateY(18px) scale(0.965);
+  transform-origin: bottom center;
+  transition:
+    opacity 190ms cubic-bezier(0.32, 0.72, 0, 1),
+    transform 210ms cubic-bezier(0.32, 0.72, 0, 1),
+    width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity, transform;
+}
+
+.unified-dock-sheet.is-visible {
+  pointer-events: auto;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 280ms cubic-bezier(0.16, 1, 0.3, 1),
+    width 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 [data-theme='dark'] .unified-dock-sheet {
@@ -5964,8 +6017,32 @@ html.hud-window #root {
   width: min(860px, 100%);
 }
 
+.unified-dock-sheet .chat-thread-scroll.hover-thread {
+  transition: max-height 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .unified-dock-sheet.is-large .chat-thread-scroll.hover-thread {
   max-height: 62vh;
+}
+
+@keyframes dockPopoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .unified-dock-backdrop,
+  .unified-dock-pill,
+  .unified-dock-sheet {
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+  }
 }
 
 .unified-dock-header {
@@ -6078,6 +6155,8 @@ html.hud-window #root {
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
   z-index: 80;
+  transform-origin: bottom right;
+  animation: dockPopoverIn 170ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .unified-dock-threads-head {

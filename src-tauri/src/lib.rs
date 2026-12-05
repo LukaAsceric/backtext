@@ -85,6 +85,76 @@ fn set_autostart_enabled(
     Ok(active)
 }
 
+/// Configures the floating Dictation HUD on macOS so that clicking polish pills or action buttons
+/// inside the HUD NEVER activates `backtext` or pulls the main window in front of the user's
+/// active target app (Word, Safari, Slack, Cursor, etc.).
+#[cfg(target_os = "macos")]
+fn configure_macos_nonactivating_hud(win: &tauri::WebviewWindow) {
+    let win_for_main = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        if let Ok(ptr) = win_for_main.ns_window() {
+            if ptr.is_null() {
+                return;
+            }
+            let ns_win = ptr.cast::<objc2::runtime::AnyObject>();
+            unsafe {
+                // Set WindowServer's kCGSPreventsActivationTagBit via AppKit's
+                // -[NSWindow _setPreventsActivation:YES] (the same internal mechanism
+                // NSPanel uses in _panelInitCommonCode), without altering TaoWindow's class/ivars.
+                let prevents_sel = objc2::sel!(_setPreventsActivation:);
+                let responds_prevents: bool =
+                    objc2::msg_send![ns_win, respondsToSelector: prevents_sel];
+                if responds_prevents {
+                    let _: () = objc2::msg_send![ns_win, _setPreventsActivation: true];
+                }
+
+                // Float across all Spaces and over full-screen apps without cycling via Cmd+Tab
+                // or hiding when backtext is inactive:
+                // CanJoinAllSpaces (1 << 0) | Stationary (1 << 4)
+                // | IgnoresCycle (1 << 6) | FullScreenAuxiliary (1 << 8)
+                let current_behavior: usize = objc2::msg_send![ns_win, collectionBehavior];
+                let full_screen_primary: usize = 1 << 7;
+                let desired_behavior: usize = (current_behavior & !full_screen_primary)
+                    | (1 << 0)
+                    | (1 << 4)
+                    | (1 << 6)
+                    | (1 << 8);
+                let _: () = objc2::msg_send![ns_win, setCollectionBehavior: desired_behavior];
+
+                // NSStatusWindowLevel = 25 (floats above regular & full-screen windows)
+                let _: () = objc2::msg_send![ns_win, setLevel: 25isize];
+                let _: () = objc2::msg_send![ns_win, setHidesOnDeactivate: false];
+            }
+        }
+    });
+}
+
+/// Orders the floating Dictation HUD to the front on macOS via `orderFrontRegardless` without
+/// activating `backtext` or disturbing the frontmost application's text cursor.
+#[cfg(target_os = "macos")]
+fn show_macos_hud_without_activating(win: &tauri::WebviewWindow) {
+    let win_for_main = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        if let Ok(ptr) = win_for_main.ns_window() {
+            if ptr.is_null() {
+                return;
+            }
+            let ns_win = ptr.cast::<objc2::runtime::AnyObject>();
+            unsafe {
+                let prevents_sel = objc2::sel!(_setPreventsActivation:);
+                let responds_prevents: bool =
+                    objc2::msg_send![ns_win, respondsToSelector: prevents_sel];
+                if responds_prevents {
+                    let _: () = objc2::msg_send![ns_win, _setPreventsActivation: true];
+                }
+                let _: () = objc2::msg_send![ns_win, setLevel: 25isize];
+                let _: () = objc2::msg_send![ns_win, setHidesOnDeactivate: false];
+                let _: () = objc2::msg_send![ns_win, orderFrontRegardless];
+            }
+        }
+    });
+}
+
 #[derive(Default)]
 struct ShortcutBindings {
     hover: parking_lot::Mutex<Option<Shortcut>>,
@@ -636,6 +706,8 @@ pub fn run() {
                 let _ = dict_win.set_content_protected(true);
                 let _ = dict_win.set_focusable(false);
                 let _ = dict_win.set_always_on_top(true);
+                #[cfg(target_os = "macos")]
+                configure_macos_nonactivating_hud(&dict_win);
             }
 
             // Clicking a native macOS notification brings backtext (NOT Script Editor!) to the front
@@ -745,6 +817,7 @@ pub fn run() {
                                     {
                                         let _ = hud.set_content_protected(true);
                                         let _ = hud.set_focusable(false);
+                                        #[cfg(not(target_os = "macos"))]
                                         let _ = hud.set_always_on_top(true);
                                         if let Ok(Some(mon)) = hud.primary_monitor() {
                                             let m_pos = mon.position();
@@ -765,6 +838,9 @@ pub fn run() {
                                                 tauri::PhysicalPosition::new(x, y),
                                             ));
                                         }
+                                        #[cfg(target_os = "macos")]
+                                        show_macos_hud_without_activating(&hud);
+                                        #[cfg(not(target_os = "macos"))]
                                         let _ = hud.show();
                                     }
                                     // Keep HUD visible while listening or transcribing; hide quickly on cancel or 2.6s after paste

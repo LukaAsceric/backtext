@@ -120,7 +120,7 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Signed Apple Silicon (M1–M5) ${{ needs.prepare.outputs.tag }} .dmg & .app.zip
+    name: Build Apple Silicon (M1–M5) ${{ needs.prepare.outputs.tag }} · ${{ needs.prepare.outputs.should_release == 'true' && 'Signed Release' || 'PR Verify' }}
     needs: [prepare]
     if: needs.prepare.outputs.should_build_macos == 'true'
     runs-on: ${{ inputs.macos_runner || 'macos-26' }}
@@ -242,6 +242,7 @@ jobs:
 
       - name: Configure Apple Developer ID Keychain & Notary API Key
         id: signing
+        if: needs.prepare.outputs.should_release == 'true'
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -423,6 +424,7 @@ jobs:
           fi
 
       - name: Notarize, Staple & Package Signed .dmg & .app.zip
+        if: needs.prepare.outputs.should_release == 'true'
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
           NOTARIZE_ENABLED: ${{ steps.signing.outputs.notarize_enabled }}
@@ -538,7 +540,7 @@ jobs:
           fi
 
       - name: Clean up temporary Apple signing credentials
-        if: always()
+        if: always() && needs.prepare.outputs.should_release == 'true'
         run: |
           if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
             security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
@@ -552,6 +554,7 @@ jobs:
             "$RUNNER_TEMP/notary-result.json"
 
       - name: Upload macOS Apple Silicon Artifacts
+        if: needs.prepare.outputs.should_release == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: backtext-macos-apple-silicon-arm64-${{ needs.prepare.outputs.tag }}

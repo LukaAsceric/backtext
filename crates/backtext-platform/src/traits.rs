@@ -152,6 +152,7 @@ pub struct DictationCaptureSession {
     done_rx: Option<tokio::sync::oneshot::Receiver<DictationCaptureResult>>,
     preview_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>>,
     target_app: Option<String>,
+    target_pid: Option<i32>,
 }
 
 impl DictationCaptureSession {
@@ -164,6 +165,7 @@ impl DictationCaptureSession {
             done_rx: Some(done_rx),
             preview_rx: None,
             target_app: None,
+            target_pid: None,
         }
     }
 
@@ -180,8 +182,17 @@ impl DictationCaptureSession {
         self
     }
 
+    pub fn with_target_pid(mut self, target_pid: Option<i32>) -> Self {
+        self.target_pid = target_pid;
+        self
+    }
+
     pub fn target_app(&self) -> Option<&str> {
         self.target_app.as_deref()
+    }
+
+    pub fn target_pid(&self) -> Option<i32> {
+        self.target_pid
     }
 
     pub fn take_preview_rx(
@@ -255,6 +266,11 @@ pub trait PlatformSensors: Send + Sync {
         &self,
         out_wav_path: &str,
     ) -> anyhow::Result<DictationCaptureSession>;
+    /// Restores keyboard focus to the originally active target application (`pid`) when another
+    /// window took focus during dictation. Returns `Ok(true)` if focus was switched back.
+    async fn restore_app_focus(&self, _pid: i32) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     async fn paste_text_at_cursor(&self, text: &str) -> anyhow::Result<bool>;
     async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> anyhow::Result<bool>;
     async fn upcoming_calendar_events(&self) -> anyhow::Result<Vec<CalendarMeetingEvent>>;

@@ -17,9 +17,11 @@ import type {
   PermissionStatus,
 } from '../types';
 import { t } from '../lib/i18n';
+import { filterTodayActionItems } from '../lib/todayActions';
 
 interface TodayViewProps {
   lang: Language;
+  currentUserName?: string | null;
   permissions: PermissionStatus;
   telemetry: DaemonTelemetry;
   meetings: Meeting[];
@@ -67,6 +69,7 @@ function formatCompactMeetingTime(iso: string, lang: Language): string {
 
 export const TodayView: React.FC<TodayViewProps> = ({
   lang,
+  currentUserName,
   permissions,
   telemetry,
   meetings,
@@ -116,31 +119,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
       .slice(0, 6);
   }, [meetings]);
 
-  // Aggregate open (uncompleted) action items across meetings
-  const openActionItems = useMemo(() => {
-    const items: Array<{
-      meetingId: string;
-      meetingTitle: string;
-      actionId: string;
-      task: string;
-      owner: string;
-    }> = [];
-    const sorted = [...meetings].sort((a, b) => b.started_at.localeCompare(a.started_at));
-    for (const m of sorted) {
-      for (const act of m.action_items ?? []) {
-        if (!act.completed) {
-          items.push({
-            meetingId: m.id,
-            meetingTitle: m.title,
-            actionId: act.id,
-            task: act.task,
-            owner: act.owner,
-          });
-        }
-      }
-    }
-    return items.slice(0, 8);
-  }, [meetings]);
+  // Show only open action items assigned to the current user that are either undated or due today
+  const openActionItems = useMemo(
+    () => filterTodayActionItems(meetings, currentUserName, new Date(), 8),
+    [meetings, currentUserName],
+  );
 
   const todayEpisodesCount = useMemo(() => {
     const now = new Date();
@@ -383,7 +366,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
           <h2 className="section-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <CheckSquare size={15} />
-              {lang === 'de' ? 'Offene Aufgaben' : 'Open Action Items'}
+              {lang === 'de' ? 'Meine Aufgaben' : 'My Tasks'}
             </span>
             <span className="mono-ts">{openActionItems.length}</span>
           </h2>
@@ -391,8 +374,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
           {openActionItems.length === 0 ? (
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', padding: '6px 0' }}>
               {lang === 'de'
-                ? 'Alles erledigt – keine offenen Action Items aus deinen letzten Meetings.'
-                : 'All clear — no open action items from your recent meetings.'}
+                ? 'Alles erledigt – keine eigenen Aufgaben für heute.'
+                : 'All clear — no personal tasks due today.'}
             </div>
           ) : (
             <div className="today-action-list">
@@ -421,7 +404,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     <div className="today-action-body">
                       <div className="today-action-text">{item.task}</div>
                       <div className="today-action-meta">
-                        {item.owner && <span className="mono-ts">{item.owner}</span>}
+                        {item.hasTodayDate && item.dueHint && (
+                          <span className="pill pill-ochre">{item.dueHint}</span>
+                        )}
                         <button
                           type="button"
                           className="today-action-meeting-link"
