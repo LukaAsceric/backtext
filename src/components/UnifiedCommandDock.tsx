@@ -90,7 +90,31 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchHits, setSearchHits] = useState<MemorySearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [sheetMounted, setSheetMounted] = useState(open);
+  const [sheetVisible, setSheetVisible] = useState(open);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Smooth mount + double-rAF enter & timed exit animation for the Command & Chat sheet
+  useEffect(() => {
+    if (open) {
+      setSheetMounted(true);
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          setSheetVisible(true);
+        });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        if (raf2) window.cancelAnimationFrame(raf2);
+      };
+    }
+    setSheetVisible(false);
+    const timer = window.setTimeout(() => {
+      setSheetMounted(false);
+    }, 230);
+    return () => window.clearTimeout(timer);
+  }, [open]);
 
   // Global Cmd+K / Ctrl+K shortcut to toggle Unified Command & Chat Dock
   useEffect(() => {
@@ -191,9 +215,9 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
 
   return (
     <>
-      {open && (
+      {sheetMounted && (
         <div
-          className="unified-dock-backdrop"
+          className={`unified-dock-backdrop ${sheetVisible ? 'is-visible' : ''}`}
           onClick={() => {
             setThreadsOpen(false);
             onOpenChange(false);
@@ -202,82 +226,90 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
       )}
 
       <div className="unified-dock-layer" id="unified-command-dock">
-        {!open ? (
-          <div className="unified-dock-pill" id="unified-command-dock-pill">
+        <div
+          className={`unified-dock-pill ${open ? 'is-hidden' : ''}`}
+          id="unified-command-dock-pill"
+          aria-hidden={open}
+        >
+          <button
+            type="button"
+            id="unified-dock-open-chat-btn"
+            className="unified-dock-pill-main"
+            tabIndex={open ? -1 : 0}
+            onClick={() => {
+              onModeChange('chat');
+              onOpenChange(true);
+              setFocusSignal((n) => n + 1);
+            }}
+          >
+            <Sparkles
+              size={14}
+              className={busy ? 'spin-icon' : undefined}
+              style={{ color: 'var(--accent-sage)', flexShrink: 0 }}
+            />
+            <span className="unified-dock-pill-placeholder">
+              {busy
+                ? lang === 'de'
+                  ? 'KI verarbeitet deine Anfrage…'
+                  : 'AI is thinking…'
+                : lang === 'de'
+                  ? 'backtext fragen, suchen oder / Recipe…'
+                  : 'Ask backtext, search, or / Recipe…'}
+            </span>
+          </button>
+
+          <div className="unified-dock-pill-actions">
             <button
               type="button"
-              id="unified-dock-open-chat-btn"
-              className="unified-dock-pill-main"
+              id="unified-dock-pill-scope"
+              className={`unified-dock-scope-pill ${isScoped ? 'scoped' : ''}`}
+              tabIndex={open ? -1 : 0}
+              title={
+                lang === 'de'
+                  ? `Aktiver Kontext: ${scopeLabel}`
+                  : `Active context: ${scopeLabel}`
+              }
               onClick={() => {
                 onModeChange('chat');
                 onOpenChange(true);
                 setFocusSignal((n) => n + 1);
               }}
             >
-              <Sparkles
-                size={14}
-                className={busy ? 'spin-icon' : undefined}
-                style={{ color: 'var(--accent-sage)', flexShrink: 0 }}
-              />
-              <span className="unified-dock-pill-placeholder">
-                {busy
-                  ? lang === 'de'
-                    ? 'KI verarbeitet deine Anfrage…'
-                    : 'AI is thinking…'
-                  : lang === 'de'
-                    ? 'backtext fragen, suchen oder / Recipe…'
-                    : 'Ask backtext, search, or / Recipe…'}
-              </span>
+              <span className="truncate">{scopeLabel}</span>
             </button>
 
-            <div className="unified-dock-pill-actions">
-              <button
-                type="button"
-                id="unified-dock-pill-scope"
-                className={`unified-dock-scope-pill ${isScoped ? 'scoped' : ''}`}
-                title={
-                  lang === 'de'
-                    ? `Aktiver Kontext: ${scopeLabel}`
-                    : `Active context: ${scopeLabel}`
-                }
-                onClick={() => {
-                  onModeChange('chat');
-                  onOpenChange(true);
-                  setFocusSignal((n) => n + 1);
-                }}
-              >
-                <span className="truncate">{scopeLabel}</span>
-              </button>
+            <button
+              type="button"
+              id="unified-dock-search-trigger"
+              className="unified-dock-icon-btn"
+              tabIndex={open ? -1 : 0}
+              title={lang === 'de' ? 'Gedächtnis durchsuchen' : 'Search memory'}
+              onClick={() => {
+                onModeChange('search');
+                onOpenChange(true);
+              }}
+            >
+              <Search size={13} />
+            </button>
 
-              <button
-                type="button"
-                id="unified-dock-search-trigger"
-                className="unified-dock-icon-btn"
-                title={lang === 'de' ? 'Gedächtnis durchsuchen' : 'Search memory'}
-                onClick={() => {
-                  onModeChange('search');
-                  onOpenChange(true);
-                }}
-              >
-                <Search size={13} />
-              </button>
-
-              <button
-                type="button"
-                className="unified-dock-kbd"
-                title="⌘K"
-                onClick={() => {
-                  onOpenChange(true);
-                  setFocusSignal((n) => n + 1);
-                }}
-              >
-                ⌘K
-              </button>
-            </div>
+            <button
+              type="button"
+              className="unified-dock-kbd"
+              tabIndex={open ? -1 : 0}
+              title="⌘K"
+              onClick={() => {
+                onOpenChange(true);
+                setFocusSignal((n) => n + 1);
+              }}
+            >
+              ⌘K
+            </button>
           </div>
-        ) : (
+        </div>
+
+        {sheetMounted && (
           <div
-            className={`unified-dock-sheet ${large ? 'is-large' : ''}`}
+            className={`unified-dock-sheet ${large ? 'is-large' : ''} ${sheetVisible ? 'is-visible' : ''}`}
             id="unified-command-sheet"
             onClick={(e) => e.stopPropagation()}
           >

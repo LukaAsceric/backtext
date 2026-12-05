@@ -73,8 +73,22 @@ function sampleMeeting(overrides?: Partial<Meeting>): Meeting {
       {
         id: 'act_1',
         task: 'Kontakte-Ansicht finalisieren',
+        owner: 'Luka',
+        due_hint: null,
+        completed: false,
+      },
+      {
+        id: 'act_other',
+        task: 'Design-Review vorbereiten',
         owner: 'Anna',
         due_hint: null,
+        completed: false,
+      },
+      {
+        id: 'act_future',
+        task: 'Jahresplanung prüfen',
+        owner: 'Luka',
+        due_hint: '2099-01-15',
         completed: false,
       },
       {
@@ -105,7 +119,7 @@ function sampleMeeting(overrides?: Partial<Meeting>): Meeting {
 }
 
 describe('Decluttered TodayView', () => {
-  it('omits redundant sensor/search/chat blocks and renders compact meetings + checkable open action items', async () => {
+  it('omits redundant sensor/search/chat blocks and renders only own undated/today open action items', async () => {
     const toggled: Array<[string, string]> = [];
     const openedContext = vi.fn();
 
@@ -117,6 +131,7 @@ describe('Decluttered TodayView', () => {
       root.render(
         <TodayView
           lang="de"
+          currentUserName="Luka Asceric"
           permissions={ALL_PERMS}
           telemetry={BASE_TELEMETRY}
           meetings={[sampleMeeting()]}
@@ -155,8 +170,10 @@ describe('Decluttered TodayView', () => {
     expect(container.querySelector('#global-memory-search-input')).toBeNull();
     expect(container.querySelector('#recipe-chat-input')).toBeNull();
 
-    // Only uncompleted action items are listed
+    // Only own uncompleted undated/today action items are listed
     expect(container.textContent).toContain('Kontakte-Ansicht finalisieren');
+    expect(container.textContent).not.toContain('Design-Review vorbereiten');
+    expect(container.textContent).not.toContain('Jahresplanung prüfen');
     expect(container.textContent).not.toContain('Bereits erledigt');
 
     const checkBtn = container.querySelector<HTMLButtonElement>('.today-action-check');

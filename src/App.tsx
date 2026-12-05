@@ -1082,6 +1082,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         {activeNav === 'today' && (
           <TodayView
             lang={lang}
+            currentUserName={data.profile.display_name}
             permissions={data.permissions}
             telemetry={data.telemetry}
             meetings={data.meetings}

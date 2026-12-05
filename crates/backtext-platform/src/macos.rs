@@ -96,11 +96,77 @@ extern "C" {
     fn CGEventPost(tap: u32, event: *const c_void);
 }
 
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_VK_ANSI_V: u16 = 9;
 const K_VK_RETURN: u16 = 36;
+
+/// Restores macOS keyboard focus to `target_pid` ONLY if another application (e.g. backtext)
+/// currently holds frontmost focus. Returns `true` if focus was actively switched back, or
+/// `false` if `target_pid` was already frontmost or is no longer running.
+fn in_process_restore_app_focus(target_pid: i32) -> bool {
+    if target_pid <= 0 || target_pid == std::process::id() as i32 {
+        return false;
+    }
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let Some(ws_cls) = objc2::runtime::AnyClass::get(c"NSWorkspace") else {
+            return false;
+        };
+        let ws: *mut objc2::runtime::AnyObject = objc2::msg_send![ws_cls, sharedWorkspace];
+        if ws.is_null() {
+            return false;
+        }
+        let front_app: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![ws, frontmostApplication];
+        let front_pid: i32 = if !front_app.is_null() {
+            objc2::msg_send![front_app, processIdentifier]
+        } else {
+            -1
+        };
+        if front_pid == target_pid {
+            return false;
+        }
+
+        let Some(running_cls) = objc2::runtime::AnyClass::get(c"NSRunningApplication") else {
+            return false;
+        };
+        let target_app: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![running_cls, runningApplicationWithProcessIdentifier: target_pid];
+        if target_app.is_null() {
+            return false;
+        }
+        let is_terminated: bool = objc2::msg_send![target_app, isTerminated];
+        if is_terminated {
+            return false;
+        }
+
+        // macOS 14+ Cooperative Activation: if backtext is currently active, explicitly yield
+        // activation to the original target app before requesting activation.
+        if front_pid == std::process::id() as i32 {
+            if let Some(app_cls) = objc2::runtime::AnyClass::get(c"NSApplication") {
+                let ns_app: *mut objc2::runtime::AnyObject =
+                    objc2::msg_send![app_cls, sharedApplication];
+                if !ns_app.is_null() {
+                    let yield_sel = objc2::sel!(yieldActivationToApplication:);
+                    let responds_yield: bool =
+                        objc2::msg_send![ns_app, respondsToSelector: yield_sel];
+                    if responds_yield {
+                        let _: () =
+                            objc2::msg_send![ns_app, yieldActivationToApplication: target_app];
+                    }
+                }
+            }
+        }
+
+        // NSApplicationActivateIgnoringOtherApps = 1 << 1 (2)
+        let activated: bool = objc2::msg_send![target_app, activateWithOptions: 2usize];
+        activated
+    })
+}
 
 fn in_process_post_cmd_v() -> bool {
     unsafe {
@@ -1049,6 +1115,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                 && worker.stdin.flush().await.is_ok()
             {
                 let mut target_app: Option<String> = None;
+                let mut target_pid: Option<i32> = None;
                 let started_ok = tokio::time::timeout(
                     std::time::Duration::from_millis(600),
                     async {
@@ -1059,6 +1126,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                         .as_str()
                                         .map(|s| s.trim().to_string())
                                         .filter(|s| !s.is_empty());
+                                    target_pid = v["target_pid"]
+                                        .as_i64()
+                                        .and_then(|p| i32::try_from(p).ok())
+                                        .filter(|&p| p > 0);
                                     return true;
                                 }
                             }
@@ -1201,7 +1272,8 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
                     return Ok(DictationCaptureSession::new(stop_tx, done_rx)
                         .with_preview(preview_rx)
-                        .with_target_app(target_app));
+                        .with_target_app(target_app)
+                        .with_target_pid(target_pid));
                 }
             }
             // Reset broken worker before falling back to one-shot `record-dictation`
@@ -1224,13 +1296,34 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("Failed to open dictation stdout"))?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let mut fallback_target_app: Option<String> = None;
+        let mut fallback_target_pid: Option<i32> = None;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    if v["type"].as_str() == Some("started") {
+                        fallback_target_app = v["target_app"]
+                            .as_str()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        fallback_target_pid = v["target_pid"]
+                            .as_i64()
+                            .and_then(|p| i32::try_from(p).ok())
+                            .filter(|&p| p > 0);
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();
         let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
 
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
             let started = std::time::Instant::now();
             loop {
                 tokio::select! {
@@ -1296,7 +1389,17 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             let _ = done_tx.send(final_res);
         });
 
-        Ok(DictationCaptureSession::new(stop_tx, done_rx).with_preview(preview_rx))
+        Ok(DictationCaptureSession::new(stop_tx, done_rx)
+            .with_preview(preview_rx)
+            .with_target_app(fallback_target_app)
+            .with_target_pid(fallback_target_pid))
+    }
+
+    async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+        let switched = tokio::task::spawn_blocking(move || in_process_restore_app_focus(pid))
+            .await
+            .unwrap_or(false);
+        Ok(switched)
     }
 
     async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {

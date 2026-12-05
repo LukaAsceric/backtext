@@ -343,6 +343,7 @@ export const DictationHud: React.FC = () => {
                   type="button"
                   id="hud-cancel-dictation-btn"
                   className="dictation-hud-btn-ghost"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={handleCancel}
                   disabled={busyAction}
                   title="Diktat verwerfen (Esc)"
@@ -353,6 +354,7 @@ export const DictationHud: React.FC = () => {
                   type="button"
                   id="hud-stop-dictation-btn"
                   className="dictation-hud-btn-primary"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={handleInsert}
                   disabled={busyAction}
                   title={`Diktat beenden & einfügen (${shortcutLabel})`}

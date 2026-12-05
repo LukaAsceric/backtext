@@ -2,6 +2,13 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.6 — Fokus-sicheres Voice-Typing-HUD, smoothere Chat-Animation, persönliche Heute-Aufgaben & schnellere PR-CI
+
+- **Voice-Typing-HUD ohne Fokus-Klau beim Feinschliff-Wechsel:** Das schwebende Diktat-Pop-up nutzt auf macOS jetzt `acceptFirstMouse`, AppKits Non-Activating-Fensterflag (`_setPreventsActivation`) und `orderFrontRegardless`, sodass Klicks auf die Feinschliff-Pills das Hauptfenster nicht mehr nach vorn ziehen. Zusätzlich erfasst der macOS-Sensor beim Aufnahmestart die PID der aktiven Ziel-App und stellt den Fokus (inkl. macOS 14+ Cooperative Activation) vor dem Einfügen zuverlässig sicher, sodass der diktierte Text beim Loslassen immer im ursprünglich gewählten Programm landet.
+- **Smoothere Open-/Close-Animation im Unified KI-Dock (`⌘K`):** Ein- und Ausblenden des KI-Chats animieren jetzt geschmeidig per Spring-Kurve aus/in die schwebende Pill (inkl. weichem Backdrop-Blur, sanftem Exit vor dem Unmount, animiertem Verlauf-Popover und `prefers-reduced-motion`-Unterstützung).
+- **Heute-Seite fokussiert auf eigene Aufgaben für heute:** Der Aufgabenblock auf *Heute* („Meine Aufgaben“) zeigt jetzt ausschließlich offene Action Items, die dir selbst zugewiesen sind (`Ich`/`Me`, Profilname, Vorname oder Self-Teilnehmer) — und falls mit Datum/Frist versehen, nur solche, die tatsächlich auf **heute** fallen (heute fällige Aufgaben erscheinen priorisiert ganz oben mit Frist-Pill; Aufgaben ohne Datum bleiben weiterhin sichtbar).
+- **Schnellere Pull-Request-CI (Option 1):** Auf Pull Requests prüft die macOS-Pipeline weiterhin Kompilierung (Swift Sensor, Metal `crispasr`, `backtext-mcp`, Tauri `.app`), Ad-hoc-Signierung und Apple-Silicon-Smoke-Test, überspringt aber die zeitaufwendige Developer-ID-Signierung, 2× Apple Notarization und `.dmg`/`.app.zip`-Paketierung — diese laufen ausschließlich beim Release-Merge auf `main`.
+
 ## v1.8.5 — Ruhige Heute-Ansicht, einheitliche Kontakte, Unified KI-Dock (⌘K) & LLM-Transkript-Korrektur
 
 - **Entschlackte „Heute“-Ansicht:** Doppelte Sensor-Statusbox, separate Suchkarte und unterer Chat-Block wurden entfernt. Die Startseite fokussiert sich jetzt ruhig auf kompakte, anklickbare Meeting-Zeilen, direkt abhakbare offene Action Items und einen dezenten Link ins *Kontext-Gedächtnis*.

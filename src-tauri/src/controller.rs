@@ -212,6 +212,14 @@ pub struct BootstrapPayload {
     pub ai_settings: AiProviderSettings,
 }
 
+struct ActiveDictationState {
+    mode: String,
+    target_app: String,
+    target_pid: Option<i32>,
+    session: DictationCaptureSession,
+    preview_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
 #[derive(Clone)]
 pub struct AppController {
     pub storage: StorageEngine,
@@ -222,9 +230,7 @@ pub struct AppController {
     capture_status: Arc<Mutex<CaptureStatus>>,
     live_sessions: Arc<Mutex<HashMap<String, LiveMeetingRuntime>>>,
     active_recorders: Arc<Mutex<HashMap<String, (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>)>>>,
-    active_dictation: Arc<
-        Mutex<Option<(String, String, DictationCaptureSession, Option<tokio::task::JoinHandle<()>>)>>,
-    >,
+    active_dictation: Arc<Mutex<Option<ActiveDictationState>>>,
     dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     telemetry: Arc<Mutex<DaemonTelemetry>>,
     pending_manual_stop: Arc<Mutex<bool>>,
@@ -1389,6 +1395,12 @@ impl AppController {
             .target_app()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let target_pid = if mode_clean == "system" {
+            let own_pid = std::process::id() as i32;
+            session.target_pid().filter(|&pid| pid > 0 && pid != own_pid)
+        } else {
+            None
+        };
         let needs_async_app_lookup = mode_clean != "chat" && sensor_target_app.is_none();
         let target_app = if mode_clean == "chat" {
             "backtext Chat".to_string()
@@ -1399,10 +1411,18 @@ impl AppController {
         let preview_rx_opt = session.take_preview_rx();
         {
             let mut guard = self.active_dictation.lock();
-            if let Some((_, _, _, Some(old_handle))) = guard.take() {
-                old_handle.abort();
+            if let Some(old) = guard.take() {
+                if let Some(old_handle) = old.preview_handle {
+                    old_handle.abort();
+                }
             }
-            *guard = Some((mode_clean.clone(), target_app.clone(), session, None));
+            *guard = Some(ActiveDictationState {
+                mode: mode_clean.clone(),
+                target_app: target_app.clone(),
+                target_pid,
+                session,
+                preview_handle: None,
+            });
             *self.dictation_started_at.lock() = Some(std::time::Instant::now());
         }
 
@@ -1418,9 +1438,9 @@ impl AppController {
                         let mut updated = false;
                         {
                             let mut guard = ctrl.active_dictation.lock();
-                            if let Some((_, ref mut app_slot, _, _)) = *guard {
-                                if app_slot == "Aktive App" {
-                                    *app_slot = resolved.clone();
+                            if let Some(ref mut st) = *guard {
+                                if st.target_app == "Aktive App" {
+                                    st.target_app = resolved.clone();
                                     updated = true;
                                 }
                             }
@@ -1500,7 +1520,7 @@ impl AppController {
                     let current_app = {
                         let guard = ctrl.active_dictation.lock();
                         match guard.as_ref() {
-                            Some((_, app, _, _)) => app.clone(),
+                            Some(st) => st.target_app.clone(),
                             None => break,
                         }
                     };
@@ -1518,8 +1538,8 @@ impl AppController {
                 }
             });
             let mut guard = self.active_dictation.lock();
-            if let Some((_, _, _, ref mut handle_slot)) = *guard {
-                *handle_slot = Some(preview_handle);
+            if let Some(ref mut st) = *guard {
+                st.preview_handle = Some(preview_handle);
             } else {
                 preview_handle.abort();
             }
@@ -1541,7 +1561,14 @@ impl AppController {
             *self.dictation_started_at.lock() = None;
             self.active_dictation.lock().take()
         };
-        let Some((mode, target_app, session, preview_handle)) = taken else {
+        let Some(ActiveDictationState {
+            mode,
+            target_app,
+            target_pid,
+            session,
+            preview_handle,
+        }) = taken
+        else {
             return Ok(false);
         };
         if let Some(handle) = preview_handle {
@@ -1550,6 +1577,11 @@ impl AppController {
         let capture = session.stop_and_finish().await;
         if let Some(wav_path) = capture.wav_path {
             let _ = std::fs::remove_file(wav_path);
+        }
+        if mode == "system" {
+            if let Some(pid) = target_pid {
+                let _ = self.sensors.restore_app_focus(pid).await;
+            }
         }
         self.events.publish(BacktextEvent::VoiceTypingStateChanged {
             active: false,
@@ -1568,7 +1600,14 @@ impl AppController {
             *self.dictation_started_at.lock() = None;
             self.active_dictation.lock().take()
         };
-        let Some((mode, target_app, session, preview_handle)) = taken else {
+        let Some(ActiveDictationState {
+            mode,
+            target_app,
+            target_pid,
+            session,
+            preview_handle,
+        }) = taken
+        else {
             anyhow::bail!("Keine aktive Diktat-Aufnahme gefunden.");
         };
         if let Some(handle) = preview_handle {
@@ -1646,6 +1685,13 @@ impl AppController {
         };
 
         let pasted = if mode == "system" && !cleaned_text.is_empty() {
+            // Guarantee the originally chosen target app holds keyboard focus before Cmd+V.
+            // Fast-path no-op (<0.1ms) when the target app already stayed frontmost.
+            if let Some(pid) = target_pid {
+                if self.sensors.restore_app_focus(pid).await.unwrap_or(false) {
+                    tokio::time::sleep(std::time::Duration::from_millis(85)).await;
+                }
+            }
             self.sensors
                 .paste_text_at_cursor(&cleaned_text)
                 .await
@@ -3545,6 +3591,19 @@ impl AppController {
                     }
                 }
                 self.storage.save_ai_settings(&settings)?;
+                let active_target_pid = {
+                    let guard = self.active_dictation.lock();
+                    guard.as_ref().and_then(|st| {
+                        if st.mode == "system" {
+                            st.target_pid
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(pid) = active_target_pid {
+                    let _ = self.sensors.restore_app_focus(pid).await;
+                }
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
             }
             "invoke_mcp_inspector" => {
@@ -4548,6 +4607,145 @@ mod tests {
         let s: AiProviderSettings = serde_json::from_value(res).unwrap();
         assert_eq!(s.voice_typing_polish_mode, "router");
         assert_eq!(s.voice_typing_polish_style, "clean");
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[tokio::test]
+    async fn voice_typing_restores_target_app_focus_on_polish_change_and_before_paste() {
+        use backtext_platform::{
+            ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent,
+            DictationCaptureResult, DualAudioCaptureChunk, DualAudioStreamSession,
+            SafeClipboardObservation, WindowScreenshotOcr,
+        };
+
+        struct RecordingSensors {
+            inner: Arc<dyn PlatformSensors>,
+            target_pid: i32,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PlatformSensors for RecordingSensors {
+            async fn check_permissions(&self) -> PermissionStatus {
+                self.inner.check_permissions().await
+            }
+            async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+                self.inner.request_permission(kind).await
+            }
+            async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+                self.inner.open_permission_settings(kind).await
+            }
+            async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+                self.inner.observe_active_window().await
+            }
+            async fn capture_window_screenshot_ocr(
+                &self,
+                include_image: bool,
+            ) -> Result<WindowScreenshotOcr> {
+                self.inner.capture_window_screenshot_ocr(include_image).await
+            }
+            async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+                self.inner.observe_audio_environment().await
+            }
+            async fn record_dual_audio_chunk(
+                &self,
+                out_dir: &str,
+                duration_secs: u64,
+            ) -> Result<DualAudioCaptureChunk> {
+                self.inner
+                    .record_dual_audio_chunk(out_dir, duration_secs)
+                    .await
+            }
+            async fn start_dual_audio_stream(
+                &self,
+                out_dir: &str,
+                chunk_secs: u64,
+            ) -> Result<DualAudioStreamSession> {
+                self.inner.start_dual_audio_stream(out_dir, chunk_secs).await
+            }
+            async fn start_dictation_capture(
+                &self,
+                _out_wav_path: &str,
+            ) -> Result<DictationCaptureSession> {
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let _ = stop_rx.await;
+                    let _ = done_tx.send(DictationCaptureResult {
+                        wav_path: None,
+                        duration_ms: 420,
+                        simulated_text: Some("Hallo aus dem Diktat".into()),
+                        error: None,
+                    });
+                });
+                Ok(DictationCaptureSession::new(stop_tx, done_rx)
+                    .with_target_app(Some("Cursor".into()))
+                    .with_target_pid(Some(self.target_pid)))
+            }
+            async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+                self.events.lock().push(format!("restore:{pid}"));
+                Ok(true)
+            }
+            async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
+                self.events.lock().push(format!("paste:{text}"));
+                Ok(true)
+            }
+            async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+                self.inner.record_mic_wav(out_path, duration_secs).await
+            }
+            async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+                self.inner.upcoming_calendar_events().await
+            }
+            async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+                self.inner.read_safe_clipboard().await
+            }
+            async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+                self.inner.run_vision_ocr_on_image_path(image_path).await
+            }
+            async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+                self.inner.send_native_notification(title, body).await
+            }
+        }
+
+        let tmp_db = std::env::temp_dir().join(format!(
+            "backtext_vt_focus_test_{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let fake_target_pid = (std::process::id() as i32).saturating_add(777);
+        ctrl.sensors = Arc::new(RecordingSensors {
+            inner: ctrl.sensors.clone(),
+            target_pid: fake_target_pid,
+            events: events.clone(),
+        });
+
+        // Start system dictation -> target_pid recorded
+        ctrl.start_dictation("system").await.unwrap();
+
+        // Changing polish style while dictating must trigger focus restore to target_pid
+        ctrl.dispatch_rpc(
+            "set_voice_typing_polish",
+            serde_json::json!({ "mode": "off" }),
+        )
+        .await
+        .unwrap();
+
+        // Stopping dictation must restore focus to target_pid BEFORE pasting
+        let entry = ctrl.stop_dictation().await.unwrap();
+        assert!(entry.pasted);
+        assert_eq!(entry.target_app, "Cursor");
+
+        let log = events.lock().clone();
+        assert_eq!(
+            log,
+            vec![
+                format!("restore:{fake_target_pid}"),
+                format!("restore:{fake_target_pid}"),
+                "paste:Hallo aus dem Diktat".to_string(),
+            ]
+        );
 
         let _ = std::fs::remove_file(&tmp_db);
     }
