@@ -4,6 +4,9 @@ pub mod http_server;
 pub mod privacy_shield;
 pub mod updater;
 
+#[cfg(test)]
+mod scheduled_meeting_matching_tests;
+
 use backtext_core::BacktextEvent;
 use controller::{
     format_shortcut_display, is_modifier_only_shortcut, is_valid_modifier_only_shortcut,

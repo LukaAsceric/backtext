@@ -10,6 +10,39 @@ use chrono::Utc;
 use std::collections::HashSet;
 use std::time::Duration;
 
+/// Adds unrecorded `Scheduled` meetings from storage to the live calendar events used for
+/// auto-start matching, skipping any whose calendar event id is already present. Meetings
+/// without a calendar id get a synthetic `scheduled::<meeting id>` id; a missing end time
+/// defaults to one hour after the start.
+pub(crate) fn merge_scheduled_meetings_into_calendar_events(
+    events: &mut Vec<CalendarMeetingEvent>,
+    meetings: Vec<Meeting>,
+) {
+    let mut seen_ids: HashSet<String> = events.iter().map(|e| e.event_id.clone()).collect();
+    for m in meetings
+        .into_iter()
+        .filter(|m| m.status == MeetingStatus::Scheduled && m.transcript_count == 0)
+    {
+        let ev_id = m
+            .calendar_event_id
+            .clone()
+            .unwrap_or_else(|| format!("scheduled::{}", m.id));
+        if seen_ids.insert(ev_id.clone()) {
+            let ends_at = m
+                .ended_at
+                .unwrap_or_else(|| m.started_at + chrono::Duration::minutes(60));
+            events.push(CalendarMeetingEvent {
+                event_id: ev_id,
+                title: m.title,
+                starts_at: m.started_at,
+                ends_at,
+                conference_url: None,
+                attendees: vec![],
+            });
+        }
+    }
+}
+
 /// Spawns the autonomous background context capture, meeting auto-detection,
 /// and periodic calendar synchronization loop.
 pub fn spawn_background_daemon(controller: AppController) {
@@ -354,31 +387,11 @@ pub fn spawn_background_daemon(controller: AppController) {
                             .upcoming_calendar_events()
                             .await
                             .unwrap_or_default();
-                        let mut seen_ids: HashSet<String> =
-                            events.iter().map(|e| e.event_id.clone()).collect();
                         if let Ok(scheduled_meetings) = controller.storage.list_meetings() {
-                            for m in scheduled_meetings
-                                .into_iter()
-                                .filter(|m| m.status == MeetingStatus::Scheduled && m.transcript_count == 0)
-                            {
-                                let ev_id = m
-                                    .calendar_event_id
-                                    .clone()
-                                    .unwrap_or_else(|| format!("scheduled::{}", m.id));
-                                if seen_ids.insert(ev_id.clone()) {
-                                    let ends_at = m.ended_at.unwrap_or_else(|| {
-                                        m.started_at + chrono::Duration::minutes(60)
-                                    });
-                                    events.push(CalendarMeetingEvent {
-                                        event_id: ev_id,
-                                        title: m.title,
-                                        starts_at: m.started_at,
-                                        ends_at,
-                                        conference_url: None,
-                                        attendees: vec![],
-                                    });
-                                }
-                            }
+                            merge_scheduled_meetings_into_calendar_events(
+                                &mut events,
+                                scheduled_meetings,
+                            );
                         }
                         events
                     };
