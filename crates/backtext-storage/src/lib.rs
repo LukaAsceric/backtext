@@ -201,17 +201,13 @@ impl StorageEngine {
     /// Returns the persistent local HTTP/MCP bearer token from the secret vault, generating one
     /// on first access and mirroring it to `<db_dir>/http.token` with mode `0600` for file DBs.
     pub fn get_or_create_http_token(&self) -> Result<String> {
-        let token = match self.secrets.get_secret(secrets::KEY_HTTP_API_TOKEN) {
-            Some(existing) if !existing.trim().is_empty() => existing,
-            _ => {
+        let token = self
+            .secrets
+            .get_or_create_secret(secrets::KEY_HTTP_API_TOKEN, || {
                 let mut raw = [0u8; 32];
                 rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
-                let generated = hex::encode(raw);
-                self.secrets
-                    .set_secret(secrets::KEY_HTTP_API_TOKEN, &generated)?;
-                generated
-            }
-        };
+                hex::encode(raw)
+            })?;
 
         if self.db_path != Path::new(":memory:") {
             let parent = self
@@ -219,6 +215,8 @@ impl StorageEngine {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
+            let _dir_lock = secrets::vault_dir_mutex(parent);
+            let _dir_guard = _dir_lock.lock();
             let token_path = parent.join("http.token");
             let already_matches = std::fs::read_to_string(&token_path)
                 .ok()

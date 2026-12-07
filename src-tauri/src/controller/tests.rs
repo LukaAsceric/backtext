@@ -3,6 +3,25 @@
     use backtext_ai::TranscribedUtterance;
     use backtext_platform::DictationCaptureSession;
 
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn post_stt_echo_dedup_drops_speaker_bleed_but_keeps_distinct_self_speech() {
         let sys = vec![
@@ -130,11 +149,8 @@
 
     #[test]
     fn resuming_transcribed_meeting_appends_timestamps_and_preserves_prior_transcript() {
-        let tmp_db = std::env::temp_dir().join(format!(
-            "bt_resume_test_{}.db",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+        let tmp_dir = TempDirGuard::new("bt_resume_test");
+        let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
 
         let before = ctrl
             .storage
@@ -228,10 +244,6 @@
             .find(|p| p.speaker_label == "SPK_1")
             .unwrap();
         assert_eq!(markus.display_name, "Markus Klein");
-
-        let _ = std::fs::remove_file(&tmp_db);
-        let _ = std::fs::remove_file(tmp_db.with_extension("db-wal"));
-        let _ = std::fs::remove_file(tmp_db.with_extension("db-shm"));
     }
 
     #[test]
@@ -368,11 +380,8 @@
 
     #[test]
     fn find_matching_scheduled_meeting_enforces_strict_date_and_time_tolerance() {
-        let tmp_db = std::env::temp_dir().join(format!(
-            "bt_sched_match_{}.db",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+        let tmp_dir = TempDirGuard::new("bt_sched_match");
+        let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
         let now = Utc::now();
 
         // Scheduled meeting on ANOTHER day (tomorrow same time) -> MUST NOT match
@@ -435,17 +444,12 @@
             .expect("Scheduled meeting within 6 minutes of start must match");
         assert_eq!(matched.calendar_event_id.as_deref(), Some("evt_now"));
         assert_eq!(matched.title, "Product Sync");
-
-        let _ = std::fs::remove_file(&tmp_db);
     }
 
     #[tokio::test]
     async fn set_voice_typing_polish_updates_style_and_reenables_when_off() {
-        let tmp_db = std::env::temp_dir().join(format!(
-            "backtext_polish_test_{}.db",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+        let tmp_dir = TempDirGuard::new("backtext_polish_test");
+        let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
 
         // Turn polish off
         let res = ctrl
@@ -480,8 +484,6 @@
         let s: AiProviderSettings = serde_json::from_value(res).unwrap();
         assert_eq!(s.voice_typing_polish_mode, "router");
         assert_eq!(s.voice_typing_polish_style, "clean");
-
-        let _ = std::fs::remove_file(&tmp_db);
     }
 
     #[tokio::test]
@@ -581,11 +583,8 @@
             }
         }
 
-        let tmp_db = std::env::temp_dir().join(format!(
-            "backtext_vt_focus_test_{}.db",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let mut ctrl = AppController::open_at(tmp_db.clone()).unwrap();
+        let tmp_dir = TempDirGuard::new("backtext_vt_focus_test");
+        let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let fake_target_pid = (std::process::id() as i32).saturating_add(777);
         ctrl.sensors = Arc::new(RecordingSensors {
@@ -619,6 +618,4 @@
                 "paste:Hallo aus dem Diktat".to_string(),
             ]
         );
-
-        let _ = std::fs::remove_file(&tmp_db);
     }

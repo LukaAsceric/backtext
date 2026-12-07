@@ -10,7 +10,19 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+static VAULT_DIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+pub(crate) fn vault_dir_mutex(dir: &Path) -> Arc<Mutex<()>> {
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let map = VAULT_DIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 pub const KEY_DB_MASTER: &str = "db_master_key";
 pub const KEY_OPENAI: &str = "openai_api_key";
@@ -116,6 +128,87 @@ pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn write_new_atomic_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("Failed to create temp vault file {:?}", tmp_path))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    match std::fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(false)
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(path) {
+                Ok(mut f) => {
+                    if let Err(err) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(path);
+                        return Err(err).with_context(|| format!("Failed to write {:?}", path));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    Ok(true)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(err) => Err(err).with_context(|| format!("Failed to create {:?}", path)),
+            }
+        }
+    }
+}
+
 /// Single-Master Envelope Vault:
 /// - Only a SINGLE master key (`db_master_key`) is stored in macOS Keychain (or `0600` `master.key`
 ///   outside macOS / in CI mode) — never serialized inside `secrets.vault.enc`.
@@ -178,6 +271,14 @@ impl SecretVault {
         self.vault_dir != Path::new(":memory:")
             && std::env::var("CI").is_err()
             && std::env::var("BACKTEXT_VAULT_FILE_ONLY").is_err()
+    }
+
+    fn lock_vault_dir(&self) -> Option<Arc<Mutex<()>>> {
+        if self.vault_dir == Path::new(":memory:") {
+            None
+        } else {
+            Some(vault_dir_mutex(&self.vault_dir))
+        }
     }
 
     fn file_vault_path(&self) -> PathBuf {
@@ -258,6 +359,39 @@ impl SecretVault {
         write_atomic_0600(&self.master_key_file_path(), key_hex.as_bytes())
     }
 
+    fn persist_master_key_if_absent(&self, key_hex: &str) -> Result<String> {
+        if self.vault_dir == Path::new(":memory:") {
+            return Ok(key_hex.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        if self.use_macos_keychain() {
+            let entry = keyring::Entry::new("ai.backtext.desktop", KEY_DB_MASTER)
+                .map_err(|e| anyhow::anyhow!("Failed to open macOS Keychain entry: {e}"))?;
+            if let Ok(existing) = entry.get_password() {
+                let trimmed = existing.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_string());
+                }
+            }
+            entry
+                .set_password(key_hex)
+                .map_err(|e| anyhow::anyhow!("Failed to store master key in macOS Keychain: {e}"))?;
+            return Ok(key_hex.to_string());
+        }
+        let mk_path = self.master_key_file_path();
+        if write_new_atomic_0600(&mk_path, key_hex.as_bytes())? {
+            return Ok(key_hex.to_string());
+        }
+        let raw = std::fs::read_to_string(&mk_path)
+            .with_context(|| format!("Failed to read existing master key at {:?}", mk_path))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            write_atomic_0600(&mk_path, key_hex.as_bytes())?;
+            return Ok(key_hex.to_string());
+        }
+        Ok(trimmed.to_string())
+    }
+
     fn delete_persisted_master_key(&self) -> Result<()> {
         if self.vault_dir == Path::new(":memory:") {
             return Ok(());
@@ -281,17 +415,17 @@ impl SecretVault {
     }
 
     fn resolve_master_once_locked(&self, st: &mut VaultState) {
-        if st.master_key_resolved {
-            return;
-        }
-        st.master_key_resolved = true;
-
         if self.vault_dir == Path::new(":memory:") {
+            st.master_key_resolved = true;
             return;
         }
 
         #[cfg(target_os = "macos")]
         if self.use_macos_keychain() {
+            if st.master_key_resolved {
+                return;
+            }
+            st.master_key_resolved = true;
             match keyring::Entry::new("ai.backtext.desktop", KEY_DB_MASTER) {
                 Ok(entry) => match entry.get_password() {
                     Ok(pwd) => {
@@ -312,11 +446,16 @@ impl SecretVault {
             return;
         }
 
+        if st.cache.get(KEY_DB_MASTER).map(|s| !s.is_empty()).unwrap_or(false) {
+            st.master_key_resolved = true;
+            return;
+        }
         let mk_path = self.master_key_file_path();
         if let Ok(raw) = std::fs::read_to_string(&mk_path) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 st.cache.insert(KEY_DB_MASTER.to_string(), trimmed.to_string());
+                st.master_key_resolved = true;
             }
         }
     }
@@ -379,10 +518,15 @@ impl SecretVault {
         if let Some(mut map) = Self::decrypt_raw_payload(&raw, &legacy_key, &[]) {
             if let Some(migrated_master) = map.remove(KEY_DB_MASTER) {
                 if !migrated_master.is_empty() && !st.cache.contains_key(KEY_DB_MASTER) {
-                    if let Err(err) = self.persist_master_key(&migrated_master) {
-                        eprintln!("SecretVault: failed to persist migrated master key: {err}");
+                    match self.persist_master_key_if_absent(&migrated_master) {
+                        Ok(persisted) => {
+                            st.cache.insert(KEY_DB_MASTER.to_string(), persisted);
+                        }
+                        Err(err) => {
+                            eprintln!("SecretVault: failed to persist migrated master key: {err}");
+                            st.cache.insert(KEY_DB_MASTER.to_string(), migrated_master);
+                        }
                     }
-                    st.cache.insert(KEY_DB_MASTER.to_string(), migrated_master);
                 }
             }
             return Ok((map, true));
@@ -412,9 +556,10 @@ impl SecretVault {
                 let mut raw = [0u8; 32];
                 rand::thread_rng().fill_bytes(&mut raw);
                 let generated = hex::encode(raw);
-                self.persist_master_key(&generated)?;
-                st.cache.insert(KEY_DB_MASTER.to_string(), generated.clone());
-                generated
+                let persisted = self.persist_master_key_if_absent(&generated)?;
+                st.master_key_resolved = true;
+                st.cache.insert(KEY_DB_MASTER.to_string(), persisted.clone());
+                persisted
             }
         };
 
@@ -458,7 +603,9 @@ impl SecretVault {
         payload.extend_from_slice(&nonce_bytes);
         payload.extend_from_slice(&encrypted);
 
-        write_atomic_0600(&self.file_vault_path(), &payload)
+        write_atomic_0600(&self.file_vault_path(), &payload)?;
+        st.file_cache_loaded = true;
+        Ok(())
     }
 
     /// Loads the encrypted local vault file into the in-memory cache once per session.
@@ -468,7 +615,9 @@ impl SecretVault {
             return Ok(());
         }
         let (map, migrated_legacy) = self.load_file_map_locked(st)?;
-        st.file_cache_loaded = true;
+        if self.file_vault_path().exists() {
+            st.file_cache_loaded = true;
+        }
         for (k, v) in &map {
             if !v.is_empty() && k != KEY_DB_MASTER {
                 st.cache.entry(k.clone()).or_insert_with(|| v.clone());
@@ -488,6 +637,8 @@ impl SecretVault {
             return self.delete_secret(name);
         }
 
+        let _dir_lock = self.lock_vault_dir();
+        let _dir_guard = _dir_lock.as_ref().map(|m| m.lock());
         let mut st = self.state.lock();
         if name == KEY_DB_MASTER {
             self.persist_master_key(trimmed)?;
@@ -509,10 +660,13 @@ impl SecretVault {
     }
 
     pub fn delete_secret(&self, name: &str) -> Result<()> {
+        let _dir_lock = self.lock_vault_dir();
+        let _dir_guard = _dir_lock.as_ref().map(|m| m.lock());
         let mut st = self.state.lock();
         if name == KEY_DB_MASTER {
             self.delete_persisted_master_key()?;
             st.cache.remove(KEY_DB_MASTER);
+            st.master_key_resolved = false;
             return Ok(());
         }
 
@@ -530,6 +684,8 @@ impl SecretVault {
 
     pub fn get_secret(&self, name: &str) -> Option<String> {
         {
+            let _dir_lock = self.lock_vault_dir();
+            let _dir_guard = _dir_lock.as_ref().map(|m| m.lock());
             let mut st = self.state.lock();
             if let Some(v) = st.cache.get(name) {
                 if !v.is_empty() {
@@ -594,22 +750,110 @@ impl SecretVault {
     /// Returns a 64-char hex (256-bit) master key for SQLCipher, generating & persisting one on first run.
     /// Accesses macOS Keychain at most ONCE per app session.
     pub fn get_or_create_db_master_key_hex(&self) -> Result<String> {
-        if let Some(existing) = self.get_secret(KEY_DB_MASTER) {
-            if existing.len() == 64 && existing.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Ok(existing);
-            }
+        let _dir_lock = self.lock_vault_dir();
+        let _dir_guard = _dir_lock.as_ref().map(|m| m.lock());
+        let mut st = self.state.lock();
+
+        let is_valid_hex = |s: &str| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit());
+
+        if let Some(existing) = st.cache.get(KEY_DB_MASTER).filter(|s| is_valid_hex(s)) {
+            return Ok(existing.clone());
         }
-        {
-            let st = self.state.lock();
-            if st.file_corrupted {
-                bail!("Refusing to generate new master key while vault file is corrupted");
-            }
+
+        self.resolve_master_once_locked(&mut st);
+        if let Some(existing) = st.cache.get(KEY_DB_MASTER).filter(|s| is_valid_hex(s)) {
+            return Ok(existing.clone());
         }
+
+        if let Err(err) = self.ensure_loaded_locked(&mut st) {
+            eprintln!("SecretVault load error while resolving master key: {err}");
+        }
+        if let Some(existing) = st.cache.get(KEY_DB_MASTER).filter(|s| is_valid_hex(s)) {
+            return Ok(existing.clone());
+        }
+
+        if st.file_corrupted {
+            bail!("Refusing to generate new master key while vault file is corrupted");
+        }
+
         let mut raw = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut raw);
         let hex_key = hex::encode(raw);
-        self.set_secret(KEY_DB_MASTER, &hex_key)?;
-        Ok(hex_key)
+        let persisted = self.persist_master_key_if_absent(&hex_key)?;
+        st.master_key_resolved = true;
+        st.cache.insert(KEY_DB_MASTER.to_string(), persisted.clone());
+        Ok(persisted)
+    }
+
+    pub fn get_or_create_secret<F>(&self, name: &str, generate: F) -> Result<String>
+    where
+        F: FnOnce() -> String,
+    {
+        if name == KEY_DB_MASTER {
+            bail!("Use get_or_create_db_master_key_hex for KEY_DB_MASTER");
+        }
+
+        let _dir_lock = self.lock_vault_dir();
+        let _dir_guard = _dir_lock.as_ref().map(|m| m.lock());
+        let mut st = self.state.lock();
+
+        if let Some(v) = st.cache.get(name) {
+            if !v.is_empty() {
+                return Ok(v.clone());
+            }
+        }
+
+        if st.file_corrupted {
+            bail!(
+                "Refusing to modify corrupted secrets vault; inspect backup in {:?}",
+                self.vault_dir
+            );
+        }
+
+        self.resolve_master_once_locked(&mut st);
+
+        let (map, migrated_legacy) = self.load_file_map_locked(&mut st)?;
+        if self.file_vault_path().exists() {
+            st.file_cache_loaded = true;
+        }
+        for (k, v) in &map {
+            if !v.is_empty() && k != KEY_DB_MASTER {
+                st.cache.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        if migrated_legacy
+            && !st
+                .cache
+                .get(KEY_DB_MASTER)
+                .map(|s| s.is_empty())
+                .unwrap_or(true)
+        {
+            if let Err(err) = self.save_file_map_locked(&mut st, &map) {
+                eprintln!("SecretVault: failed to upgrade legacy vault to v3: {err}");
+            }
+        }
+
+        if let Some(v) = st.cache.get(name) {
+            if !v.is_empty() {
+                return Ok(v.clone());
+            }
+        }
+
+        let candidate = generate();
+        let trimmed = candidate.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("Refusing to persist empty generated secret for '{name}'");
+        }
+
+        st.cache.insert(name.to_string(), trimmed.clone());
+        let file_map: HashMap<String, String> = st
+            .cache
+            .iter()
+            .filter(|(k, v)| k.as_str() != KEY_DB_MASTER && !v.is_empty())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.save_file_map_locked(&mut st, &file_map)?;
+        Ok(trimmed)
     }
 }
 
@@ -739,5 +983,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_storage_opens_in_shared_dir_never_corrupt_vault() {
+        let shared_dir = std::env::temp_dir().join(format!(
+            "backtext_vault_concurrent_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&shared_dir).unwrap();
+
+        let n = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let dir = shared_dir.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let engine = crate::StorageEngine::open(dir.join(format!("db_{i}.db"))).unwrap();
+                let master = engine.secrets().get_or_create_db_master_key_hex().unwrap();
+                b.wait();
+                let http_token = engine.get_or_create_http_token().unwrap();
+                (master, http_token)
+            }));
+        }
+
+        let results: Vec<(String, String)> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker thread panicked"))
+            .collect();
+
+        let (first_master, first_token) = &results[0];
+        assert_eq!(first_master.len(), 64);
+        assert!(first_master.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(first_token.len(), 64);
+        assert!(first_token.chars().all(|c| c.is_ascii_hexdigit()));
+
+        for (master, token) in &results[1..] {
+            assert_eq!(master, first_master, "master keys diverged across threads");
+            assert_eq!(token, first_token, "HTTP tokens diverged across threads");
+        }
+
+        let _ = std::fs::remove_dir_all(&shared_dir);
     }
 }
