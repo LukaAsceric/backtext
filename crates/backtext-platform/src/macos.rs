@@ -99,19 +99,28 @@ extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}
 
+#[repr(C)]
+struct DispatchQueueS {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn pthread_main_np() -> std::ffi::c_int;
+    static mut _dispatch_main_q: DispatchQueueS;
+    fn dispatch_async_f(
+        queue: *mut DispatchQueueS,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_VK_ANSI_V: u16 = 9;
 const K_VK_RETURN: u16 = 36;
 
-/// Restores macOS keyboard focus to `target_pid` ONLY if another application (e.g. backtext)
-/// currently holds frontmost focus. Returns `true` if focus was actively switched back, or
-/// `false` if `target_pid` was already frontmost or is no longer running.
-fn in_process_restore_app_focus(target_pid: i32) -> bool {
-    if target_pid <= 0 || target_pid == std::process::id() as i32 {
-        return false;
-    }
+fn in_process_restore_app_focus_on_main(target_pid: i32) -> bool {
     objc2::rc::autoreleasepool(|_| unsafe {
         let Some(ws_cls) = objc2::runtime::AnyClass::get(c"NSWorkspace") else {
             return false;
@@ -166,6 +175,37 @@ fn in_process_restore_app_focus(target_pid: i32) -> bool {
         let activated: bool = objc2::msg_send![target_app, activateWithOptions: 2usize];
         activated
     })
+}
+
+extern "C" fn restore_focus_main_trampoline(ctx: *mut c_void) {
+    let (target_pid, tx) =
+        unsafe { *Box::from_raw(ctx.cast::<(i32, std::sync::mpsc::SyncSender<bool>)>()) };
+    let ok = in_process_restore_app_focus_on_main(target_pid);
+    let _ = tx.send(ok);
+}
+
+/// Restores macOS keyboard focus to `target_pid` ONLY if another application (e.g. backtext)
+/// currently holds frontmost focus. Dispatches AppKit/NSApplication calls onto the main queue
+/// when invoked from a worker thread. Returns `true` if focus was actively switched back, or
+/// `false` if `target_pid` was already frontmost or is no longer running.
+fn in_process_restore_app_focus(target_pid: i32) -> bool {
+    if target_pid <= 0 || target_pid == std::process::id() as i32 {
+        return false;
+    }
+    if unsafe { pthread_main_np() } != 0 {
+        return in_process_restore_app_focus_on_main(target_pid);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let ctx = Box::into_raw(Box::new((target_pid, tx)));
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of_mut!(_dispatch_main_q),
+            ctx.cast(),
+            restore_focus_main_trampoline,
+        );
+    }
+    rx.recv_timeout(std::time::Duration::from_millis(150))
+        .unwrap_or(false)
 }
 
 fn in_process_post_cmd_v() -> bool {
