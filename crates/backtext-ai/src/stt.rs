@@ -1039,6 +1039,35 @@ pub fn list_nemotron_models() -> Vec<WhisperModelInfo> {
         .collect()
 }
 
+const MAX_ASR_MODEL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const WHISPER_GGML_MAGICS: &[&[u8]] = &[b"tjgg", b"lmgg", b"fmgg", b"GGUF"];
+
+fn verify_downloaded_model_file(path: &Path, allowed_magics: &[&[u8]]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header).map_err(|err| {
+        anyhow::anyhow!("Heruntergeladene Modelldatei ist unvollständig ({err})")
+    })?;
+    if !allowed_magics.iter().any(|m| m.len() == 4 && &header == *m) {
+        bail!("Ungültige Modell-Header-Signatur: erwartet GGUF/GGML-Binary");
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 pub async fn download_nemotron_model(
     http: &reqwest::Client,
     model_id: &str,
@@ -1053,45 +1082,66 @@ pub async fn download_nemotron_model(
     let dir = nemotron_models_directory();
     tokio::fs::create_dir_all(&dir).await?;
     let dest = dir.join(format!("{model_id}.gguf"));
-    let tmp = dir.join(format!("{model_id}.gguf.part"));
+    let tmp = dir.join(format!(
+        "{model_id}.{}.gguf.part",
+        uuid::Uuid::new_v4().simple()
+    ));
 
-    let resp = http
-        .get(&target.download_url)
-        .timeout(std::time::Duration::from_secs(1800))
-        .send()
-        .await?
-        .error_for_status()?;
+    let dl_res: Result<()> = async {
+        let resp = http
+            .get(&target.download_url)
+            .timeout(std::time::Duration::from_secs(1800))
+            .send()
+            .await?
+            .error_for_status()?;
 
-    let total = resp
-        .content_length()
-        .unwrap_or((target.size_mb as u64) * 1024 * 1024);
-    let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(&tmp).await?;
-    let mut downloaded: u64 = 0;
-    let mut last_pct: u8 = 0;
+        let total = resp
+            .content_length()
+            .unwrap_or((target.size_mb as u64) * 1024 * 1024);
+        let mut stream = resp.bytes_stream();
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 0;
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
-        file.write_all(&chunk).await?;
-        downloaded += chunk.len() as u64;
-        let pct = ((downloaded.saturating_mul(100)) / total.max(1)).min(99) as u8;
-        if pct >= last_pct + 2 {
-            last_pct = pct;
-            events.publish(BacktextEvent::ModelDownloadProgress {
-                model_id: model_id.to_string(),
-                progress_pct: pct,
-                installed: false,
-                error: None,
-            });
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_ASR_MODEL_BYTES {
+                bail!("Downloaded local ASR model exceeds 4 GiB safety limit");
+            }
+            file.write_all(&chunk).await?;
+            let pct = ((downloaded.saturating_mul(100)) / total.max(1)).min(99) as u8;
+            if pct >= last_pct + 2 {
+                last_pct = pct;
+                events.publish(BacktextEvent::ModelDownloadProgress {
+                    model_id: model_id.to_string(),
+                    progress_pct: pct,
+                    installed: false,
+                    error: None,
+                });
+            }
         }
+        file.flush().await?;
+        drop(file);
+        if downloaded < 10_000_000 {
+            bail!("Downloaded local ASR GGUF file is unexpectedly small ({downloaded} bytes)");
+        }
+        let _sha = verify_downloaded_model_file(&tmp, &[b"GGUF"])?;
+        tokio::fs::rename(&tmp, &dest).await?;
+        Ok(())
     }
-    file.flush().await?;
-    drop(file);
-    if downloaded < 10_000_000 {
+    .await;
+
+    if let Err(err) = dl_res {
         let _ = tokio::fs::remove_file(&tmp).await;
-        bail!("Downloaded local ASR GGUF file is unexpectedly small ({downloaded} bytes)");
+        events.publish(BacktextEvent::ModelDownloadProgress {
+            model_id: model_id.to_string(),
+            progress_pct: 0,
+            installed: false,
+            error: Some(err.to_string()),
+        });
+        return Err(err);
     }
-    tokio::fs::rename(&tmp, &dest).await?;
 
     events.publish(BacktextEvent::ModelDownloadProgress {
         model_id: model_id.to_string(),
@@ -1260,39 +1310,64 @@ pub async fn download_whisper_model(
     let dir = models_directory();
     tokio::fs::create_dir_all(&dir).await?;
     let dest = dir.join(format!("{model_id}.bin"));
-    let tmp = dir.join(format!("{model_id}.bin.part"));
+    let tmp = dir.join(format!(
+        "{model_id}.{}.bin.part",
+        uuid::Uuid::new_v4().simple()
+    ));
 
-    let resp = http
-        .get(&target.download_url)
-        .timeout(std::time::Duration::from_secs(600))
-        .send()
-        .await?
-        .error_for_status()?;
+    let dl_res: Result<()> = async {
+        let resp = http
+            .get(&target.download_url)
+            .timeout(std::time::Duration::from_secs(600))
+            .send()
+            .await?
+            .error_for_status()?;
 
-    let total = resp.content_length().unwrap_or((target.size_mb as u64) * 1024 * 1024);
-    let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(&tmp).await?;
-    let mut downloaded: u64 = 0;
-    let mut last_pct: u8 = 0;
+        let total = resp.content_length().unwrap_or((target.size_mb as u64) * 1024 * 1024);
+        let mut stream = resp.bytes_stream();
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 0;
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
-        file.write_all(&chunk).await?;
-        downloaded += chunk.len() as u64;
-        let pct = ((downloaded.saturating_mul(100)) / total.max(1)).min(99) as u8;
-        if pct >= last_pct + 2 {
-            last_pct = pct;
-            events.publish(BacktextEvent::ModelDownloadProgress {
-                model_id: model_id.to_string(),
-                progress_pct: pct,
-                installed: false,
-                error: None,
-            });
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_ASR_MODEL_BYTES {
+                bail!("Downloaded Whisper model exceeds 4 GiB safety limit");
+            }
+            file.write_all(&chunk).await?;
+            let pct = ((downloaded.saturating_mul(100)) / total.max(1)).min(99) as u8;
+            if pct >= last_pct + 2 {
+                last_pct = pct;
+                events.publish(BacktextEvent::ModelDownloadProgress {
+                    model_id: model_id.to_string(),
+                    progress_pct: pct,
+                    installed: false,
+                    error: None,
+                });
+            }
         }
+        file.flush().await?;
+        drop(file);
+        if downloaded < 1_000_000 {
+            bail!("Downloaded Whisper file is unexpectedly small ({downloaded} bytes)");
+        }
+        let _sha = verify_downloaded_model_file(&tmp, WHISPER_GGML_MAGICS)?;
+        tokio::fs::rename(&tmp, &dest).await?;
+        Ok(())
     }
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(&tmp, &dest).await?;
+    .await;
+
+    if let Err(err) = dl_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        events.publish(BacktextEvent::ModelDownloadProgress {
+            model_id: model_id.to_string(),
+            progress_pct: 0,
+            installed: false,
+            error: Some(err.to_string()),
+        });
+        return Err(err);
+    }
 
     events.publish(BacktextEvent::ModelDownloadProgress {
         model_id: model_id.to_string(),
@@ -2355,5 +2430,30 @@ mod tests {
         let utts_safe = parse_verbose_json_utterances(&stripped_subwords, 3_000);
         assert_eq!(utts_safe.len(), 1);
         assert_eq!(utts_safe[0].text, "Die Diktierfunktion funktioniert lokal.");
+    }
+
+    #[test]
+    fn validates_gguf_and_ggml_model_headers_and_sha256() {
+        let dir = std::env::temp_dir().join(format!(
+            "backtext_model_hdr_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gguf_path = dir.join("ok.gguf");
+        std::fs::write(&gguf_path, b"GGUF\x03\x00\x00\x00testpayload").unwrap();
+        let digest = verify_downloaded_model_file(&gguf_path, &[b"GGUF"]).unwrap();
+        assert_eq!(digest.len(), 64);
+
+        let ggjt_path = dir.join("whisper.bin");
+        std::fs::write(&ggjt_path, b"tjgg\x01\x00\x00\x00weights").unwrap();
+        assert!(verify_downloaded_model_file(&ggjt_path, WHISPER_GGML_MAGICS).is_ok());
+
+        let html_path = dir.join("error.bin");
+        std::fs::write(&html_path, b"<!DOCTYPE html><html>404</html>").unwrap();
+        assert!(verify_downloaded_model_file(&html_path, &[b"GGUF"]).is_err());
+        assert!(verify_downloaded_model_file(&html_path, WHISPER_GGML_MAGICS).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -253,6 +253,8 @@ export const ModelCombobox: React.FC<ModelComboboxProps> = ({
             {showCustomCreate && (
               <button
                 type="button"
+                role="option"
+                aria-selected={false}
                 className="model-combobox-option custom"
                 onMouseDown={(e) => {
                   e.preventDefault();

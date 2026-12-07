@@ -200,9 +200,52 @@ pub fn should_omit_temperature(provider: &str, model: &str) -> bool {
         || low.contains("mimo-v2")
 }
 
+fn validate_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("URL darf nicht leer sein");
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| anyhow::anyhow!("Ungültige HTTP-URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some() => Ok(trimmed.to_string()),
+        _ => bail!("Nur http:// oder https:// URLs sind erlaubt"),
+    }
+}
+
+fn sanitize_http_error_snippet(body: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static QUERY_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let re_q = QUERY_SECRET_RE.get_or_init(|| {
+        Regex::new(r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\s]+")
+            .expect("valid query secret regex")
+    });
+    let re_b = BEARER_RE.get_or_init(|| {
+        Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+")
+            .expect("valid bearer regex")
+    });
+    let re_t = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{12,})")
+            .expect("valid token regex")
+    });
+
+    let step1 = re_q.replace_all(body, "${1}[REDACTED]");
+    let step2 = re_b.replace_all(&step1, "Bearer [REDACTED]");
+    let step3 = re_t.replace_all(&step2, "[REDACTED]");
+    step3.trim().chars().take(180).collect()
+}
+
 /// Discovers locally installed Ollama models (`GET {ollama_url}/api/tags`).
 pub async fn list_ollama_models(http: &reqwest::Client, ollama_url: &str) -> Vec<String> {
-    let url = format!("{}/api/tags", ollama_url.trim_end_matches('/'));
+    let Ok(base) = validate_http_url(ollama_url) else {
+        return Vec::new();
+    };
+    let url = format!("{base}/api/tags");
     let Ok(resp) = http.get(&url).timeout(Duration::from_millis(900)).send().await else {
         return Vec::new();
     };
@@ -426,9 +469,8 @@ pub async fn list_provider_models(
         "gemini" => {
             if let Some(key) = vault.get_secret(KEY_GEMINI) {
                 if let Ok(resp) = http
-                    .get(format!(
-                        "https://generativelanguage.googleapis.com/v1beta/models?key={key}&pageSize=100"
-                    ))
+                    .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+                    .header("x-goog-api-key", key)
                     .timeout(Duration::from_secs(8))
                     .send()
                     .await
@@ -555,26 +597,28 @@ pub async fn compute_embedding_256(
     vault: &SecretVault,
 ) -> Vec<f32> {
     if settings.embedding_provider == "ollama" {
-        let url = format!("{}/api/embed", settings.ollama_url.trim_end_matches('/'));
-        if let Ok(resp) = http
-            .post(&url)
-            .timeout(Duration::from_millis(1200))
-            .json(&serde_json::json!({
-                "model": settings.embedding_model,
-                "input": text
-            }))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    if let Some(arr) = v["embeddings"][0].as_array() {
-                        let raw: Vec<f32> = arr
-                            .iter()
-                            .filter_map(|x| x.as_f64().map(|f| f as f32))
-                            .collect();
-                        if !raw.is_empty() {
-                            return project_to_256(&raw);
+        if let Ok(base) = validate_http_url(&settings.ollama_url) {
+            let url = format!("{base}/api/embed");
+            if let Ok(resp) = http
+                .post(&url)
+                .timeout(Duration::from_millis(1200))
+                .json(&serde_json::json!({
+                    "model": settings.embedding_model,
+                    "input": text
+                }))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        if let Some(arr) = v["embeddings"][0].as_array() {
+                            let raw: Vec<f32> = arr
+                                .iter()
+                                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                .collect();
+                            if !raw.is_empty() {
+                                return project_to_256(&raw);
+                            }
                         }
                     }
                 }
@@ -953,8 +997,8 @@ async fn check_http_status(resp: reqwest::Response) -> Result<reqwest::Response>
     }
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
-    let snippet: String = body.chars().take(180).collect();
-    if snippet.trim().is_empty() {
+    let snippet = sanitize_http_error_snippet(&body);
+    if snippet.is_empty() {
         bail!("HTTP {status}");
     }
     bail!("HTTP {status}: {snippet}");
@@ -1085,10 +1129,11 @@ async fn stream_gemini(
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> Result<String> {
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
     );
     let resp = http
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .timeout(Duration::from_secs(60))
         .json(&serde_json::json!({
             "system_instruction": { "parts": [{ "text": system_prompt }] },
@@ -1131,7 +1176,8 @@ async fn stream_ollama(
     user_prompt: &str,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> Result<String> {
-    let url = format!("{}/api/chat", ollama_url.trim_end_matches('/'));
+    let base = validate_http_url(ollama_url)?;
+    let url = format!("{base}/api/chat");
     let resp = http
         .post(&url)
         .timeout(Duration::from_secs(45))
@@ -1187,14 +1233,29 @@ async fn stream_subscription_cli(
         format!("<system_instructions>\n{system_prompt}\n</system_instructions>\n\n{user_prompt}")
     };
 
+    let cli_workdir = if provider == "antigravity_cli" || provider == "codex_cli" {
+        let dir = std::env::temp_dir().join(format!("backtext_cli_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Some(dir)
+    } else {
+        None
+    };
+
     let mut cmd = tokio::process::Command::new(bin_path);
     cmd.env("PATH", augmented_cli_path_env());
     cmd.env("NO_COLOR", "1");
     if provider == "antigravity_cli" {
         // Passing prompt directly to `-p` with null stdin avoids macOS `agy -p -` stdin issues,
-        // and running in temp_dir with `--mode plan` keeps headless calls strictly read-only.
+        // and running in an isolated 0700 workdir with `--mode plan` keeps headless calls strictly read-only.
         cmd.stdin(std::process::Stdio::null());
-        cmd.current_dir(std::env::temp_dir());
+        if let Some(ref dir) = cli_workdir {
+            cmd.current_dir(dir);
+        }
     } else {
         cmd.stdin(std::process::Stdio::piped());
     }
@@ -1203,10 +1264,7 @@ async fn stream_subscription_cli(
     cmd.kill_on_drop(true);
 
     let codex_out_file = if provider == "codex_cli" {
-        Some(
-            std::env::temp_dir()
-                .join(format!("backtext_codex_{}.txt", uuid::Uuid::new_v4().simple())),
-        )
+        cli_workdir.as_ref().map(|d| d.join("codex_out.txt"))
     } else {
         None
     };
@@ -1312,14 +1370,13 @@ async fn stream_subscription_cli(
         Ok(trimmed)
     };
 
-    match tokio::time::timeout(Duration::from_secs(120), run_fut).await {
+    let outcome = tokio::time::timeout(Duration::from_secs(120), run_fut).await;
+    if let Some(ref dir) = cli_workdir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    match outcome {
         Ok(res) => res,
-        Err(_) => {
-            if let Some(ref out_path) = codex_out_file {
-                let _ = std::fs::remove_file(out_path);
-            }
-            bail!("Zeitüberschreitung nach 120 Sekunden.")
-        }
+        Err(_) => bail!("Zeitüberschreitung nach 120 Sekunden."),
     }
 }
 
@@ -1337,6 +1394,7 @@ async fn test_subscription_cli_connection(
         tokio::process::Command::new(&bin_path)
             .env("PATH", augmented_cli_path_env())
             .arg("--version")
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -1495,9 +1553,8 @@ pub async fn test_provider_connection(
         },
         "gemini" => match vault.get_secret(KEY_GEMINI) {
             Some(key) => http
-                .get(format!(
-                    "https://generativelanguage.googleapis.com/v1beta/models?key={key}"
-                ))
+                .get("https://generativelanguage.googleapis.com/v1beta/models")
+                .header("x-goog-api-key", key)
                 .timeout(Duration::from_secs(8))
                 .send()
                 .await
@@ -1687,5 +1744,20 @@ mod tests {
         });
         let oai_list = parse_openai_chat_models_json(&oai_json);
         assert_eq!(oai_list, vec!["gpt-4.1", "o4-mini"]);
+    }
+
+    #[test]
+    fn validate_http_url_rejects_non_http_and_redacts_secrets_in_errors() {
+        assert!(validate_http_url("http://127.0.0.1:11434").is_ok());
+        assert!(validate_http_url("https://ollama.example.com/").is_ok());
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_http_url("   ").is_err());
+
+        let redacted = sanitize_http_error_snippet(
+            "Error at ?key=AIzaSyDummySecretValue1234567890 with Bearer sk-secret-token-12345",
+        );
+        assert!(!redacted.contains("AIzaSy"));
+        assert!(!redacted.contains("sk-secret"));
     }
 }

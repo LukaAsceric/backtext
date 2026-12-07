@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { BacktextRealtimeEvent } from '../types';
+import type { RpcArgsTuple, RpcCommand, RpcResult } from './rpcContract';
 
 declare global {
   interface Window {
@@ -46,9 +47,13 @@ export function handleTitlebarMouseDown(e: {
   }
 }
 
-export async function callRpc<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+export async function callRpc<K extends RpcCommand>(
+  cmd: K,
+  ...rest: RpcArgsTuple<K>
+): Promise<RpcResult<K>> {
+  const args = (rest[0] ?? {}) as Record<string, unknown>;
   if (isTauriRuntime()) {
-    return await invoke<T>('backtext_rpc', { cmd, args });
+    return await invoke<RpcResult<K>>('backtext_rpc', { cmd, args });
   }
 
   const response = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
@@ -56,11 +61,16 @@ export async function callRpc<T>(cmd: string, args: Record<string, unknown> = {}
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(args),
   });
-  const payload = await response.json();
-  if (!response.ok || !payload.ok) {
-    throw new Error(payload.error || `RPC ${cmd} failed`);
+  let payload: { ok?: boolean; error?: string; data?: unknown } | null;
+  try {
+    payload = (await response.json()) as { ok?: boolean; error?: string; data?: unknown };
+  } catch {
+    throw new Error(`RPC ${cmd} failed (HTTP ${response.status})`);
   }
-  return payload.data as T;
+  if (!response.ok || !payload?.ok) {
+    throw new Error(payload?.error || `RPC ${cmd} failed (HTTP ${response.status})`);
+  }
+  return payload.data as RpcResult<K>;
 }
 
 export async function toggleNativeHoverOverlay(): Promise<boolean> {
@@ -78,42 +88,71 @@ export async function hideNativeHoverOverlay(): Promise<void> {
 
 export function subscribeHoverShown(handler: () => void): () => void {
   if (!isTauriRuntime()) return () => {};
+  let disposed = false;
   let unlistenFn: (() => void) | null = null;
   listen('backtext://hover-shown', () => {
-    handler();
-  }).then((unlisten) => {
-    unlistenFn = unlisten;
-  });
+    if (!disposed) handler();
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
   return () => {
+    disposed = true;
     unlistenFn?.();
+    unlistenFn = null;
   };
 }
 
 export function subscribeOpenMeeting(handler: (meetingId: string) => void): () => void {
   if (!isTauriRuntime()) return () => {};
+  let disposed = false;
   let unlistenFn: (() => void) | null = null;
   listen<{ meeting_id?: string }>('backtext://open-meeting', (event) => {
+    if (disposed) return;
     const id = event.payload?.meeting_id;
     if (id) handler(id);
-  }).then((unlisten) => {
-    unlistenFn = unlisten;
-  });
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
   return () => {
+    disposed = true;
     unlistenFn?.();
+    unlistenFn = null;
   };
 }
 
 export function subscribeOpenRoute(handler: (route: string) => void): () => void {
   if (!isTauriRuntime()) return () => {};
+  let disposed = false;
   let unlistenFn: (() => void) | null = null;
   listen<{ route?: string }>('backtext://open-route', (event) => {
+    if (disposed) return;
     const route = event.payload?.route;
     if (route) handler(route);
-  }).then((unlisten) => {
-    unlistenFn = unlisten;
-  });
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
   return () => {
+    disposed = true;
     unlistenFn?.();
+    unlistenFn = null;
   };
 }
 
@@ -128,7 +167,7 @@ export async function setNativeGlobalShortcut(shortcut: string): Promise<string>
   if (isTauriRuntime()) {
     return await invoke<string>('set_global_shortcut', { shortcut });
   }
-  const res = await callRpc<{ shortcut: string; display: string }>('set_hover_shortcut', {
+  const res = await callRpc('set_hover_shortcut', {
     shortcut,
   });
   return res.display;
@@ -138,7 +177,7 @@ export async function setNativeVoiceTypingShortcut(shortcut: string): Promise<st
   if (isTauriRuntime()) {
     return await invoke<string>('set_voice_typing_shortcut', { shortcut });
   }
-  const res = await callRpc<{ shortcut: string; display: string }>('set_voice_typing_shortcut', {
+  const res = await callRpc('set_voice_typing_shortcut', {
     shortcut,
   });
   return res.display;
@@ -151,7 +190,7 @@ export async function setNativeVoiceTypingTriggerMode(
     const res = await invoke<string>('set_voice_typing_trigger_mode', { mode });
     return res === 'hold' ? 'hold' : 'toggle';
   }
-  const res = await callRpc<{ mode: string }>('set_voice_typing_trigger_mode', { mode });
+  const res = await callRpc('set_voice_typing_trigger_mode', { mode });
   return res.mode === 'hold' ? 'hold' : 'toggle';
 }
 
@@ -163,14 +202,23 @@ export function subscribeBacktextEvents(
   handler: (ev: BacktextRealtimeEvent) => void,
 ): () => void {
   if (isTauriRuntime()) {
+    let disposed = false;
     let unlistenFn: (() => void) | null = null;
     listen<BacktextRealtimeEvent>('backtext://event', (event) => {
-      handler(event.payload);
-    }).then((unlisten) => {
-      unlistenFn = unlisten;
-    });
+      if (!disposed) handler(event.payload);
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenFn = unlisten;
+        }
+      })
+      .catch(() => {});
     return () => {
+      disposed = true;
       unlistenFn?.();
+      unlistenFn = null;
     };
   }
 

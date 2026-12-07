@@ -1,14 +1,183 @@
 use crate::traits::{CalendarAttendee, CalendarMeetingEvent};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
+use std::net::{IpAddr, SocketAddr};
+
+const MAX_ICS_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+
+/// Returns true iff `ip` is a publicly routable IP address (blocks loopback, private, link-local,
+/// CGNAT, unspecified, multicast, documentation, and ULA ranges to prevent SSRF).
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_documentation()
+                && !is_cgnat
+                && !is_benchmark
+                && !is_ietf_protocol
+                && o[0] != 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            let first = v6.segments()[0];
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ula
+                && !is_link_local
+        }
+    }
+}
+
+/// Validates a remote calendar subscription URL (`https://` or `webcal://` -> `https://`)
+/// and blocks localhost / `.local` / `.internal` / private IP literals against SSRF.
+pub fn validate_ics_url(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Kalender-URL darf nicht leer sein.");
+    }
+    let normalized = if trimmed
+        .get(..9)
+        .map(|s| s.eq_ignore_ascii_case("webcal://"))
+        .unwrap_or(false)
+    {
+        format!("https://{}", &trimmed[9..])
+    } else {
+        trimmed.to_string()
+    };
+
+    let url = reqwest::Url::parse(&normalized)
+        .map_err(|e| anyhow::anyhow!("Ungültige Kalender-URL: {e}"))?;
+    if url.scheme() != "https" {
+        bail!("Nur https:// oder webcal:// Kalender-URLs sind erlaubt.");
+    }
+
+    let Some(host_str) = url.host_str() else {
+        bail!("Kalender-URL enthält keinen Hostnamen.");
+    };
+    let host_lower = host_str.trim_end_matches('.').to_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        bail!("Lokale Hostnamen ({host_lower}) sind für Kalender-Feeds nicht erlaubt.");
+    }
+
+    if let Ok(ip) = host_lower
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        if !is_public_ip(ip) {
+            bail!("Private oder lokale IP-Adresse ({ip}) ist für Kalender-Feeds nicht erlaubt.");
+        }
+    }
+
+    Ok(url)
+}
 
 /// Fetches and parses a remote RFC 5545 `.ics` calendar URL (Google Calendar, Outlook, Apple iCloud).
 pub async fn fetch_and_parse_ics_url(url: &str) -> Result<Vec<CalendarMeetingEvent>> {
+    let parsed = validate_ics_url(url)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Kalender-URL enthält keinen Hostnamen."))?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    // Pre-resolve DNS and validate all resolved IPs, then pin them in reqwest to prevent TOCTOU DNS rebinding.
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| anyhow::anyhow!("DNS-Auflösung für {host} fehlgeschlagen: {e}"))?
+        .collect();
+    if resolved.is_empty() {
+        bail!("Keine IP-Adresse für {host} gefunden.");
+    }
+    for addr in &resolved {
+        if !is_public_ip(addr.ip()) {
+            bail!(
+                "Kalender-Feed {host} löst auf nicht-öffentliche IP {} auf.",
+                addr.ip()
+            );
+        }
+    }
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Zu viele HTTP-Weiterleitungen für Kalender-Feed.");
+        }
+        match validate_ics_url(attempt.url().as_str()) {
+            Ok(_) => attempt.follow(),
+            Err(err) => attempt.error(format!("Unsichere Weiterleitung blockiert: {err}")),
+        }
+    });
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(redirect_policy)
+        .resolve_to_addrs(&host, &resolved)
         .build()?;
-    let body = client.get(url).send().await?.error_for_status()?.text().await?;
+
+    let mut resp = client.get(parsed).send().await?.error_for_status()?;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_ICS_BYTES as u64 {
+            bail!("Kalender-Feed überschreitet das Größenlimit von 10 MiB.");
+        }
+    }
+    let mut raw_bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if raw_bytes.len().saturating_add(chunk.len()) > MAX_ICS_BYTES {
+            bail!("Kalender-Feed überschreitet das Größenlimit von 10 MiB.");
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&raw_bytes);
     Ok(parse_ics_events(&body, Utc::now()))
+}
+
+fn unescape_ics_text(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    let mut chars = val.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some(',') => {
+                    chars.next();
+                    out.push(',');
+                }
+                Some(';') => {
+                    chars.next();
+                    out.push(';');
+                }
+                Some('n') | Some('N') => {
+                    chars.next();
+                    out.push(' ');
+                }
+                _ => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Parses RFC 5545 `VEVENT` blocks into `CalendarMeetingEvent` items within `[-1h, +48h]`.
@@ -58,7 +227,7 @@ pub fn parse_ics_events(raw_ics: &str, now: DateTime<Utc>) -> Vec<CalendarMeetin
                         title: if summary.is_empty() {
                             "Kalender-Meeting".into()
                         } else {
-                            summary.replace("\\,", ",").replace("\\n", " ")
+                            unescape_ics_text(&summary)
                         },
                         starts_at: start,
                         ends_at: end,
@@ -114,15 +283,14 @@ fn parse_ics_datetime(val: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(clean) {
         return Some(dt.with_timezone(&Utc));
     }
+    let prefix = clean.get(..15)?;
     if clean.ends_with('Z') && clean.len() >= 16 {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(&clean[..15], "%Y%m%dT%H%M%S") {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(prefix, "%Y%m%dT%H%M%S") {
             return Some(Utc.from_utc_datetime(&naive));
         }
     }
-    if clean.len() >= 15 {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(&clean[..15], "%Y%m%dT%H%M%S") {
-            return Some(Utc.from_utc_datetime(&naive));
-        }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(prefix, "%Y%m%dT%H%M%S") {
+        return Some(Utc.from_utc_datetime(&naive));
     }
     None
 }
@@ -150,15 +318,38 @@ mod tests {
         let start_str = (now + Duration::minutes(20)).format("%Y%m%dT%H%M%SZ");
         let end_str = (now + Duration::minutes(50)).format("%Y%m%dT%H%M%SZ");
         let sample = format!(
-            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-123\r\nSUMMARY:M5 Pro Design Review\r\nDTSTART:{start_str}\r\nDTEND:{end_str}\r\nLOCATION:https://meet.google.com/abc-defg-hij\r\nATTENDEE;CN=\"Anna Weber\":mailto:anna@nordlicht.io\r\nEND:VEVENT\r\nEND:VCALENDAR"
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-123\r\nSUMMARY:M5 Pro Design Review\\, Part 1\\; Notes\\\\Team\r\nDTSTART:{start_str}\r\nDTEND:{end_str}\r\nLOCATION:https://meet.google.com/abc-defg-hij\r\nATTENDEE;CN=\"Anna Weber\":mailto:anna@nordlicht.io\r\nEND:VEVENT\r\nEND:VCALENDAR"
         );
         let events = parse_ics_events(&sample, now);
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].title, "M5 Pro Design Review");
+        assert_eq!(events[0].title, "M5 Pro Design Review, Part 1; Notes\\Team");
         assert_eq!(
             events[0].conference_url.as_deref(),
             Some("https://meet.google.com/abc-defg-hij")
         );
         assert_eq!(events[0].attendees[0].name, "Anna Weber");
+    }
+
+    #[test]
+    fn validate_ics_url_blocks_ssrf_targets_and_allows_https_or_webcal() {
+        assert!(validate_ics_url("http://calendar.google.com/cal.ics").is_err());
+        assert!(validate_ics_url("file:///etc/passwd").is_err());
+        assert!(validate_ics_url("https://127.0.0.1/cal.ics").is_err());
+        assert!(validate_ics_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_ics_url("https://10.0.0.5/cal.ics").is_err());
+        assert!(validate_ics_url("https://100.64.0.1/cal.ics").is_err());
+        assert!(validate_ics_url("https://localhost/cal.ics").is_err());
+        assert!(validate_ics_url("https://calendar.internal/cal.ics").is_err());
+        assert!(validate_ics_url("https://[::1]/cal.ics").is_err());
+
+        let webcal = validate_ics_url("webcal://calendar.google.com/calendar/ical/test/basic.ics").unwrap();
+        assert_eq!(webcal.scheme(), "https");
+        assert!(validate_ics_url("https://calendar.google.com/calendar/ical/test/basic.ics").is_ok());
+    }
+
+    #[test]
+    fn parse_ics_datetime_does_not_panic_on_multibyte_utf8_garbage() {
+        assert!(parse_ics_datetime("übung-äßö-20260501T120000Z").is_none());
+        assert!(parse_ics_datetime("🚀🔥✨🎉🗓️📅⏰").is_none());
     }
 }

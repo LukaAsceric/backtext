@@ -10,23 +10,24 @@ use chrono::{DateTime, Duration, Utc};
 
 struct TempController {
     ctrl: AppController,
-    db: std::path::PathBuf,
+    dir: std::path::PathBuf,
 }
 
 impl Drop for TempController {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.db);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 fn temp_controller() -> TempController {
-    let db = std::env::temp_dir().join(format!(
-        "bt_sched_regress_{}.db",
+    let dir = std::env::temp_dir().join(format!(
+        "bt_sched_regress_{}",
         uuid::Uuid::new_v4().simple()
     ));
+    std::fs::create_dir_all(&dir).unwrap();
     TempController {
-        ctrl: AppController::open_at(db.clone()).unwrap(),
-        db,
+        ctrl: AppController::open_at(dir.join("backtext.db")).unwrap(),
+        dir,
     }
 }
 

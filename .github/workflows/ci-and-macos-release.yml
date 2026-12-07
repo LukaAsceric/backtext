@@ -36,7 +36,7 @@ jobs:
       should_release: ${{ steps.meta.outputs.should_release }}
       should_build_macos: ${{ steps.meta.outputs.should_build_macos }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Read & verify unified version across Cargo, package.json & Tauri
         id: meta
@@ -85,20 +85,20 @@ jobs:
     needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "linux-workspace-tests"
 
@@ -109,11 +109,12 @@ jobs:
             libsqlite3-dev libssl-dev libasound2-dev libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev librsvg2-dev patchelf
 
-      - name: Frontend install, typecheck, Vitest & Vite build
+      - name: Frontend install, typecheck, Vitest, lint & Vite build
         run: |
           pnpm install --frozen-lockfile
           pnpm run typecheck
           pnpm run test
+          pnpm run lint
           pnpm run build
 
       - name: Run full Cargo workspace test suite (incl. SQLCipher, DSP Voiceprints & MCP)
@@ -130,22 +131,22 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       APP_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "macos-arm64-deploy13"
 
@@ -154,7 +155,7 @@ jobs:
 
       - name: Cache Native Swift macOS Sensor
         id: cache-swift-sensor
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: macos-sensor/build/backtext-macos-sensor
           key: macos-sensor-arm64-dep13-${{ hashFiles('macos-sensor/Sources/**') }}
@@ -187,7 +188,7 @@ jobs:
 
       - name: Cache Self-Contained Apple Silicon Metal crispasr (NVIDIA Nemotron 3.5 ASR 0.6B)
         id: cache-crispasr
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: macos-sensor/build/crispasr
           key: crispasr-arm64-metal-dep13-v0.8.55-noc2pa-noopus
@@ -273,6 +274,10 @@ jobs:
             # Import Apple's Developer ID G2 Sub-CA intermediate certificate (required for all
             # modern G2-issued Developer ID Application certificates on fresh macOS CI runners!)
             curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            G2_META=$(openssl x509 -inform DER -in "$RUNNER_TEMP/DeveloperIDG2CA.cer" -noout -subject -issuer)
+            echo "$G2_META"
+            echo "$G2_META" | grep -q "Developer ID Certification Authority"
+            echo "$G2_META" | grep -q "Apple Root CA"
             security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN_PATH" -A || true
 
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -403,7 +408,13 @@ jobs:
             if HEALTH=$(curl -fsS http://127.0.0.1:39421/health); then
               echo "Health response: $HEALTH"
               echo "$HEALTH" | grep -q '"db_encrypted":true'
-              TEL=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
+              UNAUTH_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
+              if [ "$UNAUTH_CODE" != "401" ]; then
+                echo "Expected unauthenticated /api/invoke/get_daemon_telemetry to return 401, got $UNAUTH_CODE"
+                exit 1
+              fi
+              HTTP_TOKEN="$(tr -d '\r\n' < "$HOME/.backtext-data/http.token")"
+              TEL=$(curl -fsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $HTTP_TOKEN" -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
               echo "Telemetry: $TEL"
               echo "$TEL" | grep -q '"crispasr_detected":true'
               echo "$TEL" | grep -q '"speakrs_detected":true'
@@ -555,7 +566,7 @@ jobs:
 
       - name: Upload macOS Apple Silicon Artifacts
         if: needs.prepare.outputs.should_release == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: backtext-macos-apple-silicon-arm64-${{ needs.prepare.outputs.tag }}
           path: |
@@ -571,10 +582,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download macOS Apple Silicon Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: backtext-macos-apple-silicon-arm64-${{ needs.prepare.outputs.tag }}
           path: dist-macos

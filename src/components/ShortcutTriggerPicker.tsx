@@ -50,7 +50,7 @@ function keyEventToComboSpec(e: KeyboardEvent): string | null {
   // Require at least one modifier for standard key combos so typing letters doesn't hijack the OS
   if (mods.length === 0) return null;
 
-  let keyPart = '';
+  let keyPart: string;
   if (e.code === 'Space') {
     keyPart = 'Space';
   } else if (e.code.startsWith('Key') && e.code.length === 4) {

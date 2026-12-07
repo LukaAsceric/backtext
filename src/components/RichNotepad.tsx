@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ImagePlus, X } from 'lucide-react';
 import type { Language } from '../types';
+import {
+  ALLOWED_RASTER_IMAGE_MIMES,
+  MAX_NOTE_IMAGE_BYTES,
+  isSafeRasterImageSrc,
+} from '../lib/mediaSafety';
 
 interface RichNotepadProps {
   id?: string;
@@ -17,7 +22,8 @@ function escapeHtml(raw: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function inlineMarkdownToHtml(raw: string): string {
@@ -29,6 +35,7 @@ function inlineMarkdownToHtml(raw: string): string {
 }
 
 function imageFigureHtml(alt: string, src: string): string {
+  if (!isSafeRasterImageSrc(src)) return '';
   const safeAlt = escapeHtml(alt || 'Notizbild');
   const safeSrc = escapeHtml(src);
   return `<figure class="note-img-figure" contenteditable="false" data-note-img="1" data-alt="${safeAlt}"><img src="${safeSrc}" alt="${safeAlt}" class="note-inline-img" /><button type="button" class="note-img-remove" data-remove-img="1" title="Bild entfernen">×</button></figure>`;
@@ -62,11 +69,12 @@ export function markdownToNoteHtml(markdown: string): string {
       continue;
     }
 
-    // Standalone Markdown image: ![alt](data:image/... or https://...)
-    const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(((?:data:image\/|https?:\/\/)[^)]+)\)$/);
+    // Standalone Markdown image: ![alt](safe raster src)
+    const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
     if (imgMatch) {
       closeList();
-      out.push(imageFigureHtml(imgMatch[1], imgMatch[2]));
+      const fig = imageFigureHtml(imgMatch[1], imgMatch[2]);
+      if (fig) out.push(fig);
       continue;
     }
 
@@ -148,7 +156,7 @@ function serializeInlineNodes(node: Node): string {
   if (tag === 'img') {
     const src = el.getAttribute('src') ?? '';
     const alt = el.getAttribute('alt') ?? 'Notizbild';
-    return src ? `![${alt}](${src})` : '';
+    return src && isSafeRasterImageSrc(src) ? `![${alt}](${src})` : '';
   }
   if (tag === 'button' || tag === 'input') return '';
   const inner = Array.from(el.childNodes).map(serializeInlineNodes).join('');
@@ -243,7 +251,7 @@ export function noteDomToMarkdown(root: HTMLElement): string {
     if (tag === 'img') {
       const src = el.getAttribute('src') ?? '';
       const alt = el.getAttribute('alt') ?? 'Notizbild';
-      if (src) lines.push(`![${alt}](${src})`);
+      if (src && isSafeRasterImageSrc(src)) lines.push(`![${alt}](${src})`);
       return;
     }
 
@@ -389,12 +397,15 @@ export const RichNotepad: React.FC<RichNotepadProps> = ({
   const insertImageFiles = async (files: File[]) => {
     const el = editorRef.current;
     if (!el) return;
-    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+    const imageFiles = files.filter(
+      (f) => ALLOWED_RASTER_IMAGE_MIMES.has(f.type) && f.size <= MAX_NOTE_IMAGE_BYTES,
+    );
     if (imageFiles.length === 0) return;
 
     for (const file of imageFiles) {
       try {
         const dataUrl = await compressImageFileToDataUrl(file);
+        if (!isSafeRasterImageSrc(dataUrl)) continue;
         const alt = file.name ? file.name.replace(/\.[^.]+$/, '') : 'Notizbild';
         const wrapper = document.createElement('div');
         wrapper.innerHTML = imageFigureHtml(alt, dataUrl);
@@ -591,7 +602,7 @@ export const RichNotepad: React.FC<RichNotepadProps> = ({
     const items = Array.from(e.clipboardData?.items ?? []);
     const imgFiles: File[] = [];
     for (const item of items) {
-      if (item.type.startsWith('image/')) {
+      if (ALLOWED_RASTER_IMAGE_MIMES.has(item.type)) {
         const f = item.getAsFile();
         if (f) imgFiles.push(f);
       }
@@ -639,7 +650,7 @@ export const RichNotepad: React.FC<RichNotepadProps> = ({
     // Zoom image in calm lightbox
     if (target.tagName.toLowerCase() === 'img' && target.classList.contains('note-inline-img')) {
       const src = target.getAttribute('src');
-      if (src) setLightboxSrc(src);
+      if (src && isSafeRasterImageSrc(src)) setLightboxSrc(src);
       return;
     }
 
@@ -666,7 +677,7 @@ export const RichNotepad: React.FC<RichNotepadProps> = ({
       onDrop={async (e) => {
         setDragOver(false);
         const files = Array.from(e.dataTransfer?.files ?? []);
-        if (files.some((f) => f.type.startsWith('image/'))) {
+        if (files.some((f) => ALLOWED_RASTER_IMAGE_MIMES.has(f.type))) {
           e.preventDefault();
           await insertImageFiles(files);
         }
@@ -712,7 +723,7 @@ export const RichNotepad: React.FC<RichNotepadProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept="image/png,image/jpeg,image/webp,image/gif"
           multiple
           style={{ display: 'none' }}
           onChange={async (e) => {

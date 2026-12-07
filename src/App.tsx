@@ -1,57 +1,22 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-  Calendar,
-  FileText,
-  Layers,
-  Users,
-  Sparkles,
-  Sliders,
-  Settings,
-  Sun,
-  Moon,
-  Mic,
-  Square,
-  PanelLeftClose,
-  PanelLeftOpen,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AiProviderSettings,
   BootstrapPayload,
-  CalendarFeedConfig,
   CaptureStatus,
   ChatMessage,
   ChatScope,
   ChatThreadSummary,
-  DaemonTelemetry,
-  DictationEntry,
   GranolaImportFile,
   GranolaImportProgressPayload,
-  GranolaImportResult,
   Language,
   McpGovernancePolicy,
-  Meeting,
   MeetingDetail,
-  MeetingFolder,
-  MeetingParticipant,
-  MeetingTemplate,
-  MemorySearchHit,
-  PermissionStatus,
-  Person,
-  PrivacyRule,
-  PrivacyShieldState,
-  ProviderTestResult,
   Recipe,
   RecordingAudioLevel,
-  ScreenShareFrame,
-  ScrubberPreview,
-  TranscriptSegment,
   UpdateCheckResult,
   UpdateInstallProgressPayload,
   UserProfile,
-  VocabularyEntry,
   VoiceTypingStatePayload,
-  LearnedPreference,
-  WhisperModelInfo,
 } from './types';
 import {
   callRpc,
@@ -61,11 +26,10 @@ import {
   setNativeGlobalShortcut,
   setNativeVoiceTypingShortcut,
   setNativeVoiceTypingTriggerMode,
-  subscribeBacktextEvents,
-  subscribeOpenMeeting,
-  subscribeOpenRoute,
 } from './lib/ipc';
-import { t } from './lib/i18n';
+import { AppSidebar } from './components/AppSidebar';
+import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
+import { useBacktextEventStream } from './hooks/useBacktextEventStream';
 import { TodayView } from './views/TodayView';
 import { MeetingWorkspace } from './views/MeetingWorkspace';
 import { ContextTimelineView } from './views/ContextTimelineView';
@@ -170,7 +134,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     try {
       storedState = localStorage.getItem(SETUP_GUIDE_DISMISSED_KEY);
     } catch {
-      storedState = null;
+      // Ignore storage access errors in restricted contexts
     }
     if (storedState === '1') return;
     if (storedState === 'later' || computeSetupReadiness(data).openCoreCount > 0) {
@@ -213,7 +177,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   useEffect(() => {
     if (isHoverStandalone) return;
     const timer = window.setTimeout(() => {
-      callRpc<UpdateCheckResult>('check_for_updates')
+      callRpc('check_for_updates')
         .then((res) => setUpdateInfo(res))
         .catch(() => {});
     }, 5500);
@@ -222,7 +186,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   const refreshPermissions = useCallback(async () => {
     try {
-      const perms = await callRpc<PermissionStatus>('check_permissions');
+      const perms = await callRpc('check_permissions');
       setData((prev) => (prev ? { ...prev, permissions: perms } : prev));
     } catch {
       // ignore transient errors
@@ -231,32 +195,41 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   const refreshChatThreads = useCallback(async () => {
     try {
-      const list = await callRpc<ChatThreadSummary[]>('list_chat_threads', { limit: 24 });
+      const list = await callRpc('list_chat_threads', { limit: 24 });
       setDockThreads(list);
     } catch {
       // ignore
     }
   }, []);
 
+  const selectedMeetingIdRef = useRef<string | undefined>(selectedMeeting?.meeting.id);
+  const workspaceThreadIdRef = useRef<string>(workspaceThreadId);
+  useEffect(() => {
+    selectedMeetingIdRef.current = selectedMeeting?.meeting.id;
+  }, [selectedMeeting?.meeting.id]);
+  useEffect(() => {
+    workspaceThreadIdRef.current = workspaceThreadId;
+  }, [workspaceThreadId]);
+
   const refreshBootstrap = useCallback(
     async (preferredMeetingId?: string) => {
       try {
-        const boot = await callRpc<BootstrapPayload>('get_bootstrap');
+        const boot = await callRpc('get_bootstrap');
         setData(boot);
-        const globalMsgs = await callRpc<ChatMessage[]>('get_chat_messages', {
-          threadId: workspaceThreadId,
+        const globalMsgs = await callRpc('get_chat_messages', {
+          threadId: workspaceThreadIdRef.current,
         });
         setGlobalMessages(globalMsgs);
         void refreshChatThreads();
 
         const targetId =
           preferredMeetingId ??
-          selectedMeeting?.meeting.id ??
+          selectedMeetingIdRef.current ??
           boot.meetings.find((m) => m.status === 'live')?.id ??
           boot.meetings.find((m) => m.status === 'completed')?.id ??
           boot.meetings[0]?.id;
         if (targetId) {
-          const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+          const detail = await callRpc('get_meeting_detail', {
             meetingId: targetId,
           });
           setSelectedMeeting(detail);
@@ -268,12 +241,12 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     },
-    [selectedMeeting?.meeting.id, workspaceThreadId, refreshChatThreads],
+    [refreshChatThreads],
   );
 
   useEffect(() => {
-    refreshBootstrap();
-  }, []);
+    void refreshBootstrap();
+  }, [refreshBootstrap]);
 
   // Auto-recheck macOS permissions whenever the user returns from System Settings
   useEffect(() => {
@@ -284,253 +257,20 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     return () => window.removeEventListener('focus', onFocus);
   }, [refreshPermissions]);
 
-  // Subscribe to live backend streaming events (Tauri EventBus / HTTP SSE)
-  useEffect(() => {
-    const unsub = subscribeBacktextEvents((ev) => {
-      if (ev.event === 'chat_stream_delta') {
-        const payload = ev.payload as {
-          thread_id: string;
-          delta: string;
-          done: boolean;
-        };
-        setStreamingByThread((prev) => {
-          if (payload.done) {
-            const copy = { ...prev };
-            delete copy[payload.thread_id];
-            return copy;
-          }
-          return {
-            ...prev,
-            [payload.thread_id]: (prev[payload.thread_id] ?? '') + payload.delta,
-          };
-        });
-      } else if (ev.event === 'recording_audio_level') {
-        setRecordingLevel(ev.payload as RecordingAudioLevel);
-      } else if (ev.event === 'transcript_segment_added') {
-        const seg = ev.payload as TranscriptSegment;
-        setSelectedMeeting((prev) => {
-          if (!prev || prev.meeting.id !== seg.meeting_id) return prev;
-          if (prev.transcript.some((t) => t.id === seg.id)) return prev;
-          return {
-            ...prev,
-            meeting: {
-              ...prev.meeting,
-              transcript_count: prev.transcript.length + 1,
-            },
-            transcript: [...prev.transcript, seg],
-          };
-        });
-        setData((prev) =>
-          prev
-            ? {
-                ...prev,
-                meetings: prev.meetings.map((m) =>
-                  m.id === seg.meeting_id
-                    ? { ...m, transcript_count: m.transcript_count + 1 }
-                    : m,
-                ),
-              }
-            : prev,
-        );
-      } else if (ev.event === 'transcript_segment_updated') {
-        const seg = ev.payload as TranscriptSegment;
-        setSelectedMeeting((prev) => {
-          if (!prev || prev.meeting.id !== seg.meeting_id) return prev;
-          const exists = prev.transcript.some((t) => t.id === seg.id);
-          return {
-            ...prev,
-            transcript: exists
-              ? prev.transcript.map((t) => (t.id === seg.id ? seg : t))
-              : [...prev.transcript, seg],
-          };
-        });
-      } else if (ev.event === 'screenshare_captured') {
-        const frame = ev.payload as ScreenShareFrame;
-        setSelectedMeeting((prev) => {
-          if (!prev || prev.meeting.id !== frame.meeting_id) return prev;
-          if (prev.screenshares.some((f) => f.id === frame.id)) return prev;
-          return {
-            ...prev,
-            meeting: {
-              ...prev.meeting,
-              screenshare_count: prev.screenshares.length + 1,
-            },
-            screenshares: [...prev.screenshares, frame],
-          };
-        });
-      } else if (ev.event === 'participant_updated') {
-        const p = ev.payload as { meeting_id: string; participant: MeetingParticipant };
-        setSelectedMeeting((prev) => {
-          if (!prev || prev.meeting.id !== p.meeting_id) return prev;
-          const idx = prev.meeting.participants.findIndex(
-            (x) => x.speaker_label === p.participant.speaker_label,
-          );
-          const nextParts = [...prev.meeting.participants];
-          if (idx >= 0) nextParts[idx] = p.participant;
-          else nextParts.push(p.participant);
-          return {
-            ...prev,
-            meeting: { ...prev.meeting, participants: nextParts },
-          };
-        });
-      } else if (ev.event === 'meeting_notes_updated') {
-        const p = ev.payload as { meeting_id: string; enhanced_markdown: string };
-        setSelectedMeeting((prev) =>
-          prev && prev.meeting.id === p.meeting_id
-            ? {
-                ...prev,
-                meeting: { ...prev.meeting, enhanced_markdown: p.enhanced_markdown },
-              }
-            : prev,
-        );
-        setData((prev) =>
-          prev
-            ? {
-                ...prev,
-                meetings: prev.meetings.map((m) =>
-                  m.id === p.meeting_id
-                    ? { ...m, enhanced_markdown: p.enhanced_markdown }
-                    : m,
-                ),
-              }
-            : prev,
-        );
-        void callRpc<MeetingDetail | null>('get_meeting_detail', {
-          meetingId: p.meeting_id,
-        })
-          .then((fresh) => {
-            if (fresh) {
-              setSelectedMeeting((prev) =>
-                prev && prev.meeting.id === p.meeting_id ? fresh : prev,
-              );
-            }
-          })
-          .catch(() => {});
-      } else if (ev.event === 'voice_typing_state_changed') {
-        const p = ev.payload as VoiceTypingStatePayload;
-        setVoiceTypingState(p);
-        if (!p.active) {
-          window.setTimeout(() => {
-            setVoiceTypingState((cur) => (cur && !cur.active ? null : cur));
-          }, 3400);
-        }
-      } else if (ev.event === 'daemon_telemetry_updated') {
-        setData((prev) =>
-          prev
-            ? {
-                ...prev,
-                telemetry: ev.payload as BootstrapPayload['telemetry'],
-              }
-            : prev,
-        );
-      } else if (ev.event === 'capture_status_changed') {
-        const nextStatus = ev.payload as CaptureStatus;
-        if (nextStatus.mode !== 'recording_meeting') {
-          setRecordingLevel(null);
-        }
-        setData((prev) => (prev ? { ...prev, capture_status: nextStatus } : prev));
-      } else if (ev.event === 'update_install_progress') {
-        setUpdateProgress(ev.payload as UpdateInstallProgressPayload);
-      } else if (ev.event === 'granola_import_progress') {
-        setGranolaImportProgress(ev.payload as GranolaImportProgressPayload);
-      } else if (ev.event === 'model_download_progress') {
-        const p = ev.payload as {
-          model_id: string;
-          progress_pct: number;
-          installed: boolean;
-        };
-        const patchModel = (m: WhisperModelInfo) =>
-          m.id === p.model_id
-            ? {
-                ...m,
-                progress_pct: p.progress_pct,
-                installed: p.installed,
-                downloading: !p.installed && p.progress_pct < 100,
-              }
-            : m;
-        setData((prev) =>
-          prev
-            ? {
-                ...prev,
-                whisper_models: prev.whisper_models.map(patchModel),
-                nemotron_models: (prev.nemotron_models ?? []).map(patchModel),
-              }
-            : prev,
-        );
-      } else if (ev.event === 'meeting_detected') {
-        const payload = ev.payload as { meeting_id?: string };
-        refreshBootstrap(payload.meeting_id);
-      } else if (ev.event === 'meeting_summarized') {
-        const payload = ev.payload as {
-          meeting_id?: string;
-          executive_summary?: string;
-          updated_title?: string | null;
-        };
-        if (payload.meeting_id && payload.updated_title) {
-          const mid = payload.meeting_id;
-          const nextTitle = payload.updated_title;
-          setSelectedMeeting((prev) =>
-            prev && prev.meeting.id === mid
-              ? { ...prev, meeting: { ...prev.meeting, title: nextTitle } }
-              : prev,
-          );
-          setData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  meetings: prev.meetings.map((m) =>
-                    m.id === mid ? { ...m, title: nextTitle } : m,
-                  ),
-                }
-              : prev,
-          );
-        }
-        refreshBootstrap(payload.meeting_id);
-      } else if (
-        ev.event === 'calendar_synced' ||
-        ev.event === 'context_episode_updated' ||
-        ev.event === 'context_snapshot_captured'
-      ) {
-        refreshBootstrap();
-      }
-    });
-    return unsub;
-  }, [refreshBootstrap]);
-
-  // Clicking a native macOS notification brings backtext to the front and opens that exact meeting
-  useEffect(() => {
-    if (isHoverStandalone) return;
-    return subscribeOpenMeeting(async (meetingId) => {
-      try {
-        const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
-          meetingId,
-        });
-        if (detail) {
-          setSelectedMeeting(detail);
-          setActiveNav('meetings');
-        }
-      } catch {
-        setActiveNav('meetings');
-      }
-    });
-  }, [isHoverStandalone]);
-
-  // Clicking an update notification jumps straight to Settings -> System & Updates with live Release Notes
-  useEffect(() => {
-    if (isHoverStandalone) return;
-    return subscribeOpenRoute(async (route) => {
-      if (route === 'settings:system') {
-        setSettingsInitialTab('system');
-        setActiveNav('settings');
-        try {
-          const info = await callRpc<UpdateCheckResult>('check_for_updates');
-          setUpdateInfo(info);
-        } catch {
-          // ignore network errors
-        }
-      }
-    });
-  }, [isHoverStandalone]);
+  useBacktextEventStream({
+    isHoverStandalone,
+    refreshBootstrap,
+    setData,
+    setSelectedMeeting,
+    setStreamingByThread,
+    setRecordingLevel,
+    setVoiceTypingState,
+    setUpdateProgress,
+    setGranolaImportProgress,
+    setActiveNav,
+    setSettingsInitialTab,
+    setUpdateInfo,
+  });
 
   // In-window keyboard shortcut fallback (Alt+Space / Escape)
   useEffect(() => {
@@ -545,6 +285,18 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  const handleGuideNavigate = useCallback(
+    (nav: GuideNavKey, settingsTab?: SettingsTab, settingsSubTab?: string) => {
+      if (nav === 'settings') {
+        if (settingsTab) setSettingsInitialTab(settingsTab);
+        setSettingsInitialSubTab(settingsSubTab);
+        setSettingsNavNonce((n) => n + 1);
+      }
+      setActiveNav(nav);
+    },
+    [],
+  );
 
   if (!data) {
     return (
@@ -626,21 +378,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const dockStreamText = streamingByThread[activeDockThreadId] ?? null;
   const globalStreamText = streamingByThread[workspaceThreadId] ?? null;
 
-  const handleGuideNavigate = (
-    nav: GuideNavKey,
-    settingsTab?: SettingsTab,
-    settingsSubTab?: string,
-  ) => {
-    if (nav === 'settings') {
-      if (settingsTab) setSettingsInitialTab(settingsTab);
-      setSettingsInitialSubTab(settingsSubTab);
-      setSettingsNavNonce((n) => n + 1);
-    }
-    setActiveNav(nav);
-  };
-
   const handlePause = async (minutes: number | null) => {
-    const next = await callRpc<CaptureStatus>('set_capture_pause', { minutes });
+    const next = await callRpc('set_capture_pause', { minutes });
     setData((prev) => (prev ? { ...prev, capture_status: next } : prev));
   };
 
@@ -651,7 +390,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         hour: '2-digit',
         minute: '2-digit',
       });
-      const detail = await callRpc<MeetingDetail>('start_live_meeting', {
+      const detail = await callRpc('start_live_meeting', {
         title: lang === 'de' ? `Neues Meeting (${nowLabel})` : `New Meeting (${nowLabel})`,
         detectedApp: '',
       });
@@ -667,7 +406,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const handleStartScheduledMeeting = async (meetingId: string) => {
     setBusy(true);
     try {
-      const detail = await callRpc<MeetingDetail>('start_live_meeting', {
+      const detail = await callRpc('start_live_meeting', {
         existingMeetingId: meetingId,
       });
       setSelectedMeeting(detail);
@@ -680,27 +419,27 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   };
 
   const handleSetDefaultTemplate = async (templateId: string) => {
-    const ai_settings = await callRpc<AiProviderSettings>('save_ai_settings', {
+    const ai_settings = await callRpc('save_ai_settings', {
       settings: { ...data.ai_settings, default_meeting_template_id: templateId },
     });
     setData((prev) => (prev ? { ...prev, ai_settings } : prev));
   };
 
   const handleResetTemplate = async (id: string) => {
-    const templates = await callRpc<MeetingTemplate[]>('reset_meeting_template', { id });
+    const templates = await callRpc('reset_meeting_template', { id });
     setData((prev) => (prev ? { ...prev, templates } : prev));
   };
 
   const handleRunGlobalChat = async (input: string, recipeSlug?: string) => {
     setBusy(true);
     try {
-      await callRpc<ChatMessage>('run_chat_or_recipe', {
+      await callRpc('run_chat_or_recipe', {
         input,
         recipeSlug,
         threadId: workspaceThreadId,
         scope: chatScope?.scope,
       });
-      const updated = await callRpc<ChatMessage[]>('get_chat_messages', {
+      const updated = await callRpc('get_chat_messages', {
         threadId: workspaceThreadId,
       });
       setGlobalMessages(updated);
@@ -716,7 +455,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     try {
       const targetMeetingId = activeDockContext.meetingId ?? undefined;
       const targetThreadId = activeDockThreadId;
-      await callRpc<ChatMessage>('run_chat_or_recipe', {
+      await callRpc('run_chat_or_recipe', {
         meetingId: targetMeetingId,
         input,
         recipeSlug,
@@ -726,7 +465,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       if (targetMeetingId && useMeetingThread) {
         await refreshBootstrap(targetMeetingId);
       } else {
-        const updated = await callRpc<ChatMessage[]>('get_chat_messages', {
+        const updated = await callRpc('get_chat_messages', {
           threadId: targetThreadId,
         });
         setGlobalMessages(updated);
@@ -741,7 +480,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const handleSelectDockThread = async (threadId: string) => {
     const chosen = dockThreads.find((th) => th.thread_id === threadId);
     if (chosen?.meeting_id) {
-      const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+      const detail = await callRpc('get_meeting_detail', {
         meetingId: chosen.meeting_id,
       });
       if (detail) {
@@ -753,7 +492,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       }
       return;
     }
-    const msgs = await callRpc<ChatMessage[]>('get_chat_messages', { threadId });
+    const msgs = await callRpc('get_chat_messages', { threadId });
     setWorkspaceThreadId(threadId);
     setDockThreadOverride(threadId);
     setGlobalMessages(msgs);
@@ -769,14 +508,14 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   };
 
   const handleDeleteDockThread = async (threadId: string) => {
-    const nextThreads = await callRpc<ChatThreadSummary[]>('delete_chat_thread', {
+    const nextThreads = await callRpc('delete_chat_thread', {
       threadId,
     });
     setDockThreads(nextThreads);
     if (workspaceThreadId === threadId || dockThreadOverride === threadId) {
       setWorkspaceThreadId('global:workspace');
       setDockThreadOverride(null);
-      const msgs = await callRpc<ChatMessage[]>('get_chat_messages', {
+      const msgs = await callRpc('get_chat_messages', {
         threadId: 'global:workspace',
       });
       setGlobalMessages(msgs);
@@ -784,11 +523,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   };
 
   const handleToggleSystemVoiceTyping = async () => {
-    const res = await callRpc<{
-      active: boolean;
-      entry?: DictationEntry;
-      dictations?: DictationEntry[];
-    }>('toggle_voice_typing', { mode: 'system' });
+    const res = await callRpc('toggle_voice_typing', { mode: 'system' });
     if (res.dictations) {
       setData((prev) => (prev ? { ...prev, dictations: res.dictations! } : prev));
     }
@@ -843,239 +578,31 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       />
 
       {/* Left Navigation Rail (Smoothly Collapsible to 72px Icon-Rail, aligned with macOS traffic lights) */}
-      <aside className={`sidebar ${navCollapsed ? 'collapsed' : ''}`}>
-        {/* Integrated macOS Overlay Titlebar Drag Strip */}
-        <div
-          className="sidebar-titlebar-drag"
-          data-tauri-drag-region
-          onMouseDown={handleTitlebarMouseDown}
-        />
-
-        <div
-          className="brand-row"
-          data-tauri-drag-region
-          onMouseDown={handleTitlebarMouseDown}
-        >
-          <div className="brand-mark" title="backtext">
-            <span className="brand-glyph">bt</span>
-            <span className="brand-text">backtext</span>
-          </div>
-          <div className="brand-actions">
-            <button
-              type="button"
-              id="toggle-main-sidebar-btn"
-              className="mini-btn"
-              onClick={() => setNavCollapsed((v) => !v)}
-              title={
-                navCollapsed
-                  ? lang === 'de'
-                    ? 'Hauptmenü ausklappen'
-                    : 'Expand sidebar'
-                  : lang === 'de'
-                    ? 'Hauptmenü einklappen'
-                    : 'Collapse sidebar'
-              }
-            >
-              {navCollapsed ? <PanelLeftOpen size={12} /> : <PanelLeftClose size={12} />}
-            </button>
-            <button
-              type="button"
-              id="theme-toggle-btn"
-              className="mini-btn brand-theme-btn"
-              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-              title="Theme wechseln"
-            >
-              {theme === 'light' ? <Moon size={12} /> : <Sun size={12} />}
-            </button>
-          </div>
-        </div>
-
-        {/* Compact Status Dot when Sidebar is Collapsed to Icon-Rail */}
-        <button
-          type="button"
-          className="sidebar-collapsed-status"
-          onClick={() => setNavCollapsed(false)}
-          title={
-            status.mode === 'recording_meeting'
-              ? `${t(lang, 'statusRecording')} — Klicken zum Aufklappen`
-              : status.mode === 'paused'
-                ? `${t(lang, 'statusPaused')} — Klicken zum Aufklappen`
-                : `${t(lang, 'statusActive')} (MCP :${data.mcp_policy.http_port})`
-          }
-        >
-          <span
-            className={`status-dot ${
-              status.mode === 'recording_meeting'
-                ? 'recording'
-                : status.mode === 'paused'
-                  ? 'paused'
-                  : 'active'
-            }`}
-          />
-        </button>
-
-        {/* Littlebird-inspired Live Context & Pause Control Pill (Fixed-width clipper prevents button squish during expand!) */}
-        <div className="status-box-clip">
-          <div className="status-box">
-            <div className="status-indicator-row">
-              <div className="status-dot-label">
-                <span
-                  className={`status-dot ${
-                    status.mode === 'recording_meeting'
-                      ? 'recording'
-                      : status.mode === 'paused'
-                        ? 'paused'
-                        : 'active'
-                  }`}
-                />
-                <span>
-                  {status.mode === 'recording_meeting'
-                    ? t(lang, 'statusRecording')
-                    : status.mode === 'paused'
-                      ? t(lang, 'statusPaused')
-                      : t(lang, 'statusActive')}
-                </span>
-              </div>
-
-              {status.mode === 'paused' ? (
-                <button
-                  type="button"
-                  id="toggle-capture-pause-btn"
-                  className="mini-btn active-choice"
-                  onClick={() => handlePause(null)}
-                >
-                  {t(lang, 'resume')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  id="toggle-capture-pause-btn"
-                  className="mini-btn"
-                  onClick={() => handlePause(0)}
-                >
-                  Pause
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="nav-section-label">{t(lang, 'navWorkspace')}</div>
-        <nav className="nav-list">
-          <button
-            type="button"
-            id="nav-today"
-            title={t(lang, 'today')}
-            className={`nav-item ${activeNav === 'today' ? 'selected' : ''}`}
-            onClick={() => setActiveNav('today')}
-          >
-            <span className="nav-item-left">
-              <Calendar size={15} />
-              <span className="nav-label-text">{t(lang, 'today')}</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            id="nav-meetings"
-            title={t(lang, 'meetings')}
-            className={`nav-item ${activeNav === 'meetings' ? 'selected' : ''}`}
-            onClick={() => setActiveNav('meetings')}
-          >
-            <span className="nav-item-left">
-              <FileText size={15} />
-              <span className="nav-label-text">{t(lang, 'meetings')}</span>
-            </span>
-            <span className="nav-badge">{data.meetings.length}</span>
-          </button>
-
-          <button
-            type="button"
-            id="nav-context"
-            title={t(lang, 'context')}
-            className={`nav-item ${activeNav === 'context' ? 'selected' : ''}`}
-            onClick={() => setActiveNav('context')}
-          >
-            <span className="nav-item-left">
-              <Layers size={15} />
-              <span className="nav-label-text">{t(lang, 'context')}</span>
-            </span>
-            <span className="nav-badge">{data.episodes.length}</span>
-          </button>
-
-          <button
-            type="button"
-            id="nav-people"
-            title={t(lang, 'people')}
-            className={`nav-item ${activeNav === 'people' ? 'selected' : ''}`}
-            onClick={() => setActiveNav('people')}
-          >
-            <span className="nav-item-left">
-              <Users size={15} />
-              <span className="nav-label-text">{t(lang, 'people')}</span>
-            </span>
-            <span className="nav-badge">{data.persons.length}</span>
-          </button>
-        </nav>
-
-        <div className="nav-section-label">{t(lang, 'navSystem')}</div>
-        <nav className="nav-list">
-          <button
-            type="button"
-            id="nav-recipes"
-            title={t(lang, 'recipes')}
-            className={`nav-item ${activeNav === 'recipes' ? 'selected' : ''}`}
-            onClick={() => {
-              setRecipesInitialTab('recipes');
-              setActiveNav('recipes');
-            }}
-          >
-            <span className="nav-item-left">
-              <Sparkles size={15} />
-              <span className="nav-label-text">{t(lang, 'recipes')}</span>
-            </span>
-            <span className="nav-badge">{data.recipes.length + (data.templates?.length ?? 0)}</span>
-          </button>
-
-          <button
-            type="button"
-            id="nav-personalization"
-            title={t(lang, 'personalization')}
-            className={`nav-item ${activeNav === 'personalization' ? 'selected' : ''}`}
-            onClick={() => setActiveNav('personalization')}
-          >
-            <span className="nav-item-left">
-              <Sliders size={15} />
-              <span className="nav-label-text">{t(lang, 'personalization')}</span>
-            </span>
-            <span className="nav-badge">{lang.toUpperCase()}</span>
-          </button>
-        </nav>
-
-        <div className="sidebar-footer">
-          <button
-            type="button"
-            id="nav-settings"
-            title={
-              updateInfo?.update_available
-                ? `${t(lang, 'settings')} · Update v${updateInfo.latest_version} verfügbar`
-                : t(lang, 'settings')
-            }
-            className={`nav-item sidebar-settings-btn ${activeNav === 'settings' ? 'selected' : ''}`}
-            onClick={() => setActiveNav('settings')}
-          >
-            <span className="nav-item-left">
-              <Settings size={15} />
-              <span className="nav-label-text">{t(lang, 'settings')}</span>
-            </span>
-            {updateInfo?.update_available && (
-              <span className="nav-badge" style={{ background: 'var(--accent-sage)', color: '#fff' }}>
-                v{updateInfo.latest_version}
-              </span>
-            )}
-          </button>
-        </div>
-      </aside>
+      <AppSidebar
+        lang={lang}
+        navCollapsed={navCollapsed}
+        activeNav={activeNav}
+        theme={theme}
+        status={status}
+        mcpPort={data.mcp_policy.http_port}
+        counts={{
+          meetings: data.meetings.length,
+          episodes: data.episodes.length,
+          persons: data.persons.length,
+          recipesAndTemplates: data.recipes.length + (data.templates?.length ?? 0),
+        }}
+        updateVersion={updateInfo?.update_available ? updateInfo.latest_version : null}
+        onTitlebarMouseDown={handleTitlebarMouseDown}
+        onToggleNavCollapsed={() => setNavCollapsed((v) => !v)}
+        onExpandSidebar={() => setNavCollapsed(false)}
+        onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+        onPause={handlePause}
+        onSelectNav={setActiveNav}
+        onOpenRecipes={() => {
+          setRecipesInitialTab('recipes');
+          setActiveNav('recipes');
+        }}
+      />
 
       {/* Main View Canvas */}
       <main className={activeNav === 'meetings' ? 'workspace-main workspace-main-flush' : 'workspace-main'}>
@@ -1090,14 +617,14 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onStartAdhocMeeting={handleStartAdhocMeeting}
             onStartScheduledMeeting={handleStartScheduledMeeting}
             onOpenMeeting={async (id) => {
-              const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+              const detail = await callRpc('get_meeting_detail', {
                 meetingId: id,
               });
               setSelectedMeeting(detail);
               setActiveNav('meetings');
             }}
             onToggleActionItem={async (meetingId, actionId) => {
-              const detail = await callRpc<MeetingDetail>('toggle_action_item', {
+              const detail = await callRpc('toggle_action_item', {
                 meetingId,
                 actionId,
               });
@@ -1117,7 +644,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onOpenContext={() => setActiveNav('context')}
             onRequestPermission={async (kind) => {
-              const updated = await callRpc<PermissionStatus>('request_permission', { kind });
+              const updated = await callRpc('request_permission', { kind });
               setData((prev) => (prev ? { ...prev, permissions: updated } : prev));
             }}
             onRefreshPermissions={refreshPermissions}
@@ -1150,7 +677,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             navCollapsed={navCollapsed}
             onSetNavCollapsed={setNavCollapsed}
             onSelectMeeting={async (id) => {
-              const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+              const detail = await callRpc('get_meeting_detail', {
                 meetingId: id,
               });
               setSelectedMeeting(detail);
@@ -1169,7 +696,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
 
               try {
-                const res = await callRpc<{ deleted: boolean; meetings: Meeting[] }>(
+                const res = await callRpc(
                   'delete_meeting',
                   { meetingId },
                 );
@@ -1177,7 +704,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 if (deletingSelected) {
                   const nextId = res.meetings[0]?.id;
                   if (nextId) {
-                    const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+                    const detail = await callRpc('get_meeting_detail', {
                       meetingId: nextId,
                     });
                     setSelectedMeeting(detail);
@@ -1194,7 +721,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
             }}
             onRenameMeeting={async (meetingId, title) => {
-              const detail = await callRpc<MeetingDetail | null>('update_meeting_title', {
+              const detail = await callRpc('update_meeting_title', {
                 meetingId,
                 title,
               });
@@ -1215,7 +742,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onSimulateLiveStep={async (meetingId) => {
               setBusy(true);
               try {
-                const detail = await callRpc<MeetingDetail>('simulate_live_meeting_activity', {
+                const detail = await callRpc('simulate_live_meeting_activity', {
                   meetingId,
                 });
                 setSelectedMeeting(detail);
@@ -1227,7 +754,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onStopMeeting={async (meetingId) => {
               setBusy(true);
               try {
-                const detail = await callRpc<MeetingDetail>('stop_and_summarize_meeting', {
+                const detail = await callRpc('stop_and_summarize_meeting', {
                   meetingId,
                 });
                 setSelectedMeeting(detail);
@@ -1246,7 +773,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onSaveEnhancedNotes={async (meetingId, enhancedMarkdown) => {
-              const detail = await callRpc<MeetingDetail | null>('update_meeting_enhanced_notes', {
+              const detail = await callRpc('update_meeting_enhanced_notes', {
                 meetingId,
                 enhancedMarkdown,
               });
@@ -1267,7 +794,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onRestoreNoteRevision={async (meetingId, revisionId) => {
               setBusy(true);
               try {
-                const detail = await callRpc<MeetingDetail | null>('restore_meeting_note_revision', {
+                const detail = await callRpc('restore_meeting_note_revision', {
                   meetingId,
                   revisionId,
                 });
@@ -1300,7 +827,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onSetMeetingTemplate={async (meetingId, templateId, regenerate) => {
               setBusy(true);
               try {
-                const res = await callRpc<{ detail: MeetingDetail | null; meetings: Meeting[] }>(
+                const res = await callRpc(
                   'set_meeting_template',
                   { meetingId, templateId, regenerate },
                 );
@@ -1311,13 +838,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
             }}
             onSaveTemplate={async (template) => {
-              const templates = await callRpc<MeetingTemplate[]>('save_meeting_template', {
+              const templates = await callRpc('save_meeting_template', {
                 template,
               });
               setData((prev) => (prev ? { ...prev, templates } : prev));
             }}
             onDeleteTemplate={async (id) => {
-              const templates = await callRpc<MeetingTemplate[]>('delete_meeting_template', { id });
+              const templates = await callRpc('delete_meeting_template', { id });
               setData((prev) => (prev ? { ...prev, templates } : prev));
             }}
             onResetTemplate={handleResetTemplate}
@@ -1327,11 +854,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setActiveNav('recipes');
             }}
             onSaveFolder={async (folder) => {
-              const folders = await callRpc<MeetingFolder[]>('save_meeting_folder', { folder });
+              const folders = await callRpc('save_meeting_folder', { folder });
               setData((prev) => (prev ? { ...prev, folders } : prev));
             }}
             onDeleteFolder={async (id) => {
-              const res = await callRpc<{ folders: MeetingFolder[]; meetings: Meeting[] }>(
+              const res = await callRpc(
                 'delete_meeting_folder',
                 { id },
               );
@@ -1340,18 +867,14 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onSetMeetingFolders={async (meetingId, folderIds) => {
-              const res = await callRpc<{
-                detail: MeetingDetail | null;
-                folders: MeetingFolder[];
-                meetings: Meeting[];
-              }>('set_meeting_folders', { meetingId, folderIds });
+              const res = await callRpc('set_meeting_folders', { meetingId, folderIds });
               if (res.detail) setSelectedMeeting(res.detail);
               setData((prev) =>
                 prev ? { ...prev, folders: res.folders, meetings: res.meetings } : prev,
               );
             }}
             onAddMeetingsToFolder={async (meetingIds, folderId) => {
-              const res = await callRpc<{ folders: MeetingFolder[]; meetings: Meeting[] }>(
+              const res = await callRpc(
                 'add_meetings_to_folder',
                 { meetingIds, folderId },
               );
@@ -1360,7 +883,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onAddSeriesAutoFolder={async (folderId, seriesKey) => {
-              const res = await callRpc<{ folders: MeetingFolder[]; meetings: Meeting[] }>(
+              const res = await callRpc(
                 'add_series_auto_folder',
                 { folderId, seriesKey },
               );
@@ -1368,7 +891,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 prev ? { ...prev, folders: res.folders, meetings: res.meetings } : prev,
               );
               if (selectedMeeting) {
-                const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+                const detail = await callRpc('get_meeting_detail', {
                   meetingId: selectedMeeting.meeting.id,
                 });
                 if (detail) setSelectedMeeting(detail);
@@ -1381,7 +904,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setDockOpen(true);
             }}
             onToggleActionItem={async (meetingId, actionId) => {
-              const detail = await callRpc<MeetingDetail>('toggle_action_item', {
+              const detail = await callRpc('toggle_action_item', {
                 meetingId,
                 actionId,
               });
@@ -1398,7 +921,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onAssignSpeaker={async (meetingId, speakerLabel, personName, email, company) => {
-              const detail = await callRpc<MeetingDetail>('assign_speaker', {
+              const detail = await callRpc('assign_speaker', {
                 meetingId,
                 speakerLabel,
                 personName,
@@ -1409,7 +932,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await refreshBootstrap(meetingId);
             }}
             onMergeSpeakers={async (meetingId, sourceSpeakerLabel, targetSpeakerLabel) => {
-              const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
+              const res = await callRpc(
                 'merge_meeting_speakers',
                 { meetingId, sourceSpeakerLabel, targetSpeakerLabel },
               );
@@ -1420,7 +943,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await refreshBootstrap(meetingId);
             }}
             onUndoSpeakerMerge={async (meetingId, mergeId) => {
-              const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
+              const res = await callRpc(
                 'undo_speaker_merge',
                 { meetingId, mergeId },
               );
@@ -1431,7 +954,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await refreshBootstrap(meetingId);
             }}
             onReassignTranscriptSegments={async (meetingId, segmentIds, opts) => {
-              const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
+              const res = await callRpc(
                 'reassign_transcript_segments_speaker',
                 {
                   meetingId,
@@ -1449,7 +972,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await refreshBootstrap(meetingId);
             }}
             onCaptureScreenShare={async (meetingId) => {
-              const res = await callRpc<{ captured: boolean; detail: MeetingDetail | null }>(
+              const res = await callRpc(
                 'capture_meeting_screenshare',
                 { meetingId },
               );
@@ -1459,7 +982,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               return res.captured;
             }}
             onAddParticipant={async (meetingId, displayName, email, personId, company) => {
-              const res = await callRpc<{ detail: MeetingDetail | null; persons: Person[] }>(
+              const res = await callRpc(
                 'add_meeting_participant',
                 { meetingId, displayName, email, personId, company },
               );
@@ -1469,7 +992,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setData((prev) => (prev ? { ...prev, persons: res.persons } : prev));
             }}
             onRemoveParticipant={async (meetingId, speakerLabel) => {
-              const detail = await callRpc<MeetingDetail | null>('remove_meeting_participant', {
+              const detail = await callRpc('remove_meeting_participant', {
                 meetingId,
                 speakerLabel,
               });
@@ -1509,7 +1032,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               return res;
             }}
             onPreviewScrubber={(appName, windowTitle, browserUrl, rawText) =>
-              callRpc<ScrubberPreview>('preview_privacy_filter', {
+              callRpc('preview_privacy_filter', {
                 appName,
                 windowTitle,
                 browserUrl,
@@ -1525,7 +1048,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             persons={data.persons}
             meetings={data.meetings}
             onUpsertPerson={async (input) => {
-              const persons = await callRpc<Person[]>('upsert_person', {
+              const persons = await callRpc('upsert_person', {
                 id: input.id,
                 fullName: input.fullName,
                 email: input.email,
@@ -1535,11 +1058,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setData((prev) => (prev ? { ...prev, persons } : prev));
             }}
             onDeletePerson={async (personId) => {
-              const persons = await callRpc<Person[]>('delete_person', { personId });
+              const persons = await callRpc('delete_person', { personId });
               setData((prev) => (prev ? { ...prev, persons } : prev));
             }}
             onResetPersonVoiceprint={async (personId) => {
-              const persons = await callRpc<Person[]>('reset_person_voiceprint', { personId });
+              const persons = await callRpc('reset_person_voiceprint', { personId });
               setData((prev) => (prev ? { ...prev, persons } : prev));
             }}
             onActiveContextChange={setActiveContactContext}
@@ -1562,7 +1085,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setDockOpen(true);
             }}
             onOpenMeeting={async (id) => {
-              const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+              const detail = await callRpc('get_meeting_detail', {
                 meetingId: id,
               });
               setSelectedMeeting(detail);
@@ -1579,11 +1102,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             templates={data.templates ?? []}
             defaultTemplateId={defaultTemplateId}
             onSaveRecipe={async (recipe: Recipe) => {
-              const recipes = await callRpc<Recipe[]>('save_recipe', { recipe });
+              const recipes = await callRpc('save_recipe', { recipe });
               setData((prev) => (prev ? { ...prev, recipes } : prev));
             }}
             onDeleteRecipe={async (id: string) => {
-              const recipes = await callRpc<Recipe[]>('delete_recipe', { id });
+              const recipes = await callRpc('delete_recipe', { id });
               setData((prev) => (prev ? { ...prev, recipes } : prev));
             }}
             onRunRecipeInToday={async (slug: string) => {
@@ -1591,13 +1114,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await handleRunGlobalChat(slug, slug);
             }}
             onSaveTemplate={async (template) => {
-              const templates = await callRpc<MeetingTemplate[]>('save_meeting_template', {
+              const templates = await callRpc('save_meeting_template', {
                 template,
               });
               setData((prev) => (prev ? { ...prev, templates } : prev));
             }}
             onDeleteTemplate={async (id) => {
-              const templates = await callRpc<MeetingTemplate[]>('delete_meeting_template', { id });
+              const templates = await callRpc('delete_meeting_template', { id });
               setData((prev) => (prev ? { ...prev, templates } : prev));
             }}
             onResetTemplate={handleResetTemplate}
@@ -1613,16 +1136,16 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             vocabulary={data.vocabulary}
             learnedPreferences={data.learned_preferences}
             onSaveProfile={async (profile: UserProfile) => {
-              const saved = await callRpc<UserProfile>('save_user_profile', { profile });
+              const saved = await callRpc('save_user_profile', { profile });
               setData((prev) => (prev ? { ...prev, profile: saved } : prev));
             }}
             onEnrollSelfVoiceprint={async () => {
-              const saved = await callRpc<UserProfile>('enroll_self_voiceprint', { durationSecs: 5 });
-              const telemetry = await callRpc<DaemonTelemetry>('get_daemon_telemetry');
+              const saved = await callRpc('enroll_self_voiceprint', { durationSecs: 5 });
+              const telemetry = await callRpc('get_daemon_telemetry');
               setData((prev) => (prev ? { ...prev, profile: saved, telemetry } : prev));
             }}
             onAddVocabulary={async (term, phoneticHint, category, projectTag) => {
-              const vocabulary = await callRpc<VocabularyEntry[]>('upsert_vocabulary', {
+              const vocabulary = await callRpc('upsert_vocabulary', {
                 term,
                 phoneticHint,
                 category,
@@ -1631,25 +1154,25 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setData((prev) => (prev ? { ...prev, vocabulary } : prev));
             }}
             onDeleteVocabulary={async (id) => {
-              const vocabulary = await callRpc<VocabularyEntry[]>('delete_vocabulary', { id });
+              const vocabulary = await callRpc('delete_vocabulary', { id });
               setData((prev) => (prev ? { ...prev, vocabulary } : prev));
             }}
             onToggleLearnedPref={async (id, isActive) => {
-              const learned_preferences = await callRpc<LearnedPreference[]>(
+              const learned_preferences = await callRpc(
                 'toggle_learned_preference',
                 { id, isActive },
               );
               setData((prev) => (prev ? { ...prev, learned_preferences } : prev));
             }}
             onAddLearnedPref={async (category, factText) => {
-              const learned_preferences = await callRpc<LearnedPreference[]>(
+              const learned_preferences = await callRpc(
                 'add_learned_preference',
                 { category, factText },
               );
               setData((prev) => (prev ? { ...prev, learned_preferences } : prev));
             }}
             onDeleteLearnedPref={async (id) => {
-              const learned_preferences = await callRpc<LearnedPreference[]>(
+              const learned_preferences = await callRpc(
                 'delete_learned_preference',
                 { id },
               );
@@ -1680,34 +1203,34 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             mcpAuditLogs={data.mcp_audit_logs}
             privacyShield={data.privacy_shield}
             onSaveProfile={async (profile: UserProfile) => {
-              const saved = await callRpc<UserProfile>('save_user_profile', { profile });
+              const saved = await callRpc('save_user_profile', { profile });
               setData((prev) => (prev ? { ...prev, profile: saved } : prev));
             }}
             onSaveAiSettings={async (settings: AiProviderSettings) => {
-              const ai_settings = await callRpc<AiProviderSettings>('save_ai_settings', {
+              const ai_settings = await callRpc('save_ai_settings', {
                 settings,
               });
               setData((prev) => (prev ? { ...prev, ai_settings } : prev));
             }}
             onSetApiKey={async (provider, apiKey) => {
-              const ai_settings = await callRpc<AiProviderSettings>('set_api_key', {
+              const ai_settings = await callRpc('set_api_key', {
                 provider,
                 apiKey,
               });
               setData((prev) => (prev ? { ...prev, ai_settings } : prev));
             }}
             onDeleteApiKey={async (provider) => {
-              const ai_settings = await callRpc<AiProviderSettings>('delete_api_key', { provider });
+              const ai_settings = await callRpc('delete_api_key', { provider });
               setData((prev) => (prev ? { ...prev, ai_settings } : prev));
             }}
             onTestProvider={(provider) =>
-              callRpc<ProviderTestResult>('test_provider_connection', { provider })
+              callRpc('test_provider_connection', { provider })
             }
             onFetchProviderModels={(provider) =>
-              callRpc<string[]>('list_provider_models', { provider })
+              callRpc('list_provider_models', { provider })
             }
             onDownloadNemotronModel={async (modelId) => {
-              const info = await callRpc<WhisperModelInfo>('download_nemotron_model', { modelId });
+              const info = await callRpc('download_nemotron_model', { modelId });
               setData((prev) =>
                 prev
                   ? {
@@ -1760,7 +1283,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onToggleVoiceTyping={handleToggleSystemVoiceTyping}
             onAddCalendarFeed={async (name, icsUrl) => {
-              const calendar_feeds = await callRpc<CalendarFeedConfig[]>('add_calendar_feed', {
+              const calendar_feeds = await callRpc('add_calendar_feed', {
                 name,
                 icsUrl,
               });
@@ -1768,7 +1291,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await refreshBootstrap();
             }}
             onDeleteCalendarFeed={async (id) => {
-              const calendar_feeds = await callRpc<CalendarFeedConfig[]>('delete_calendar_feed', {
+              const calendar_feeds = await callRpc('delete_calendar_feed', {
                 id,
               });
               setData((prev) => (prev ? { ...prev, calendar_feeds } : prev));
@@ -1786,7 +1309,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onCheckUpdates={async () => {
-              const res = await callRpc<UpdateCheckResult>('check_for_updates');
+              const res = await callRpc('check_for_updates');
               setUpdateInfo(res);
               return res;
             }}
@@ -1800,7 +1323,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await callRpc('install_update', { downloadUrl, assetName });
             }}
             onRequestPermission={async (kind) => {
-              const updated = await callRpc<PermissionStatus>('request_permission', { kind });
+              const updated = await callRpc('request_permission', { kind });
               setData((prev) => (prev ? { ...prev, permissions: updated } : prev));
             }}
             onRefreshPermissions={refreshPermissions}
@@ -1809,14 +1332,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await refreshBootstrap();
             }}
             onSaveMcpPolicy={async (policy: McpGovernancePolicy) => {
-              const saved = await callRpc<McpGovernancePolicy>('save_mcp_policy', { policy });
+              const saved = await callRpc('save_mcp_policy', { policy });
               setData((prev) => (prev ? { ...prev, mcp_policy: saved } : prev));
             }}
             onUpdatePrivacyShieldSettings={async (patch) => {
-              const resp = await callRpc<{
-                privacy_shield: PrivacyShieldState;
-                privacy_rules: PrivacyRule[];
-              }>('save_privacy_shield_settings', patch);
+              const resp = await callRpc('save_privacy_shield_settings', patch);
               setData((prev) =>
                 prev
                   ? {
@@ -1828,10 +1348,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onTogglePrivacyApp={async (name, bundleId, included) => {
-              const resp = await callRpc<{
-                privacy_shield: PrivacyShieldState;
-                privacy_rules: PrivacyRule[];
-              }>('set_privacy_app_included', { name, bundleId, included });
+              const resp = await callRpc('set_privacy_app_included', { name, bundleId, included });
               setData((prev) =>
                 prev
                   ? {
@@ -1843,10 +1360,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onTogglePrivacyWebsite={async (domain, included) => {
-              const resp = await callRpc<{
-                privacy_shield: PrivacyShieldState;
-                privacy_rules: PrivacyRule[];
-              }>('set_privacy_website_included', { domain, included });
+              const resp = await callRpc('set_privacy_website_included', { domain, included });
               setData((prev) =>
                 prev
                   ? {
@@ -1858,10 +1372,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onAddPrivacyApp={async (name, bundleId, included) => {
-              const resp = await callRpc<{
-                privacy_shield: PrivacyShieldState;
-                privacy_rules: PrivacyRule[];
-              }>('add_privacy_app', { name, bundleId, included });
+              const resp = await callRpc('add_privacy_app', { name, bundleId, included });
               setData((prev) =>
                 prev
                   ? {
@@ -1873,10 +1384,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onAddPrivacyWebsite={async (domain, included) => {
-              const resp = await callRpc<{
-                privacy_shield: PrivacyShieldState;
-                privacy_rules: PrivacyRule[];
-              }>('add_privacy_website', { domain, included });
+              const resp = await callRpc('add_privacy_website', { domain, included });
               setData((prev) =>
                 prev
                   ? {
@@ -1888,10 +1396,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onRemovePrivacyCustomItem={async (kind, ruleId, identifier) => {
-              const resp = await callRpc<{
-                privacy_shield: PrivacyShieldState;
-                privacy_rules: PrivacyRule[];
-              }>('remove_privacy_custom_item', { kind, ruleId, identifier });
+              const resp = await callRpc('remove_privacy_custom_item', { kind, ruleId, identifier });
               setData((prev) =>
                 prev
                   ? {
@@ -1903,26 +1408,26 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
             }}
             onTogglePrivacyRule={async (id, isEnabled) => {
-              const rules = await callRpc<PrivacyRule[]>('toggle_privacy_rule', { id, isEnabled });
-              const shield = await callRpc<PrivacyShieldState>('get_privacy_shield_state');
+              const rules = await callRpc('toggle_privacy_rule', { id, isEnabled });
+              const shield = await callRpc('get_privacy_shield_state');
               setData((prev) =>
                 prev ? { ...prev, privacy_rules: rules, privacy_shield: shield } : prev,
               );
             }}
             onAddPrivacyRule={async (kind, pattern, description) => {
-              const rules = await callRpc<PrivacyRule[]>('upsert_privacy_rule', {
+              const rules = await callRpc('upsert_privacy_rule', {
                 kind,
                 pattern,
                 description,
               });
-              const shield = await callRpc<PrivacyShieldState>('get_privacy_shield_state');
+              const shield = await callRpc('get_privacy_shield_state');
               setData((prev) =>
                 prev ? { ...prev, privacy_rules: rules, privacy_shield: shield } : prev,
               );
             }}
             onDeletePrivacyRule={async (id) => {
-              const rules = await callRpc<PrivacyRule[]>('delete_privacy_rule', { id });
-              const shield = await callRpc<PrivacyShieldState>('get_privacy_shield_state');
+              const rules = await callRpc('delete_privacy_rule', { id });
+              const shield = await callRpc('get_privacy_shield_state');
               setData((prev) =>
                 prev ? { ...prev, privacy_rules: rules, privacy_shield: shield } : prev,
               );
@@ -1936,115 +1441,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         voiceTypingState.mode !== 'chat' &&
         (voiceTypingState.active || voiceTypingState.status) &&
         !(isTauriRuntime() && voiceTypingState.mode === 'system') && (
-          <div
-            id="voice-typing-floating-pill"
-            className={`voice-typing-pill ${voiceTypingState.active ? 'active' : ''}`}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
-              <span className={`status-dot ${voiceTypingState.active ? 'recording' : 'active'}`} />
-              <Mic size={13} style={{ flexShrink: 0 }} />
-              <span style={{ fontWeight: 600, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {voiceTypingState.status}
-              </span>
-              {voiceTypingState.active && (
-                <>
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    onClick={() => {
-                      void callRpc('cancel_dictation');
-                    }}
-                  >
-                    {lang === 'de' ? 'Abbrechen' : 'Cancel'}
-                  </button>
-                  <button
-                    type="button"
-                    className="mini-btn active-choice"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                    onClick={handleToggleSystemVoiceTyping}
-                  >
-                    <Square size={10} />
-                    {lang === 'de' ? 'Einfügen ↵' : 'Insert ↵'}
-                  </button>
-                </>
-              )}
-            </div>
-            {voiceTypingState.text && (
-              <div
-                style={{
-                  fontSize: 12,
-                  color: 'var(--text-secondary)',
-                  background: 'var(--bg-surface-subtle)',
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 8,
-                  padding: '5px 8px',
-                  width: '100%',
-                  maxHeight: 54,
-                  overflowY: 'auto',
-                  lineHeight: 1.4,
-                }}
-              >
-                {voiceTypingState.text}
-              </div>
-            )}
-            <div
-              className="dictation-hud-style-bar"
-              style={{ width: '100%' }}
-              role="radiogroup"
-              aria-label={lang === 'de' ? 'Feinschliff-Stil' : 'Polish Style'}
-            >
-              <span className="dictation-hud-style-label">
-                <Sparkles size={11} />
-                {lang === 'de' ? 'Feinschliff' : 'Polish'}
-              </span>
-              <div className="dictation-hud-style-pills">
-                {(
-                  [
-                    ['off', lang === 'de' ? 'Aus' : 'Off'],
-                    ['minimal', 'Minimal'],
-                    ['clean', lang === 'de' ? 'Klar' : 'Clean'],
-                    ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullets'],
-                    ...(data.ai_settings.voice_typing_custom_prompt?.trim() ||
-                    data.ai_settings.voice_typing_polish_style === 'custom'
-                      ? ([['custom', lang === 'de' ? 'Eigener' : 'Custom']] as const)
-                      : []),
-                  ] as const
-                ).map(([choice, label]) => {
-                  const curMode =
-                    data.ai_settings.voice_typing_polish_mode ||
-                    (data.ai_settings.voice_typing_ai_polish === false ? 'off' : 'router');
-                  const curStyle = data.ai_settings.voice_typing_polish_style || 'minimal';
-                  const active = curMode === 'off' ? choice === 'off' : curStyle === choice;
-                  return (
-                    <button
-                      key={choice}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      className={`dictation-hud-style-pill ${active ? 'active' : ''}`}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={async () => {
-                        const params =
-                          choice === 'off'
-                            ? { mode: 'off' }
-                            : {
-                                style: choice,
-                                ...(curMode === 'off' ? { mode: 'router' } : {}),
-                              };
-                        const saved = await callRpc<AiProviderSettings>(
-                          'set_voice_typing_polish',
-                          params,
-                        );
-                        setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
-                      }}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
+          <VoiceTypingWebPill
+            lang={lang}
+            voiceTypingState={voiceTypingState}
+            aiSettings={data.ai_settings}
+            onCancel={() => {
+              void callRpc('cancel_dictation');
+            }}
+            onInsert={handleToggleSystemVoiceTyping}
+            onSelectPolish={async (params) => {
+              const saved = await callRpc('set_voice_typing_polish', params);
+              setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
+            }}
+          />
         )}
 
       {/* App-Wide Unified Floating Command & Chat Dock (Variant C · ⌘K) */}
@@ -2074,7 +1483,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             : undefined
         }
         onOpenMeeting={async (id) => {
-          const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+          const detail = await callRpc('get_meeting_detail', {
             meetingId: id,
           });
           setSelectedMeeting(detail);
@@ -2085,7 +1494,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           activeDockContext.meetingId
             ? async (markdown) => {
                 const mid = activeDockContext.meetingId!;
-                const detail = await callRpc<MeetingDetail>('update_meeting_enhanced_notes', {
+                const detail = await callRpc('update_meeting_enhanced_notes', {
                   meetingId: mid,
                   enhancedMarkdown: markdown,
                 });
@@ -2106,7 +1515,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         streamingText={dockStreamText}
         busy={busy}
         onExecuteChat={handleRunUnifiedChat}
-        onSearchMemory={(query) => callRpc<MemorySearchHit[]>('search_memory', { query })}
+        onSearchMemory={(query) => callRpc('search_memory', { query })}
       />
 
       {/* In-window Hover Overlay Modal (for Web Preview & In-Window ⌥ Space) */}
@@ -2149,12 +1558,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 : `Sending ${files.length} file(s) to import engine…`,
           });
           try {
-            const resp = await callRpc<{
-              result: GranolaImportResult;
-              meetings: Meeting[];
-              folders: MeetingFolder[];
-              persons: Person[];
-            }>('import_granola_files', { files, targetFolderId });
+            const resp = await callRpc('import_granola_files', { files, targetFolderId });
             setData((prev) =>
               prev
                 ? {
@@ -2186,12 +1590,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 : 'Reading local Granola cache…',
           });
           try {
-            const resp = await callRpc<{
-              result: GranolaImportResult;
-              meetings: Meeting[];
-              folders: MeetingFolder[];
-              persons: Person[];
-            }>('import_local_granola_cache', { targetFolderId });
+            const resp = await callRpc('import_local_granola_cache', { targetFolderId });
             setData((prev) =>
               prev
                 ? {
@@ -2208,7 +1607,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           }
         }}
         onOpenMeeting={async (meetingId: string) => {
-          const detail = await callRpc<MeetingDetail | null>('get_meeting_detail', {
+          const detail = await callRpc('get_meeting_detail', {
             meetingId,
           });
           setSelectedMeeting(detail);
@@ -2236,7 +1635,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         }}
         onNavigate={handleGuideNavigate}
         onRequestPermission={async (kind) => {
-          const updated = await callRpc<PermissionStatus>('request_permission', { kind });
+          const updated = await callRpc('request_permission', { kind });
           setData((prev) => (prev ? { ...prev, permissions: updated } : prev));
         }}
         onRefreshPermissions={refreshPermissions}

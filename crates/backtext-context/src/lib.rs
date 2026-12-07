@@ -74,16 +74,16 @@ fn secret_regexes() -> &'static Vec<Regex> {
     static RE: OnceLock<Vec<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         vec![
-            // OpenAI / Anthropic / Stripe / Slack / GitHub tokens
-            Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16})\b").unwrap(),
+            // OpenAI / Anthropic / Stripe / Google / Groq / Slack / GitHub / AWS tokens
+            Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{33,}|gsk_[A-Za-z0-9]{20,})\b").unwrap(),
+            // Authorization Bearer tokens
+            Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}").unwrap(),
+            // Database connection URLs with embedded passwords
+            Regex::new(r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^/\s:@]+:[^/\s@]+@[^\s"'<>]+"#).unwrap(),
             // JWT tokens
             Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b").unwrap(),
             // PEM private key blocks
             Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----").unwrap(),
-            // European IBAN
-            Regex::new(r"\b[A-Z]{2}\d{2}[ ]?(?:\d{4}[ ]?){3,5}\d{1,4}\b").unwrap(),
-            // Explicit password / secret assignments (e.g. password=..., passwort: ...)
-            Regex::new(r"(?i)\b(?:passwort|password|passwd|secret_key|api_key|access_token)\s*[:=]\s*\S{4,}").unwrap(),
             // One-time passcodes / 2FA verification codes (e.g. OTP: 482910, Bestätigungscode: 123456)
             Regex::new(r"(?i)\b(?:otp|2fa|tan|einmalcode|bestätigungscode|verification code|security code)\s*[:=#-]?\s*\d{6,8}\b").unwrap(),
         ]
@@ -112,7 +112,8 @@ fn luhn_valid(digits: &str) -> bool {
     sum % 10 == 0
 }
 
-/// Redacts passwords, API keys, OTPs, PEM keys, IBANs, and Luhn-verified credit card numbers locally.
+/// Redacts passwords, API keys, OTPs, PEM keys, alphanumeric IBANs, DB credentials,
+/// Bearer tokens, and Luhn-verified credit card numbers locally.
 pub fn scrub_secrets_and_pii(input: &str) -> (String, u32) {
     let mut redacted = 0_u32;
     let mut text = input.to_string();
@@ -124,6 +125,42 @@ pub fn scrub_secrets_and_pii(input: &str) -> (String, u32) {
             text = re.replace_all(&text, "[REDACTED_SECRET]").into_owned();
         }
     }
+
+    // Explicit password / secret assignments (including prefixed env vars like OPENAI_API_KEY=...)
+    // Handled after token redaction and skipping already-redacted values for idempotency.
+    static ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
+    let assign_re = ASSIGN_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b[A-Za-z0-9_]*(?:passwort|password|passwd|secret_key|secret|api_key|apikey|access_token|auth_token|private_key)\s*[:=]\s*['"]?\S{4,}"#).unwrap()
+    });
+    text = assign_re
+        .replace_all(&text, |caps: &regex::Captures| {
+            let raw = &caps[0];
+            if raw.contains("[REDACTED_SECRET]") || raw.contains("[REDACTED_CARD]") {
+                raw.to_string()
+            } else {
+                redacted += 1;
+                "[REDACTED_SECRET]".to_string()
+            }
+        })
+        .into_owned();
+
+    // International alphanumeric IBAN check (15..=34 chars without spaces, >= 6 digits)
+    static IBAN_RE: OnceLock<Regex> = OnceLock::new();
+    let iban_re = IBAN_RE
+        .get_or_init(|| Regex::new(r"\b[A-Z]{2}\d{2}[ ]?(?:[A-Z0-9]{4}[ ]?){2,7}[A-Z0-9]{1,4}\b").unwrap());
+    text = iban_re
+        .replace_all(&text, |caps: &regex::Captures| {
+            let raw = &caps[0];
+            let compact_len = raw.chars().filter(|c| !c.is_whitespace()).count();
+            let digit_count = raw.bytes().filter(|b| b.is_ascii_digit()).count();
+            if (15..=34).contains(&compact_len) && digit_count >= 6 {
+                redacted += 1;
+                "[REDACTED_SECRET]".to_string()
+            } else {
+                raw.to_string()
+            }
+        })
+        .into_owned();
 
     // Credit card check with Luhn validation to prevent false positives
     static CC_RE: OnceLock<Regex> = OnceLock::new();
@@ -142,6 +179,209 @@ pub fn scrub_secrets_and_pii(input: &str) -> (String, u32) {
         .into_owned();
 
     (text, redacted)
+}
+
+fn is_sensitive_query_param(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "token"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "auth"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "session"
+            | "session_id"
+            | "sid"
+            | "sig"
+            | "signature"
+            | "code"
+            | "jwt"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "x-amz-security-token"
+    )
+}
+
+fn scrub_query_pairs(pairs: &str, count: &mut u32) -> String {
+    pairs
+        .split('&')
+        .map(|part| {
+            if let Some((k, _v)) = part.split_once('=') {
+                if is_sensitive_query_param(k) {
+                    *count += 1;
+                    return format!("{k}=[REDACTED_SECRET]");
+                }
+            }
+            part.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Redacts sensitive query/fragment parameters and secret patterns inside captured URLs.
+pub fn scrub_url_secrets(url: &str) -> (String, u32) {
+    let mut url_redacted = 0_u32;
+    let (base_and_query, frag) = match url.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (url, None),
+    };
+    let rebuilt = match base_and_query.split_once('?') {
+        Some((base, q)) => format!("{base}?{}", scrub_query_pairs(q, &mut url_redacted)),
+        None => base_and_query.to_string(),
+    };
+    let rebuilt = match frag {
+        Some(f) => {
+            if f.contains('=') {
+                format!("{rebuilt}#{}", scrub_query_pairs(f, &mut url_redacted))
+            } else {
+                format!("{rebuilt}#{f}")
+            }
+        }
+        None => rebuilt,
+    };
+    let (final_url, body_redacted) = scrub_secrets_and_pii(&rebuilt);
+    (final_url, url_redacted + body_redacted)
+}
+
+fn extract_host_and_path(raw: &str) -> Option<(String, String)> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(idx) = s.find("://") {
+        s = s[idx + 3..].to_string();
+    }
+    let split_idx = s.find(['/', '?', '#']).unwrap_or(s.len());
+    let mut authority = &s[..split_idx];
+    let rest = &s[split_idx..];
+    if let Some(at_idx) = authority.rfind('@') {
+        authority = &authority[at_idx + 1..];
+    }
+    let host_raw = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or(authority)
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let host = host_raw
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .strip_prefix("www.")
+        .unwrap_or_else(|| host_raw.trim_matches(|c: char| c == '.' || c.is_whitespace()));
+    if host.is_empty() || host.contains(' ') {
+        return None;
+    }
+    let path_only = rest.split(['?', '#']).next().unwrap_or("");
+    Some((host.to_string(), path_only.to_string()))
+}
+
+fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
+    let pat_bytes = pattern.as_bytes();
+    let txt_bytes = text.as_bytes();
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while t < txt_bytes.len() {
+        if p < pat_bytes.len() && pat_bytes[p] == txt_bytes[t] {
+            p += 1;
+            t += 1;
+        } else if p < pat_bytes.len() && pat_bytes[p] == b'*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if let Some(si) = star_idx {
+            p = si + 1;
+            match_idx += 1;
+            t = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while p < pat_bytes.len() && pat_bytes[p] == b'*' {
+        p += 1;
+    }
+    p == pat_bytes.len()
+}
+
+fn host_matches_rule_pattern(host_pat: &str, actual_host: &str) -> bool {
+    let pat = host_pat.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    // Pattern like `*.banking.*` -> match any label `banking` or full glob
+    if let Some(mid) = pat.strip_prefix("*.").and_then(|s| s.strip_suffix(".*")) {
+        if !mid.is_empty() && !mid.contains('*') && !mid.contains('.') {
+            return actual_host.split('.').any(|lbl| lbl == mid)
+                || wildcard_glob_match(&pat, actual_host);
+        }
+    }
+    // Pattern like `*.example.com` -> exact or subdomain match
+    if let Some(sub) = pat.strip_prefix("*.") {
+        if !sub.contains('*') {
+            return actual_host == sub || actual_host.ends_with(&format!(".{sub}"));
+        }
+    }
+    // Pattern like `*ing.de*` (generated by UI/seed around a dotted domain): enforce domain boundary
+    if pat.starts_with('*') && pat.ends_with('*') {
+        let inner = pat.trim_matches('*').trim_matches('.');
+        let inner = inner.strip_prefix("www.").unwrap_or(inner);
+        if inner.is_empty() {
+            return false;
+        }
+        if inner.contains('.') && !inner.contains('*') {
+            return actual_host == inner || actual_host.ends_with(&format!(".{inner}"));
+        }
+        return actual_host.contains(inner);
+    }
+    if pat.contains('*') {
+        return wildcard_glob_match(&pat, actual_host);
+    }
+    let clean_dom = pat.trim_matches('.').strip_prefix("www.").unwrap_or_else(|| pat.trim_matches('.'));
+    actual_host == clean_dom || actual_host.ends_with(&format!(".{clean_dom}"))
+}
+
+/// Host-aware domain & optional path matcher (never trusts query strings or arbitrary substrings).
+pub fn domain_matches_pattern(pattern_list: &str, url_or_domain: &str) -> bool {
+    let Some((actual_host, actual_path)) = extract_host_and_path(url_or_domain) else {
+        return false;
+    };
+    for raw_part in pattern_list.split(|c| c == ',' || c == '|') {
+        let mut p = raw_part.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(idx) = p.find("://") {
+            p = p[idx + 3..].to_string();
+        }
+        if let Some((host_part, path_part)) = p.split_once('/') {
+            let host_pat = if host_part.ends_with('*') || host_part.is_empty() {
+                host_part.to_string()
+            } else {
+                host_part.to_string()
+            };
+            let clean_path = format!("/{}", path_part.trim_start_matches('/').trim_end_matches('*'));
+            if !host_pat.is_empty()
+                && host_matches_rule_pattern(&host_pat, &actual_host)
+                && (clean_path == "/" || actual_path.starts_with(&clean_path))
+            {
+                return true;
+            }
+        } else if host_matches_rule_pattern(&p, &actual_host) {
+            return true;
+        }
+    }
+    false
 }
 
 fn wildcard_or_list_match(pattern_list: &str, target: &str) -> bool {
@@ -217,21 +457,19 @@ pub fn check_privacy_gate_with_shield(
                 .iter()
                 .filter(|r| r.is_enabled && r.kind == "domain_pattern")
             {
-                if wildcard_or_list_match(&rule.pattern, url) {
+                if domain_matches_pattern(&rule.pattern, url) {
                     return Some(format!("Blockierte Domain-Regel: {}", rule.description));
                 }
             }
-            // If user configured website allowlist entries, require domain match
-            if !shield.included_domains.is_empty() {
-                let dom_allowed = shield
-                    .included_domains
-                    .iter()
-                    .any(|dom| wildcard_or_list_match(dom, url));
-                if !dom_allowed {
-                    return Some(format!(
-                        "Website ist im Modus „Nur ausgewählte Apps“ ausgeschlossen ({url})"
-                    ));
-                }
+            // In allowlist mode, fail closed when no website domains are included
+            let dom_allowed = shield
+                .included_domains
+                .iter()
+                .any(|dom| domain_matches_pattern(dom, url));
+            if !dom_allowed {
+                return Some(format!(
+                    "Website ist im Modus „Nur ausgewählte Apps“ ausgeschlossen ({url})"
+                ));
             }
         }
         return None;
@@ -249,7 +487,7 @@ pub fn check_privacy_gate_with_shield(
             }
             "domain_pattern" => {
                 if let Some(ref url) = candidate.browser_url {
-                    if wildcard_or_list_match(&rule.pattern, url) {
+                    if domain_matches_pattern(&rule.pattern, url) {
                         return Some(format!("Blockierte Domain-Regel: {}", rule.description));
                     }
                 }
@@ -312,7 +550,7 @@ pub fn score_relevance_and_project(
         .filter(|w| w.len() >= 2)
         .count();
     let effective_words = unique_words.len().max(title_words);
-    let density_score = ((effective_words as f32) / 50.0).clamp(0.24, 0.55);
+    let density_score = ((effective_words as f32) / 50.0).clamp(0.08, 0.55);
 
     // Productive app / browser URL bonus so normal desktop work windows aren't dropped on first 4s tick
     let app_low = app_name.to_lowercase();
@@ -360,6 +598,21 @@ pub fn score_relevance_and_project(
     (score, matched_project)
 }
 
+const MAX_CONTEXT_TEXT_BYTES: usize = 32 * 1024;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push('…');
+    out
+}
+
 /// Runs the full 3-stage context pipeline (Privacy Gate -> Dedup & Noise -> Relevance Scoring).
 pub fn evaluate_context_candidate(
     candidate: RawContextCandidate,
@@ -393,11 +646,27 @@ pub fn evaluate_context_candidate_with_shield(
         return FilterDecision::BlockedByPrivacy { reason };
     }
 
-    let (scrubbed_text, redacted_count) = if shield.scrub_secrets_enabled {
+    let (scrubbed_text_raw, text_redacted) = if shield.scrub_secrets_enabled {
         scrub_secrets_and_pii(&candidate.visible_text)
     } else {
         (candidate.visible_text.clone(), 0)
     };
+    let scrubbed_text = truncate_utf8_bytes(&scrubbed_text_raw, MAX_CONTEXT_TEXT_BYTES);
+
+    let (scrubbed_title, title_redacted) = if shield.scrub_secrets_enabled {
+        scrub_secrets_and_pii(&candidate.window_title)
+    } else {
+        (candidate.window_title.clone(), 0)
+    };
+    let (scrubbed_url, url_redacted) = match (&candidate.browser_url, shield.scrub_secrets_enabled) {
+        (Some(u), true) => {
+            let (su, cnt) = scrub_url_secrets(u);
+            (Some(su), cnt)
+        }
+        (Some(u), false) => (Some(u.clone()), 0),
+        (None, _) => (None, 0),
+    };
+    let redacted_count = text_redacted.saturating_add(title_redacted).saturating_add(url_redacted);
 
     // Stage 2: Noise & Transient Switch Filter
     if candidate.dwell_ms < 3_000 {
@@ -410,8 +679,8 @@ pub fn evaluate_context_candidate_with_shield(
     }
 
     let alpha_chars = scrubbed_text.chars().filter(|c| c.is_alphanumeric()).count();
-    let has_meaningful_title = candidate.window_title.trim().len() >= 4;
-    if alpha_chars < 10 && !has_meaningful_title && candidate.browser_url.is_none() {
+    let has_meaningful_title = scrubbed_title.trim().len() >= 4;
+    if alpha_chars < 10 && !has_meaningful_title && scrubbed_url.is_none() {
         return FilterDecision::DroppedAsNoise {
             reason: "Zu geringe Informationsdichte (leeres Fenster / System-UI)".into(),
         };
@@ -419,11 +688,13 @@ pub fn evaluate_context_candidate_with_shield(
 
     let dhash_hex = format!("{:016x}", candidate.dhash_u64);
     if let Some(prev) = previous {
-        if prev.app_bundle_id == candidate.app_bundle_id && prev.window_title == candidate.window_title {
+        if prev.app_bundle_id == candidate.app_bundle_id && prev.window_title == scrubbed_title {
             let prev_dhash = u64::from_str_radix(&prev.dhash_hex, 16).unwrap_or(0);
-            let visual_dist = dhash_hamming_distance(prev_dhash, candidate.dhash_u64);
+            let visual_similar = prev_dhash != 0
+                && candidate.dhash_u64 != 0
+                && dhash_hamming_distance(prev_dhash, candidate.dhash_u64) < 5;
             let text_sim = token_jaccard_similarity(&prev.extracted_text, &scrubbed_text);
-            if visual_dist < 5 || text_sim > 0.90 {
+            if visual_similar || text_sim > 0.90 {
                 return FilterDecision::MergedDuplicate {
                     previous_snapshot_id: prev.id.clone(),
                     added_dwell_ms: candidate.dwell_ms,
@@ -435,8 +706,8 @@ pub fn evaluate_context_candidate_with_shield(
     // Stage 3: Semantic Relevance Scoring & Project Attribution
     let (relevance_score, project_tag) = score_relevance_and_project(
         &candidate.app_name,
-        &candidate.window_title,
-        candidate.browser_url.as_deref(),
+        &scrubbed_title,
+        scrubbed_url.as_deref(),
         &scrubbed_text,
         candidate.dwell_ms,
         profile,
@@ -455,8 +726,8 @@ pub fn evaluate_context_candidate_with_shield(
             captured_at: Utc::now(),
             app_bundle_id: candidate.app_bundle_id,
             app_name: candidate.app_name,
-            window_title: candidate.window_title,
-            browser_url: candidate.browser_url,
+            window_title: scrubbed_title,
+            browser_url: scrubbed_url,
             dwell_ms: candidate.dwell_ms,
             dhash_hex,
             extracted_text: scrubbed_text,
@@ -561,6 +832,19 @@ pub fn evaluate_clipboard_capture(
     )
 }
 
+fn extract_http_urls(text: &str) -> Vec<&str> {
+    text.split_whitespace()
+        .filter_map(|tok| {
+            let trimmed = tok.trim_matches(|c: char| "<>\"'()[]{}".contains(c));
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                Some(trimmed)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_clipboard_capture_with_shield(
     source_app: &str,
@@ -572,15 +856,41 @@ pub fn evaluate_clipboard_capture_with_shield(
     profile: &UserProfile,
     vocabulary: &[VocabularyEntry],
 ) -> Option<ClipboardItem> {
-    if is_concealed || raw_text.trim().len() < 4 {
+    let trimmed = raw_text.trim();
+    if is_concealed || trimmed.len() < 4 {
         return None;
     }
+
+    // Enforce window_title rules (e.g. .env.production, id_ed25519) on clipboard snippets too
+    for rule in rules.iter().filter(|r| r.is_enabled && r.kind == "window_title") {
+        if wildcard_or_list_match(&rule.pattern, trimmed) {
+            return None;
+        }
+    }
+
+    let urls = extract_http_urls(trimmed);
+    for rule in rules.iter().filter(|r| r.is_enabled && r.kind == "domain_pattern") {
+        if urls.iter().any(|u| domain_matches_pattern(&rule.pattern, u)) {
+            return None;
+        }
+    }
+
     if shield.capture_mode == "only_included" {
         let allowed = shield
             .included_apps
             .iter()
             .any(|inc| app_matches_identifier(inc, source_app, source_app));
         if !allowed {
+            return None;
+        }
+        if !urls.is_empty()
+            && !urls.iter().all(|u| {
+                shield
+                    .included_domains
+                    .iter()
+                    .any(|dom| domain_matches_pattern(dom, u))
+            })
+        {
             return None;
         }
     } else {
@@ -592,9 +902,13 @@ pub fn evaluate_clipboard_capture_with_shield(
     }
 
     let (scrubbed, _) = if shield.scrub_secrets_enabled {
-        scrub_secrets_and_pii(raw_text.trim())
+        if urls.len() == 1 && trimmed == urls[0] {
+            scrub_url_secrets(trimmed)
+        } else {
+            scrub_secrets_and_pii(trimmed)
+        }
     } else {
-        (raw_text.trim().to_string(), 0)
+        (trimmed.to_string(), 0)
     };
     if scrubbed == "[REDACTED_SECRET]" || scrubbed == "[REDACTED_CARD]" {
         return None;
@@ -649,21 +963,24 @@ pub fn compact_snapshots_to_episode(snapshots: &[ContextSnapshot]) -> Option<Con
         .unwrap_or_else(Utc::now);
 
     let mut apps: Vec<String> = Vec::new();
+    let mut seen_apps: HashSet<String> = HashSet::new();
     let mut urls: Vec<String> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
     let mut titles: Vec<String> = Vec::new();
+    let mut seen_titles: HashSet<String> = HashSet::new();
     let mut project_tag: Option<String> = None;
     let mut score_sum = 0.0_f32;
 
     for s in snapshots {
-        if !apps.contains(&s.app_name) {
+        if seen_apps.insert(s.app_name.clone()) {
             apps.push(s.app_name.clone());
         }
         if let Some(ref u) = s.browser_url {
-            if !urls.contains(u) {
+            if seen_urls.insert(u.clone()) {
                 urls.push(u.clone());
             }
         }
-        if !titles.contains(&s.window_title) && titles.len() < 4 {
+        if titles.len() < 4 && seen_titles.insert(s.window_title.clone()) {
             titles.push(s.window_title.clone());
         }
         if project_tag.is_none() && s.project_tag.is_some() {
@@ -869,5 +1186,132 @@ mod tests {
         assert_eq!(snapshot.redacted_secrets_count, 2);
         assert!(!snapshot.extracted_text.contains("MySecret123"));
         assert!(!snapshot.extracted_text.contains("482910"));
+    }
+
+    #[test]
+    fn scrubs_extended_secrets_urls_and_alphanumeric_iban() {
+        let google_tok = ["AIza", "SyDummyGoogleKey1234567890abcdefghijk"].concat();
+        let groq_tok = ["gsk", "_1234567890abcdefghijklmnop"].concat();
+        let stripe_tok = ["rk", "_live_", "1234567890abcdefghijklmnop"].concat();
+        let sample = format!(
+            "OPENAI_API_KEY=custom_secret_val Bearer eyJhbGciOiJIUzI1NiJ9_abcdef postgres://admin:superpass123@db.internal:5432/prod {google_tok} {groq_tok} {stripe_tok} GB29 NWBK 6016 1331 9268 19"
+        );
+        let (scrubbed, count) = scrub_secrets_and_pii(&sample);
+        assert!(count >= 7, "expected >= 7 redactions, got {count}: {scrubbed}");
+        assert!(!scrubbed.contains("custom_secret_val"));
+        assert!(!scrubbed.contains("superpass123"));
+        assert!(!scrubbed.contains(&google_tok[..6]));
+        assert!(!scrubbed.contains(&groq_tok[..4]));
+        assert!(!scrubbed.contains(&stripe_tok[..8]));
+        assert!(!scrubbed.contains("GB29"));
+
+        let (clean_url, ucnt) = scrub_url_secrets("https://app.example.com/auth?token=secretTok&ok=1#access_token=fragTok");
+        assert_eq!(ucnt, 2);
+        assert!(!clean_url.contains("secretTok"));
+        assert!(!clean_url.contains("fragTok"));
+        assert!(clean_url.contains("ok=1"));
+    }
+
+    #[test]
+    fn domain_matching_is_host_scoped_and_empty_allowlist_fails_closed() {
+        assert!(domain_matches_pattern("*.banking.*", "https://online.banking.de/login"));
+        assert!(!domain_matches_pattern("*.banking.*", "https://evilbanking.com/login"));
+        assert!(domain_matches_pattern("*sparkasse*", "https://www.sparkasse-koeln.de/"));
+        assert!(!domain_matches_pattern("*sparkasse*", "https://evil.com/phish?q=sparkasse"));
+        assert!(domain_matches_pattern("*ing.de*", "https://www.ing.de/konto"));
+        assert!(!domain_matches_pattern("*ing.de*", "https://something.de/foo"));
+        assert!(domain_matches_pattern("*stripe.com/settings*", "https://dashboard.stripe.com/settings/keys"));
+        assert!(!domain_matches_pattern("*stripe.com/settings*", "https://dashboard.stripe.com/docs"));
+
+        let shield = PrivacyShieldSettings {
+            capture_mode: "only_included".into(),
+            scrub_secrets_enabled: true,
+            included_apps: vec!["com.apple.Safari".into()],
+            included_domains: vec![],
+        };
+        let blocked = evaluate_context_candidate_with_shield(
+            RawContextCandidate {
+                app_bundle_id: "com.apple.Safari".into(),
+                app_name: "Safari".into(),
+                window_title: "Any Page".into(),
+                browser_url: Some("https://example.com/".into()),
+                dwell_ms: 8_000,
+                dhash_u64: 0x1122,
+                visible_text: "Some page content longer than ten chars".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            None,
+            &[],
+            &shield,
+            &UserProfile::default(),
+            &[],
+        );
+        assert!(matches!(blocked, FilterDecision::BlockedByPrivacy { .. }));
+    }
+
+    #[test]
+    fn zero_dhash_does_not_falsely_merge_distinct_text_and_clipboard_checks_rules() {
+        let profile = UserProfile::default();
+        let first = evaluate_context_candidate(
+            RawContextCandidate {
+                app_bundle_id: "com.test.app".into(),
+                app_name: "Notes".into(),
+                window_title: "Scratch".into(),
+                browser_url: None,
+                dwell_ms: 8_000,
+                dhash_u64: 0,
+                visible_text: "First completely unrelated note discussing alpha architecture".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            None,
+            &[],
+            &profile,
+            &[],
+        );
+        let FilterDecision::Accepted { snapshot } = first else {
+            panic!("expected accepted");
+        };
+        let second = evaluate_context_candidate(
+            RawContextCandidate {
+                app_bundle_id: "com.test.app".into(),
+                app_name: "Notes".into(),
+                window_title: "Scratch".into(),
+                browser_url: None,
+                dwell_ms: 8_000,
+                dhash_u64: 0,
+                visible_text: "Second distinct topic covering beta financial quarterly projections".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            Some(&snapshot),
+            &[],
+            &profile,
+            &[],
+        );
+        assert!(matches!(second, FilterDecision::Accepted { .. }));
+
+        let rules = vec![PrivacyRule {
+            id: "dom_bank".into(),
+            kind: "domain_pattern".into(),
+            pattern: "*.banking.*".into(),
+            description: "Banking".into(),
+            is_enabled: true,
+            is_builtin: false,
+        }];
+        let blocked_clip = evaluate_clipboard_capture(
+            "com.apple.Safari",
+            "https://portal.banking.com/transfer",
+            false,
+            None,
+            &rules,
+            &profile,
+            &[],
+        );
+        assert!(blocked_clip.is_none());
     }
 }

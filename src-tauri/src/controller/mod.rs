@@ -1,0 +1,715 @@
+mod dictation;
+mod recording;
+mod rpc;
+#[cfg(test)]
+mod tests;
+
+use anyhow::Result;
+use backtext_ai::{
+    detect_crispasr_binary_path, detect_subscription_cli_path, detect_whisper_cli_path,
+    detect_whisper_server_path, list_nemotron_models, list_ollama_models, list_whisper_models,
+    HybridAiEngine,
+};
+use backtext_context::{
+    compact_snapshots_to_episode, evaluate_clipboard_capture_with_shield,
+    evaluate_context_candidate_with_shield, preview_filter_on_sample_with_shield, FilterDecision,
+    RawContextCandidate, ScrubberPreview,
+};
+use backtext_core::*;
+use backtext_mcp::{McpClientConfigSnippets, McpServer};
+use backtext_meeting::{
+    are_neural_voiceprint_models_cached, extract_best_voiceprint_from_wav,
+    preferred_neural_backend_label, ScreenShareDeduplicator, SpeakerAttributionSession,
+};
+use backtext_platform::{
+    default_platform_sensors, fetch_and_parse_ics_url, DictationCaptureSession, PermissionStatus,
+    PlatformSensors,
+};
+use backtext_storage::granola_import::detect_local_granola_cache_path;
+use backtext_storage::StorageEngine;
+use chrono::{Duration, Utc};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// Max buffered full-meeting PCM (~45 min @ 16 kHz ≈ 172 MB f32) for post-recording neural speaker diarization.
+pub(super) const MAX_FULL_DIARIZATION_SAMPLES: usize = 16_000 * 60 * 45;
+
+#[derive(Clone)]
+pub(super) struct RawSystemUtterance {
+    pub(super) audio_start_ms: u64,
+    pub(super) audio_end_ms: u64,
+    pub(super) wall_start_ms: u64,
+    pub(super) wall_end_ms: u64,
+    pub(super) text: String,
+    pub(super) confidence: f32,
+    pub(super) visual_hint: Option<String>,
+    pub(super) voiceprint: Vec<f32>,
+    pub(super) voiceprint_model: String,
+}
+
+pub(super) struct LiveMeetingRuntime {
+    pub(super) attribution: SpeakerAttributionSession,
+    pub(super) screenshare_dedup: ScreenShareDeduplicator,
+    pub(super) screenshare_saved_count: usize,
+    pub(super) sim_step: usize,
+    pub(super) started_at: chrono::DateTime<Utc>,
+    pub(super) session_offset_ms: u64,
+    pub(super) elapsed_ms: u64,
+    pub(super) recent_system_texts: Vec<String>,
+    pub(super) last_system_tail: String,
+    pub(super) last_mic_tail: String,
+    pub(super) last_segment: Option<TranscriptSegment>,
+    pub(super) sys_pcm_full: Vec<f32>,
+    pub(super) sys_sample_rate: u32,
+    pub(super) sys_audio_cursor_ms: u64,
+    pub(super) raw_system_utterances: Vec<RawSystemUtterance>,
+    pub(super) calendar_attendees: Vec<(String, String)>,
+}
+
+impl LiveMeetingRuntime {
+    pub(super) fn new(
+        meeting_id: &str,
+        self_name: &str,
+        calendar_attendees: Vec<(String, String)>,
+        started_at: chrono::DateTime<Utc>,
+    ) -> Self {
+        Self {
+            attribution: SpeakerAttributionSession::new(
+                meeting_id,
+                self_name,
+                calendar_attendees.clone(),
+            ),
+            screenshare_dedup: ScreenShareDeduplicator::default(),
+            screenshare_saved_count: 0,
+            sim_step: 0,
+            started_at,
+            session_offset_ms: 0,
+            elapsed_ms: 0,
+            recent_system_texts: Vec::new(),
+            last_system_tail: String::new(),
+            last_mic_tail: String::new(),
+            last_segment: None,
+            sys_pcm_full: Vec::new(),
+            sys_sample_rate: 16_000,
+            sys_audio_cursor_ms: 0,
+            raw_system_utterances: Vec::new(),
+            calendar_attendees,
+        }
+    }
+}
+
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapPayload {
+    pub capture_status: CaptureStatus,
+    pub permissions: PermissionStatus,
+    pub telemetry: DaemonTelemetry,
+    pub profile: UserProfile,
+    pub meetings: Vec<Meeting>,
+    pub templates: Vec<MeetingTemplate>,
+    pub folders: Vec<MeetingFolder>,
+    pub dictations: Vec<DictationEntry>,
+    pub episodes: Vec<ContextEpisode>,
+    pub snapshots: Vec<ContextSnapshot>,
+    pub clipboard: Vec<ClipboardItem>,
+    pub persons: Vec<Person>,
+    pub recipes: Vec<Recipe>,
+    pub privacy_rules: Vec<PrivacyRule>,
+    pub privacy_shield: PrivacyShieldState,
+    pub vocabulary: Vec<VocabularyEntry>,
+    pub learned_preferences: Vec<LearnedPreference>,
+    pub calendar_feeds: Vec<CalendarFeedConfig>,
+    pub whisper_models: Vec<WhisperModelInfo>,
+    #[serde(default)]
+    pub nemotron_models: Vec<WhisperModelInfo>,
+    pub ollama_models: Vec<String>,
+    pub mcp_policy: McpGovernancePolicy,
+    pub mcp_snippets: McpClientConfigSnippets,
+    pub mcp_audit_logs: Vec<McpAuditEntry>,
+    pub ai_settings: AiProviderSettings,
+}
+
+pub(super) struct ActiveDictationState {
+    pub(super) mode: String,
+    pub(super) target_app: String,
+    pub(super) target_pid: Option<i32>,
+    pub(super) session: DictationCaptureSession,
+    pub(super) preview_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+pub struct AppController {
+    pub storage: StorageEngine,
+    pub events: EventBus,
+    pub ai: HybridAiEngine,
+    pub mcp: McpServer,
+    pub sensors: Arc<dyn PlatformSensors>,
+    http_auth_token: String,
+    pub(super) capture_status: Arc<Mutex<CaptureStatus>>,
+    pub(super) live_sessions: Arc<Mutex<HashMap<String, LiveMeetingRuntime>>>,
+    pub(super) active_recorders: Arc<Mutex<HashMap<String, (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>)>>>,
+    pub(super) active_dictation: Arc<Mutex<Option<ActiveDictationState>>>,
+    pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
+    pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
+    pub(super) pending_manual_stop: Arc<Mutex<bool>>,
+}
+
+/// Returns `true` when `shortcut` is a modifier-only or double-tap trigger handled by our native
+/// macOS CGEvent/NSEvent hotkey watcher rather than Carbon `RegisterEventHotKey`.
+pub fn is_modifier_only_shortcut(shortcut: &str) -> bool {
+    let s = shortcut.trim();
+    s.starts_with("DoubleTap:") || s.starts_with("Modifier:")
+}
+
+/// Validates canonical modifier-only shortcut specs (`DoubleTap:Option`, `Modifier:Option`,
+/// `Modifier:Fn`, etc.).
+pub fn is_valid_modifier_only_shortcut(shortcut: &str) -> bool {
+    matches!(
+        shortcut.trim(),
+        "DoubleTap:Option"
+            | "DoubleTap:Command"
+            | "DoubleTap:Control"
+            | "DoubleTap:Shift"
+            | "Modifier:Option"
+            | "Modifier:Command"
+            | "Modifier:Control"
+            | "Modifier:Shift"
+            | "Modifier:Fn"
+    )
+}
+
+pub fn normalize_voice_typing_trigger_mode(mode: &str) -> &'static str {
+    if mode.trim().eq_ignore_ascii_case("hold") {
+        "hold"
+    } else {
+        "toggle"
+    }
+}
+
+pub fn format_shortcut_display(shortcut: &str) -> String {
+    match shortcut.trim() {
+        "DoubleTap:Option" => "2× ⌥ Option".to_string(),
+        "DoubleTap:Command" => "2× ⌘ Command".to_string(),
+        "DoubleTap:Control" => "2× ⌃ Control".to_string(),
+        "DoubleTap:Shift" => "2× ⇧ Shift".to_string(),
+        "Modifier:Option" => "⌥ Option".to_string(),
+        "Modifier:Command" => "⌘ Command".to_string(),
+        "Modifier:Control" => "⌃ Control".to_string(),
+        "Modifier:Shift" => "⇧ Shift".to_string(),
+        "Modifier:Fn" => "Fn".to_string(),
+        "Alt+Space" => "⌥ Space".to_string(),
+        "CommandOrControl+Shift+Space" => "⌘⇧ Space".to_string(),
+        "Alt+Shift+Space" => "⌥⇧ Space".to_string(),
+        "CommandOrControl+Shift+B" => "⌘⇧ B".to_string(),
+        "CommandOrControl+Shift+K" => "⌘⇧ K".to_string(),
+        "Control+Space" => "⌃ Space".to_string(),
+        "Alt+Shift+D" => "⌥⇧ D".to_string(),
+        "CommandOrControl+Shift+D" => "⌘⇧ D".to_string(),
+        "Alt+V" => "⌥ V".to_string(),
+        other => {
+            let mut mods = String::new();
+            let mut key = String::new();
+            for part in other.split('+') {
+                match part.trim() {
+                    "CommandOrControl" | "Super" | "Meta" | "Command" | "Cmd" => mods.push('⌘'),
+                    "Control" | "Ctrl" => mods.push('⌃'),
+                    "Alt" | "Option" => mods.push('⌥'),
+                    "Shift" => mods.push('⇧'),
+                    k if !k.is_empty() => key = k.to_string(),
+                    _ => {}
+                }
+            }
+            if !mods.is_empty() && !key.is_empty() {
+                format!("{mods} {key}")
+            } else {
+                other.to_string()
+            }
+        }
+    }
+}
+
+impl AppController {
+    pub fn open_default() -> Result<Self> {
+        let db_path = std::env::var("BACKTEXT_DB_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join(".backtext-data").join("backtext.db")
+            });
+        Self::open_at(db_path)
+    }
+
+    pub fn open_at(db_path: PathBuf) -> Result<Self> {
+        let storage = StorageEngine::open(db_path)?;
+        let http_auth_token = storage.get_or_create_http_token()?;
+        let events = EventBus::default();
+        let ai = HybridAiEngine::new();
+        let mcp = McpServer::new(storage.clone(), events.clone());
+        let sensors = default_platform_sensors();
+        let demo_present = storage.has_demo_data().unwrap_or(false);
+        let saved_ai = storage.get_ai_settings().ok();
+        let saved_shortcut = saved_ai
+            .as_ref()
+            .map(|s| s.hover_shortcut.clone())
+            .unwrap_or_else(|| "Alt+Space".into());
+        let saved_vt_shortcut = saved_ai
+            .as_ref()
+            .map(|s| s.voice_typing_shortcut.clone())
+            .unwrap_or_else(|| "Alt+Shift+D".into());
+        let saved_vt_mode = saved_ai
+            .as_ref()
+            .map(|s| normalize_voice_typing_trigger_mode(&s.voice_typing_trigger_mode).to_string())
+            .unwrap_or_else(|| "toggle".into());
+
+        let initial_telemetry = DaemonTelemetry {
+            loop_running: false,
+            poll_interval_secs: 4,
+            ticks_processed: 0,
+            snapshots_accepted: 0,
+            snapshots_filtered: 0,
+            last_window_app: None,
+            last_window_title: None,
+            last_tick_at: None,
+            meeting_detector_phase: "idle".into(),
+            db_encrypted: storage.is_encrypted(),
+            keychain_backend: storage.secrets().backend_name().to_string(),
+            autostart_enabled: false,
+            global_shortcut: format_shortcut_display(&saved_shortcut),
+            voice_typing_shortcut: format_shortcut_display(&saved_vt_shortcut),
+            voice_typing_trigger_mode: saved_vt_mode,
+            demo_data_present: demo_present,
+            whisper_cli_detected: detect_whisper_cli_path().is_some(),
+            whisper_server_detected: detect_whisper_server_path().is_some(),
+            crispasr_detected: detect_crispasr_binary_path().is_some(),
+            speakrs_detected: true,
+            neural_voiceprints_ready: are_neural_voiceprint_models_cached(),
+            neural_voiceprint_backend: preferred_neural_backend_label().to_string(),
+            persistent_signing_ready: crate::updater::is_persistent_signing_ready(),
+            claude_cli_detected: detect_subscription_cli_path("claude").is_some(),
+            codex_cli_detected: detect_subscription_cli_path("codex").is_some(),
+            antigravity_cli_detected: detect_subscription_cli_path("agy").is_some(),
+            local_granola_cache_detected: detect_local_granola_cache_path().is_some(),
+        };
+
+        Ok(Self {
+            storage,
+            events,
+            ai,
+            mcp,
+            sensors,
+            http_auth_token,
+            capture_status: Arc::new(Mutex::new(CaptureStatus::Active)),
+            live_sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_recorders: Arc::new(Mutex::new(HashMap::new())),
+            active_dictation: Arc::new(Mutex::new(None)),
+            dictation_started_at: Arc::new(Mutex::new(None)),
+            telemetry: Arc::new(Mutex::new(initial_telemetry)),
+            pending_manual_stop: Arc::new(Mutex::new(false)),
+        })
+    }
+
+    pub fn http_auth_token(&self) -> &str {
+        &self.http_auth_token
+    }
+
+    pub fn take_manual_stop_flag(&self) -> bool {
+        let mut guard = self.pending_manual_stop.lock();
+        let was = *guard;
+        *guard = false;
+        was
+    }
+
+    pub fn update_telemetry<F: FnOnce(&mut DaemonTelemetry)>(&self, f: F) -> DaemonTelemetry {
+        let mut guard = self.telemetry.lock();
+        f(&mut guard);
+        guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
+        guard.clone()
+    }
+
+    pub fn get_telemetry(&self) -> DaemonTelemetry {
+        let mut guard = self.telemetry.lock();
+        guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
+        guard.whisper_cli_detected = detect_whisper_cli_path().is_some();
+        guard.whisper_server_detected = detect_whisper_server_path().is_some();
+        guard.crispasr_detected = detect_crispasr_binary_path().is_some();
+        guard.speakrs_detected = true;
+        guard.neural_voiceprints_ready = are_neural_voiceprint_models_cached();
+        guard.neural_voiceprint_backend = preferred_neural_backend_label().to_string();
+        guard.persistent_signing_ready = crate::updater::is_persistent_signing_ready();
+        guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
+        guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
+        guard.antigravity_cli_detected = detect_subscription_cli_path("agy").is_some();
+        guard.local_granola_cache_detected = detect_local_granola_cache_path().is_some();
+        guard.clone()
+    }
+
+    pub async fn bootstrap(&self) -> Result<BootstrapPayload> {
+        let permissions = self.sensors.check_permissions().await;
+        let status = self.current_capture_status();
+        let ai_settings = self.storage.get_ai_settings()?;
+        let ollama_models =
+            list_ollama_models(self.ai.http_client(), &ai_settings.ollama_url).await;
+        let bin_hint = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("backtext-mcp").display().to_string()));
+        Ok(BootstrapPayload {
+            capture_status: status,
+            permissions,
+            telemetry: self.get_telemetry(),
+            profile: self.storage.get_user_profile()?,
+            meetings: self.storage.list_meetings()?,
+            templates: self.storage.list_meeting_templates()?,
+            folders: self.storage.list_meeting_folders()?,
+            dictations: self.storage.list_dictation_history(25)?,
+            episodes: self.storage.list_context_episodes(25)?,
+            snapshots: self.storage.list_recent_snapshots(30)?,
+            clipboard: self.storage.list_clipboard_items(20)?,
+            persons: self.storage.list_persons()?,
+            recipes: self.storage.list_recipes()?,
+            privacy_rules: self.storage.list_privacy_rules()?,
+            privacy_shield: crate::privacy_shield::build_privacy_shield_state(&self.storage)?,
+            vocabulary: self.storage.list_vocabulary()?,
+            learned_preferences: self.storage.list_learned_preferences()?,
+            calendar_feeds: self.storage.list_calendar_feeds()?,
+            whisper_models: list_whisper_models(),
+            nemotron_models: list_nemotron_models(),
+            ollama_models,
+            mcp_policy: self.storage.get_mcp_policy()?,
+            mcp_snippets: self.mcp.client_config_snippets(bin_hint.as_deref())?,
+            mcp_audit_logs: self.storage.list_mcp_audit_logs(40)?,
+            ai_settings,
+        })
+    }
+
+    pub fn current_capture_status(&self) -> CaptureStatus {
+        let mut guard = self.capture_status.lock();
+        if let CaptureStatus::Paused {
+            until: Some(until_dt),
+            ..
+        } = &*guard
+        {
+            if Utc::now() >= *until_dt {
+                *guard = CaptureStatus::Active;
+            }
+        }
+        guard.clone()
+    }
+
+    pub fn set_capture_pause(&self, minutes: Option<i64>, reason: Option<String>) -> CaptureStatus {
+        let next = match minutes {
+            None => CaptureStatus::Active,
+            Some(0) => CaptureStatus::Paused {
+                until: None,
+                reason: reason.or_else(|| Some("Bis zum manuellen Fortsetzen pausiert".into())),
+            },
+            Some(m) => CaptureStatus::Paused {
+                until: Some(Utc::now() + Duration::minutes(m)),
+                reason: reason.or_else(|| Some(format!("Für {m} Minuten pausiert"))),
+            },
+        };
+        *self.capture_status.lock() = next.clone();
+        self.events.publish(BacktextEvent::CaptureStatusChanged(next.clone()));
+        next
+    }
+
+
+
+    /// Synchronizes macOS EventKit calendars + configured external `.ics` feeds into scheduled meetings.
+    pub async fn sync_calendars(&self) -> Result<usize> {
+        let mut all_events = self
+            .sensors
+            .upcoming_calendar_events()
+            .await
+            .unwrap_or_default();
+
+        let mut feeds = self.storage.list_calendar_feeds()?;
+        for feed in feeds.iter_mut().filter(|f| f.enabled && !f.ics_url.is_empty()) {
+            if let Ok(ics_events) = fetch_and_parse_ics_url(&feed.ics_url).await {
+                all_events.extend(ics_events);
+                feed.last_synced_at = Some(Utc::now());
+            }
+        }
+        let _ = self.storage.save_calendar_feeds(&feeds);
+
+        let mut imported = 0_usize;
+        for ev in all_events {
+            let app_label = match ev.conference_url.as_deref() {
+                Some(u) if u.contains("zoom.us") => "Zoom (Kalender)",
+                Some(u) if u.contains("meet.google.com") => "Google Meet (Kalender)",
+                Some(u) if u.contains("teams.microsoft") => "Microsoft Teams (Kalender)",
+                _ => "Kalender-Termin (EventKit / ICS)",
+            };
+            let attendees: Vec<(String, String)> = ev
+                .attendees
+                .into_iter()
+                .map(|a| (a.name, a.email))
+                .collect();
+            if self.storage.upsert_calendar_event_meeting(
+                &ev.event_id,
+                &ev.title,
+                ev.starts_at,
+                Some(ev.ends_at),
+                app_label,
+                &attendees,
+            )? {
+                imported += 1;
+            }
+        }
+        let _ = self.storage.prune_expired_unrecorded_calendar_meetings(15);
+        Ok(imported)
+    }
+
+    /// Records real microphone audio (5s on macOS / synthetic fallback on Linux), extracts a
+    /// genuine 256-dim neural WeSpeaker ResNet34 voiceprint (downloading the CoreML/CPU model
+    /// automatically if needed, with DSP fallback offline), and stores it in `user_profile`.
+    pub async fn calibrate_real_voiceprint(&self, duration_secs: u64) -> Result<UserProfile> {
+        let wav_path = std::env::temp_dir().join(format!(
+            "backtext_self_vp_{}.wav",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let recorded = self
+            .sensors
+            .record_mic_wav(&wav_path.display().to_string(), duration_secs.clamp(3, 15))
+            .await
+            .unwrap_or(false);
+
+        if recorded && wav_path.exists() {
+            let wav_for_extract = wav_path.clone();
+            let allow_download = !cfg!(test);
+            let extracted = tokio::task::spawn_blocking(move || {
+                extract_best_voiceprint_from_wav(&wav_for_extract, allow_download)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+            let _ = std::fs::remove_file(&wav_path);
+
+            if let Some((embedding, model)) = extracted {
+                let norm_sq: f32 = embedding.iter().map(|x| x * x).sum();
+                if norm_sq > 0.1 {
+                    let saved = self
+                        .storage
+                        .save_self_voiceprint_embedding_with_model(&embedding, model)?;
+                    let tel = self.get_telemetry();
+                    self.events
+                        .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+                    return Ok(saved);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&wav_path);
+        anyhow::bail!(
+            "Stimmkalibrierung fehlgeschlagen: Es wurden keine verwertbaren Sprachdaten vom Mikrofon erfasst."
+        )
+    }
+
+    pub async fn check_for_updates(&self) -> Result<UpdateCheckResult> {
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let resp = self
+            .ai
+            .http_client()
+            .get("https://api.github.com/repos/LukaAsceric/backtext/releases/latest")
+            .header("User-Agent", "backtext-desktop")
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await;
+
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<serde_json::Value>().await {
+                    let latest = v["tag_name"]
+                        .as_str()
+                        .unwrap_or(&current)
+                        .trim_start_matches('v')
+                        .to_string();
+                    let url = v["html_url"]
+                        .as_str()
+                        .unwrap_or("https://github.com/LukaAsceric/backtext/releases")
+                        .to_string();
+                    let notes = v["body"].as_str().unwrap_or("").to_string();
+                    let (download_url, asset_name) = v["assets"]
+                        .as_array()
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|a| {
+                                    a["name"]
+                                        .as_str()
+                                        .map(|n| n.ends_with("_macos_arm64.app.zip"))
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| {
+                                    arr.iter().find(|a| {
+                                        a["name"]
+                                            .as_str()
+                                            .map(|n| n.ends_with(".app.zip"))
+                                            .unwrap_or(false)
+                                    })
+                                })
+                                .map(|a| {
+                                    (
+                                        a["browser_download_url"].as_str().map(|s| s.to_string()),
+                                        a["name"].as_str().map(|s| s.to_string()),
+                                    )
+                                })
+                        })
+                        .unwrap_or((None, None));
+                    let update_available = is_newer_semver(&current, &latest);
+                    return Ok(UpdateCheckResult {
+                        current_version: current,
+                        latest_version: latest,
+                        update_available,
+                        release_url: url,
+                        release_notes: notes,
+                        download_url,
+                        asset_name,
+                    });
+                }
+            }
+        }
+
+        Ok(UpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: current,
+            update_available: false,
+            release_url: "https://github.com/LukaAsceric/backtext/releases".into(),
+            release_notes: "Aktuell keine Verbindung zu GitHub Releases möglich.".into(),
+            download_url: None,
+            asset_name: None,
+        })
+    }
+
+    pub fn toggle_action_item(&self, meeting_id: &str, action_id: &str) -> Result<MeetingDetail> {
+        let mut detail = self
+            .storage
+            .get_meeting_detail(meeting_id)?
+            .ok_or_else(|| anyhow::anyhow!("Meeting not found"))?;
+        for item in &mut detail.meeting.action_items {
+            if item.id == action_id {
+                item.completed = !item.completed;
+            }
+        }
+        self.storage.save_meeting(&detail.meeting)?;
+        self.storage
+            .get_meeting_detail(meeting_id)?
+            .ok_or_else(|| anyhow::anyhow!("Meeting not found"))
+    }
+
+    pub fn capture_ambient_sample(
+        &self,
+        app_name: String,
+        window_title: String,
+        browser_url: Option<String>,
+        visible_text: String,
+        clipboard_text: Option<String>,
+    ) -> Result<Value> {
+        if matches!(self.current_capture_status(), CaptureStatus::Paused { .. }) {
+            return Ok(serde_json::json!({
+                "decision": "paused",
+                "reason": "Hintergrund-Kontexterfassung ist aktuell pausiert."
+            }));
+        }
+
+        let rules = self.storage.list_privacy_rules()?;
+        let profile = self.storage.get_user_profile()?;
+        let vocab = self.storage.list_vocabulary()?;
+        let prev = self.storage.list_recent_snapshots(1)?.into_iter().next();
+
+        let candidate = RawContextCandidate {
+            app_bundle_id: format!("app.{}", app_name.to_lowercase().replace(' ', "")),
+            app_name: app_name.clone(),
+            window_title,
+            browser_url,
+            dwell_ms: 18_000,
+            dhash_u64: Utc::now().timestamp_millis() as u64,
+            visible_text,
+            extraction_method: ExtractionMethod::Accessibility,
+            is_private_browsing: false,
+            is_secure_field_focused: false,
+        };
+
+        let shield = self.storage.get_privacy_shield_settings()?;
+        let decision = evaluate_context_candidate_with_shield(
+            candidate,
+            prev.as_ref(),
+            &rules,
+            &shield,
+            &profile,
+            &vocab,
+        );
+        if let FilterDecision::Accepted { ref snapshot } = decision {
+            self.storage.insert_context_snapshot(snapshot)?;
+            let recent = self.storage.list_recent_snapshots(4)?;
+            if let Some(ep) = compact_snapshots_to_episode(&recent) {
+                self.storage.upsert_context_episode(&ep)?;
+            }
+        }
+
+        if let Some(clip) = clipboard_text.filter(|c| !c.trim().is_empty()) {
+            let prev_hash = self
+                .storage
+                .list_clipboard_items(1)?
+                .into_iter()
+                .next()
+                .map(|c| c.content_hash);
+            if let Some(item) = evaluate_clipboard_capture_with_shield(
+                &app_name,
+                &clip,
+                false,
+                prev_hash.as_deref(),
+                &rules,
+                &shield,
+                &profile,
+                &vocab,
+            ) {
+                self.storage.insert_clipboard_item(&item)?;
+            }
+        }
+
+        Ok(serde_json::to_value(decision)?)
+    }
+
+    pub fn preview_privacy_filter(
+        &self,
+        app_name: &str,
+        window_title: &str,
+        browser_url: Option<&str>,
+        raw_text: &str,
+    ) -> Result<ScrubberPreview> {
+        let rules = self.storage.list_privacy_rules()?;
+        let shield = self.storage.get_privacy_shield_settings()?;
+        let profile = self.storage.get_user_profile()?;
+        let vocab = self.storage.list_vocabulary()?;
+        Ok(preview_filter_on_sample_with_shield(
+            app_name,
+            window_title,
+            browser_url,
+            raw_text,
+            &rules,
+            &shield,
+            &profile,
+            &vocab,
+        ))
+    }
+}
+
+fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(candidate)) {
+        (Some(c), Some(n)) => n > c,
+        _ => !candidate.is_empty() && candidate != current,
+    }
+}

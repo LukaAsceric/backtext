@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Loader2, Sparkles, X, AlertCircle } from 'lucide-react';
 import type { VoiceTypingStatePayload } from '../types';
 import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
@@ -78,9 +78,7 @@ export const DictationHud: React.FC = () => {
 
   const refreshMetadata = () => {
     syncThemeFromStorage();
-    callRpc<{ voice_typing_shortcut?: string; voice_typing_trigger_mode?: string }>(
-      'get_daemon_telemetry',
-    )
+    callRpc('get_daemon_telemetry')
       .then((tel) => {
         if (tel?.voice_typing_shortcut) {
           setShortcutLabel(tel.voice_typing_shortcut);
@@ -90,15 +88,7 @@ export const DictationHud: React.FC = () => {
         }
       })
       .catch(() => {});
-    callRpc<{
-      stt_provider?: string;
-      nemotron_model_id?: string;
-      voice_typing_trigger_mode?: string;
-      voice_typing_ai_polish?: boolean;
-      voice_typing_polish_mode?: string;
-      voice_typing_polish_style?: string;
-      voice_typing_custom_prompt?: string;
-    }>('get_ai_settings')
+    callRpc('get_ai_settings')
       .then((ai) => {
         if (ai?.stt_provider) {
           setEngineLabel(formatSttEngineLabel(ai.stt_provider, ai.nemotron_model_id));
@@ -214,7 +204,7 @@ export const DictationHud: React.FC = () => {
     }).catch(() => {});
   };
 
-  const handleInsert = async () => {
+  const handleInsert = useCallback(async () => {
     if (busyAction || !state.active) return;
     setBusyAction(true);
     try {
@@ -222,9 +212,9 @@ export const DictationHud: React.FC = () => {
     } catch {
       setBusyAction(false);
     }
-  };
+  }, [busyAction, state.active]);
 
-  const handleCancel = async () => {
+  const handleCancel = useCallback(async () => {
     if (busyAction || !state.active) return;
     setBusyAction(true);
     try {
@@ -232,7 +222,7 @@ export const DictationHud: React.FC = () => {
     } catch {
       setBusyAction(false);
     }
-  };
+  }, [busyAction, state.active]);
 
   // Keyboard shortcuts when the HUD window is focused (e.g. direct click or preview)
   useEffect(() => {
@@ -248,7 +238,7 @@ export const DictationHud: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.active, busyAction]);
+  }, [state.active, handleCancel, handleInsert]);
 
   const isProcessing = !state.active && state.status.includes('Transkribiert');
   const isCancelled = !state.active && state.status === 'Abgebrochen';

@@ -99,19 +99,28 @@ extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}
 
+#[repr(C)]
+struct DispatchQueueS {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn pthread_main_np() -> std::ffi::c_int;
+    static mut _dispatch_main_q: DispatchQueueS;
+    fn dispatch_async_f(
+        queue: *mut DispatchQueueS,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_VK_ANSI_V: u16 = 9;
 const K_VK_RETURN: u16 = 36;
 
-/// Restores macOS keyboard focus to `target_pid` ONLY if another application (e.g. backtext)
-/// currently holds frontmost focus. Returns `true` if focus was actively switched back, or
-/// `false` if `target_pid` was already frontmost or is no longer running.
-fn in_process_restore_app_focus(target_pid: i32) -> bool {
-    if target_pid <= 0 || target_pid == std::process::id() as i32 {
-        return false;
-    }
+fn in_process_restore_app_focus_on_main(target_pid: i32) -> bool {
     objc2::rc::autoreleasepool(|_| unsafe {
         let Some(ws_cls) = objc2::runtime::AnyClass::get(c"NSWorkspace") else {
             return false;
@@ -166,6 +175,37 @@ fn in_process_restore_app_focus(target_pid: i32) -> bool {
         let activated: bool = objc2::msg_send![target_app, activateWithOptions: 2usize];
         activated
     })
+}
+
+extern "C" fn restore_focus_main_trampoline(ctx: *mut c_void) {
+    let (target_pid, tx) =
+        unsafe { *Box::from_raw(ctx.cast::<(i32, std::sync::mpsc::SyncSender<bool>)>()) };
+    let ok = in_process_restore_app_focus_on_main(target_pid);
+    let _ = tx.send(ok);
+}
+
+/// Restores macOS keyboard focus to `target_pid` ONLY if another application (e.g. backtext)
+/// currently holds frontmost focus. Dispatches AppKit/NSApplication calls onto the main queue
+/// when invoked from a worker thread. Returns `true` if focus was actively switched back, or
+/// `false` if `target_pid` was already frontmost or is no longer running.
+fn in_process_restore_app_focus(target_pid: i32) -> bool {
+    if target_pid <= 0 || target_pid == std::process::id() as i32 {
+        return false;
+    }
+    if unsafe { pthread_main_np() } != 0 {
+        return in_process_restore_app_focus_on_main(target_pid);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let ctx = Box::into_raw(Box::new((target_pid, tx)));
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of_mut!(_dispatch_main_q),
+            ctx.cast(),
+            restore_focus_main_trampoline,
+        );
+    }
+    rx.recv_timeout(std::time::Duration::from_millis(150))
+        .unwrap_or(false)
 }
 
 fn in_process_post_cmd_v() -> bool {
@@ -296,6 +336,9 @@ unsafe fn cfstring_to_rust(cf: *const c_void) -> Option<String> {
         return None;
     }
     let len = CFStringGetLength(cf);
+    if len < 0 {
+        return None;
+    }
     let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
     if max_size <= 0 || max_size > 1_000_000 {
         return None;
@@ -598,7 +641,17 @@ impl MacOsPlatformSensors {
 
     async fn run_sensor_json(&self, args: &[&str]) -> Option<serde_json::Value> {
         let bin = self.sensor_bin.as_ref()?;
-        let out = Command::new(bin).args(args).output().await.ok()?;
+        let timeout_secs = match args.first().copied() {
+            Some("record-dual-audio") | Some("record-mic") => 45,
+            _ => 12,
+        };
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            Command::new(bin).args(args).kill_on_drop(true).output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -666,7 +719,14 @@ impl PlatformSensors for MacOsPlatformSensors {
             "calendar" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
             _ => "x-apple.systempreferences:com.apple.preference.security?Privacy",
         };
-        let _ = Command::new("open").arg(pane).status().await;
+        if !pane.starts_with("x-apple.systempreferences:") {
+            anyhow::bail!("Refusing to open non-System-Settings URI");
+        }
+        let _ = Command::new("/usr/bin/open")
+            .arg(pane)
+            .kill_on_drop(true)
+            .status()
+            .await;
         Ok(())
     }
 
@@ -773,10 +833,15 @@ const appName = front ? ObjC.unwrap(front.localizedName) || '' : '';
 const pid = front ? front.processIdentifier : 0;
 JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 "#;
-        let out = Command::new("osascript")
-            .args(["-l", "JavaScript", "-e", jxa])
-            .output()
-            .await?;
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", jxa])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("JXA frontmost app query timed out"))??;
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         let app_bundle_id = parsed["bundleId"].as_str().unwrap_or("unknown").to_string();
         let app_name = parsed["appName"].as_str().unwrap_or("macOS App").to_string();
@@ -1018,6 +1083,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?;
 
         let mut child_stdin = child.stdin.take();
@@ -1289,6 +1355,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?;
 
         let mut child_stdin = child.stdin.take();
@@ -1580,10 +1647,15 @@ try handler.perform([request])
 let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
 print(lines.joined(separator: "\n"))
 "#;
-        let out = Command::new("swift")
-            .args(["-e", swift_ocr, image_path])
-            .output()
-            .await?;
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Command::new("/usr/bin/swift")
+                .args(["-e", swift_ocr, image_path])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Vision OCR timed out"))??;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 

@@ -20,7 +20,6 @@ import {
 } from 'lucide-react';
 import type {
   ChatMessage,
-  DictationEntry,
   Language,
   Recipe,
   TranscriptSegment,
@@ -184,7 +183,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
       preDictationDraftRef.current = input;
       setDictationBusy(true);
       try {
-        const res = await callRpc<{ active: boolean; entry?: DictationEntry }>('toggle_voice_typing', {
+        const res = await callRpc('toggle_voice_typing', {
           mode: 'chat',
         });
         setDictating(res.active);
@@ -206,7 +205,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
       setDictationBusy(true);
       setDictationStatus(lang === 'de' ? 'Transkribiert…' : 'Transcribing…');
       try {
-        const res = await callRpc<{ active: boolean; entry?: DictationEntry }>('toggle_voice_typing', {
+        const res = await callRpc('toggle_voice_typing', {
           mode: 'chat',
         });
         setDictating(res.active);

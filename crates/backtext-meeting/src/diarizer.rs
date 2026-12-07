@@ -302,7 +302,7 @@ fn principal_direction(centered: &[Vec<f32>]) -> Vec<f32> {
             }
         }
         let norm_sq: f32 = next.iter().map(|x| x * x).sum();
-        if norm_sq < 1e-12 {
+        if !norm_sq.is_finite() || norm_sq < 1e-12 {
             break;
         }
         l2_normalize(&mut next);
@@ -561,8 +561,11 @@ pub fn recluster_embeddings_session_normalized(
 
     for (i, emb_opt) in embeddings.iter().enumerate() {
         if let Some(v) = emb_opt {
+            if !v.iter().all(|x| x.is_finite()) {
+                continue;
+            }
             let norm_sq: f32 = v.iter().map(|x| x * x).sum();
-            if norm_sq > 0.05 {
+            if norm_sq.is_finite() && norm_sq > 0.05 {
                 let mut vn = v.clone();
                 l2_normalize(&mut vn);
                 dense_vecs.push(vn);

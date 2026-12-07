@@ -34,6 +34,33 @@ func jsonNullable<T>(_ value: T?) -> Any {
     return NSNull()
 }
 
+func secureTempRoot() -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("backtext-\(getuid())", isDirectory: true)
+    try? FileManager.default.createDirectory(
+        at: dir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: NSNumber(value: 0o700)]
+    )
+    chmod(dir.path, 0o700)
+    return dir
+}
+
+func secureTempDir(_ subdir: String) -> URL {
+    let dir = secureTempRoot().appendingPathComponent(subdir, isDirectory: true)
+    try? FileManager.default.createDirectory(
+        at: dir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: NSNumber(value: 0o700)]
+    )
+    chmod(dir.path, 0o700)
+    return dir
+}
+
+func secureTempFilePath(_ filename: String) -> String {
+    return secureTempRoot().appendingPathComponent(filename, isDirectory: false).path
+}
+
 func deviceHasInputChannels(_ deviceID: AudioDeviceID) -> Bool {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioDevicePropertyStreamConfiguration,
@@ -392,45 +419,24 @@ func collectAXText(_ el: AXUIElement, depth: Int, maxDepth: Int, buffer: inout [
     }
 }
 
-func queryBrowserURL(bundleID: String, appName: String) -> String? {
-    let script: String
-    if bundleID == "com.apple.Safari" || bundleID == "com.kagi.kagimacOS" {
-        script = "tell application \"\(appName)\" to if (count of documents) > 0 then return URL of front document"
-    } else if [
-        "com.google.Chrome",
-        "org.chromium.Chromium",
-        "company.thebrowser.Browser",
-        "company.thebrowser.dia",
-        "com.brave.Browser",
-        "com.microsoft.edgemac",
-        "com.vivaldi.Vivaldi",
-        "com.operasoftware.Opera"
-    ].contains(bundleID) {
-        script = "tell application \"\(appName)\" to if (count of windows) > 0 then return URL of active tab of front window"
-    } else {
+private let browserURLScriptsByBundleID: [String: String] = [
+    "com.apple.Safari": "tell application id \"com.apple.Safari\" to if (count of documents) > 0 then return URL of front document",
+    "com.kagi.kagimacOS": "tell application id \"com.kagi.kagimacOS\" to if (count of documents) > 0 then return URL of front document",
+    "com.google.Chrome": "tell application id \"com.google.Chrome\" to if (count of windows) > 0 then return URL of active tab of front window",
+    "org.chromium.Chromium": "tell application id \"org.chromium.Chromium\" to if (count of windows) > 0 then return URL of active tab of front window",
+    "company.thebrowser.Browser": "tell application id \"company.thebrowser.Browser\" to if (count of windows) > 0 then return URL of active tab of front window",
+    "company.thebrowser.dia": "tell application id \"company.thebrowser.dia\" to if (count of windows) > 0 then return URL of active tab of front window",
+    "com.brave.Browser": "tell application id \"com.brave.Browser\" to if (count of windows) > 0 then return URL of active tab of front window",
+    "com.microsoft.edgemac": "tell application id \"com.microsoft.edgemac\" to if (count of windows) > 0 then return URL of active tab of front window",
+    "com.vivaldi.Vivaldi": "tell application id \"com.vivaldi.Vivaldi\" to if (count of windows) > 0 then return URL of active tab of front window",
+    "com.operasoftware.Opera": "tell application id \"com.operasoftware.Opera\" to if (count of windows) > 0 then return URL of active tab of front window"
+]
+
+func queryBrowserURL(bundleID: String, appName _: String) -> String? {
+    guard let script = browserURLScriptsByBundleID[bundleID] else {
         return nil
     }
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-    proc.arguments = ["-e", script]
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = Pipe()
-    let sem = DispatchSemaphore(value: 0)
-    proc.terminationHandler = { _ in sem.signal() }
-    do {
-        try proc.run()
-    } catch {
-        return nil
-    }
-    if sem.wait(timeout: .now() + .milliseconds(750)) == .timedOut {
-        if proc.isRunning {
-            proc.terminate()
-        }
-        return nil
-    }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let s = runOsaWithTimeout(script, timeoutMs: 750)
     return s.isEmpty ? nil : s
 }
 
@@ -637,7 +643,7 @@ func runOsaWithTimeout(_ script: String, timeoutMs: Int = 1200) -> String {
     proc.arguments = ["-e", script]
     let pipe = Pipe()
     proc.standardOutput = pipe
-    proc.standardError = Pipe()
+    proc.standardError = FileHandle.nullDevice
     let sem = DispatchSemaphore(value: 0)
     proc.terminationHandler = { _ in sem.signal() }
     do {
@@ -645,14 +651,23 @@ func runOsaWithTimeout(_ script: String, timeoutMs: Int = 1200) -> String {
     } catch {
         return ""
     }
+    var stdoutData = Data()
+    let readGroup = DispatchGroup()
+    readGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        stdoutData = pipe.fileHandleForReading.readDataToEndOfFile()
+        readGroup.leave()
+    }
     if sem.wait(timeout: .now() + .milliseconds(timeoutMs)) == .timedOut {
         if proc.isRunning {
             proc.terminate()
         }
+        try? pipe.fileHandleForReading.close()
+        _ = readGroup.wait(timeout: .now() + .milliseconds(100))
         return ""
     }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    _ = readGroup.wait(timeout: .now() + .milliseconds(250))
+    return String(data: stdoutData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 }
 
 /// Scans currently visible (active) tabs of running browsers to identify windows displaying
@@ -2260,7 +2275,7 @@ func handleDictationDaemon() {
             cond.lock()
             switch cmd {
             case "start":
-                pendingStartPath = wavPath ?? "/tmp/backtext-dictation.wav"
+                pendingStartPath = wavPath ?? secureTempFilePath("backtext-dictation.wav")
                 activeStopRequested = false
                 activeCancelRequested = false
                 cond.broadcast()
@@ -2838,15 +2853,15 @@ case "clipboard":
 case "calendar":
     handleCalendar()
 case "record-dual-audio":
-    let outDir = args.count > 2 ? args[2] : "/tmp/backtext-audio"
+    let outDir = args.count > 2 ? args[2] : secureTempDir("backtext-audio").path
     let secs = args.count > 3 ? (Double(args[3]) ?? 8.0) : 8.0
     handleRecordDualAudio(outDir: outDir, seconds: secs)
 case "stream-dual-audio":
-    let outDir = args.count > 2 ? args[2] : "/tmp/backtext-audio"
+    let outDir = args.count > 2 ? args[2] : secureTempDir("backtext-audio").path
     let secs = args.count > 3 ? (Double(args[3]) ?? 4.5) : 4.5
     handleStreamDualAudio(outDir: outDir, chunkSecs: secs)
 case "record-dictation":
-    let outWav = args.count > 2 ? args[2] : "/tmp/backtext-dictation.wav"
+    let outWav = args.count > 2 ? args[2] : secureTempFilePath("backtext-dictation.wav")
     handleRecordDictation(outPath: outWav)
 case "dictation-daemon":
     handleDictationDaemon()
@@ -2855,7 +2870,7 @@ case "clipboard-guard":
 case "paste-text":
     handlePasteText()
 case "record-mic":
-    let outWav = args.count > 2 ? args[2] : "/tmp/backtext-self.wav"
+    let outWav = args.count > 2 ? args[2] : secureTempFilePath("backtext-self.wav")
     let secs = args.count > 3 ? (Double(args[3]) ?? 6.0) : 6.0
     handleRecordMic(outPath: outWav, seconds: secs)
 case "watch-hotkey":

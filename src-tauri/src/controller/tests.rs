@@ -1,0 +1,621 @@
+    use super::*;
+    use super::recording::{finalize_recording_wide_diarization, is_echo_duplicate_of_system, rebuild_raw_system_utterances_from_post_stt};
+    use backtext_ai::TranscribedUtterance;
+    use backtext_platform::DictationCaptureSession;
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn post_stt_echo_dedup_drops_speaker_bleed_but_keeps_distinct_self_speech() {
+        let sys = vec![
+            "Wir sollten das Release am Freitag ausliefern und die Tests abschließen.".to_string(),
+        ];
+        assert!(is_echo_duplicate_of_system(
+            "Wir sollten das Release am Freitag ausliefern.",
+            &sys
+        ));
+        assert!(!is_echo_duplicate_of_system(
+            "Alles klar, ich übernehme das Deployment im Anschluss.",
+            &sys
+        ));
+    }
+
+    #[test]
+    fn semver_comparison_handles_upgrades_and_equal_versions() {
+        assert!(is_newer_semver("0.5.0", "0.6.0"));
+        assert!(is_newer_semver("0.6.0", "0.6.1"));
+        assert!(!is_newer_semver("0.6.0", "0.6.0"));
+        assert!(!is_newer_semver("0.6.0", "0.5.0"));
+    }
+
+    #[test]
+    fn recording_wide_diarization_splits_two_speaker_podcast_in_storage() {
+        let storage = StorageEngine::open_in_memory().unwrap();
+        let meeting_id = "mtg_podcast_test";
+        let now = Utc::now();
+        let meeting = Meeting {
+            id: meeting_id.into(),
+            title: "Podcast Test".into(),
+            calendar_event_id: None,
+            detected_app: "Manuelle Aufnahme".into(),
+            project_tag: None,
+            started_at: now,
+            ended_at: None,
+            status: MeetingStatus::Live,
+            template_id: "general".into(),
+            prep_brief: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![MeetingParticipant {
+                speaker_label: "SELF".into(),
+                display_name: "Luka (Ich)".into(),
+                person_id: None,
+                email: None,
+                is_self: true,
+                identification_source: IdentificationSource::MicSelf,
+                confidence: 1.0,
+                talk_time_ms: 0,
+            }],
+            transcript_count: 0,
+            screenshare_count: 0,
+            duration_ms: None,
+            folder_ids: vec![],
+            series_key: None,
+        };
+        storage.save_meeting(&meeting).unwrap();
+
+        // Synthesize 2 distinct male podcast voices sharing studio EQ
+        let sr = 16_000u32;
+        let synth = |f0: f32, f1: f32, f2: f32, seed: f32| -> Vec<f32> {
+            let n = sr as usize * 3;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    let mut v = 0.0f32;
+                    for h in 1..=22 {
+                        let freq = f0 * h as f32;
+                        let g1 = (-((freq - f1) / 140.0).powi(2)).exp();
+                        let g2 = 0.7 * (-((freq - f2) / 220.0).powi(2)).exp();
+                        let eq = 0.8 * (-((freq - 300.0) / 180.0).powi(2)).exp();
+                        v += ((0.1 + g1 + g2 + eq) / (h as f32).powf(0.45))
+                            * (2.0 * std::f32::consts::PI * freq * t + seed * h as f32).sin();
+                    }
+                    (v * 0.09).clamp(-0.9, 0.9)
+                })
+                .collect()
+        };
+
+        let mut rt = LiveMeetingRuntime::new(meeting_id, "Luka", vec![], now);
+        let turns = [
+            ("Hallo, wie geht es dir, Holger?", 118.0, 520.0, 1320.0, 0.3),
+            ("Einen wunderschönen guten Tag, lieber Thomas!", 146.0, 650.0, 1810.0, 1.4),
+            ("Wir sprechen heute über die Märkte.", 120.0, 530.0, 1350.0, 2.5),
+            ("Ja, da gab es eine spannende Entwicklung diese Woche.", 144.0, 635.0, 1770.0, 3.6),
+        ];
+        let mut cursor_ms = 0u64;
+        for (txt, f0, f1, f2, seed) in turns {
+            let pcm = synth(f0, f1, f2, seed);
+            let dur_ms = (pcm.len() as u64 * 1000) / sr as u64;
+            let vp = backtext_meeting::extract_acoustic_voiceprint_256(&pcm, sr);
+            rt.sys_pcm_full.extend_from_slice(&pcm);
+            rt.raw_system_utterances.push(RawSystemUtterance {
+                audio_start_ms: cursor_ms,
+                audio_end_ms: cursor_ms + dur_ms,
+                wall_start_ms: cursor_ms,
+                wall_end_ms: cursor_ms + dur_ms,
+                text: txt.into(),
+                confidence: 0.95,
+                visual_hint: None,
+                voiceprint: vp,
+                voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
+            });
+            cursor_ms += dur_ms;
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("bt_diar_test_{}", uuid::Uuid::new_v4().simple()));
+        let speakers =
+            finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt, false).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(speakers, 2, "Expected 2 distinct podcast speakers");
+        let detail = storage.get_meeting_detail(meeting_id).unwrap().unwrap();
+        assert_eq!(detail.transcript.len(), 4);
+        assert_eq!(detail.transcript[0].speaker_label, "SPK_1");
+        assert_eq!(detail.transcript[1].speaker_label, "SPK_2");
+        assert_eq!(detail.transcript[2].speaker_label, "SPK_1");
+        assert_eq!(detail.transcript[3].speaker_label, "SPK_2");
+        assert!(detail.meeting.participants.iter().any(|p| p.speaker_label == "SPK_1"));
+        assert!(detail.meeting.participants.iter().any(|p| p.speaker_label == "SPK_2"));
+    }
+
+    #[test]
+    fn resuming_transcribed_meeting_appends_timestamps_and_preserves_prior_transcript() {
+        let tmp_dir = TempDirGuard::new("bt_resume_test");
+        let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+
+        let before = ctrl
+            .storage
+            .get_meeting_detail("mtg_arch_sync")
+            .unwrap()
+            .unwrap();
+        let original_started_at = before.meeting.started_at;
+        let original_count = before.transcript.len();
+        let original_max_end = before.transcript.iter().map(|s| s.end_ms).max().unwrap();
+        assert!(original_count >= 4 && original_max_end > 0);
+
+        // Resume recording on the already-transcribed meeting
+        let resumed = ctrl
+            .start_live_meeting(Some("mtg_arch_sync".into()), None, None)
+            .unwrap();
+        assert_eq!(resumed.meeting.status, MeetingStatus::Live);
+        assert_eq!(
+            resumed.meeting.started_at, original_started_at,
+            "Resuming must preserve original meeting start timestamp"
+        );
+        assert_eq!(resumed.transcript.len(), original_count);
+
+        // Verify LiveMeetingRuntime anchored session_offset_ms strictly after prior transcript
+        let offset_ms = {
+            let sessions = ctrl.live_sessions.lock();
+            let rt = sessions.get("mtg_arch_sync").unwrap();
+            assert_eq!(rt.session_offset_ms, original_max_end + 1_500);
+            assert_eq!(rt.elapsed_ms, original_max_end + 1_500);
+            rt.session_offset_ms
+        };
+
+        // Simulate a newly recorded segment and post-recording diarization pass on ONLY the resumed part
+        let sr = 16_000u32;
+        let pcm = vec![0.15f32; sr as usize * 3];
+        let vp = backtext_meeting::extract_acoustic_voiceprint_256(&pcm, sr);
+        let mut rt = ctrl.live_sessions.lock().remove("mtg_arch_sync").unwrap();
+        rt.sys_pcm_full.extend_from_slice(&pcm);
+        rt.raw_system_utterances.push(RawSystemUtterance {
+            audio_start_ms: 0,
+            audio_end_ms: 3_000,
+            wall_start_ms: offset_ms,
+            wall_end_ms: offset_ms + 3_000,
+            text: "Nachtrag nach kurzer Pause: wir verschieben den Rollout auf Montag.".into(),
+            confidence: 0.96,
+            visual_hint: None,
+            voiceprint: vp.clone(),
+            voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
+        });
+        rt.raw_system_utterances.push(RawSystemUtterance {
+            audio_start_ms: 3_100,
+            audio_end_ms: 6_100,
+            wall_start_ms: offset_ms + 3_100,
+            wall_end_ms: offset_ms + 6_100,
+            text: "Einverstanden, das gibt uns noch einen Testtag Puffer.".into(),
+            confidence: 0.96,
+            visual_hint: None,
+            voiceprint: vp,
+            voiceprint_model: VOICEPRINT_MODEL_DSP.to_string(),
+        });
+
+        let tmp_rec = std::env::temp_dir().join(format!(
+            "bt_resume_rec_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        finalize_recording_wide_diarization(&ctrl.storage, &tmp_rec, "mtg_arch_sync", rt, false)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_rec);
+
+        let after = ctrl
+            .storage
+            .get_meeting_detail("mtg_arch_sync")
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.transcript.len() > original_count,
+            "Resumed segments must be appended, not replace prior transcript (before={original_count}, after={})",
+            after.transcript.len()
+        );
+        // First original segment must still be completely untouched
+        assert_eq!(after.transcript[0].id, before.transcript[0].id);
+        assert_eq!(after.transcript[0].text, before.transcript[0].text);
+        // Appended segment must come chronologically after prior transcript
+        let last = after.transcript.last().unwrap();
+        assert!(last.start_ms >= offset_ms);
+        assert!(last.text.contains("Nachtrag") || last.text.contains("Testtag Puffer"));
+        // Verified speaker names from session 1 must NOT be downgraded to "Sprecher 1"
+        let markus = after
+            .meeting
+            .participants
+            .iter()
+            .find(|p| p.speaker_label == "SPK_1")
+            .unwrap();
+        assert_eq!(markus.display_name, "Markus Klein");
+    }
+
+    #[test]
+    fn post_recording_nemotron_rebuild_preserves_visual_hints_and_commits_refined_text() {
+        let storage = StorageEngine::open_in_memory().unwrap();
+        let meeting_id = "mtg_nemotron_post_test";
+        let now = Utc::now();
+        storage
+            .save_meeting(&Meeting {
+                id: meeting_id.into(),
+                title: "Nemotron Post Test".into(),
+                calendar_event_id: None,
+                detected_app: "Manuelle Aufnahme".into(),
+                project_tag: None,
+                started_at: now,
+                ended_at: None,
+                status: MeetingStatus::Live,
+                template_id: "general".into(),
+                prep_brief: None,
+                raw_user_notes: String::new(),
+                executive_summary: String::new(),
+                enhanced_markdown: String::new(),
+                action_items: vec![],
+                participants: vec![],
+                transcript_count: 0,
+                screenshare_count: 0,
+                duration_ms: None,
+                folder_ids: vec![],
+                series_key: None,
+            })
+            .unwrap();
+
+        let sr = 16_000u32;
+        let pcm: Vec<f32> = (0..(sr as usize * 3))
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 160.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        let prior_raw = vec![RawSystemUtterance {
+            audio_start_ms: 0,
+            audio_end_ms: 2_900,
+            wall_start_ms: 10_000,
+            wall_end_ms: 12_900,
+            text: "Wir nutzen Wespeeker und Nemotron.".into(),
+            confidence: 0.90,
+            visual_hint: Some("Elena Vance".into()),
+            voiceprint: vec![],
+            voiceprint_model: VOICEPRINT_MODEL_DSP.into(),
+        }];
+
+        let refined = vec![TranscribedUtterance {
+            start_ms: 100,
+            end_ms: 2_800,
+            text: "Wir nutzen WeSpeaker ResNet34 und NVIDIA Nemotron 3.5 Transcribe.".into(),
+            speaker_hint: None,
+            confidence: 0.98,
+        }];
+
+        let rebuilt = rebuild_raw_system_utterances_from_post_stt(
+            &pcm, sr, 10_000, &prior_raw, refined,
+        );
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].wall_start_ms, 10_100);
+        assert_eq!(rebuilt[0].wall_end_ms, 12_800);
+        assert_eq!(rebuilt[0].visual_hint.as_deref(), Some("Elena Vance"));
+        assert!(!rebuilt[0].voiceprint.is_empty());
+
+        let mut rt = LiveMeetingRuntime::new(meeting_id, "Luka", vec![], now);
+        rt.session_offset_ms = 10_000;
+        rt.sys_sample_rate = sr;
+        rt.sys_pcm_full = pcm;
+        rt.raw_system_utterances = rebuilt;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bt_nemotron_post_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let speakers =
+            finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt, true).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(speakers, 1);
+        let detail = storage.get_meeting_detail(meeting_id).unwrap().unwrap();
+        assert_eq!(detail.transcript.len(), 1);
+        assert_eq!(
+            detail.transcript[0].text,
+            "Wir nutzen WeSpeaker ResNet34 und NVIDIA Nemotron 3.5 Transcribe."
+        );
+
+        // Also test mic segment replacement helper preserves system segment untouched
+        let mic_seg = TranscriptSegment {
+            id: "seg_mic_post_1".into(),
+            meeting_id: meeting_id.into(),
+            speaker_label: "SELF".into(),
+            speaker_name: "Luka".into(),
+            person_id: None,
+            channel: AudioChannel::Microphone,
+            start_ms: 13_000,
+            end_ms: 15_000,
+            text: "Perfekt, das übernehme ich direkt für Release 1.5.".into(),
+            confidence: 0.98,
+        };
+        storage
+            .replace_mic_transcript_segments_from(meeting_id, 10_000, &[mic_seg])
+            .unwrap();
+        let after = storage.get_meeting_detail(meeting_id).unwrap().unwrap();
+        assert_eq!(after.transcript.len(), 2);
+        assert_eq!(after.transcript[0].channel, AudioChannel::System);
+        assert_eq!(after.transcript[1].channel, AudioChannel::Microphone);
+    }
+
+    #[test]
+    fn modifier_only_and_combo_shortcut_helpers_format_and_validate_cleanly() {
+        assert!(is_modifier_only_shortcut("DoubleTap:Option"));
+        assert!(is_modifier_only_shortcut("Modifier:Fn"));
+        assert!(!is_modifier_only_shortcut("Alt+Shift+D"));
+
+        assert!(is_valid_modifier_only_shortcut("DoubleTap:Option"));
+        assert!(is_valid_modifier_only_shortcut("DoubleTap:Command"));
+        assert!(is_valid_modifier_only_shortcut("Modifier:Option"));
+        assert!(is_valid_modifier_only_shortcut("Modifier:Fn"));
+        assert!(!is_valid_modifier_only_shortcut("DoubleTap:Bogus"));
+
+        assert_eq!(format_shortcut_display("DoubleTap:Option"), "2× ⌥ Option");
+        assert_eq!(format_shortcut_display("Modifier:Option"), "⌥ Option");
+        assert_eq!(format_shortcut_display("Modifier:Fn"), "Fn");
+        assert_eq!(format_shortcut_display("Alt+Space"), "⌥ Space");
+        assert_eq!(format_shortcut_display("CommandOrControl+Alt+M"), "⌘⌥ M");
+
+        assert_eq!(normalize_voice_typing_trigger_mode("hold"), "hold");
+        assert_eq!(normalize_voice_typing_trigger_mode("HOLD"), "hold");
+        assert_eq!(normalize_voice_typing_trigger_mode("toggle"), "toggle");
+        assert_eq!(normalize_voice_typing_trigger_mode("anything"), "toggle");
+    }
+
+    #[test]
+    fn find_matching_scheduled_meeting_enforces_strict_date_and_time_tolerance() {
+        let tmp_dir = TempDirGuard::new("bt_sched_match");
+        let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+        let now = Utc::now();
+
+        // Scheduled meeting on ANOTHER day (tomorrow same time) -> MUST NOT match
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_tomorrow",
+                "Weekly Sync",
+                now + Duration::hours(24),
+                Some(now + Duration::hours(25)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        // Scheduled meeting 2 hours later today -> MUST NOT match
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_later_today",
+                "Weekly Sync",
+                now + Duration::hours(2),
+                Some(now + Duration::hours(3)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        // Scheduled meeting that already ended 5 minutes ago -> MUST NOT match
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_ended",
+                "Weekly Sync",
+                now - Duration::minutes(35),
+                Some(now - Duration::minutes(5)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        // None of the out-of-window meetings may match even with identical title!
+        assert!(
+            ctrl.find_matching_scheduled_meeting(now, None, Some("Weekly Sync"))
+                .is_none(),
+            "Meetings outside date/time tolerance must NEVER be matched"
+        );
+
+        // Add a meeting starting in 6 minutes (inside [-10m, +15m] tolerance) -> MUST match!
+        ctrl.storage
+            .upsert_calendar_event_meeting(
+                "evt_now",
+                "Product Sync",
+                now + Duration::minutes(6),
+                Some(now + Duration::minutes(36)),
+                "Microsoft Teams (Kalender)",
+                &[],
+            )
+            .unwrap();
+
+        let matched = ctrl
+            .find_matching_scheduled_meeting(now, Some("evt_now"), Some("Microsoft Teams"))
+            .expect("Scheduled meeting within 6 minutes of start must match");
+        assert_eq!(matched.calendar_event_id.as_deref(), Some("evt_now"));
+        assert_eq!(matched.title, "Product Sync");
+    }
+
+    #[tokio::test]
+    async fn set_voice_typing_polish_updates_style_and_reenables_when_off() {
+        let tmp_dir = TempDirGuard::new("backtext_polish_test");
+        let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+
+        // Turn polish off
+        let res = ctrl
+            .dispatch_rpc("set_voice_typing_polish", serde_json::json!({ "mode": "off" }))
+            .await
+            .unwrap();
+        let s: AiProviderSettings = serde_json::from_value(res).unwrap();
+        assert_eq!(s.voice_typing_polish_mode, "off");
+        assert!(!s.voice_typing_ai_polish);
+
+        // Selecting a style while off must re-enable polish with router mode and set style
+        let res = ctrl
+            .dispatch_rpc(
+                "set_voice_typing_polish",
+                serde_json::json!({ "style": "bullets" }),
+            )
+            .await
+            .unwrap();
+        let s: AiProviderSettings = serde_json::from_value(res).unwrap();
+        assert_eq!(s.voice_typing_polish_mode, "router");
+        assert!(s.voice_typing_ai_polish);
+        assert_eq!(s.voice_typing_polish_style, "bullets");
+
+        // Switching style directly while active preserves mode
+        let res = ctrl
+            .dispatch_rpc(
+                "set_voice_typing_polish",
+                serde_json::json!({ "style": "clean" }),
+            )
+            .await
+            .unwrap();
+        let s: AiProviderSettings = serde_json::from_value(res).unwrap();
+        assert_eq!(s.voice_typing_polish_mode, "router");
+        assert_eq!(s.voice_typing_polish_style, "clean");
+    }
+
+    #[tokio::test]
+    async fn voice_typing_restores_target_app_focus_on_polish_change_and_before_paste() {
+        use backtext_platform::{
+            ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent,
+            DictationCaptureResult, DualAudioCaptureChunk, DualAudioStreamSession,
+            SafeClipboardObservation, WindowScreenshotOcr,
+        };
+
+        struct RecordingSensors {
+            inner: Arc<dyn PlatformSensors>,
+            target_pid: i32,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PlatformSensors for RecordingSensors {
+            async fn check_permissions(&self) -> PermissionStatus {
+                self.inner.check_permissions().await
+            }
+            async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+                self.inner.request_permission(kind).await
+            }
+            async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+                self.inner.open_permission_settings(kind).await
+            }
+            async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+                self.inner.observe_active_window().await
+            }
+            async fn capture_window_screenshot_ocr(
+                &self,
+                include_image: bool,
+            ) -> Result<WindowScreenshotOcr> {
+                self.inner.capture_window_screenshot_ocr(include_image).await
+            }
+            async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+                self.inner.observe_audio_environment().await
+            }
+            async fn record_dual_audio_chunk(
+                &self,
+                out_dir: &str,
+                duration_secs: u64,
+            ) -> Result<DualAudioCaptureChunk> {
+                self.inner
+                    .record_dual_audio_chunk(out_dir, duration_secs)
+                    .await
+            }
+            async fn start_dual_audio_stream(
+                &self,
+                out_dir: &str,
+                chunk_secs: u64,
+            ) -> Result<DualAudioStreamSession> {
+                self.inner.start_dual_audio_stream(out_dir, chunk_secs).await
+            }
+            async fn start_dictation_capture(
+                &self,
+                _out_wav_path: &str,
+            ) -> Result<DictationCaptureSession> {
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let _ = stop_rx.await;
+                    let _ = done_tx.send(DictationCaptureResult {
+                        wav_path: None,
+                        duration_ms: 420,
+                        simulated_text: Some("Hallo aus dem Diktat".into()),
+                        error: None,
+                    });
+                });
+                Ok(DictationCaptureSession::new(stop_tx, done_rx)
+                    .with_target_app(Some("Cursor".into()))
+                    .with_target_pid(Some(self.target_pid)))
+            }
+            async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+                self.events.lock().push(format!("restore:{pid}"));
+                Ok(true)
+            }
+            async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
+                self.events.lock().push(format!("paste:{text}"));
+                Ok(true)
+            }
+            async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+                self.inner.record_mic_wav(out_path, duration_secs).await
+            }
+            async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+                self.inner.upcoming_calendar_events().await
+            }
+            async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+                self.inner.read_safe_clipboard().await
+            }
+            async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+                self.inner.run_vision_ocr_on_image_path(image_path).await
+            }
+            async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+                self.inner.send_native_notification(title, body).await
+            }
+        }
+
+        let tmp_dir = TempDirGuard::new("backtext_vt_focus_test");
+        let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let fake_target_pid = (std::process::id() as i32).saturating_add(777);
+        ctrl.sensors = Arc::new(RecordingSensors {
+            inner: ctrl.sensors.clone(),
+            target_pid: fake_target_pid,
+            events: events.clone(),
+        });
+
+        // Start system dictation -> target_pid recorded
+        ctrl.start_dictation("system").await.unwrap();
+
+        // Changing polish style while dictating must trigger focus restore to target_pid
+        ctrl.dispatch_rpc(
+            "set_voice_typing_polish",
+            serde_json::json!({ "mode": "off" }),
+        )
+        .await
+        .unwrap();
+
+        // Stopping dictation must restore focus to target_pid BEFORE pasting
+        let entry = ctrl.stop_dictation().await.unwrap();
+        assert!(entry.pasted);
+        assert_eq!(entry.target_app, "Cursor");
+
+        let log = events.lock().clone();
+        assert_eq!(
+            log,
+            vec![
+                format!("restore:{fake_target_pid}"),
+                format!("restore:{fake_target_pid}"),
+                "paste:Hallo aus dem Diktat".to_string(),
+            ]
+        );
+    }
