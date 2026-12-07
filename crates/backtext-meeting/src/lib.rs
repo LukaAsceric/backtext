@@ -1338,6 +1338,10 @@ impl ScreenShareDeduplicator {
     /// Returns `true` only when a screen-share frame represents a genuinely new slide/view
     /// (`dHash` distance >= 6) AND has stabilized on screen for at least `min_settle_ms`.
     pub fn should_capture_frame(&mut self, current_dhash: u64, elapsed_meeting_ms: u64) -> bool {
+        if current_dhash == 0 {
+            self.pending_candidate = None;
+            return false;
+        }
         if let Some(prev) = self.last_saved_dhash {
             if dhash_hamming_distance(prev, current_dhash) < self.min_dhash_distance {
                 self.pending_candidate = None;
@@ -1866,6 +1870,8 @@ mod tests {
     #[test]
     fn screenshare_deduplicator_waits_for_settle_and_skips_identical_frames() {
         let mut dedup = ScreenShareDeduplicator::default();
+        assert!(!dedup.should_capture_frame(0, 500));
+        assert!(!dedup.should_capture_frame(0, 2_500));
         let slide_1 = 0xF0F0_F0F0_0000_1111_u64;
         assert!(!dedup.should_capture_frame(slide_1, 1000)); // starts settle timer
         assert!(dedup.should_capture_frame(slide_1, 2600));  // settled >= 1500ms -> capture!

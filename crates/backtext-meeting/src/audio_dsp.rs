@@ -12,9 +12,16 @@ pub struct SpeechSpan {
     pub avg_rms: f32,
 }
 
+const MAX_WAV_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Reads a standard 16-bit PCM WAV file into normalized `f32` samples in `[-1.0, 1.0]`
 /// alongside its sample rate.
 pub fn read_wav_pcm16(path: impl AsRef<Path>) -> Result<(u32, Vec<f32>)> {
+    let meta = std::fs::metadata(path.as_ref())
+        .with_context(|| format!("Failed to stat WAV file {:?}", path.as_ref()))?;
+    if meta.len() > MAX_WAV_BYTES {
+        bail!("WAV file exceeds 512 MiB safety limit ({} bytes)", meta.len());
+    }
     let bytes = std::fs::read(path.as_ref())
         .with_context(|| format!("Failed to read WAV file {:?}", path.as_ref()))?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -22,27 +29,57 @@ pub fn read_wav_pcm16(path: impl AsRef<Path>) -> Result<(u32, Vec<f32>)> {
     }
 
     let mut pos = 12_usize;
+    let mut fmt_found = false;
+    let mut audio_format = 1_u16;
     let mut sample_rate = 16_000_u32;
     let mut channels = 1_u16;
+    let mut bits_per_sample = 16_u16;
     let mut data_slice: Option<&[u8]> = None;
 
-    while pos + 8 <= bytes.len() {
+    while pos.saturating_add(8) <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+            as usize;
         let payload_start = pos + 8;
-        let payload_end = (payload_start + size).min(bytes.len());
-        if id == b"fmt " && payload_end - payload_start >= 16 {
-            channels = u16::from_le_bytes(bytes[payload_start + 2..payload_start + 4].try_into().unwrap());
-            sample_rate = u32::from_le_bytes(bytes[payload_start + 4..payload_start + 8].try_into().unwrap());
+        let payload_end = payload_start
+            .checked_add(size)
+            .unwrap_or(bytes.len())
+            .min(bytes.len());
+        if id == b"fmt " && payload_end.saturating_sub(payload_start) >= 16 {
+            fmt_found = true;
+            audio_format = u16::from_le_bytes([bytes[payload_start], bytes[payload_start + 1]]);
+            channels = u16::from_le_bytes([bytes[payload_start + 2], bytes[payload_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[payload_start + 4],
+                bytes[payload_start + 5],
+                bytes[payload_start + 6],
+                bytes[payload_start + 7],
+            ]);
+            bits_per_sample =
+                u16::from_le_bytes([bytes[payload_start + 14], bytes[payload_start + 15]]);
         } else if id == b"data" {
             data_slice = Some(&bytes[payload_start..payload_end]);
             break;
         }
-        pos = payload_end + (size % 2);
+        let next_pos = payload_end.saturating_add(size % 2);
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if !fmt_found {
+        bail!("WAV file missing valid 'fmt ' chunk");
+    }
+    if audio_format != 1 || bits_per_sample != 16 {
+        bail!("Unsupported WAV format: audio_format={audio_format}, bits_per_sample={bits_per_sample} (expected 16-bit PCM)");
+    }
+    if channels == 0 || channels > 16 || sample_rate < 1_000 || sample_rate > 384_000 {
+        bail!("Invalid WAV audio parameters: channels={channels}, sample_rate={sample_rate}");
     }
 
     let raw = data_slice.ok_or_else(|| anyhow::anyhow!("WAV file missing 'data' chunk"))?;
-    let ch = channels.max(1) as usize;
+    let ch = channels as usize;
     let mut samples = Vec::with_capacity(raw.len() / (2 * ch));
 
     for frame in raw.chunks_exact(2 * ch) {
@@ -791,5 +828,57 @@ mod tests {
             has_speech_self,
             "Genuine self speech must be preserved when system audio is quiet"
         );
+    }
+
+    #[test]
+    fn rejects_corrupt_or_non_pcm_wav_and_handles_empty_or_zero_rate() {
+        let dir = std::env::temp_dir().join(format!(
+            "backtext_wav_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Corrupt chunk size (u32::MAX) must not loop or panic
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(b"RIFF");
+        corrupt.extend_from_slice(&36u32.to_le_bytes());
+        corrupt.extend_from_slice(b"WAVEfmt ");
+        corrupt.extend_from_slice(&16u32.to_le_bytes());
+        corrupt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        corrupt.extend_from_slice(&1u16.to_le_bytes()); // ch
+        corrupt.extend_from_slice(&16_000u32.to_le_bytes()); // sr
+        corrupt.extend_from_slice(&32_000u32.to_le_bytes());
+        corrupt.extend_from_slice(&2u16.to_le_bytes());
+        corrupt.extend_from_slice(&16u16.to_le_bytes());
+        corrupt.extend_from_slice(b"JUNK");
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
+        let corrupt_path = dir.join("corrupt.wav");
+        std::fs::write(&corrupt_path, &corrupt).unwrap();
+        assert!(read_wav_pcm16(&corrupt_path).is_err());
+
+        // Non-PCM IEEE float (format = 3) must be rejected cleanly
+        let mut float_wav = Vec::new();
+        float_wav.extend_from_slice(b"RIFF");
+        float_wav.extend_from_slice(&40u32.to_le_bytes());
+        float_wav.extend_from_slice(b"WAVEfmt ");
+        float_wav.extend_from_slice(&16u32.to_le_bytes());
+        float_wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        float_wav.extend_from_slice(&1u16.to_le_bytes());
+        float_wav.extend_from_slice(&16_000u32.to_le_bytes());
+        float_wav.extend_from_slice(&64_000u32.to_le_bytes());
+        float_wav.extend_from_slice(&4u16.to_le_bytes());
+        float_wav.extend_from_slice(&32u16.to_le_bytes());
+        float_wav.extend_from_slice(b"data");
+        float_wav.extend_from_slice(&4u32.to_le_bytes());
+        float_wav.extend_from_slice(&[0u8; 4]);
+        let float_path = dir.join("float.wav");
+        std::fs::write(&float_path, &float_wav).unwrap();
+        assert!(read_wav_pcm16(&float_path).is_err());
+
+        assert!(detect_speech_spans(&[], 16_000, 0.01, 100, 100).is_empty());
+        assert!(detect_speech_spans(&[0.5; 400], 0, 0.01, 100, 100).is_empty());
+        assert!(extract_acoustic_voiceprint_256(&[0.5; 1000], 0).iter().all(|&v| v == 0.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

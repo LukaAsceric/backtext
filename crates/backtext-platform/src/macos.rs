@@ -296,6 +296,9 @@ unsafe fn cfstring_to_rust(cf: *const c_void) -> Option<String> {
         return None;
     }
     let len = CFStringGetLength(cf);
+    if len < 0 {
+        return None;
+    }
     let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
     if max_size <= 0 || max_size > 1_000_000 {
         return None;
@@ -598,7 +601,17 @@ impl MacOsPlatformSensors {
 
     async fn run_sensor_json(&self, args: &[&str]) -> Option<serde_json::Value> {
         let bin = self.sensor_bin.as_ref()?;
-        let out = Command::new(bin).args(args).output().await.ok()?;
+        let timeout_secs = match args.first().copied() {
+            Some("record-dual-audio") | Some("record-mic") => 45,
+            _ => 12,
+        };
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            Command::new(bin).args(args).kill_on_drop(true).output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -666,7 +679,14 @@ impl PlatformSensors for MacOsPlatformSensors {
             "calendar" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
             _ => "x-apple.systempreferences:com.apple.preference.security?Privacy",
         };
-        let _ = Command::new("open").arg(pane).status().await;
+        if !pane.starts_with("x-apple.systempreferences:") {
+            anyhow::bail!("Refusing to open non-System-Settings URI");
+        }
+        let _ = Command::new("/usr/bin/open")
+            .arg(pane)
+            .kill_on_drop(true)
+            .status()
+            .await;
         Ok(())
     }
 
@@ -773,10 +793,15 @@ const appName = front ? ObjC.unwrap(front.localizedName) || '' : '';
 const pid = front ? front.processIdentifier : 0;
 JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 "#;
-        let out = Command::new("osascript")
-            .args(["-l", "JavaScript", "-e", jxa])
-            .output()
-            .await?;
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Command::new("/usr/bin/osascript")
+                .args(["-l", "JavaScript", "-e", jxa])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("JXA frontmost app query timed out"))??;
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         let app_bundle_id = parsed["bundleId"].as_str().unwrap_or("unknown").to_string();
         let app_name = parsed["appName"].as_str().unwrap_or("macOS App").to_string();
@@ -1018,6 +1043,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?;
 
         let mut child_stdin = child.stdin.take();
@@ -1289,6 +1315,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?;
 
         let mut child_stdin = child.stdin.take();
@@ -1580,10 +1607,15 @@ try handler.perform([request])
 let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
 print(lines.joined(separator: "\n"))
 "#;
-        let out = Command::new("swift")
-            .args(["-e", swift_ocr, image_path])
-            .output()
-            .await?;
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Command::new("/usr/bin/swift")
+                .args(["-e", swift_ocr, image_path])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Vision OCR timed out"))??;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 

@@ -367,10 +367,12 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "futures-util",
+ "hex",
  "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "uuid",
 ]
@@ -438,12 +440,12 @@ name = "backtext-mcp"
 version = "1.8.6"
 dependencies = [
  "anyhow",
+ "backtext-context",
  "backtext-core",
  "backtext-storage",
  "chrono",
  "serde",
  "serde_json",
- "tokio",
  "uuid",
 ]
 

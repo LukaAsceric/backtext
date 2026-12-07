@@ -14,6 +14,6 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-tokio.workspace = true
 backtext-core.workspace = true
+backtext-context.workspace = true
 backtext-storage.workspace = true
