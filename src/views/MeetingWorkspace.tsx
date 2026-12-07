@@ -355,7 +355,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [undoingMergeId, setUndoingMergeId] = useState<string | null>(null);
   const [capturingScreen, setCapturingScreen] = useState(false);
 
-  const noteRevisions: MeetingNoteRevision[] = selectedDetail?.note_revisions ?? [];
+  const noteRevisions: MeetingNoteRevision[] = useMemo(
+    () => selectedDetail?.note_revisions ?? [],
+    [selectedDetail?.note_revisions],
+  );
   const speakerMerges = selectedDetail?.speaker_merges ?? [];
   const previewRevision = useMemo(
     () => (previewRevisionId ? noteRevisions.find((r) => r.id === previewRevisionId) ?? null : null),
@@ -455,25 +458,33 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         setActiveTab('notes');
       }
     }
-  }, [current?.id, current?.status, current?.enhanced_markdown]);
+  }, [current]);
+
+  const currentId = current?.id;
+  const currentEnhanced = current?.enhanced_markdown;
+  const currentTitle = current?.title;
 
   // Keep enhanced draft synced when updated externally (e.g., via /rewrite or template regeneration)
   useEffect(() => {
     if (
-      current &&
-      current.enhanced_markdown !== draftEnhanced &&
+      currentId &&
+      typeof currentEnhanced === 'string' &&
       document.activeElement?.id !== 'enhanced-notes-editor'
     ) {
-      setDraftEnhanced(current.enhanced_markdown ?? '');
+      setDraftEnhanced((prev) => (prev === currentEnhanced ? prev : currentEnhanced));
     }
-  }, [current?.enhanced_markdown]);
+  }, [currentId, currentEnhanced]);
 
   // Keep title synced if renamed externally
   useEffect(() => {
-    if (current && current.title !== draftTitle && document.activeElement?.id !== 'meeting-title-input') {
-      setDraftTitle(current.title);
+    if (
+      currentId &&
+      typeof currentTitle === 'string' &&
+      document.activeElement?.id !== 'meeting-title-input'
+    ) {
+      setDraftTitle((prev) => (prev === currentTitle ? prev : currentTitle));
     }
-  }, [current?.title]);
+  }, [currentId, currentTitle]);
 
   const scheduleAutoSave = (meetingId: string, nextText: string) => {
     setSaveState('saving');
@@ -602,7 +613,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     [folders, activeFolderId],
   );
 
-  const currentFolderIds = current?.folder_ids ?? [];
+  const currentFolderIds = useMemo(
+    () => current?.folder_ids ?? [],
+    [current?.folder_ids],
+  );
   const currentFolders = useMemo(
     () => folders.filter((f) => currentFolderIds.includes(f.id)),
     [folders, currentFolderIds],

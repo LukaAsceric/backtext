@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -321,11 +321,16 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
     }
   };
 
+  const onNavigateRef = useRef(onNavigate);
+  useEffect(() => {
+    onNavigateRef.current = onNavigate;
+  }, [onNavigate]);
+
   // Navigate the app whenever the guide opens or step changes
   useEffect(() => {
     if (!open) return;
-    onNavigate(step.nav, step.settingsTab, step.settingsSubTab);
-  }, [open, stepIndex]);
+    onNavigateRef.current(step.nav, step.settingsTab, step.settingsSubTab);
+  }, [open, stepIndex, step.nav, step.settingsTab, step.settingsSubTab]);
 
   // Apply non-blocking spotlight highlight ring + smooth scroll to target control
   useEffect(() => {
