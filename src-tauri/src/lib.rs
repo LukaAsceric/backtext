@@ -603,8 +603,10 @@ fn setup_menubar_tray(
 }
 
 pub fn run() {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
-        .with_env_filter("info")
+        .with_env_filter(env_filter)
         .try_init()
         .ok();
 

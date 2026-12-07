@@ -92,14 +92,29 @@ pub fn spawn_background_daemon(controller: AppController) {
                 }
             }
 
+            // Enforce configured retention_days policy (startup tick 5, then every ~6 hours)
+            if tick_count == 5 || tick_count % 5_400 == 0 {
+                if let Ok(profile) = controller.storage.get_user_profile() {
+                    if let Err(err) = controller.storage.purge_older_than_days(profile.retention_days) {
+                        tracing::warn!("Retention cleanup failed: {err}");
+                    }
+                }
+            }
+
             // Pre-meeting 5-minute notification check
             if tick_count % 15 == 0 {
                 if let Ok(meetings) = controller.storage.list_meetings() {
                     let now = Utc::now();
-                    for m in meetings
+                    let scheduled: Vec<_> = meetings
                         .into_iter()
                         .filter(|m| m.status == MeetingStatus::Scheduled)
-                    {
+                        .collect();
+                    if notified_meeting_ids.len() > 256 {
+                        let active_ids: HashSet<String> =
+                            scheduled.iter().map(|m| m.id.clone()).collect();
+                        notified_meeting_ids.retain(|id| active_ids.contains(id));
+                    }
+                    for m in scheduled {
                         let mins = (m.started_at - now).num_minutes();
                         if (0..=5).contains(&mins) && !notified_meeting_ids.contains(&m.id) {
                             notified_meeting_ids.insert(m.id.clone());

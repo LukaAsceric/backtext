@@ -115,8 +115,8 @@ async fn codesign_app_bundle(app_path: &std::path::Path, identity: &str) -> Resu
         let p = macos_dir.join(helper);
         if p.exists() {
             let p_str = p.to_string_lossy().to_string();
-            let _ = run_cmd_checked("/usr/bin/codesign", &["--force", "--sign", identity, &p_str])
-                .await;
+            run_cmd_checked("/usr/bin/codesign", &["--force", "--sign", identity, &p_str])
+                .await?;
         }
     }
     let app_str = app_path.to_string_lossy().to_string();
@@ -152,12 +152,21 @@ pub async fn ensure_persistent_signing_cert_and_sign_current() -> Result<Value> 
 
         let mut created = false;
         if !has_local_signing_cert() {
+            use std::os::unix::fs::PermissionsExt;
+
             let home = std::env::var("HOME")
                 .map_err(|_| anyhow::anyhow!("HOME Umgebungsvariable nicht gefunden"))?;
             let keychain = format!("{home}/Library/Keychains/login.keychain-db");
             let tmp_dir = std::env::temp_dir()
                 .join(format!("backtext-cert-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(&tmp_dir)?;
+            let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+            let p12_pass = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let pkcs12_passout = format!("pass:{p12_pass}");
 
             let cnf_path = tmp_dir.join("codesign.cnf");
             let key_path = tmp_dir.join("signer.key.pem");
@@ -196,14 +205,14 @@ extendedKeyUsage = critical, codeSigning\n"
                     "/usr/bin/openssl",
                     &[
                         "pkcs12", "-export", "-inkey", &key_s, "-in", &cert_s, "-out", &p12_s,
-                        "-passout", "pass:backtext-local",
+                        "-passout", &pkcs12_passout,
                     ],
                 )
                 .await?;
                 run_cmd_checked(
                     "/usr/bin/security",
                     &[
-                        "import", &p12_s, "-k", &keychain, "-P", "backtext-local",
+                        "import", &p12_s, "-k", &keychain, "-P", &p12_pass,
                         "-T", "/usr/bin/codesign", "-T", "/usr/bin/security",
                     ],
                 )
@@ -268,6 +277,36 @@ fn emit_progress(events: &EventBus, stage: &str, pct: u8, msg: &str, error: Opti
     });
 }
 
+#[cfg(target_os = "macos")]
+const MAX_UPDATE_ZIP_BYTES: u64 = 512 * 1024 * 1024;
+
+pub fn validate_update_download_url(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Ungültige Release-Download-URL.");
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| anyhow::anyhow!("Ungültige Release-Download-URL."))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("Release-Download-URL muss HTTPS verwenden.");
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = match host.as_str() {
+        "github.com" => parsed
+            .path()
+            .starts_with("/LukaAsceric/backtext/releases/download/"),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+        _ => false,
+    };
+    if !allowed {
+        anyhow::bail!("Nicht autorisierte Update-Domain: {host}");
+    }
+    Ok(parsed)
+}
+
 /// Downloads a macOS `.app.zip` release from GitHub Releases, strips quarantine,
 /// signs with the user's persistent `backtext Local Signer` identity (when installed),
 /// atomically updates `/Applications/backtext.app`, and schedules a clean relaunch.
@@ -277,16 +316,18 @@ pub async fn download_and_install_update(
     download_url: &str,
     asset_name: Option<&str>,
 ) -> Result<Value> {
-    let url = download_url.trim();
-    if url.is_empty() || !url.starts_with("https://") {
-        let msg = "Ungültige Release-Download-URL.".to_string();
-        emit_progress(events, "error", 0, &msg, Some(msg.clone()));
-        anyhow::bail!(msg);
-    }
+    let parsed_url = match validate_update_download_url(download_url) {
+        Ok(u) => u,
+        Err(err) => {
+            let msg = err.to_string();
+            emit_progress(events, "error", 0, &msg, Some(msg.clone()));
+            return Err(err);
+        }
+    };
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (http, asset_name);
+        let _ = (http, asset_name, parsed_url);
         let msg = "Der automatische 1-Klick-Installer ist für macOS (.app.zip) ausgelegt.".to_string();
         emit_progress(events, "error", 0, &msg, Some(msg.clone()));
         return Ok(serde_json::json!({
@@ -298,7 +339,9 @@ pub async fn download_and_install_update(
 
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncWriteExt;
+        let _ = http;
 
         let label = asset_name.unwrap_or("backtext_macos_arm64.app.zip");
         emit_progress(
@@ -312,15 +355,29 @@ pub async fn download_and_install_update(
         let work_dir = std::env::temp_dir()
             .join(format!("backtext-update-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&work_dir)?;
+        let _ = std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700));
         let zip_path = work_dir.join("update.zip");
         let extract_dir = work_dir.join("extracted");
         std::fs::create_dir_all(&extract_dir)?;
 
         let result: Result<Value> = async {
-            let mut resp = http
-                .get(url)
-                .header("User-Agent", "backtext-desktop")
+            let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("Zu viele Weiterleitungen beim Update-Download.");
+                }
+                match validate_update_download_url(attempt.url().as_str()) {
+                    Ok(_) => attempt.follow(),
+                    Err(err) => attempt.error(format!("Unsichere Update-Weiterleitung blockiert: {err}")),
+                }
+            });
+            let dl_client = reqwest::Client::builder()
+                .redirect(redirect_policy)
                 .timeout(std::time::Duration::from_secs(300))
+                .build()?;
+
+            let mut resp = dl_client
+                .get(parsed_url)
+                .header("User-Agent", "backtext-desktop")
                 .send()
                 .await?;
             if !resp.status().is_success() {
@@ -328,13 +385,19 @@ pub async fn download_and_install_update(
             }
 
             let total_bytes = resp.content_length().unwrap_or(0);
+            if total_bytes > MAX_UPDATE_ZIP_BYTES {
+                anyhow::bail!("Update-Archiv überschreitet das Größenlimit von 512 MiB.");
+            }
             let mut file = tokio::fs::File::create(&zip_path).await?;
             let mut downloaded: u64 = 0;
             let mut last_pct: u8 = 3;
 
             while let Some(chunk) = resp.chunk().await? {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_UPDATE_ZIP_BYTES {
+                    anyhow::bail!("Update-Archiv überschreitet das Größenlimit von 512 MiB.");
+                }
                 file.write_all(&chunk).await?;
-                downloaded += chunk.len() as u64;
                 if total_bytes > 0 {
                     let pct = ((downloaded as f64 / total_bytes as f64) * 65.0) as u8 + 5;
                     let pct = pct.min(70);
@@ -381,7 +444,16 @@ pub async fn download_and_install_update(
             let staged_s = staged_app.to_string_lossy().to_string();
             let _ = run_cmd_checked("/usr/bin/xattr", &["-dr", "com.apple.quarantine", &staged_s]).await;
 
+            let currently_official_dev_id = running_app_bundle_path()
+                .map(|p| is_app_developer_id_signed(&p))
+                .unwrap_or(false);
             let is_official_dev_id = is_app_developer_id_signed(&staged_app);
+            if currently_official_dev_id && !is_official_dev_id {
+                anyhow::bail!(
+                    "Sicherheitsprüfung: Offiziell mit Developer ID signierte App kann nicht durch ein unsigniertes Update ersetzt werden."
+                );
+            }
+
             let (signed_with, persistent_preserved) = if is_official_dev_id {
                 emit_progress(
                     events,
@@ -481,5 +553,31 @@ pub async fn download_and_install_update(
             );
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_update_download_url_enforces_official_github_release_origins() {
+        assert!(validate_update_download_url(
+            "https://github.com/LukaAsceric/backtext/releases/download/v1.8.6/backtext_macos_arm64.app.zip"
+        )
+        .is_ok());
+        assert!(validate_update_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123"
+        )
+        .is_ok());
+        assert!(validate_update_download_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123"
+        )
+        .is_ok());
+
+        assert!(validate_update_download_url("http://github.com/LukaAsceric/backtext/releases/download/v1.8.6/app.zip").is_err());
+        assert!(validate_update_download_url("https://github.com/otheruser/evil/releases/download/v1.0/app.zip").is_err());
+        assert!(validate_update_download_url("https://evil.example.com/backtext.app.zip").is_err());
+        assert!(validate_update_download_url("   ").is_err());
     }
 }

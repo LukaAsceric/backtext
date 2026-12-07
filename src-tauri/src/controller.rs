@@ -227,6 +227,7 @@ pub struct AppController {
     pub ai: HybridAiEngine,
     pub mcp: McpServer,
     pub sensors: Arc<dyn PlatformSensors>,
+    http_auth_token: String,
     capture_status: Arc<Mutex<CaptureStatus>>,
     live_sessions: Arc<Mutex<HashMap<String, LiveMeetingRuntime>>>,
     active_recorders: Arc<Mutex<HashMap<String, (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>)>>>,
@@ -323,6 +324,7 @@ impl AppController {
 
     pub fn open_at(db_path: PathBuf) -> Result<Self> {
         let storage = StorageEngine::open(db_path)?;
+        let http_auth_token = storage.get_or_create_http_token()?;
         let events = EventBus::default();
         let ai = HybridAiEngine::new();
         let mcp = McpServer::new(storage.clone(), events.clone());
@@ -378,6 +380,7 @@ impl AppController {
             ai,
             mcp,
             sensors,
+            http_auth_token,
             capture_status: Arc::new(Mutex::new(CaptureStatus::Active)),
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_recorders: Arc::new(Mutex::new(HashMap::new())),
@@ -386,6 +389,10 @@ impl AppController {
             telemetry: Arc::new(Mutex::new(initial_telemetry)),
             pending_manual_stop: Arc::new(Mutex::new(false)),
         })
+    }
+
+    pub fn http_auth_token(&self) -> &str {
+        &self.http_auth_token
     }
 
     pub fn take_manual_stop_flag(&self) -> bool {
@@ -2126,8 +2133,9 @@ impl AppController {
             }
         }
         let _ = std::fs::remove_file(&wav_path);
-        self.storage
-            .enroll_self_voiceprint("Kalibriertes Stimmprofil in backtext")
+        anyhow::bail!(
+            "Stimmkalibrierung fehlgeschlagen: Es wurden keine verwertbaren Sprachdaten vom Mikrofon erfasst."
+        )
     }
 
     pub async fn check_for_updates(&self) -> Result<UpdateCheckResult> {
@@ -3168,11 +3176,12 @@ impl AppController {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Mein Kalender");
                 let ics_url = args.get("icsUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if !ics_url.is_empty() {
+                    let validated = backtext_platform::ics::validate_ics_url(ics_url)?;
                     let mut feeds = self.storage.list_calendar_feeds()?;
                     feeds.push(CalendarFeedConfig {
                         id: format!("calfeed_{}", uuid::Uuid::new_v4().simple()),
                         name: name.to_string(),
-                        ics_url: ics_url.to_string(),
+                        ics_url: validated.to_string(),
                         enabled: true,
                         last_synced_at: None,
                     });
