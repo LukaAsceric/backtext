@@ -56,9 +56,14 @@ export async function callRpc<T>(cmd: string, args: Record<string, unknown> = {}
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(args),
   });
-  const payload = await response.json();
-  if (!response.ok || !payload.ok) {
-    throw new Error(payload.error || `RPC ${cmd} failed`);
+  let payload: { ok?: boolean; error?: string; data?: unknown } | null;
+  try {
+    payload = (await response.json()) as { ok?: boolean; error?: string; data?: unknown };
+  } catch {
+    throw new Error(`RPC ${cmd} failed (HTTP ${response.status})`);
+  }
+  if (!response.ok || !payload?.ok) {
+    throw new Error(payload?.error || `RPC ${cmd} failed (HTTP ${response.status})`);
   }
   return payload.data as T;
 }
@@ -78,42 +83,71 @@ export async function hideNativeHoverOverlay(): Promise<void> {
 
 export function subscribeHoverShown(handler: () => void): () => void {
   if (!isTauriRuntime()) return () => {};
+  let disposed = false;
   let unlistenFn: (() => void) | null = null;
   listen('backtext://hover-shown', () => {
-    handler();
-  }).then((unlisten) => {
-    unlistenFn = unlisten;
-  });
+    if (!disposed) handler();
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
   return () => {
+    disposed = true;
     unlistenFn?.();
+    unlistenFn = null;
   };
 }
 
 export function subscribeOpenMeeting(handler: (meetingId: string) => void): () => void {
   if (!isTauriRuntime()) return () => {};
+  let disposed = false;
   let unlistenFn: (() => void) | null = null;
   listen<{ meeting_id?: string }>('backtext://open-meeting', (event) => {
+    if (disposed) return;
     const id = event.payload?.meeting_id;
     if (id) handler(id);
-  }).then((unlisten) => {
-    unlistenFn = unlisten;
-  });
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
   return () => {
+    disposed = true;
     unlistenFn?.();
+    unlistenFn = null;
   };
 }
 
 export function subscribeOpenRoute(handler: (route: string) => void): () => void {
   if (!isTauriRuntime()) return () => {};
+  let disposed = false;
   let unlistenFn: (() => void) | null = null;
   listen<{ route?: string }>('backtext://open-route', (event) => {
+    if (disposed) return;
     const route = event.payload?.route;
     if (route) handler(route);
-  }).then((unlisten) => {
-    unlistenFn = unlisten;
-  });
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
   return () => {
+    disposed = true;
     unlistenFn?.();
+    unlistenFn = null;
   };
 }
 
@@ -163,14 +197,23 @@ export function subscribeBacktextEvents(
   handler: (ev: BacktextRealtimeEvent) => void,
 ): () => void {
   if (isTauriRuntime()) {
+    let disposed = false;
     let unlistenFn: (() => void) | null = null;
     listen<BacktextRealtimeEvent>('backtext://event', (event) => {
-      handler(event.payload);
-    }).then((unlisten) => {
-      unlistenFn = unlisten;
-    });
+      if (!disposed) handler(event.payload);
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenFn = unlisten;
+        }
+      })
+      .catch(() => {});
     return () => {
+      disposed = true;
       unlistenFn?.();
+      unlistenFn = null;
     };
   }
 

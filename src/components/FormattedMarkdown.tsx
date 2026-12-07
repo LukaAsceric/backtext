@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CheckSquare, Square } from 'lucide-react';
 import type { TranscriptSegment } from '../types';
 import { formatDurationMs } from '../lib/i18n';
+import { isSafeRasterImageSrc } from '../lib/mediaSafety';
 
 interface FormattedMarkdownProps {
   text: string;
@@ -231,13 +232,13 @@ export const FormattedMarkdown: React.FC<FormattedMarkdownProps> = ({
         const line = raw.trim();
         if (!line) return <div key={i} style={{ height: 3 }} />;
 
-        // Embedded Markdown image (data:image/... or https://...)
-        const imgMatch = line.match(/^!\[([^\]]*)\]\(((?:data:image\/|https?:\/\/)[^)]+)\)$/);
-        if (imgMatch) {
+        // Embedded Markdown image (raster base64 data:image/(png|jpeg|webp|gif) only)
+        const imgMatch = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+        if (imgMatch && isSafeRasterImageSrc(imgMatch[2])) {
           return (
             <figure key={i} className="note-img-figure" style={{ margin: '6px 0' }}>
               <img
-                src={imgMatch[2]}
+                src={imgMatch[2].trim()}
                 alt={imgMatch[1] || 'Notizbild'}
                 className="note-inline-img"
               />

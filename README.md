@@ -118,7 +118,9 @@ flowchart LR
 
 ### Claude Code CLI
 ```bash
-claude mcp add --transport http backtext http://127.0.0.1:39421/mcp
+HTTP_TOKEN="$(tr -d '\r\n' < "$HOME/.backtext-data/http.token")"
+claude mcp add --transport http backtext http://127.0.0.1:39421/mcp \
+  --header "Authorization: Bearer $HTTP_TOKEN"
 ```
 
 ### Claude Desktop (`claude_desktop_config.json`)
@@ -129,7 +131,9 @@ Kopiere die fertige `stdio`-Konfiguration direkt mit einem Klick in **Einstellun
 ## Sicherheit & Datenschutz
 
 - **Local-First & AES-256 at Rest:** Alle Meetings, Transkripte, Notizen, Voiceprints und Kontext-Episoden werden lokal in einer mit **SQLCipher (AES-256)** verschlüsselten SQLite-Datenbank gespeichert.
-- **Maximal 1× Schlüsselbund-Abfrage:** `backtext` verwaltet nur einen einzigen Master-Key (`db_master_key`) im macOS-Schlüsselbund; alle API-Keys werden in einem `0600`-geschützten AES-256-GCM-Tresor abgelegt.
+- **Maximal 1× Schlüsselbund-Abfrage:** `backtext` verwaltet nur einen einzigen Master-Key (`db_master_key`) im macOS-Schlüsselbund; alle API-Keys werden in einem `0600`-geschützten AES-256-GCM-Tresor (`BTKV3`, HKDF-SHA-256 Domain-Separation) abgelegt.
+- **Authentifizierte lokale HTTP-/MCP-Endpunkte:** Die lokale Bridge auf `127.0.0.1:39421` prüft `Host`-Header sowie striktes Loopback-CORS und verlangt für `/mcp`, `/api/invoke/*` und `/api/events` einen konstanten `Authorization: Bearer <token>`-Abgleich (`$HOME/.backtext-data/http.token`, Modus `0600`).
+- **Strikte CSP & Offline-Font-Stack:** Tauri erzwingt eine restriktive Content Security Policy ohne externe Font-CDNs oder `unsafe-eval`.
 - **Lokaler Privacy-Shield vor jedem Write:** Passwortmanager (`1Password`, `Bitwarden`, `Keychain`), `AXSecureTextField`, Inkognito-/Privatfenster sowie erkannte API-Keys, JWTs, PEM-Blöcke, IBANs und Kreditkarten werden lokal herausgefiltert bzw. geschwärzt.
 
 ---
@@ -158,7 +162,7 @@ pnpm tauri dev
 ### Tests ausführen
 ```bash
 cargo test --workspace
-pnpm run typecheck && pnpm run test && pnpm run build
+pnpm run typecheck && pnpm run test && pnpm run lint && pnpm run build
 ```
 
 ---

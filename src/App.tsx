@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Calendar,
   FileText,
@@ -143,6 +143,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   } | null>(null);
   const [switchToEnhancedNonce, setSwitchToEnhancedNonce] = useState(0);
   const [voiceTypingState, setVoiceTypingState] = useState<VoiceTypingStatePayload | null>(null);
+  const vtClearTimerRef = useRef<number | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateInstallProgressPayload | null>(null);
   const [streamingByThread, setStreamingByThread] = useState<Record<string, string>>({});
@@ -170,7 +171,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     try {
       storedState = localStorage.getItem(SETUP_GUIDE_DISMISSED_KEY);
     } catch {
-      storedState = null;
+      // Ignore storage access errors in restricted contexts
     }
     if (storedState === '1') return;
     if (storedState === 'later' || computeSetupReadiness(data).openCoreCount > 0) {
@@ -409,8 +410,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       } else if (ev.event === 'voice_typing_state_changed') {
         const p = ev.payload as VoiceTypingStatePayload;
         setVoiceTypingState(p);
+        if (vtClearTimerRef.current !== null) {
+          window.clearTimeout(vtClearTimerRef.current);
+          vtClearTimerRef.current = null;
+        }
         if (!p.active) {
-          window.setTimeout(() => {
+          vtClearTimerRef.current = window.setTimeout(() => {
+            vtClearTimerRef.current = null;
             setVoiceTypingState((cur) => (cur && !cur.active ? null : cur));
           }, 3400);
         }
@@ -494,7 +500,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         refreshBootstrap();
       }
     });
-    return unsub;
+    return () => {
+      if (vtClearTimerRef.current !== null) {
+        window.clearTimeout(vtClearTimerRef.current);
+        vtClearTimerRef.current = null;
+      }
+      unsub();
+    };
   }, [refreshBootstrap]);
 
   // Clicking a native macOS notification brings backtext to the front and opens that exact meeting
