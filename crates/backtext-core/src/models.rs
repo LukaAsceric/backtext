@@ -82,7 +82,7 @@ pub struct UserProfile {
     pub has_self_voiceprint: bool,
     #[serde(default = "default_voiceprint_model")]
     pub self_voiceprint_model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub self_voiceprint: Option<Vec<f32>>,
     pub auto_record_meetings: bool,
     pub consent_reminder_enabled: bool,
@@ -427,11 +427,10 @@ pub fn compute_series_key(title: &str) -> Option<String> {
             if tok.chars().all(|c| c.is_ascii_digit() || c == ':') {
                 return false;
             }
-            if (tok.starts_with("kw") || tok.starts_with('w'))
-                && tok.len() <= 4
-                && tok[tok.len() - 1..].chars().all(|c| c.is_ascii_digit())
-            {
-                return false;
+            if let Some(rest) = tok.strip_prefix("kw").or_else(|| tok.strip_prefix('w')) {
+                if (1..=2).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
             }
             true
         })
@@ -747,6 +746,21 @@ impl Default for McpGovernancePolicy {
     }
 }
 
+impl McpGovernancePolicy {
+    pub fn fail_closed() -> Self {
+        Self {
+            enabled: false,
+            http_port: 39421,
+            allow_live_context: false,
+            allow_raw_transcripts: false,
+            allow_screenshare_ocr: false,
+            allow_clipboard: false,
+            allow_agent_writeback: false,
+            max_history_days: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpAuditEntry {
     pub id: String,
@@ -1021,3 +1035,43 @@ pub struct UpdateCheckResult {
     pub asset_name: Option<String>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_series_key_handles_unicode_without_panicking() {
+        assert_eq!(
+            compute_series_key("Wöchentlich KW48"),
+            Some("wöchentlich".to_string())
+        );
+        assert_eq!(compute_series_key("Wö W2 Äpfel"), Some("wö äpfel".to_string()));
+        assert_eq!(
+            compute_series_key("Weekly Sync (14:30)"),
+            Some("weekly sync".to_string())
+        );
+        assert_eq!(compute_series_key("Neues Meeting"), None);
+    }
+
+    #[test]
+    fn user_profile_never_serializes_self_voiceprint() {
+        let mut prof = UserProfile::default();
+        prof.has_self_voiceprint = true;
+        prof.self_voiceprint = Some(vec![0.1, 0.2, 0.3]);
+        let json = serde_json::to_value(&prof).unwrap();
+        assert!(json.get("self_voiceprint").is_none());
+        assert_eq!(json["has_self_voiceprint"], true);
+    }
+
+    #[test]
+    fn mcp_policy_fail_closed_disables_all_access() {
+        let p = McpGovernancePolicy::fail_closed();
+        assert!(!p.enabled);
+        assert!(!p.allow_live_context);
+        assert!(!p.allow_raw_transcripts);
+        assert!(!p.allow_screenshare_ocr);
+        assert!(!p.allow_clipboard);
+        assert!(!p.allow_agent_writeback);
+        assert_eq!(p.max_history_days, 0);
+    }
+}

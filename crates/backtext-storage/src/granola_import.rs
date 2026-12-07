@@ -249,10 +249,13 @@ impl StorageEngine {
             .iter()
             .filter_map(|m| m.calendar_event_id.clone())
             .collect();
-        let mut seen_title_ts: Vec<(String, i64)> = existing_meetings
-            .iter()
-            .map(|m| (m.title.trim().to_lowercase(), m.started_at.timestamp()))
-            .collect();
+        let mut seen_title_ts: HashMap<String, Vec<i64>> = HashMap::new();
+        for m in &existing_meetings {
+            seen_title_ts
+                .entry(m.title.trim().to_lowercase())
+                .or_default()
+                .push(m.started_at.timestamp());
+        }
 
         let mut folder_by_name: HashMap<String, String> = self
             .list_meeting_folders()?
@@ -299,8 +302,9 @@ impl StorageEngine {
                 .unwrap_or(false);
             let is_dup_title_ts = ext_key.is_none()
                 && seen_title_ts
-                    .iter()
-                    .any(|(t, t_ts)| t == &title_norm && (t_ts - ts).abs() <= 300);
+                    .get(&title_norm)
+                    .map(|timestamps| timestamps.iter().any(|t_ts| (t_ts - ts).abs() <= 300))
+                    .unwrap_or(false);
 
             if is_dup_ext || is_dup_title_ts {
                 result.skipped_duplicates += 1;
@@ -725,7 +729,7 @@ impl StorageEngine {
             if let Some(k) = ext_key {
                 seen_ext_ids.insert(k);
             }
-            seen_title_ts.push((title_norm, ts));
+            seen_title_ts.entry(title_norm).or_default().push(ts);
             result.imported_meetings += 1;
             result.imported_segments += segments.len();
             result.imported_meeting_ids.push(meeting_id);
@@ -841,16 +845,22 @@ fn apply_folder_hint(items: &mut [ParsedGranolaMeeting], folder_hint: Option<&st
 }
 
 fn folder_hint_from_zip_path(path: &str) -> Option<String> {
-    let parts: Vec<&str> = path
-        .split('/')
+    let raw_parts: Vec<&str> = path
+        .split(['/', '\\'])
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    if parts.len() < 2 {
+    if raw_parts
+        .iter()
+        .any(|s| *s == "." || *s == ".." || s.contains(':'))
+    {
+        return None;
+    }
+    if raw_parts.len() < 2 {
         return None;
     }
     // Use immediate parent folder if it isn't a generic root archive folder like "granola-export"
-    let parent = parts[parts.len() - 2];
+    let parent = raw_parts[raw_parts.len() - 2];
     let low = parent.to_lowercase();
     if low.starts_with("granola") || low == "export" || low == "exports" || low == "notes" {
         return None;
@@ -2214,16 +2224,11 @@ fn simple_html_to_markdown(html: &str) -> String {
         .replace("<em>", "*")
         .replace("</em>", "*")
         .replace("<i>", "*")
-        .replace("</i>", "*")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
+        .replace("</i>", "*");
 
-    // Strip any remaining tags `<...>`
-    let mut out = String::with_capacity(s.len());
+    // Strip any remaining HTML tags `<...>` BEFORE decoding HTML entities so encoded
+    // angle brackets (`&lt;` / `&gt;`) in math or text are preserved intact.
+    let mut stripped = String::with_capacity(s.len());
     let mut in_tag = false;
     for ch in s.chars() {
         if ch == '<' {
@@ -2231,9 +2236,17 @@ fn simple_html_to_markdown(html: &str) -> String {
         } else if ch == '>' {
             in_tag = false;
         } else if !in_tag {
-            out.push(ch);
+            stripped.push(ch);
         }
     }
+
+    let out = stripped
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
     // Collapse excess blank lines
     let mut cleaned_lines: Vec<&str> = Vec::new();
     let mut blank_run = 0usize;
@@ -3073,6 +3086,17 @@ fn extract_executive_summary(enhanced_md: &str, raw_notes: &str) -> String {
         .collect()
 }
 
+const MAX_ZIP_ENTRIES: usize = 5_000;
+const MAX_ENTRY_UNCOMPRESSED_BYTES: usize = 25 * 1024 * 1024;
+const MAX_TOTAL_UNCOMPRESSED_BYTES: usize = 200 * 1024 * 1024;
+
+fn is_supported_zip_text_entry(name: &str) -> bool {
+    let low = name.to_lowercase();
+    [".md", ".markdown", ".txt", ".json", ".html", ".htm", ".csv"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
 /// Pure-Rust ZIP archive reader (supports Stored method 0 & Deflate method 8 via `flate2`)
 /// using the Central Directory so data descriptors (bit 3) work reliably.
 fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
@@ -3090,6 +3114,9 @@ fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     }
     let eocd = eocd_pos.ok_or_else(|| anyhow::anyhow!("Kein gültiges ZIP-Inhaltsverzeichnis"))?;
     let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    if total_entries > MAX_ZIP_ENTRIES {
+        anyhow::bail!("ZIP-Archiv enthält zu viele Einträge ({total_entries} > {MAX_ZIP_ENTRIES})");
+    }
     let cd_offset = u32::from_le_bytes([
         bytes[eocd + 16],
         bytes[eocd + 17],
@@ -3099,16 +3126,31 @@ fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
 
     let mut pos = cd_offset;
     let mut entries = Vec::new();
+    let mut total_uncompressed: usize = 0;
+    let mut used_ranges: Vec<(usize, usize)> = Vec::new();
+
     for _ in 0..total_entries {
         if pos + 46 > bytes.len() || bytes[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
         let method = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
+        let expected_crc = u32::from_le_bytes([
+            bytes[pos + 16],
+            bytes[pos + 17],
+            bytes[pos + 18],
+            bytes[pos + 19],
+        ]);
         let comp_size = u32::from_le_bytes([
             bytes[pos + 20],
             bytes[pos + 21],
             bytes[pos + 22],
             bytes[pos + 23],
+        ]) as usize;
+        let declared_uncomp_size = u32::from_le_bytes([
+            bytes[pos + 24],
+            bytes[pos + 25],
+            bytes[pos + 26],
+            bytes[pos + 27],
         ]) as usize;
         let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
@@ -3126,13 +3168,18 @@ fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
         let entry_name = String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len]).into_owned();
         pos += 46 + name_len + extra_len + comment_len;
 
-        // Skip directories and macOS AppleDouble resource forks
+        // Skip directories, macOS AppleDouble resource forks, and non-text binaries before inflating
         if entry_name.ends_with('/')
             || entry_name.starts_with("__MACOSX/")
             || entry_name.contains("/._")
             || entry_name.starts_with("._")
+            || !is_supported_zip_text_entry(&entry_name)
         {
             continue;
+        }
+
+        if declared_uncomp_size > MAX_ENTRY_UNCOMPRESSED_BYTES {
+            anyhow::bail!("ZIP-Eintrag '{entry_name}' überschreitet das Größenlimit von 25 MiB");
         }
 
         if local_offset + 30 > bytes.len()
@@ -3144,24 +3191,60 @@ fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
             u16::from_le_bytes([bytes[local_offset + 26], bytes[local_offset + 27]]) as usize;
         let lh_extra_len =
             u16::from_le_bytes([bytes[local_offset + 28], bytes[local_offset + 29]]) as usize;
-        let data_start = local_offset + 30 + lh_name_len + lh_extra_len;
-        let data_end = data_start.saturating_add(comp_size);
+        let data_start = local_offset
+            .saturating_add(30)
+            .saturating_add(lh_name_len)
+            .saturating_add(lh_extra_len);
+        let Some(data_end) = data_start.checked_add(comp_size) else {
+            anyhow::bail!("Ungültige ZIP-Dateigröße für '{entry_name}'");
+        };
         if data_end > bytes.len() {
-            continue;
+            anyhow::bail!("Unvollständiger ZIP-Eintrag '{entry_name}'");
         }
+        if used_ranges
+            .iter()
+            .any(|(s, e)| local_offset < *e && data_end > *s)
+        {
+            anyhow::bail!("Überlappender ZIP-Eintrag erkannt: '{entry_name}'");
+        }
+        used_ranges.push((local_offset, data_end));
+
         let raw_slice = &bytes[data_start..data_end];
         let decoded = match method {
-            0 => raw_slice.to_vec(),
+            0 => {
+                if raw_slice.len() > MAX_ENTRY_UNCOMPRESSED_BYTES {
+                    anyhow::bail!("ZIP-Eintrag '{entry_name}' überschreitet das Größenlimit von 25 MiB");
+                }
+                raw_slice.to_vec()
+            }
             8 => {
-                let mut dec = DeflateDecoder::new(raw_slice);
+                let mut dec = DeflateDecoder::new(raw_slice)
+                    .take((MAX_ENTRY_UNCOMPRESSED_BYTES + 1) as u64);
                 let mut out = Vec::new();
-                if dec.read_to_end(&mut out).is_err() {
-                    continue;
+                dec.read_to_end(&mut out).map_err(|err| {
+                    anyhow::anyhow!("Fehler beim Entpacken von '{entry_name}': {err}")
+                })?;
+                if out.len() > MAX_ENTRY_UNCOMPRESSED_BYTES {
+                    anyhow::bail!(
+                        "ZIP-Eintrag '{entry_name}' überschreitet das entpackte Größenlimit von 25 MiB"
+                    );
                 }
                 out
             }
             _ => continue,
         };
+
+        total_uncompressed = total_uncompressed
+            .checked_add(decoded.len())
+            .filter(|&tot| tot <= MAX_TOTAL_UNCOMPRESSED_BYTES)
+            .ok_or_else(|| anyhow::anyhow!("Entpacktes ZIP-Archiv überschreitet Gesamtlimit von 200 MiB"))?;
+
+        let mut crc = flate2::Crc::new();
+        crc.update(&decoded);
+        if crc.sum() != expected_crc {
+            anyhow::bail!("CRC32-Prüfsummenfehler in ZIP-Eintrag '{entry_name}'");
+        }
+
         entries.push((entry_name, String::from_utf8_lossy(&decoded).into_owned()));
     }
     Ok(entries)
@@ -3180,6 +3263,10 @@ mod tests {
 
         for (name, data) in files {
             let local_offset = out.len() as u32;
+            let mut crc_hasher = flate2::Crc::new();
+            crc_hasher.update(data);
+            let crc = crc_hasher.sum();
+
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
             enc.write_all(data).unwrap();
             let compressed = enc.finish().unwrap();
@@ -3191,7 +3278,7 @@ mod tests {
             out.extend_from_slice(&8u16.to_le_bytes()); // deflate
             out.extend_from_slice(&0u16.to_le_bytes()); // time
             out.extend_from_slice(&0u16.to_le_bytes()); // date
-            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&crc.to_le_bytes()); // crc
             out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -3207,7 +3294,7 @@ mod tests {
             cd.extend_from_slice(&8u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
             cd.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -3509,5 +3596,73 @@ mod tests {
         // Built-in detailed template is present
         let templates = storage.list_meeting_templates().unwrap();
         assert!(templates.iter().any(|t| t.id == "detailed"));
+    }
+
+    #[test]
+    fn zip_extractor_rejects_bad_crc_and_overlapping_entries() {
+        let mut bad_crc_zip = build_minimal_zip(&[("notes/test.md", b"# Hello\nWorld")]);
+        // Corrupt CRC32 field in central directory
+        let cd_sig = bad_crc_zip
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        bad_crc_zip[cd_sig + 16] ^= 0xff;
+        assert!(
+            extract_zip_text_entries(&bad_crc_zip).is_err(),
+            "Corrupt CRC32 must be rejected"
+        );
+
+        // Two central directory entries pointing to the same local header offset
+        let overlap_zip = build_minimal_zip(&[("notes/a.md", b"# Same")]);
+        let cd_pos = overlap_zip
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        let eocd_pos = overlap_zip
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
+            .unwrap();
+        let cd_entry = overlap_zip[cd_pos..eocd_pos].to_vec();
+        let mut forged = overlap_zip[..cd_pos].to_vec();
+        forged.extend_from_slice(&cd_entry);
+        forged.extend_from_slice(&cd_entry);
+        let new_cd_size = (cd_entry.len() * 2) as u32;
+        let mut eocd = overlap_zip[eocd_pos..].to_vec();
+        eocd[8..10].copy_from_slice(&2u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&2u16.to_le_bytes());
+        eocd[12..16].copy_from_slice(&new_cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&(cd_pos as u32).to_le_bytes());
+        forged.extend_from_slice(&eocd);
+        assert!(
+            extract_zip_text_entries(&forged).is_err(),
+            "Overlapping ZIP payload offsets must be rejected"
+        );
+    }
+
+    #[test]
+    fn zip_extractor_enforces_uncompressed_entry_limit() {
+        let big = vec![b'a'; 26 * 1024 * 1024];
+        let zip = build_minimal_zip(&[("notes/huge.txt", &big)]);
+        assert!(
+            extract_zip_text_entries(&zip).is_err(),
+            "Oversized uncompressed entry (>25 MiB) must be rejected"
+        );
+    }
+
+    #[test]
+    fn folder_hint_rejects_traversal_and_drive_prefixes() {
+        assert_eq!(folder_hint_from_zip_path("notes/../secret/file.md"), None);
+        assert_eq!(folder_hint_from_zip_path("C:\\evil\\file.md"), None);
+        assert_eq!(folder_hint_from_zip_path("granola-export/Product\\meeting.md"), Some("Product".to_string()));
+        assert_eq!(folder_hint_from_zip_path("./meeting.md"), None);
+    }
+
+    #[test]
+    fn simple_html_to_markdown_preserves_encoded_entities_without_stripping_math() {
+        let md = simple_html_to_markdown("<p><strong>Decision:</strong> x &lt; y and 2 &gt; 1 &amp; &lt;script&gt;alert(1)&lt;/script&gt;</p><unknown-tag attr=\"1\">tail</unknown-tag>");
+        assert!(md.contains("**Decision:**"));
+        assert!(md.contains("x < y and 2 > 1 & <script>alert(1)</script>"));
+        assert!(md.contains("tail"));
+        assert!(!md.contains("unknown-tag"));
     }
 }

@@ -42,17 +42,26 @@ fn decode_f32_vec(bytes: &[u8]) -> Vec<f32> {
 fn parse_dt(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .unwrap_or_else(|err| {
+            eprintln!("backtext-storage: invalid timestamp '{s}': {err}");
+            DateTime::<Utc>::UNIX_EPOCH
+        })
 }
 
 fn sanitize_fts_query(raw: &str) -> String {
     let tokens: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 2)
+        .filter(|t| t.len() >= 2 && t.chars().any(|c| c.is_alphanumeric()))
         .take(12)
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
         .collect();
     tokens.join(" OR ")
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 /// Extracts a clean lowercase hostname (without scheme, path, port, wildcards, or `www.`) from a URL or domain pattern.
@@ -87,23 +96,37 @@ fn file_is_plaintext_sqlite(path: &Path) -> bool {
 }
 
 fn migrate_plaintext_to_sqlcipher(db_path: &Path, key_hex: &str) -> Result<()> {
-    let migrating_path = db_path.with_extension("db.enc.migrating");
+    let migrating_path = append_path_suffix(db_path, ".enc.migrating");
     let _ = std::fs::remove_file(&migrating_path);
 
-    let plain_conn = Connection::open(db_path)?;
-    let attach_sql = format!(
-        "ATTACH DATABASE '{}' AS encrypted KEY \"x'{key_hex}'\";
-         SELECT sqlcipher_export('encrypted');
-         DETACH DATABASE encrypted;",
-        migrating_path.display().to_string().replace('\'', "''")
-    );
-    plain_conn.execute_batch(&attach_sql)?;
-    drop(plain_conn);
+    let export_res = (|| -> Result<()> {
+        let plain_conn = Connection::open(db_path)?;
+        let _ = plain_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let attach_sql = format!(
+            "ATTACH DATABASE '{}' AS encrypted KEY \"x'{key_hex}'\";
+             SELECT sqlcipher_export('encrypted');
+             DETACH DATABASE encrypted;",
+            migrating_path.display().to_string().replace('\'', "''")
+        );
+        plain_conn.execute_batch(&attach_sql)?;
+        drop(plain_conn);
 
-    // Clean up any leftover WAL/SHM files from unencrypted v0.1.0 DB
-    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+        // Verify the newly encrypted export opens cleanly with the master key before replacing db_path
+        let verify_conn = Connection::open(&migrating_path)?;
+        verify_conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
+        let _: i64 = verify_conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        Ok(())
+    })();
+
+    if let Err(err) = export_res {
+        let _ = std::fs::remove_file(&migrating_path);
+        return Err(err);
+    }
+
+    // Replace plaintext DB first; clean up leftover WAL/SHM only after rename succeeds
     std::fs::rename(&migrating_path, db_path)?;
+    let _ = std::fs::remove_file(append_path_suffix(db_path, "-wal"));
+    let _ = std::fs::remove_file(append_path_suffix(db_path, "-shm"));
     Ok(())
 }
 
@@ -128,12 +151,123 @@ fn backfill_memory_fts_rowids(conn: &Connection) -> Result<()> {
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
             .filter_map(|r| r.ok())
             .collect();
-        let mut upd = tx.prepare("UPDATE memory_vectors SET fts_rowid = ?1 WHERE doc_id = ?2")?;
+        let mut upd = tx.prepare_cached("UPDATE memory_vectors SET fts_rowid = ?1 WHERE doc_id = ?2")?;
         for (rowid, doc_id) in pairs {
             let _ = upd.execute(params![rowid, doc_id]);
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+fn exec_idempotent_alter(conn: &Connection, sql: &str) -> Result<()> {
+    match conn.execute(sql, []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.to_ascii_lowercase().contains("duplicate column name") =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn apply_schema_migrations(conn: &Connection) -> Result<()> {
+    for sql in [
+        "ALTER TABLE user_profile ADD COLUMN meeting_content_width TEXT NOT NULL DEFAULT 'standard'",
+        "ALTER TABLE meeting_participants ADD COLUMN voiceprint_blob BLOB",
+        "ALTER TABLE user_profile ADD COLUMN self_voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+        "ALTER TABLE persons ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+        "ALTER TABLE meeting_participants ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
+        "ALTER TABLE memory_vectors ADD COLUMN fts_rowid INTEGER",
+    ] {
+        exec_idempotent_alter(conn, sql)?;
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_chat_meeting ON chat_messages(meeting_id);
+         CREATE INDEX IF NOT EXISTS idx_meetings_started ON meetings(started_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_meetings_status ON meetings(status, started_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_meetings_calendar ON meetings(calendar_event_id);
+         CREATE INDEX IF NOT EXISTS idx_participants_person ON meeting_participants(person_id);
+         CREATE INDEX IF NOT EXISTS idx_transcript_speaker ON transcript_segments(meeting_id, speaker_label);
+         CREATE INDEX IF NOT EXISTS idx_persons_name ON persons(full_name COLLATE NOCASE);
+         CREATE INDEX IF NOT EXISTS idx_memory_vectors_source_ts ON memory_vectors(source_kind, timestamp DESC);
+         CREATE INDEX IF NOT EXISTS idx_memory_vectors_project_ts ON memory_vectors(project_tag, timestamp DESC);
+         CREATE INDEX IF NOT EXISTS idx_clipboard_hash ON clipboard_items(content_hash);",
+    )?;
+    backfill_memory_fts_rowids(conn)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_memory_document_precomputed_in_conn(
+    conn: &Connection,
+    doc_id: &str,
+    source_kind: &str,
+    title: &str,
+    body: &str,
+    snippet: &str,
+    timestamp: DateTime<Utc>,
+    project_tag: Option<&str>,
+    meta_str: &str,
+    emb_blob: &[u8],
+) -> Result<()> {
+    let ts_str = timestamp.to_rfc3339();
+    let proj = project_tag.unwrap_or("");
+
+    // O(log N) lookup by primary key `doc_id` instead of scanning UNINDEXED FTS5 `doc_id`!
+    let existing: Option<Option<i64>> = conn
+        .prepare_cached("SELECT fts_rowid FROM memory_vectors WHERE doc_id = ?1")?
+        .query_row(params![doc_id], |r| r.get::<_, Option<i64>>(0))
+        .optional()?;
+
+    match existing {
+        Some(Some(old_rowid)) => {
+            conn.prepare_cached("DELETE FROM memory_fts WHERE rowid = ?1")?
+                .execute(params![old_rowid])?;
+        }
+        Some(None) => {
+            // Legacy row created before fts_rowid tracking
+            conn.prepare_cached("DELETE FROM memory_fts WHERE doc_id = ?1")?
+                .execute(params![doc_id])?;
+        }
+        None => {
+            // Brand new document — zero FTS5 delete needed!
+        }
+    }
+
+    conn.prepare_cached(
+        "INSERT INTO memory_fts (doc_id, source_kind, title, body, project_tag)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![doc_id, source_kind, title, body, proj])?;
+    let new_fts_rowid = conn.last_insert_rowid();
+
+    conn.prepare_cached(
+        "INSERT INTO memory_vectors (doc_id, source_kind, title, snippet, timestamp, project_tag, metadata_json, embedding_blob, fts_rowid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(doc_id) DO UPDATE SET
+            source_kind = excluded.source_kind,
+            title = excluded.title,
+            snippet = excluded.snippet,
+            timestamp = excluded.timestamp,
+            project_tag = excluded.project_tag,
+            metadata_json = excluded.metadata_json,
+            embedding_blob = excluded.embedding_blob,
+            fts_rowid = excluded.fts_rowid",
+    )?
+    .execute(params![
+        doc_id,
+        source_kind,
+        title,
+        snippet,
+        ts_str,
+        project_tag,
+        meta_str,
+        emb_blob,
+        new_fts_rowid
+    ])?;
     Ok(())
 }
 
@@ -153,62 +287,103 @@ fn index_memory_document_in_conn(
     let embedding = embed_text_local_256(&combined);
     let emb_blob = encode_f32_vec(&embedding);
     let meta_str = serde_json::to_string(metadata)?;
-    let ts_str = timestamp.to_rfc3339();
-    let proj = project_tag.unwrap_or("");
+    index_memory_document_precomputed_in_conn(
+        conn,
+        doc_id,
+        source_kind,
+        title,
+        body,
+        snippet,
+        timestamp,
+        project_tag,
+        &meta_str,
+        &emb_blob,
+    )
+}
 
-    // O(log N) lookup by primary key `doc_id` instead of scanning UNINDEXED FTS5 `doc_id`!
-    let existing: Option<Option<i64>> = conn
-        .query_row(
-            "SELECT fts_rowid FROM memory_vectors WHERE doc_id = ?1",
-            params![doc_id],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .optional()?;
+struct PrecomputedTranscriptDoc {
+    doc_id: String,
+    title: String,
+    snippet: String,
+    meta_str: String,
+    emb_blob: Vec<u8>,
+}
 
-    match existing {
-        Some(Some(old_rowid)) => {
-            let _ = conn.execute("DELETE FROM memory_fts WHERE rowid = ?1", params![old_rowid]);
+fn prepare_transcript_index_batch(
+    segments: &[TranscriptSegment],
+) -> Result<Vec<Option<PrecomputedTranscriptDoc>>> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if seg.text.trim().is_empty() {
+            out.push(None);
+            continue;
         }
-        Some(None) => {
-            // Legacy row created before fts_rowid tracking
-            let _ = conn.execute("DELETE FROM memory_fts WHERE doc_id = ?1", params![doc_id]);
-        }
-        None => {
-            // Brand new document — zero FTS5 delete needed!
+        let title = format!("{} (Meeting-Zitat)", seg.speaker_name);
+        let snippet = format!("{}: {}", seg.speaker_name, seg.text);
+        let combined = format!("{title}\n{}", seg.text);
+        let embedding = embed_text_local_256(&combined);
+        let emb_blob = encode_f32_vec(&embedding);
+        let meta_str = serde_json::to_string(&serde_json::json!({
+            "meeting_id": seg.meeting_id,
+            "speaker": seg.speaker_name,
+            "start_ms": seg.start_ms,
+        }))?;
+        out.push(Some(PrecomputedTranscriptDoc {
+            doc_id: format!("transcript:{}", seg.id),
+            title,
+            snippet,
+            meta_str,
+            emb_blob,
+        }));
+    }
+    Ok(out)
+}
+
+fn write_precomputed_segments_in_tx(
+    tx: &Connection,
+    segments: &[TranscriptSegment],
+    precomputed: &[Option<PrecomputedTranscriptDoc>],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO transcript_segments (
+                id, meeting_id, speaker_label, speaker_name, person_id,
+                channel, start_ms, end_ms, text, confidence
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for seg in segments {
+            stmt.execute(params![
+                seg.id,
+                seg.meeting_id,
+                seg.speaker_label,
+                seg.speaker_name,
+                seg.person_id,
+                seg.channel.as_str(),
+                seg.start_ms as i64,
+                seg.end_ms as i64,
+                seg.text,
+                seg.confidence,
+            ])?;
         }
     }
 
-    conn.execute(
-        "INSERT INTO memory_fts (doc_id, source_kind, title, body, project_tag)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![doc_id, source_kind, title, body, proj],
-    )?;
-    let new_fts_rowid = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO memory_vectors (doc_id, source_kind, title, snippet, timestamp, project_tag, metadata_json, embedding_blob, fts_rowid)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(doc_id) DO UPDATE SET
-            source_kind = excluded.source_kind,
-            title = excluded.title,
-            snippet = excluded.snippet,
-            timestamp = excluded.timestamp,
-            project_tag = excluded.project_tag,
-            metadata_json = excluded.metadata_json,
-            embedding_blob = excluded.embedding_blob,
-            fts_rowid = excluded.fts_rowid",
-        params![
-            doc_id,
-            source_kind,
-            title,
-            snippet,
-            ts_str,
-            project_tag,
-            meta_str,
-            emb_blob,
-            new_fts_rowid
-        ],
-    )?;
+    for (seg, doc_opt) in segments.iter().zip(precomputed.iter()) {
+        if let Some(doc) = doc_opt {
+            index_memory_document_precomputed_in_conn(
+                tx,
+                &doc.doc_id,
+                "transcript",
+                &doc.title,
+                &seg.text,
+                &doc.snippet,
+                now,
+                None,
+                &doc.meta_str,
+                &doc.emb_blob,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -285,22 +460,26 @@ impl StorageEngine {
 
         // Auto-migrate legacy unencrypted v0.1.0 SQLite DB in place to AES-256 SQLCipher
         if db_path.exists() && file_is_plaintext_sqlite(&db_path) {
-            let _ = migrate_plaintext_to_sqlcipher(&db_path, &key_hex);
+            migrate_plaintext_to_sqlcipher(&db_path, &key_hex)
+                .with_context(|| format!("Failed to migrate plaintext database {:?} to SQLCipher", db_path))?;
         }
 
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open SQLite database at {:?}", db_path))?;
 
-        let db_encrypted = conn
-            .execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))
-            .is_ok();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))
+            .with_context(|| "Failed to apply SQLCipher PRAGMA key")?;
 
-        // Verify readability (and check cipher_version)
-        let cipher_active: bool = db_encrypted
-            && conn
-                .query_row("PRAGMA cipher_version;", [], |r| r.get::<_, String>(0))
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
+        let cipher_version: String = conn
+            .query_row("PRAGMA cipher_version;", [], |r| r.get::<_, String>(0))
+            .with_context(|| "SQLCipher cipher_version check failed (refusing unencrypted fallback)")?;
+        if cipher_version.is_empty() {
+            anyhow::bail!("SQLCipher is not active on opened connection (refusing unencrypted fallback)");
+        }
+        // Fail closed if the database cannot be decrypted with the resolved master key
+        let _: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0))
+            .with_context(|| format!("Failed to decrypt SQLCipher database {:?}", db_path))?;
 
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -310,42 +489,13 @@ impl StorageEngine {
              PRAGMA secure_delete = ON;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
-        // Idempotent v0.7.0 column migration for existing encrypted SQLCipher databases
-        let _ = conn.execute(
-            "ALTER TABLE user_profile ADD COLUMN meeting_content_width TEXT NOT NULL DEFAULT 'standard'",
-            [],
-        );
-        // Idempotent v1.3.0 column migration for speaker cluster acoustic voiceprints
-        let _ = conn.execute(
-            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_blob BLOB",
-            [],
-        );
-        // Idempotent v1.4.0 column migrations separating legacy DSP (`dsp_v1`) from neural WeSpeaker (`wespeaker_v2`) embeddings
-        let _ = conn.execute(
-            "ALTER TABLE user_profile ADD COLUMN self_voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE persons ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
-            [],
-        );
-        // Idempotent v1.8.0 schema migrations for O(log N) FTS5 deletes & indexed chat cleanup
-        let _ = conn.execute("ALTER TABLE memory_vectors ADD COLUMN fts_rowid INTEGER", []);
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_chat_meeting ON chat_messages(meeting_id)",
-            [],
-        );
-        backfill_memory_fts_rowids(&conn)?;
+        apply_schema_migrations(&conn)?;
 
         let engine = Self {
             db_path,
             conn: Arc::new(Mutex::new(conn)),
             secrets,
-            db_encrypted: cipher_active,
+            db_encrypted: true,
         };
         engine.ensure_defaults_seeded()?;
         Ok(engine)
@@ -353,33 +503,9 @@ impl StorageEngine {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
-        let _ = conn.execute(
-            "ALTER TABLE user_profile ADD COLUMN meeting_content_width TEXT NOT NULL DEFAULT 'standard'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_blob BLOB",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE user_profile ADD COLUMN self_voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE persons ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE meeting_participants ADD COLUMN voiceprint_model TEXT NOT NULL DEFAULT 'dsp_v1'",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE memory_vectors ADD COLUMN fts_rowid INTEGER", []);
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_chat_meeting ON chat_messages(meeting_id)",
-            [],
-        );
-        backfill_memory_fts_rowids(&conn)?;
+        apply_schema_migrations(&conn)?;
         let engine = Self {
             db_path: PathBuf::from(":memory:"),
             conn: Arc::new(Mutex::new(conn)),
@@ -400,6 +526,39 @@ impl StorageEngine {
 
     pub fn secrets(&self) -> &SecretVault {
         &self.secrets
+    }
+
+    /// Returns the persistent local HTTP/MCP bearer token from the secret vault, generating one
+    /// on first access and mirroring it to `<db_dir>/http.token` with mode `0600` for file DBs.
+    pub fn get_or_create_http_token(&self) -> Result<String> {
+        let token = match self.secrets.get_secret(secrets::KEY_HTTP_API_TOKEN) {
+            Some(existing) if !existing.trim().is_empty() => existing,
+            _ => {
+                let mut raw = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+                let generated = hex::encode(raw);
+                self.secrets
+                    .set_secret(secrets::KEY_HTTP_API_TOKEN, &generated)?;
+                generated
+            }
+        };
+
+        if self.db_path != Path::new(":memory:") {
+            let parent = self
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let token_path = parent.join("http.token");
+            let already_matches = std::fs::read_to_string(&token_path)
+                .ok()
+                .map(|s| s.trim() == token)
+                .unwrap_or(false);
+            if !already_matches {
+                secrets::write_atomic_0600(&token_path, format!("{token}\n").as_bytes())?;
+            }
+        }
+        Ok(token)
     }
 
     fn ensure_defaults_seeded(&self) -> Result<()> {
@@ -525,8 +684,12 @@ impl StorageEngine {
         project_tag: Option<&str>,
         metadata: &serde_json::Value,
     ) -> Result<()> {
+        let combined = format!("{title}\n{body}");
+        let embedding = embed_text_local_256(&combined);
+        let emb_blob = encode_f32_vec(&embedding);
+        let meta_str = serde_json::to_string(metadata)?;
         let conn = self.conn.lock();
-        index_memory_document_in_conn(
+        index_memory_document_precomputed_in_conn(
             &conn,
             doc_id,
             source_kind,
@@ -535,7 +698,8 @@ impl StorageEngine {
             snippet,
             timestamp,
             project_tag,
-            metadata,
+            &meta_str,
+            &emb_blob,
         )
     }
 
@@ -547,92 +711,137 @@ impl StorageEngine {
         project_filter: Option<&str>,
         max_age_days: Option<u32>,
     ) -> Result<Vec<MemorySearchHit>> {
+        use rusqlite::types::Value as SqlValue;
+
         let limit = limit.clamp(1, 50);
         let cutoff_iso = max_age_days
             .map(|days| (Utc::now() - Duration::days(days as i64)).to_rfc3339());
         let query_vec = embed_text_local_256(query);
         let fts_query = sanitize_fts_query(query);
 
-        let conn = self.conn.lock();
-        let mut rrf_scores: HashMap<String, f32> = HashMap::new();
+        let sf_clean = source_filter.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let pf_clean = project_filter.map(str::trim).filter(|s| !s.is_empty());
 
-        // 1. FTS5 BM25 Rank
-        if !fts_query.is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT doc_id, bm25(memory_fts) as rank
-                 FROM memory_fts
-                 WHERE memory_fts MATCH ?1
-                 ORDER BY rank ASC
-                 LIMIT 60",
-            )?;
-            let fts_rows: Vec<String> = stmt
-                .query_map(params![fts_query], |row| row.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-            for (rank_idx, doc_id) in fts_rows.into_iter().enumerate() {
-                let score = 1.0 / (40.0 + (rank_idx as f32));
-                *rrf_scores.entry(doc_id).or_insert(0.0) += score * 1.35;
-            }
+        let mut filter_clauses: Vec<String> = Vec::new();
+        let mut filter_vals: Vec<SqlValue> = Vec::new();
+        if let Some(sf) = sf_clean {
+            filter_vals.push(SqlValue::Text(sf.to_string()));
+            filter_clauses.push(format!("v.source_kind = ?{}", filter_vals.len()));
         }
-
-        // 2. Semantic Vector Cosine Similarity + Recency Boost
-        let mut stmt = conn.prepare(
-            "SELECT doc_id, source_kind, title, snippet, timestamp, project_tag, metadata_json, embedding_blob
-             FROM memory_vectors
-             ORDER BY timestamp DESC
-             LIMIT 500",
-        )?;
+        if let Some(pf) = pf_clean {
+            filter_vals.push(SqlValue::Text(pf.to_lowercase()));
+            filter_clauses.push(format!("LOWER(COALESCE(v.project_tag, '')) = ?{}", filter_vals.len()));
+        }
+        if let Some(ref cutoff) = cutoff_iso {
+            filter_vals.push(SqlValue::Text(cutoff.clone()));
+            filter_clauses.push(format!("v.timestamp >= ?{}", filter_vals.len()));
+        }
+        let extra_where = if filter_clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {}", filter_clauses.join(" AND "))
+        };
 
         struct Candidate {
             hit: MemorySearchHit,
             vec_sim: f32,
         }
 
+        let conn = self.conn.lock();
+        let mut rrf_scores: HashMap<String, f32> = HashMap::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut candidates: Vec<Candidate> = Vec::new();
-        let rows = stmt.query_map([], |row| {
-            let doc_id: String = row.get(0)?;
-            let source_kind: String = row.get(1)?;
-            let title: String = row.get(2)?;
-            let snippet: String = row.get(3)?;
-            let ts_str: String = row.get(4)?;
-            let project_tag: Option<String> = row.get(5)?;
-            let meta_str: String = row.get(6)?;
-            let blob: Vec<u8> = row.get(7)?;
+
+        // 1. FTS5 BM25 Rank joined directly against memory_vectors with SQL filters
+        if !fts_query.is_empty() {
+            let fts_param_idx = filter_vals.len() + 1;
+            let fts_sql = format!(
+                "SELECT v.doc_id, v.source_kind, v.title, v.snippet, v.timestamp, v.project_tag, v.metadata_json, v.embedding_blob
+                 FROM memory_fts
+                 JOIN memory_vectors v ON v.doc_id = memory_fts.doc_id
+                 WHERE memory_fts MATCH ?{fts_param_idx}{extra_where}
+                 ORDER BY bm25(memory_fts) ASC
+                 LIMIT 60"
+            );
+            let mut all_params = filter_vals.clone();
+            all_params.push(SqlValue::Text(fts_query));
+            let param_refs: Vec<&dyn rusqlite::ToSql> =
+                all_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+
+            let mut stmt = conn.prepare(&fts_sql)?;
+            let fts_rows = stmt.query_map(param_refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                ))
+            })?;
+
+            for (rank_idx, row) in fts_rows.enumerate() {
+                let (doc_id, source_kind, title, snippet, ts_str, project_tag, meta_str, blob) = row?;
+                let score = 1.0 / (40.0 + (rank_idx as f32));
+                *rrf_scores.entry(doc_id.clone()).or_insert(0.0) += score * 1.35;
+                if seen_ids.insert(doc_id.clone()) {
+                    let doc_vec = decode_f32_vec(&blob);
+                    let sim = cosine_similarity(&query_vec, &doc_vec).max(0.0);
+                    let metadata: serde_json::Value =
+                        serde_json::from_str(&meta_str).unwrap_or(serde_json::json!({}));
+                    candidates.push(Candidate {
+                        hit: MemorySearchHit {
+                            id: doc_id,
+                            source_kind,
+                            title,
+                            snippet,
+                            timestamp: parse_dt(&ts_str),
+                            score: 0.0,
+                            project_tag,
+                            metadata,
+                        },
+                        vec_sim: sim,
+                    });
+                }
+            }
+        }
+
+        // 2. Semantic Vector Cosine Similarity + Recency Pool (filtered in SQL)
+        let recency_where = if filter_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", filter_clauses.join(" AND "))
+        };
+        let vec_sql = format!(
+            "SELECT v.doc_id, v.source_kind, v.title, v.snippet, v.timestamp, v.project_tag, v.metadata_json, v.embedding_blob
+             FROM memory_vectors v
+             {recency_where}
+             ORDER BY v.timestamp DESC
+             LIMIT 500"
+        );
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            filter_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&vec_sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
             Ok((
-                doc_id,
-                source_kind,
-                title,
-                snippet,
-                ts_str,
-                project_tag,
-                meta_str,
-                blob,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Vec<u8>>(7)?,
             ))
         })?;
 
         for row in rows {
             let (doc_id, source_kind, title, snippet, ts_str, project_tag, meta_str, blob) = row?;
-            if let Some(sf) = source_filter {
-                if !sf.is_empty() && sf != "all" && source_kind != sf {
-                    continue;
-                }
+            if !seen_ids.insert(doc_id.clone()) {
+                continue;
             }
-            if let Some(pf) = project_filter {
-                if !pf.is_empty()
-                    && project_tag
-                        .as_deref()
-                        .map(|p| !p.eq_ignore_ascii_case(pf))
-                        .unwrap_or(true)
-                {
-                    continue;
-                }
-            }
-            if let Some(ref cutoff) = cutoff_iso {
-                if &ts_str < cutoff {
-                    continue;
-                }
-            }
-
             let doc_vec = decode_f32_vec(&blob);
             let sim = cosine_similarity(&query_vec, &doc_vec).max(0.0);
             let metadata: serde_json::Value =
@@ -805,14 +1014,10 @@ impl StorageEngine {
         Ok(())
     }
 
-    pub fn enroll_self_voiceprint(&self, sample_phrase: &str) -> Result<UserProfile> {
-        let mut profile = self.get_user_profile()?;
-        let embedding = embed_text_local_256(&format!("self_voiceprint::{}::{}", profile.display_name, sample_phrase));
-        profile.self_voiceprint = Some(embedding);
-        profile.self_voiceprint_model = VOICEPRINT_MODEL_DSP.to_string();
-        profile.has_self_voiceprint = true;
-        self.save_user_profile(&profile)?;
-        self.get_user_profile()
+    pub fn enroll_self_voiceprint(&self, _sample_phrase: &str) -> Result<UserProfile> {
+        anyhow::bail!(
+            "Biometric voiceprint enrollment requires real microphone audio (use calibrate_real_voiceprint / save_self_voiceprint_embedding_with_model)"
+        )
     }
 
     pub fn list_vocabulary(&self) -> Result<Vec<VocabularyEntry>> {
@@ -838,22 +1043,36 @@ impl StorageEngine {
 
     pub fn upsert_vocabulary(&self, entry: &VocabularyEntry) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO custom_vocabulary (id, term, phonetic_hint, category, project_tag, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(term) DO UPDATE SET
-                phonetic_hint = excluded.phonetic_hint,
-                category = excluded.category,
-                project_tag = excluded.project_tag",
+        let updated = conn.execute(
+            "UPDATE custom_vocabulary
+             SET term = ?2, phonetic_hint = ?3, category = ?4, project_tag = ?5
+             WHERE id = ?1",
             params![
                 entry.id,
                 entry.term,
                 entry.phonetic_hint,
                 entry.category,
                 entry.project_tag,
-                entry.created_at.to_rfc3339()
             ],
         )?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO custom_vocabulary (id, term, phonetic_hint, category, project_tag, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(term) DO UPDATE SET
+                    phonetic_hint = excluded.phonetic_hint,
+                    category = excluded.category,
+                    project_tag = excluded.project_tag",
+                params![
+                    entry.id,
+                    entry.term,
+                    entry.phonetic_hint,
+                    entry.category,
+                    entry.project_tag,
+                    entry.created_at.to_rfc3339()
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -936,8 +1155,14 @@ impl StorageEngine {
             "SELECT p.id, p.full_name, p.email, p.company, p.role_notes,
                     p.voiceprint_samples, p.voiceprint_confidence, p.voiceprint_model,
                     p.open_commitments_json, p.last_seen_at,
-                    (SELECT COUNT(*) FROM meeting_participants mp WHERE mp.person_id = p.id) as mtg_cnt
+                    COALESCE(mp.mtg_cnt, 0) as mtg_cnt
              FROM persons p
+             LEFT JOIN (
+                 SELECT person_id, COUNT(DISTINCT meeting_id) AS mtg_cnt
+                 FROM meeting_participants
+                 WHERE person_id IS NOT NULL
+                 GROUP BY person_id
+             ) mp ON mp.person_id = p.id
              ORDER BY COALESCE(p.last_seen_at, '') DESC, p.full_name ASC",
         )?;
         let items = stmt
@@ -957,13 +1182,93 @@ impl StorageEngine {
                     voiceprint_samples: row.get(5)?,
                     voiceprint_confidence: row.get(6)?,
                     voiceprint_model: normalize_voiceprint_model(&model_raw).to_string(),
-                    meeting_count: db_cnt.max(1),
+                    meeting_count: db_cnt,
                     open_commitments: serde_json::from_str(&commits_json).unwrap_or_default(),
                     last_seen_at: last_str.map(|s| parse_dt(&s)),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(items)
+    }
+
+    pub fn get_person_by_id(&self, person_id: &str) -> Result<Option<Person>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT p.id, p.full_name, p.email, p.company, p.role_notes,
+                    p.voiceprint_samples, p.voiceprint_confidence, p.voiceprint_model,
+                    p.open_commitments_json, p.last_seen_at,
+                    (SELECT COUNT(DISTINCT mp.meeting_id) FROM meeting_participants mp WHERE mp.person_id = p.id) as mtg_cnt
+             FROM persons p
+             WHERE p.id = ?1",
+            params![person_id],
+            |row| {
+                let model_raw: String = row
+                    .get::<_, Option<String>>(7)?
+                    .unwrap_or_else(default_voiceprint_model);
+                let commits_json: String = row.get(8)?;
+                let last_str: Option<String> = row.get(9)?;
+                let db_cnt: u32 = row.get(10)?;
+                Ok(Person {
+                    id: row.get(0)?,
+                    full_name: row.get(1)?,
+                    email: row.get(2)?,
+                    company: row.get(3)?,
+                    role_notes: row.get(4)?,
+                    voiceprint_samples: row.get(5)?,
+                    voiceprint_confidence: row.get(6)?,
+                    voiceprint_model: normalize_voiceprint_model(&model_raw).to_string(),
+                    meeting_count: db_cnt,
+                    open_commitments: serde_json::from_str(&commits_json).unwrap_or_default(),
+                    last_seen_at: last_str.map(|s| parse_dt(&s)),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn find_person_by_name_or_email(
+        &self,
+        name: &str,
+        email: Option<&str>,
+    ) -> Result<Option<Person>> {
+        let conn = self.conn.lock();
+        let clean_name = name.trim();
+        let clean_email = email.map(str::trim).filter(|e| !e.is_empty());
+        conn.query_row(
+            "SELECT p.id, p.full_name, p.email, p.company, p.role_notes,
+                    p.voiceprint_samples, p.voiceprint_confidence, p.voiceprint_model,
+                    p.open_commitments_json, p.last_seen_at,
+                    (SELECT COUNT(DISTINCT mp.meeting_id) FROM meeting_participants mp WHERE mp.person_id = p.id) as mtg_cnt
+             FROM persons p
+             WHERE LOWER(p.full_name) = LOWER(?1)
+                OR (?2 IS NOT NULL AND p.email IS NOT NULL AND LOWER(p.email) = LOWER(?2))
+             LIMIT 1",
+            params![clean_name, clean_email],
+            |row| {
+                let model_raw: String = row
+                    .get::<_, Option<String>>(7)?
+                    .unwrap_or_else(default_voiceprint_model);
+                let commits_json: String = row.get(8)?;
+                let last_str: Option<String> = row.get(9)?;
+                let db_cnt: u32 = row.get(10)?;
+                Ok(Person {
+                    id: row.get(0)?,
+                    full_name: row.get(1)?,
+                    email: row.get(2)?,
+                    company: row.get(3)?,
+                    role_notes: row.get(4)?,
+                    voiceprint_samples: row.get(5)?,
+                    voiceprint_confidence: row.get(6)?,
+                    voiceprint_model: normalize_voiceprint_model(&model_raw).to_string(),
+                    meeting_count: db_cnt,
+                    open_commitments: serde_json::from_str(&commits_json).unwrap_or_default(),
+                    last_seen_at: last_str.map(|s| parse_dt(&s)),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn upsert_person(&self, person: &Person) -> Result<()> {
@@ -1564,10 +1869,7 @@ impl StorageEngine {
             None => self.get_meeting_participant_voiceprint_with_model(meeting_id, speaker_label)?,
         };
 
-        let existing = self
-            .list_persons()?
-            .into_iter()
-            .find(|p| p.full_name.eq_ignore_ascii_case(person_name));
+        let existing = self.find_person_by_name_or_email(person_name, person_email)?;
 
         let person = if let Some(mut p) = existing {
             p.last_seen_at = Some(Utc::now());
@@ -1723,11 +2025,7 @@ impl StorageEngine {
             )?;
         }
 
-        Ok(self
-            .list_persons()?
-            .into_iter()
-            .find(|p| p.id == person.id)
-            .unwrap_or(person))
+        Ok(self.get_person_by_id(&person.id)?.unwrap_or(person))
     }
 
     fn capture_person_voiceprint_snapshot(
@@ -2328,10 +2626,8 @@ impl StorageEngine {
             } else if let Some(name) = person_name_clean {
                 let clean_email = person_email.map(str::trim).filter(|s| !s.is_empty());
                 let clean_company = company.map(str::trim).filter(|s| !s.is_empty());
-                let existing_person = self
-                    .list_persons()?
-                    .into_iter()
-                    .find(|p| p.full_name.eq_ignore_ascii_case(name));
+                let existing_person =
+                    self.find_person_by_name_or_email(name, clean_email)?;
                 let person = if let Some(mut p) = existing_person {
                     p.last_seen_at = Some(Utc::now());
                     if clean_email.is_some() && p.email.is_none() {
@@ -2484,10 +2780,7 @@ impl StorageEngine {
                 params![person_id, default_voiceprint_model()],
             )?;
         }
-        Ok(self
-            .list_persons()?
-            .into_iter()
-            .find(|p| p.id == person_id))
+        self.get_person_by_id(person_id)
     }
 
     pub fn delete_person(&self, person_id: &str) -> Result<bool> {
@@ -2525,20 +2818,14 @@ impl StorageEngine {
             .filter(|c| !c.is_empty())
             .map(|c| c.to_string());
 
-        let persons = self.list_persons()?;
-        let matched = existing_person_id
-            .and_then(|pid| persons.iter().find(|p| p.id == pid).cloned())
-            .or_else(|| {
-                persons.iter().find(|p| {
-                    p.full_name.eq_ignore_ascii_case(clean_name)
-                        || (clean_email.is_some()
-                            && p.email
-                                .as_deref()
-                                .map(|e| e.eq_ignore_ascii_case(clean_email.as_deref().unwrap_or("")))
-                                .unwrap_or(false))
-                })
-                .cloned()
-            });
+        let matched = match existing_person_id {
+            Some(pid) if !pid.trim().is_empty() => self.get_person_by_id(pid.trim())?,
+            _ => None,
+        };
+        let matched = match matched {
+            Some(p) => Some(p),
+            None => self.find_person_by_name_or_email(clean_name, clean_email.as_deref())?,
+        };
 
         let person = if let Some(mut p) = matched {
             p.last_seen_at = Some(Utc::now());
@@ -2617,82 +2904,111 @@ impl StorageEngine {
     pub fn save_meeting(&self, meeting: &Meeting) -> Result<()> {
         let actions_json = serde_json::to_string(&meeting.action_items)?;
         let ended_str = meeting.ended_at.map(|d| d.to_rfc3339());
+        let should_index = !meeting.executive_summary.is_empty()
+            || !meeting.enhanced_markdown.is_empty()
+            || !meeting.raw_user_notes.is_empty();
+        let index_pre = if should_index {
+            let clean_notes = strip_inline_data_images(&meeting.raw_user_notes);
+            let body = format!(
+                "{}\n{}\n{}",
+                meeting.executive_summary, meeting.enhanced_markdown, clean_notes
+            );
+            let snippet = if !meeting.executive_summary.is_empty() {
+                meeting.executive_summary.clone()
+            } else {
+                clean_notes.chars().take(220).collect()
+            };
+            let combined = format!("{}\n{body}", meeting.title);
+            let emb_blob = encode_f32_vec(&embed_text_local_256(&combined));
+            let meta_str = serde_json::to_string(&serde_json::json!({
+                "meeting_id": meeting.id,
+                "app": meeting.detected_app
+            }))?;
+            Some((body, snippet, emb_blob, meta_str))
+        } else {
+            None
+        };
+        let series_key = compute_series_key(&meeting.title);
+
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO meetings (
+                id, title, calendar_event_id, detected_app, project_tag,
+                started_at, ended_at, status, template_id, prep_brief,
+                raw_user_notes, executive_summary, enhanced_markdown, action_items_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                detected_app = excluded.detected_app,
+                project_tag = excluded.project_tag,
+                ended_at = excluded.ended_at,
+                status = excluded.status,
+                template_id = excluded.template_id,
+                prep_brief = excluded.prep_brief,
+                raw_user_notes = excluded.raw_user_notes,
+                executive_summary = excluded.executive_summary,
+                enhanced_markdown = excluded.enhanced_markdown,
+                action_items_json = excluded.action_items_json",
+            params![
+                meeting.id,
+                meeting.title,
+                meeting.calendar_event_id,
+                meeting.detected_app,
+                meeting.project_tag,
+                meeting.started_at.to_rfc3339(),
+                ended_str,
+                meeting.status.as_str(),
+                meeting.template_id,
+                meeting.prep_brief,
+                meeting.raw_user_notes,
+                meeting.executive_summary,
+                meeting.enhanced_markdown,
+                actions_json,
+            ],
+        )?;
+
         {
-            let conn = self.conn.lock();
-            conn.execute(
-                "INSERT INTO meetings (
-                    id, title, calendar_event_id, detected_app, project_tag,
-                    started_at, ended_at, status, template_id, prep_brief,
-                    raw_user_notes, executive_summary, enhanced_markdown, action_items_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                 ON CONFLICT(id) DO UPDATE SET
-                    title = excluded.title,
-                    detected_app = excluded.detected_app,
-                    project_tag = excluded.project_tag,
-                    ended_at = excluded.ended_at,
-                    status = excluded.status,
-                    template_id = excluded.template_id,
-                    prep_brief = excluded.prep_brief,
-                    raw_user_notes = excluded.raw_user_notes,
-                    executive_summary = excluded.executive_summary,
-                    enhanced_markdown = excluded.enhanced_markdown,
-                    action_items_json = excluded.action_items_json",
-                params![
-                    meeting.id,
-                    meeting.title,
-                    meeting.calendar_event_id,
-                    meeting.detected_app,
-                    meeting.project_tag,
-                    meeting.started_at.to_rfc3339(),
-                    ended_str,
-                    meeting.status.as_str(),
-                    meeting.template_id,
-                    meeting.prep_brief,
-                    meeting.raw_user_notes,
-                    meeting.executive_summary,
-                    meeting.enhanced_markdown,
-                    actions_json,
-                ],
+            let mut p_stmt = tx.prepare_cached(
+                "INSERT INTO meeting_participants (
+                    meeting_id, speaker_label, display_name, person_id, email,
+                    is_self, identification_source, confidence, talk_time_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    person_id = COALESCE(excluded.person_id, meeting_participants.person_id),
+                    email = COALESCE(excluded.email, meeting_participants.email),
+                    identification_source = excluded.identification_source,
+                    confidence = excluded.confidence,
+                    talk_time_ms = excluded.talk_time_ms",
             )?;
-
             for part in &meeting.participants {
-                conn.execute(
-                    "INSERT INTO meeting_participants (
-                        meeting_id, speaker_label, display_name, person_id, email,
-                        is_self, identification_source, confidence, talk_time_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET
-                        display_name = excluded.display_name,
-                        person_id = COALESCE(excluded.person_id, meeting_participants.person_id),
-                        email = COALESCE(excluded.email, meeting_participants.email),
-                        identification_source = excluded.identification_source,
-                        confidence = excluded.confidence,
-                        talk_time_ms = excluded.talk_time_ms",
-                    params![
-                        meeting.id,
-                        part.speaker_label,
-                        part.display_name,
-                        part.person_id,
-                        part.email,
-                        part.is_self as i64,
-                        part.identification_source.as_str(),
-                        part.confidence,
-                        part.talk_time_ms as i64,
-                    ],
-                )?;
+                p_stmt.execute(params![
+                    meeting.id,
+                    part.speaker_label,
+                    part.display_name,
+                    part.person_id,
+                    part.email,
+                    part.is_self as i64,
+                    part.identification_source.as_str(),
+                    part.confidence,
+                    part.talk_time_ms as i64,
+                ])?;
             }
+        }
 
-            // Persist explicit folder links
+        // Persist explicit folder links
+        {
+            let mut fl_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO meeting_folder_links (meeting_id, folder_id) VALUES (?1, ?2)",
+            )?;
             for fid in &meeting.folder_ids {
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO meeting_folder_links (meeting_id, folder_id) VALUES (?1, ?2)",
-                    params![meeting.id, fid],
-                );
+                let _ = fl_stmt.execute(params![meeting.id, fid]);
             }
 
             // Auto-link any folder whose auto_series_keys contains this meeting's recurring series_key
-            if let Some(skey) = compute_series_key(&meeting.title) {
-                let mut f_stmt = conn.prepare("SELECT id, auto_series_keys_json FROM meeting_folders")?;
+            if let Some(skey) = series_key {
+                let mut f_stmt = tx.prepare("SELECT id, auto_series_keys_json FROM meeting_folders")?;
                 let folder_rules: Vec<(String, Vec<String>)> = f_stmt
                     .query_map([], |r| {
                         let id: String = r.get(0)?;
@@ -2704,30 +3020,15 @@ impl StorageEngine {
                     .collect();
                 for (fid, keys) in folder_rules {
                     if keys.iter().any(|k| k.eq_ignore_ascii_case(&skey)) {
-                        let _ = conn.execute(
-                            "INSERT OR IGNORE INTO meeting_folder_links (meeting_id, folder_id) VALUES (?1, ?2)",
-                            params![meeting.id, fid],
-                        );
+                        let _ = fl_stmt.execute(params![meeting.id, fid]);
                     }
                 }
             }
         }
 
-        if !meeting.executive_summary.is_empty()
-            || !meeting.enhanced_markdown.is_empty()
-            || !meeting.raw_user_notes.is_empty()
-        {
-            let clean_notes = strip_inline_data_images(&meeting.raw_user_notes);
-            let body = format!(
-                "{}\n{}\n{}",
-                meeting.executive_summary, meeting.enhanced_markdown, clean_notes
-            );
-            let snippet = if !meeting.executive_summary.is_empty() {
-                meeting.executive_summary.clone()
-            } else {
-                clean_notes.chars().take(220).collect()
-            };
-            self.index_memory_document(
+        if let Some((body, snippet, emb_blob, meta_str)) = index_pre {
+            index_memory_document_precomputed_in_conn(
+                &tx,
                 &format!("meeting:{}", meeting.id),
                 "meeting",
                 &meeting.title,
@@ -2735,10 +3036,61 @@ impl StorageEngine {
                 &snippet,
                 meeting.started_at,
                 meeting.project_tag.as_deref(),
-                &serde_json::json!({ "meeting_id": meeting.id, "app": meeting.detected_app }),
+                &meta_str,
+                &emb_blob,
             )?;
         }
+        tx.commit()?;
         Ok(())
+    }
+
+    fn reindex_meeting_summary_by_id(&self, meeting_id: &str) -> Result<()> {
+        let row: Option<(String, String, Option<String>, DateTime<Utc>, String, String, String)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT title, detected_app, project_tag, started_at,
+                        raw_user_notes, executive_summary, enhanced_markdown
+                 FROM meetings WHERE id = ?1",
+                params![meeting_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        parse_dt(&r.get::<_, String>(3)?),
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        let Some((title, detected_app, project_tag, started_at, raw_notes, exec_summary, enhanced_md)) =
+            row
+        else {
+            return Ok(());
+        };
+        if exec_summary.is_empty() && enhanced_md.is_empty() && raw_notes.is_empty() {
+            return Ok(());
+        }
+        let clean_notes = strip_inline_data_images(&raw_notes);
+        let body = format!("{exec_summary}\n{enhanced_md}\n{clean_notes}");
+        let snippet = if !exec_summary.is_empty() {
+            exec_summary
+        } else {
+            clean_notes.chars().take(220).collect()
+        };
+        self.index_memory_document(
+            &format!("meeting:{meeting_id}"),
+            "meeting",
+            &title,
+            &body,
+            &snippet,
+            started_at,
+            project_tag.as_deref(),
+            &serde_json::json!({ "meeting_id": meeting_id, "app": detected_app }),
+        )
     }
 
     pub fn update_meeting_user_notes(&self, meeting_id: &str, raw_notes: &str) -> Result<()> {
@@ -2749,9 +3101,7 @@ impl StorageEngine {
                 params![meeting_id, raw_notes],
             )?;
         }
-        if let Some(detail) = self.get_meeting_detail(meeting_id)? {
-            self.save_meeting(&detail.meeting)?;
-        }
+        self.reindex_meeting_summary_by_id(meeting_id)?;
         Ok(())
     }
 
@@ -3054,9 +3404,7 @@ impl StorageEngine {
             "restore",
             Some(&restore_note),
         )?;
-        if let Some(detail) = self.get_meeting_detail(meeting_id)? {
-            self.save_meeting(&detail.meeting)?;
-        }
+        self.reindex_meeting_summary_by_id(meeting_id)?;
         self.get_meeting_detail(meeting_id)
     }
 
@@ -3096,9 +3444,7 @@ impl StorageEngine {
             "manual_edit",
             None,
         )?;
-        if let Some(detail) = self.get_meeting_detail(meeting_id)? {
-            self.save_meeting(&detail.meeting)?;
-        }
+        self.reindex_meeting_summary_by_id(meeting_id)?;
         self.get_meeting_detail(meeting_id)
     }
 
@@ -3130,9 +3476,7 @@ impl StorageEngine {
                 params![meeting_id, trimmed],
             )?;
         }
-        if let Some(detail) = self.get_meeting_detail(meeting_id)? {
-            self.save_meeting(&detail.meeting)?;
-        }
+        self.reindex_meeting_summary_by_id(meeting_id)?;
         Ok(())
     }
 
@@ -3207,101 +3551,100 @@ impl StorageEngine {
         new_segments: &[TranscriptSegment],
         remote_participants: &[MeetingParticipant],
     ) -> Result<()> {
-        {
-            let conn = self.conn.lock();
-            let tx = conn.unchecked_transaction()?;
-            let old_doc_ids: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM transcript_segments
-                     WHERE meeting_id = ?1 AND channel = 'system' AND start_ms >= ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![meeting_id, from_start_ms as i64], |r| {
-                        r.get::<_, String>(0)
-                    })?
-                    .filter_map(|r| r.ok())
-                    .map(|sid| format!("transcript:{sid}"))
-                    .collect();
-                rows
-            };
-            delete_memory_docs_in_conn(&tx, &old_doc_ids)?;
-            tx.execute(
-                "DELETE FROM transcript_segments
+        let now = Utc::now();
+        let precomputed = prepare_transcript_index_batch(new_segments)?;
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let old_doc_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM transcript_segments
                  WHERE meeting_id = ?1 AND channel = 'system' AND start_ms >= ?2",
-                params![meeting_id, from_start_ms as i64],
             )?;
-            // Only remove stale auto-clustered participants on a fresh (from_start_ms == 0) pass.
-            // When resuming an existing meeting, preserve all prior-session participants cleanly!
-            if from_start_ms == 0 {
-                tx.execute(
-                    "DELETE FROM meeting_participants
-                     WHERE meeting_id = ?1
-                       AND is_self = 0
-                       AND identification_source NOT IN ('manual', 'calendar_prior')",
-                    params![meeting_id],
-                )?;
-            }
+            let rows = stmt
+                .query_map(params![meeting_id, from_start_ms as i64], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .filter_map(|r| r.ok())
+                .map(|sid| format!("transcript:{sid}"))
+                .collect();
+            rows
+        };
+        delete_memory_docs_in_conn(&tx, &old_doc_ids)?;
+        tx.execute(
+            "DELETE FROM transcript_segments
+             WHERE meeting_id = ?1 AND channel = 'system' AND start_ms >= ?2",
+            params![meeting_id, from_start_ms as i64],
+        )?;
+        // Only remove stale auto-clustered participants on a fresh (from_start_ms == 0) pass.
+        // When resuming an existing meeting, preserve all prior-session participants cleanly!
+        if from_start_ms == 0 {
+            tx.execute(
+                "DELETE FROM meeting_participants
+                 WHERE meeting_id = ?1
+                   AND is_self = 0
+                   AND identification_source NOT IN ('manual', 'calendar_prior')",
+                params![meeting_id],
+            )?;
+        }
+        {
+            let mut p_stmt = tx.prepare_cached(
+                "INSERT INTO meeting_participants (
+                    meeting_id, speaker_label, display_name, person_id, email,
+                    is_self, identification_source, confidence, talk_time_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)
+                 ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET
+                    display_name = CASE
+                        WHEN meeting_participants.identification_source IN ('manual', 'voiceprint', 'calendar_prior')
+                             AND excluded.identification_source = 'unidentified_cluster'
+                        THEN meeting_participants.display_name
+                        ELSE excluded.display_name
+                    END,
+                    person_id = COALESCE(excluded.person_id, meeting_participants.person_id),
+                    email = COALESCE(excluded.email, meeting_participants.email),
+                    identification_source = CASE
+                        WHEN meeting_participants.identification_source IN ('manual', 'voiceprint', 'calendar_prior')
+                             AND excluded.identification_source = 'unidentified_cluster'
+                        THEN meeting_participants.identification_source
+                        ELSE excluded.identification_source
+                    END,
+                    confidence = MAX(meeting_participants.confidence, excluded.confidence),
+                    talk_time_ms = CASE
+                        WHEN ?9 > 0 THEN meeting_participants.talk_time_ms + excluded.talk_time_ms
+                        ELSE excluded.talk_time_ms
+                    END",
+            )?;
             for part in remote_participants {
                 if part.is_self {
                     continue;
                 }
-                tx.execute(
-                    "INSERT INTO meeting_participants (
-                        meeting_id, speaker_label, display_name, person_id, email,
-                        is_self, identification_source, confidence, talk_time_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)
-                     ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET
-                        display_name = CASE
-                            WHEN meeting_participants.identification_source IN ('manual', 'voiceprint', 'calendar_prior')
-                                 AND excluded.identification_source = 'unidentified_cluster'
-                            THEN meeting_participants.display_name
-                            ELSE excluded.display_name
-                        END,
-                        person_id = COALESCE(excluded.person_id, meeting_participants.person_id),
-                        email = COALESCE(excluded.email, meeting_participants.email),
-                        identification_source = CASE
-                            WHEN meeting_participants.identification_source IN ('manual', 'voiceprint', 'calendar_prior')
-                                 AND excluded.identification_source = 'unidentified_cluster'
-                            THEN meeting_participants.identification_source
-                            ELSE excluded.identification_source
-                        END,
-                        confidence = MAX(meeting_participants.confidence, excluded.confidence),
-                        talk_time_ms = CASE
-                            WHEN ?9 > 0 THEN meeting_participants.talk_time_ms + excluded.talk_time_ms
-                            ELSE excluded.talk_time_ms
-                        END",
-                    params![
-                        meeting_id,
-                        part.speaker_label,
-                        part.display_name,
-                        part.person_id,
-                        part.email,
-                        part.identification_source.as_str(),
-                        part.confidence,
-                        part.talk_time_ms as i64,
-                        from_start_ms as i64,
-                    ],
-                )?;
+                p_stmt.execute(params![
+                    meeting_id,
+                    part.speaker_label,
+                    part.display_name,
+                    part.person_id,
+                    part.email,
+                    part.identification_source.as_str(),
+                    part.confidence,
+                    part.talk_time_ms as i64,
+                    from_start_ms as i64,
+                ])?;
             }
-            tx.commit()?;
         }
-        self.insert_transcript_segments_batch(new_segments)?;
+        write_precomputed_segments_in_tx(&tx, new_segments, &precomputed, now)?;
         // Recalculate exact cumulative talk_time_ms from all persisted segments for this meeting
-        {
-            let conn = self.conn.lock();
-            conn.execute(
-                "UPDATE meeting_participants
-                 SET talk_time_ms = COALESCE(
-                     (SELECT SUM(MAX(0, ts.end_ms - ts.start_ms))
-                      FROM transcript_segments ts
-                      WHERE ts.meeting_id = meeting_participants.meeting_id
-                        AND ts.speaker_label = meeting_participants.speaker_label),
-                     talk_time_ms
-                 )
-                 WHERE meeting_id = ?1",
-                params![meeting_id],
-            )?;
-        }
+        tx.execute(
+            "UPDATE meeting_participants
+             SET talk_time_ms = COALESCE(
+                 (SELECT SUM(MAX(0, ts.end_ms - ts.start_ms))
+                  FROM transcript_segments ts
+                  WHERE ts.meeting_id = meeting_participants.meeting_id
+                    AND ts.speaker_label = meeting_participants.speaker_label),
+                 talk_time_ms
+             )
+             WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3313,47 +3656,44 @@ impl StorageEngine {
         from_start_ms: u64,
         new_segments: &[TranscriptSegment],
     ) -> Result<()> {
-        {
-            let conn = self.conn.lock();
-            let tx = conn.unchecked_transaction()?;
-            let old_doc_ids: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM transcript_segments
-                     WHERE meeting_id = ?1 AND channel = 'mic' AND start_ms >= ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![meeting_id, from_start_ms as i64], |r| {
-                        r.get::<_, String>(0)
-                    })?
-                    .filter_map(|r| r.ok())
-                    .map(|sid| format!("transcript:{sid}"))
-                    .collect();
-                rows
-            };
-            delete_memory_docs_in_conn(&tx, &old_doc_ids)?;
-            tx.execute(
-                "DELETE FROM transcript_segments
+        let now = Utc::now();
+        let precomputed = prepare_transcript_index_batch(new_segments)?;
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let old_doc_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM transcript_segments
                  WHERE meeting_id = ?1 AND channel = 'mic' AND start_ms >= ?2",
-                params![meeting_id, from_start_ms as i64],
             )?;
-            tx.commit()?;
-        }
-        self.insert_transcript_segments_batch(new_segments)?;
-        {
-            let conn = self.conn.lock();
-            conn.execute(
-                "UPDATE meeting_participants
-                 SET talk_time_ms = COALESCE(
-                     (SELECT SUM(MAX(0, ts.end_ms - ts.start_ms))
-                      FROM transcript_segments ts
-                      WHERE ts.meeting_id = meeting_participants.meeting_id
-                        AND ts.speaker_label = meeting_participants.speaker_label),
-                     talk_time_ms
-                 )
-                 WHERE meeting_id = ?1",
-                params![meeting_id],
-            )?;
-        }
+            let rows = stmt
+                .query_map(params![meeting_id, from_start_ms as i64], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .filter_map(|r| r.ok())
+                .map(|sid| format!("transcript:{sid}"))
+                .collect();
+            rows
+        };
+        delete_memory_docs_in_conn(&tx, &old_doc_ids)?;
+        tx.execute(
+            "DELETE FROM transcript_segments
+             WHERE meeting_id = ?1 AND channel = 'mic' AND start_ms >= ?2",
+            params![meeting_id, from_start_ms as i64],
+        )?;
+        write_precomputed_segments_in_tx(&tx, new_segments, &precomputed, now)?;
+        tx.execute(
+            "UPDATE meeting_participants
+             SET talk_time_ms = COALESCE(
+                 (SELECT SUM(MAX(0, ts.end_ms - ts.start_ms))
+                  FROM transcript_segments ts
+                  WHERE ts.meeting_id = meeting_participants.meeting_id
+                    AND ts.speaker_label = meeting_participants.speaker_label),
+                 talk_time_ms
+             )
+             WHERE meeting_id = ?1",
+            params![meeting_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3364,43 +3704,10 @@ impl StorageEngine {
             return Ok(());
         }
         let now = Utc::now();
+        let precomputed = prepare_transcript_index_batch(segments)?;
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
-        for seg in segments {
-            tx.execute(
-                "INSERT OR REPLACE INTO transcript_segments (
-                    id, meeting_id, speaker_label, speaker_name, person_id,
-                    channel, start_ms, end_ms, text, confidence
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    seg.id,
-                    seg.meeting_id,
-                    seg.speaker_label,
-                    seg.speaker_name,
-                    seg.person_id,
-                    seg.channel.as_str(),
-                    seg.start_ms as i64,
-                    seg.end_ms as i64,
-                    seg.text,
-                    seg.confidence,
-                ],
-            )?;
-            index_memory_document_in_conn(
-                &tx,
-                &format!("transcript:{}", seg.id),
-                "transcript",
-                &format!("{} (Meeting-Zitat)", seg.speaker_name),
-                &seg.text,
-                &format!("{}: {}", seg.speaker_name, seg.text),
-                now,
-                None,
-                &serde_json::json!({
-                    "meeting_id": seg.meeting_id,
-                    "speaker": seg.speaker_name,
-                    "start_ms": seg.start_ms
-                }),
-            )?;
-        }
+        write_precomputed_segments_in_tx(&tx, segments, &precomputed, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -3607,6 +3914,93 @@ impl StorageEngine {
             }
         }
         Ok(meetings)
+    }
+
+    pub fn get_meeting_by_id(&self, meeting_id: &str) -> Result<Option<Meeting>> {
+        let conn = self.conn.lock();
+        let mut meeting = match conn
+            .query_row(
+                "SELECT id, title, calendar_event_id, detected_app, project_tag,
+                        started_at, ended_at, status, template_id, prep_brief,
+                        raw_user_notes, executive_summary, enhanced_markdown, action_items_json,
+                        (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
+                        (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id),
+                        (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
+                 FROM meetings
+                 WHERE id = ?1",
+                params![meeting_id],
+                |row| {
+                    let started_at = parse_dt(&row.get::<_, String>(5)?);
+                    let ended_str: Option<String> = row.get(6)?;
+                    let ended_at = ended_str.map(|s| parse_dt(&s));
+                    let actions_str: String = row.get(13)?;
+                    let title: String = row.get(1)?;
+                    let series_key = compute_series_key(&title);
+                    let max_tr_end_ms: Option<i64> = row.get(16)?;
+                    let duration_ms =
+                        compute_meeting_duration_ms(started_at, ended_at, max_tr_end_ms);
+                    Ok(Meeting {
+                        id: row.get(0)?,
+                        title,
+                        calendar_event_id: row.get(2)?,
+                        detected_app: row.get(3)?,
+                        project_tag: row.get(4)?,
+                        started_at,
+                        ended_at,
+                        status: MeetingStatus::from_str(&row.get::<_, String>(7)?),
+                        template_id: row.get(8)?,
+                        prep_brief: row.get(9)?,
+                        raw_user_notes: row.get(10)?,
+                        executive_summary: row.get(11)?,
+                        enhanced_markdown: row.get(12)?,
+                        action_items: serde_json::from_str(&actions_str).unwrap_or_default(),
+                        participants: Vec::new(),
+                        transcript_count: row.get::<_, i64>(14)? as usize,
+                        screenshare_count: row.get::<_, i64>(15)? as usize,
+                        folder_ids: Vec::new(),
+                        series_key,
+                        duration_ms,
+                    })
+                },
+            )
+            .optional()?
+        {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+
+        let mut p_stmt = conn.prepare(
+            "SELECT speaker_label, display_name, person_id, email, is_self,
+                    identification_source, confidence, talk_time_ms
+             FROM meeting_participants
+             WHERE meeting_id = ?1
+             ORDER BY is_self DESC, talk_time_ms DESC",
+        )?;
+        meeting.participants = p_stmt
+            .query_map(params![meeting_id], |row| {
+                Ok(MeetingParticipant {
+                    speaker_label: row.get(0)?,
+                    display_name: row.get(1)?,
+                    person_id: row.get(2)?,
+                    email: row.get(3)?,
+                    is_self: row.get::<_, i64>(4)? != 0,
+                    identification_source: IdentificationSource::from_str(
+                        &row.get::<_, String>(5)?,
+                    ),
+                    confidence: row.get(6)?,
+                    talk_time_ms: row.get::<_, i64>(7)? as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut fl_stmt =
+            conn.prepare("SELECT folder_id FROM meeting_folder_links WHERE meeting_id = ?1")?;
+        meeting.folder_ids = fl_stmt
+            .query_map(params![meeting_id], |row| row.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(Some(meeting))
     }
 
     pub fn get_meeting_detail(&self, meeting_id: &str) -> Result<Option<MeetingDetail>> {
@@ -3851,6 +4245,7 @@ impl StorageEngine {
                     summary = excluded.summary,
                     primary_apps_json = excluded.primary_apps_json,
                     urls_json = excluded.urls_json,
+                    project_tag = excluded.project_tag,
                     importance_score = excluded.importance_score,
                     snapshot_count = excluded.snapshot_count",
                 params![
@@ -3964,7 +4359,7 @@ impl StorageEngine {
         Ok(items)
     }
 
-    /// Purges captured screen snapshots, episodes, and clipboard history from the last `minutes`.
+    /// Purges captured screen snapshots, episodes, clipboard history, and dictations from the last `minutes`.
     pub fn purge_recent_context(&self, minutes: i64) -> Result<usize> {
         let cutoff = (Utc::now() - Duration::minutes(minutes)).to_rfc3339();
         let conn = self.conn.lock();
@@ -3985,10 +4380,43 @@ impl StorageEngine {
         let c1 = tx.execute("DELETE FROM context_snapshots WHERE captured_at >= ?1", params![cutoff])?;
         let c2 = tx.execute("DELETE FROM context_episodes WHERE ended_at >= ?1", params![cutoff])?;
         let c3 = tx.execute("DELETE FROM clipboard_items WHERE captured_at >= ?1", params![cutoff])?;
+        let c4 = tx.execute("DELETE FROM dictation_history WHERE created_at >= ?1", params![cutoff])?;
 
         delete_memory_docs_in_conn(&tx, &del_ids)?;
         tx.commit()?;
-        Ok(c1 + c2 + c3)
+        Ok(c1 + c2 + c3 + c4)
+    }
+
+    /// Enforces the user's configured `retention_days` policy on ambient context, dictations, and audit logs.
+    pub fn purge_older_than_days(&self, retention_days: u32) -> Result<usize> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let cutoff = (Utc::now() - Duration::days(retention_days as i64)).to_rfc3339();
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+
+        let mut del_ids: Vec<String> = Vec::new();
+        {
+            let mut s1 = tx.prepare("SELECT 'snapshot:' || id FROM context_snapshots WHERE captured_at < ?1")?;
+            del_ids.extend(s1.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+
+            let mut s2 = tx.prepare("SELECT 'episode:' || id FROM context_episodes WHERE ended_at < ?1")?;
+            del_ids.extend(s2.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+
+            let mut s3 = tx.prepare("SELECT 'clipboard:' || id FROM clipboard_items WHERE captured_at < ?1")?;
+            del_ids.extend(s3.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+        }
+
+        let c1 = tx.execute("DELETE FROM context_snapshots WHERE captured_at < ?1", params![cutoff])?;
+        let c2 = tx.execute("DELETE FROM context_episodes WHERE ended_at < ?1", params![cutoff])?;
+        let c3 = tx.execute("DELETE FROM clipboard_items WHERE captured_at < ?1", params![cutoff])?;
+        let c4 = tx.execute("DELETE FROM dictation_history WHERE created_at < ?1", params![cutoff])?;
+        let c5 = tx.execute("DELETE FROM mcp_audit_logs WHERE created_at < ?1", params![cutoff])?;
+
+        delete_memory_docs_in_conn(&tx, &del_ids)?;
+        tx.commit()?;
+        Ok(c1 + c2 + c3 + c4 + c5)
     }
 
     // -------------------------------------------------------------------------
@@ -4032,22 +4460,19 @@ impl StorageEngine {
             format!("/{}", recipe.slug)
         };
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO recipes (
-                id, slug, name_de, name_en, description_de, description_en,
-                icon_key, scope, prompt_template, preferred_model,
-                is_builtin, is_favorite, usage_count
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(slug) DO UPDATE SET
-                name_de = excluded.name_de,
-                name_en = excluded.name_en,
-                description_de = excluded.description_de,
-                description_en = excluded.description_en,
-                icon_key = excluded.icon_key,
-                scope = excluded.scope,
-                prompt_template = excluded.prompt_template,
-                preferred_model = excluded.preferred_model,
-                is_favorite = excluded.is_favorite",
+        let updated = conn.execute(
+            "UPDATE recipes
+             SET slug = ?2,
+                 name_de = ?3,
+                 name_en = ?4,
+                 description_de = ?5,
+                 description_en = ?6,
+                 icon_key = ?7,
+                 scope = ?8,
+                 prompt_template = ?9,
+                 preferred_model = ?10,
+                 is_favorite = ?11
+             WHERE id = ?1",
             params![
                 recipe.id,
                 slug,
@@ -4059,11 +4484,43 @@ impl StorageEngine {
                 recipe.scope.as_str(),
                 recipe.prompt_template,
                 recipe.preferred_model,
-                recipe.is_builtin as i64,
                 recipe.is_favorite as i64,
-                recipe.usage_count as i64,
             ],
         )?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO recipes (
+                    id, slug, name_de, name_en, description_de, description_en,
+                    icon_key, scope, prompt_template, preferred_model,
+                    is_builtin, is_favorite, usage_count
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(slug) DO UPDATE SET
+                    name_de = excluded.name_de,
+                    name_en = excluded.name_en,
+                    description_de = excluded.description_de,
+                    description_en = excluded.description_en,
+                    icon_key = excluded.icon_key,
+                    scope = excluded.scope,
+                    prompt_template = excluded.prompt_template,
+                    preferred_model = excluded.preferred_model,
+                    is_favorite = excluded.is_favorite",
+                params![
+                    recipe.id,
+                    slug,
+                    recipe.name_de,
+                    recipe.name_en,
+                    recipe.description_de,
+                    recipe.description_en,
+                    recipe.icon_key,
+                    recipe.scope.as_str(),
+                    recipe.prompt_template,
+                    recipe.preferred_model,
+                    recipe.is_builtin as i64,
+                    recipe.is_favorite as i64,
+                    recipe.usage_count as i64,
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -4275,9 +4732,17 @@ impl StorageEngine {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(opt
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+        let settings = match opt {
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("[backtext-storage] Failed to parse privacy_shield_settings JSON, using defaults: {err}");
+                    PrivacyShieldSettings::default()
+                }
+            },
+            None => PrivacyShieldSettings::default(),
+        };
+        Ok(settings)
     }
 
     pub fn save_privacy_shield_settings(&self, settings: &PrivacyShieldSettings) -> Result<()> {
@@ -4337,9 +4802,17 @@ impl StorageEngine {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(opt
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+        let policy = match opt {
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("[backtext-storage] Corrupt mcp_policy JSON, failing closed: {err}");
+                    McpGovernancePolicy::fail_closed()
+                }
+            },
+            None => McpGovernancePolicy::default(),
+        };
+        Ok(policy)
     }
 
     pub fn save_mcp_policy(&self, policy: &McpGovernancePolicy) -> Result<()> {
@@ -4363,9 +4836,16 @@ impl StorageEngine {
             )
             .optional()?;
         drop(conn);
-        let mut settings: AiProviderSettings = opt
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut settings: AiProviderSettings = match opt {
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("[backtext-storage] Failed to parse ai_settings JSON, using defaults: {err}");
+                    AiProviderSettings::default()
+                }
+            },
+            None => AiProviderSettings::default(),
+        };
         if settings.stt_provider == "local_whisper" {
             settings.stt_provider = "local_nemotron".to_string();
         }
@@ -4478,6 +4958,8 @@ impl StorageEngine {
             "DELETE FROM meeting_participants WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM meeting_folder_links WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM meeting_note_revisions WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
+            "DELETE FROM speaker_merge_history WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
+            "DELETE FROM chat_messages WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev') OR thread_id IN ('meeting:mtg_arch_sync', 'meeting:mtg_upcoming_velox', 'meeting:mtg_arch_sync_prev')",
             "DELETE FROM meetings WHERE id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             "DELETE FROM meeting_folders WHERE id IN ('fld_product', 'fld_customers')",
             "DELETE FROM persons WHERE id IN ('per_anna', 'per_markus', 'per_clara')",
@@ -4532,11 +5014,17 @@ impl StorageEngine {
         conference_app: &str,
         attendees: &[(String, String)],
     ) -> Result<bool> {
-        let existing = self
-            .list_meetings()?
-            .into_iter()
-            .find(|m| m.calendar_event_id.as_deref() == Some(event_id));
-        if existing.is_some() {
+        let already_exists: bool = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT 1 FROM meetings WHERE calendar_event_id = ?1 LIMIT 1",
+                params![event_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        };
+        if already_exists {
             return Ok(false);
         }
 
@@ -4635,30 +5123,47 @@ impl StorageEngine {
     /// Meetings with any user notes or transcript are always preserved.
     pub fn prune_expired_unrecorded_calendar_meetings(&self, grace_minutes: i64) -> Result<Vec<String>> {
         let cutoff = Utc::now() - chrono::Duration::minutes(grace_minutes.max(0));
-        let meetings = self.list_meetings()?;
+        let candidate_ids: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT id, started_at, ended_at, raw_user_notes, enhanced_markdown,
+                        (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
+                        (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id)
+                 FROM meetings
+                 WHERE status = 'scheduled' AND calendar_event_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    parse_dt(&row.get::<_, String>(1)?),
+                    row.get::<_, Option<String>>(2)?.map(|s| parse_dt(&s)),
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)? as usize,
+                    row.get::<_, i64>(6)? as usize,
+                ))
+            })?;
+            rows.filter_map(|r| r.ok())
+                .filter_map(|(id, started_at, ended_at, raw_notes, enhanced_md, tr_cnt, ss_cnt)| {
+                    let effective_end =
+                        ended_at.unwrap_or_else(|| started_at + chrono::Duration::minutes(60));
+                    if effective_end <= cutoff
+                        && tr_cnt == 0
+                        && ss_cnt == 0
+                        && raw_notes.trim().is_empty()
+                        && enhanced_md.trim().is_empty()
+                    {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
         let mut removed = Vec::new();
-        for m in meetings {
-            if m.status != MeetingStatus::Scheduled {
-                continue;
-            }
-            if m.calendar_event_id.is_none() {
-                continue;
-            }
-            let effective_end = m
-                .ended_at
-                .unwrap_or_else(|| m.started_at + chrono::Duration::minutes(60));
-            if effective_end > cutoff {
-                continue;
-            }
-            if m.transcript_count > 0
-                || m.screenshare_count > 0
-                || !m.raw_user_notes.trim().is_empty()
-                || !m.enhanced_markdown.trim().is_empty()
-            {
-                continue;
-            }
-            if self.delete_meeting(&m.id)? {
-                removed.push(m.id);
+        for id in candidate_ids {
+            if self.delete_meeting(&id)? {
+                removed.push(id);
             }
         }
         Ok(removed)
@@ -4850,17 +5355,24 @@ impl StorageEngine {
                     fld.auto_series_keys.push(clean_key.clone());
                     self.upsert_meeting_folder(&fld)?;
                 }
-                let matching_ids: Vec<String> = self
-                    .list_meetings()?
-                    .into_iter()
-                    .filter(|m| {
-                        m.series_key
-                            .as_deref()
-                            .map(|k| k.eq_ignore_ascii_case(&clean_key))
-                            .unwrap_or(false)
-                    })
-                    .map(|m| m.id)
-                    .collect();
+                let matching_ids: Vec<String> = {
+                    let conn = self.conn.lock();
+                    let mut stmt = conn.prepare("SELECT id, title FROM meetings")?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })?
+                        .filter_map(|r| r.ok())
+                        .filter(|(_, title)| {
+                            compute_series_key(title)
+                                .as_deref()
+                                .map(|k| k.eq_ignore_ascii_case(&clean_key))
+                                .unwrap_or(false)
+                        })
+                        .map(|(id, _)| id)
+                        .collect();
+                    rows
+                };
                 self.add_meetings_to_folder(&matching_ids, folder_id)?;
             }
         }
@@ -5844,6 +6356,165 @@ mod tests {
             jonas_person.voiceprint_samples, 0,
             "Single-segment reassignment must not contaminate voiceprints"
         );
+    }
+
+    #[test]
+    fn search_hybrid_finds_older_fts_match_past_500_newer_docs() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let old_ts = Utc::now() - Duration::days(30);
+        store
+            .index_memory_document(
+                "episode:old_needle",
+                "episode",
+                "Quantum Zebra Architecture Note",
+                "Unique phrase quantumzebra9942 lives in an older episode.",
+                "Unique phrase quantumzebra9942",
+                old_ts,
+                Some("backtext"),
+                &serde_json::json!({}),
+            )
+            .unwrap();
+
+        let now = Utc::now();
+        for i in 0..520 {
+            store
+                .index_memory_document(
+                    &format!("snapshot:filler_{i}"),
+                    "screen_context",
+                    &format!("Routine status window {i}"),
+                    "Routine status update without target keyword.",
+                    "Routine status",
+                    now + Duration::seconds(i),
+                    None,
+                    &serde_json::json!({}),
+                )
+                .unwrap();
+        }
+
+        let hits = store
+            .search_hybrid("quantumzebra9942", 10, None, None, None)
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == "episode:old_needle"),
+            "FTS join must surface older matching doc even when >500 newer docs exist"
+        );
+    }
+
+    #[test]
+    fn purge_older_than_days_removes_expired_data_and_search_docs() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let old_ts = Utc::now() - Duration::days(45);
+        let fresh_ts = Utc::now() - Duration::days(2);
+
+        store
+            .insert_context_snapshot(&ContextSnapshot {
+                id: "snap_old".into(),
+                captured_at: old_ts,
+                app_bundle_id: "com.apple.Safari".into(),
+                app_name: "Safari".into(),
+                window_title: "Old window".into(),
+                browser_url: None,
+                dwell_ms: 4000,
+                dhash_hex: "1111111111111111".into(),
+                extracted_text: "ExpiredSnapshotNeedle991".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                relevance_score: 0.7,
+                project_tag: None,
+                redacted_secrets_count: 0,
+                episode_id: None,
+            })
+            .unwrap();
+        store
+            .insert_context_snapshot(&ContextSnapshot {
+                id: "snap_fresh".into(),
+                captured_at: fresh_ts,
+                app_bundle_id: "com.apple.Safari".into(),
+                app_name: "Safari".into(),
+                window_title: "Fresh window".into(),
+                browser_url: None,
+                dwell_ms: 4000,
+                dhash_hex: "2222222222222222".into(),
+                extracted_text: "FreshSnapshotNeedle992".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                relevance_score: 0.7,
+                project_tag: None,
+                redacted_secrets_count: 0,
+                episode_id: None,
+            })
+            .unwrap();
+        store
+            .insert_dictation_entry(&DictationEntry {
+                id: "dict_old".into(),
+                raw_text: "old dictation".into(),
+                cleaned_text: "old dictation".into(),
+                target_app: "Notes".into(),
+                duration_ms: 1000,
+                pasted: true,
+                created_at: old_ts,
+            })
+            .unwrap();
+        store
+            .record_mcp_audit(&McpAuditEntry {
+                id: "aud_old".into(),
+                client_name: "test".into(),
+                transport: "stdio".into(),
+                tool_name: "get_live_context".into(),
+                query_summary: "old".into(),
+                items_returned: 1,
+                duration_ms: 1,
+                allowed: true,
+                created_at: old_ts,
+            })
+            .unwrap();
+
+        let deleted = store.purge_older_than_days(30).unwrap();
+        assert!(deleted >= 3, "Expected old snapshot, dictation, and audit rows deleted");
+        assert!(store.purge_older_than_days(0).unwrap() == 0);
+
+        let old_hits = store
+            .search_hybrid("ExpiredSnapshotNeedle991", 5, None, None, None)
+            .unwrap();
+        assert!(old_hits.iter().all(|h| h.id != "snapshot:snap_old"));
+        let fresh_hits = store
+            .search_hybrid("FreshSnapshotNeedle992", 5, None, None, None)
+            .unwrap();
+        assert!(fresh_hits.iter().any(|h| h.id == "snapshot:snap_fresh"));
+        assert!(store.list_mcp_audit_logs(10).unwrap().iter().all(|a| a.id != "aud_old"));
+        assert!(store.list_dictation_history(10).unwrap().iter().all(|d| d.id != "dict_old"));
+    }
+
+    #[test]
+    fn corrupt_mcp_policy_fails_closed() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('mcp_policy', '{corrupt json', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let policy = store.get_mcp_policy().unwrap();
+        assert!(!policy.enabled);
+        assert!(!policy.allow_live_context);
+        assert!(!policy.allow_raw_transcripts);
+        assert!(!policy.allow_agent_writeback);
+    }
+
+    #[test]
+    fn sanitize_fts_query_handles_operators_and_punctuation_safely() {
+        let sanitized = sanitize_fts_query("-- foo \"bar\" OR baz");
+        assert!(sanitized.contains("\"foo\""));
+        assert!(sanitized.contains("\"bar\""));
+        assert!(sanitized.contains("\"baz\""));
+        assert!(!sanitized.contains("--"));
+
+        let store = StorageEngine::open_in_memory().unwrap();
+        // Must execute without raising an FTS5 syntax error
+        let _ = store
+            .search_hybrid("-- foo \"bar\" OR baz ) ( * :", 10, None, None, None)
+            .unwrap();
     }
 }
 
