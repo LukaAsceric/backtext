@@ -236,10 +236,12 @@ jobs:
           echo "$BACKENDS" | grep -q "nemotron"
           echo "Verified bundled Metal crispasr supports parakeet, cohere, and nemotron!"
 
-      - name: Build Apple Silicon (arm64) backtext-mcp & Tauri .app bundle (incl. in-process CoreML WeSpeaker ResNet34)
+      - name: Build Apple Silicon (arm64) Tauri .app bundle & backtext-mcp (unified Cargo features, incl. CoreML WeSpeaker ResNet34)
         run: |
-          cargo build --release --target aarch64-apple-darwin -p backtext-mcp --bin backtext-mcp
           pnpm tauri build --target aarch64-apple-darwin --bundles app
+          # Include -p backtext-desktop so Cargo unifies libc/dependency features identically to the
+          # Tauri build and links backtext-mcp in seconds without recompiling OpenSSL/SQLCipher.
+          cargo build --release --target aarch64-apple-darwin -p backtext-desktop -p backtext-mcp --bin backtext-mcp
 
       - name: Configure Apple Developer ID Keychain & Notary API Key
         id: signing
