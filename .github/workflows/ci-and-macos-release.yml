@@ -119,6 +119,8 @@ jobs:
           cache: pnpm
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -139,6 +141,11 @@ jobs:
           pnpm run test
           pnpm run lint
           pnpm run build
+
+      - name: Check Rust formatting & Clippy lints
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run full Cargo workspace test suite (incl. SQLCipher, DSP Voiceprints & MCP)
         run: cargo test --workspace

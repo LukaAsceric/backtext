@@ -1,8 +1,6 @@
 use anyhow::{bail, Result};
 use backtext_core::{AiProviderSettings, BacktextEvent, EventBus, WhisperModelInfo};
-use backtext_storage::secrets::{
-    SecretVault, KEY_DEEPGRAM, KEY_GROQ, KEY_OPENAI, KEY_OPENROUTER,
-};
+use backtext_storage::secrets::{SecretVault, KEY_DEEPGRAM, KEY_GROQ, KEY_OPENAI, KEY_OPENROUTER};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -66,7 +64,13 @@ pub fn is_whisper_hallucination(raw: &str) -> bool {
     let cleaned: String = trimmed
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if norm.is_empty() || norm.chars().count() < 2 {
@@ -104,11 +108,7 @@ pub fn is_whisper_hallucination(raw: &str) -> bool {
 
     // Drop runaway single-word repetition loops (e.g. "ja ja ja ja ja")
     let words: Vec<&str> = norm.split_whitespace().collect();
-    if words.len() >= 4 && words.iter().all(|w| *w == words[0]) {
-        return true;
-    }
-
-    false
+    words.len() >= 4 && words.iter().all(|w| *w == words[0])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,7 +146,7 @@ pub fn normalize_transcript_punctuation(raw: &str) -> String {
 
 /// Strips orphaned leading clause punctuation when starting a brand-new standalone utterance.
 fn strip_leading_orphan_punctuation(s: &str) -> String {
-    let trimmed = s.trim_start_matches(|c: char| matches!(c, ',' | ';' | ':' | '.' | ' '));
+    let trimmed = s.trim_start_matches([',', ';', ':', '.', ' ']);
     if trimmed.is_empty() {
         s.trim().to_string()
     } else {
@@ -226,15 +226,15 @@ fn is_sentence_abbreviation(prefix: &str) -> bool {
         .split_whitespace()
         .last()
         .unwrap_or("")
-        .trim_start_matches(|c: char| matches!(c, '(' | '"' | '\'' | '„' | '«'))
+        .trim_start_matches(['(', '"', '\'', '„', '«'])
         .to_lowercase();
     if last_token.is_empty() {
         return false;
     }
     const ABBREVS: &[&str] = &[
-        "z.b.", "d.h.", "u.a.", "bzw.", "ca.", "dr.", "prof.", "mr.", "mrs.", "ms.", "nr.",
-        "mio.", "mrd.", "etc.", "vs.", "bspw.", "inkl.", "exkl.", "ggf.", "evtl.", "usw.",
-        "v.a.", "u.a.m.", "st.", "jan.", "feb.", "apr.", "aug.", "sep.", "okt.", "nov.", "dez.",
+        "z.b.", "d.h.", "u.a.", "bzw.", "ca.", "dr.", "prof.", "mr.", "mrs.", "ms.", "nr.", "mio.",
+        "mrd.", "etc.", "vs.", "bspw.", "inkl.", "exkl.", "ggf.", "evtl.", "usw.", "v.a.",
+        "u.a.m.", "st.", "jan.", "feb.", "apr.", "aug.", "sep.", "okt.", "nov.", "dez.",
     ];
     if ABBREVS.contains(&last_token.as_str()) {
         return true;
@@ -328,7 +328,9 @@ fn split_text_into_sentences(text: &str) -> Vec<String> {
 /// proportional timestamps so speaker turns inside a single Whisper segment never average two
 /// distinct voices into a single voiceprint. Consecutive same-speaker utterances are seamlessly
 /// re-coalesced downstream after speaker attribution / neural diarization.
-pub fn split_utterances_into_sentences(utts: Vec<TranscribedUtterance>) -> Vec<TranscribedUtterance> {
+pub fn split_utterances_into_sentences(
+    utts: Vec<TranscribedUtterance>,
+) -> Vec<TranscribedUtterance> {
     let mut result = Vec::with_capacity(utts.len());
     for utt in utts {
         let dur_ms = utt.end_ms.saturating_sub(utt.start_ms);
@@ -830,7 +832,8 @@ pub fn resolve_crispasr_backend_language(
         }
         "cohere_v2" => {
             let primary = norm(iso_lang);
-            if !primary.is_empty() && primary != "auto" && COHERE_LANGS.contains(&primary.as_str()) {
+            if !primary.is_empty() && primary != "auto" && COHERE_LANGS.contains(&primary.as_str())
+            {
                 primary
             } else {
                 "auto".to_string()
@@ -874,7 +877,7 @@ pub fn wav_pcm16_is_near_silent(wav_bytes: &[u8]) -> bool {
                 return true;
             }
             let mut max_abs: i32 = 0;
-            for pair in data.chunks_exact(2) {
+            for pair in data.as_chunks::<2>().0 {
                 let sample = i16::from_le_bytes([pair[0], pair[1]]) as i32;
                 let a = sample.abs();
                 if a > max_abs {
@@ -1066,16 +1069,18 @@ pub fn list_nemotron_models() -> Vec<WhisperModelInfo> {
 const MAX_ASR_MODEL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const WHISPER_GGML_MAGICS: &[&[u8]] = &[b"tjgg", b"lmgg", b"fmgg", b"GGUF"];
 
-pub(crate) fn verify_downloaded_model_file(path: &Path, allowed_magics: &[&[u8]]) -> Result<String> {
+pub(crate) fn verify_downloaded_model_file(
+    path: &Path,
+    allowed_magics: &[&[u8]],
+) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
     let mut file = std::fs::File::open(path)?;
     let mut header = [0u8; 4];
-    file.read_exact(&mut header).map_err(|err| {
-        anyhow::anyhow!("Heruntergeladene Modelldatei ist unvollständig ({err})")
-    })?;
-    if !allowed_magics.iter().any(|m| m.len() == 4 && &header == *m) {
+    file.read_exact(&mut header)
+        .map_err(|err| anyhow::anyhow!("Heruntergeladene Modelldatei ist unvollständig ({err})"))?;
+    if !allowed_magics.iter().any(|m| m.len() == 4 && header == *m) {
         bail!("Ungültige Modell-Header-Signatur: erwartet GGUF/GGML-Binary");
     }
 
@@ -1373,7 +1378,9 @@ pub async fn download_whisper_model(
             .await?
             .error_for_status()?;
 
-        let total = resp.content_length().unwrap_or((target.size_mb as u64) * 1024 * 1024);
+        let total = resp
+            .content_length()
+            .unwrap_or((target.size_mb as u64) * 1024 * 1024);
         let mut stream = resp.bytes_stream();
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut downloaded: u64 = 0;
@@ -1649,9 +1656,9 @@ async fn transcribe_deepgram(
     let mut out = Vec::new();
     if let Some(utts) = v["results"]["utterances"].as_array() {
         for u in utts {
-            let text = normalize_transcript_punctuation(
-                &strip_leading_orphan_punctuation(u["transcript"].as_str().unwrap_or("")),
-            );
+            let text = normalize_transcript_punctuation(&strip_leading_orphan_punctuation(
+                u["transcript"].as_str().unwrap_or(""),
+            ));
             if is_whisper_hallucination(&text) {
                 continue;
             }
@@ -1792,15 +1799,11 @@ pub fn encode_wav_pcm16_bytes(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
 
 fn estimate_wav_duration_ms(wav_bytes: &[u8]) -> u64 {
     if wav_bytes.len() >= 44 && &wav_bytes[0..4] == b"RIFF" && &wav_bytes[8..12] == b"WAVE" {
-        let byte_rate = u32::from_le_bytes([
-            wav_bytes[28],
-            wav_bytes[29],
-            wav_bytes[30],
-            wav_bytes[31],
-        ]) as u64;
-        if byte_rate > 0 {
-            let pcm_bytes = wav_bytes.len().saturating_sub(44) as u64;
-            return ((pcm_bytes.saturating_mul(1000)) / byte_rate).max(1_000);
+        let byte_rate =
+            u32::from_le_bytes([wav_bytes[28], wav_bytes[29], wav_bytes[30], wav_bytes[31]]) as u64;
+        let pcm_bytes = wav_bytes.len().saturating_sub(44) as u64;
+        if let Some(ms) = pcm_bytes.saturating_mul(1000).checked_div(byte_rate) {
+            return ms.max(1_000);
         }
     }
     5_000
@@ -1999,6 +2002,7 @@ pub async fn transcribe_pcm_slices_via_openrouter(
     Ok(all_utts)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transcribe_via_crispasr_server(
     http: &reqwest::Client,
     endpoint: &str,
@@ -2131,13 +2135,19 @@ mod tests {
         assert!(is_whisper_hallucination("[BLANK_AUDIO]"));
         assert!(is_whisper_hallucination("(Musik)"));
         assert!(is_whisper_hallucination("Vielen Dank fürs Zuschauen!"));
-        assert!(is_whisper_hallucination("Untertitel der Amara.org-Community"));
+        assert!(is_whisper_hallucination(
+            "Untertitel der Amara.org-Community"
+        ));
         assert!(is_whisper_hallucination("ja ja ja ja ja"));
         assert!(is_whisper_hallucination("..."));
 
-        assert!(!is_whisper_hallucination("Vielen Dank für das Update, lass uns starten."));
+        assert!(!is_whisper_hallucination(
+            "Vielen Dank für das Update, lass uns starten."
+        ));
         assert!(!is_whisper_hallucination("Tschüss, bis morgen!"));
-        assert!(!is_whisper_hallucination("Wir liefern Version 0.8 am Freitag aus."));
+        assert!(!is_whisper_hallucination(
+            "Wir liefern Version 0.8 am Freitag aus."
+        ));
     }
 
     #[test]
@@ -2160,10 +2170,19 @@ mod tests {
         push_or_stitch_whisper_segment(&mut out, "angen zu filmen", 1200, 2400, 0.94);
         push_or_stitch_whisper_segment(&mut out, ", wird geschminkt .", 2400, 3200, 0.94);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].text, "Bevor wir hier anfangen zu filmen, wird geschminkt.");
+        assert_eq!(
+            out[0].text,
+            "Bevor wir hier anfangen zu filmen, wird geschminkt."
+        );
 
         let mut out2 = Vec::new();
-        push_or_stitch_whisper_segment(&mut out2, ", kannst du auch glaube ich laden .", 0, 2000, 0.94);
+        push_or_stitch_whisper_segment(
+            &mut out2,
+            ", kannst du auch glaube ich laden .",
+            0,
+            2000,
+            0.94,
+        );
         assert_eq!(out2.len(), 1);
         assert_eq!(out2[0].text, "kannst du auch glaube ich laden.");
     }
@@ -2180,7 +2199,10 @@ mod tests {
         let split = split_utterances_into_sentences(chunk);
         assert_eq!(split.len(), 3, "Expected 3 clean sentences: {split:?}");
         assert_eq!(split[0].text, "Hallo, wie geht es dir, Holger?");
-        assert_eq!(split[1].text, "Einen wunderschönen guten Tag, lieber Thomas.");
+        assert_eq!(
+            split[1].text,
+            "Einen wunderschönen guten Tag, lieber Thomas."
+        );
         assert_eq!(
             split[2].text,
             "Wir sprechen heute z.B. über 3.5 Prozent Zinsen."
@@ -2268,32 +2290,44 @@ mod tests {
         assert_eq!(models.len(), 5);
         assert_eq!(models[0].id, "fluid-speech-pro-q8_0");
         assert_eq!(models[0].size_mb, 645);
-        assert!(models[0].download_url.contains("cstr/fluid-speech-pro-GGUF"));
+        assert!(models[0]
+            .download_url
+            .contains("cstr/fluid-speech-pro-GGUF"));
         assert_eq!(models[1].id, "parakeet-ultra-q8_0");
         assert_eq!(models[1].size_mb, 643);
         assert!(models[1].download_url.contains("cstr/parakeet-ultra-GGUF"));
         assert_eq!(models[2].id, "cohere-transcribe-2-q8_0");
         assert_eq!(models[2].size_mb, 2355);
-        assert!(models[2].download_url.contains("cstr/cohere-transcribe-2.0-GGUF"));
+        assert!(models[2]
+            .download_url
+            .contains("cstr/cohere-transcribe-2.0-GGUF"));
         assert_eq!(models[3].id, "cohere-transcribe-q5_0");
         assert_eq!(models[3].size_mb, 1658);
-        assert!(models[3].download_url.contains("cstr/cohere-transcribe-03-2026-GGUF"));
+        assert!(models[3]
+            .download_url
+            .contains("cstr/cohere-transcribe-03-2026-GGUF"));
         assert_eq!(models[4].id, "nemotron-3.5-asr-streaming-0.6b-f16");
         assert_eq!(models[4].size_mb, 1227);
-        assert!(models[4].download_url.contains("bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2"));
+        assert!(models[4]
+            .download_url
+            .contains("bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2"));
 
         let vault = SecretVault::open_ephemeral();
         vault.set_secret(KEY_OPENROUTER, "sk-or-test-key").unwrap();
 
-        let mut cfg = AiProviderSettings::default();
-        cfg.stt_provider = "openrouter_nemotron".into();
+        let mut cfg = AiProviderSettings {
+            stt_provider: "openrouter_nemotron".into(),
+            ..Default::default()
+        };
         let (ready, label) = stt_readiness_status(&cfg, &vault);
         assert!(ready);
         assert!(label.contains("Nemotron 3.5 Transcribe"));
 
         // Post-meeting LLM transcript polish badge works independently of OpenRouter
         let dg_only_vault = SecretVault::open_ephemeral();
-        dg_only_vault.set_secret(KEY_DEEPGRAM, "dg-test-key").unwrap();
+        dg_only_vault
+            .set_secret(KEY_DEEPGRAM, "dg-test-key")
+            .unwrap();
         cfg.stt_provider = "deepgram".into();
         cfg.llm_transcript_polish = true;
         let (ready2, label2) = stt_readiness_status(&cfg, &dg_only_vault);
@@ -2305,9 +2339,11 @@ mod tests {
 
         // Empty vault + local Fluid Speech Pro surfaces specific model hint
         let empty_vault = SecretVault::open_ephemeral();
-        let mut local_cfg = AiProviderSettings::default();
-        local_cfg.stt_provider = "local_nemotron".into();
-        local_cfg.nemotron_model_id = "fluid-speech-pro-q8_0".into();
+        let local_cfg = AiProviderSettings {
+            stt_provider: "local_nemotron".into(),
+            nemotron_model_id: "fluid-speech-pro-q8_0".into(),
+            ..Default::default()
+        };
         let (ready3, label3) = stt_readiness_status(&local_cfg, &empty_vault);
         if !ready3 {
             assert!(
@@ -2320,14 +2356,26 @@ mod tests {
     #[test]
     fn crispasr_backend_language_and_cohere_silence_guard_work() {
         // Spec lookup maps each model ID to the right CrispASR backend & flags
-        assert_eq!(find_crispasr_model_spec("fluid-speech-pro-q8_0").backend, "parakeet");
+        assert_eq!(
+            find_crispasr_model_spec("fluid-speech-pro-q8_0").backend,
+            "parakeet"
+        );
         assert!(find_crispasr_model_spec("fluid-speech-pro-q8_0").disable_lid);
         assert!(find_crispasr_model_spec("fluid-speech-pro-q8_0").supports_hotwords);
-        assert_eq!(find_crispasr_model_spec("parakeet-ultra-q8_0").backend, "parakeet");
-        assert_eq!(find_crispasr_model_spec("cohere-transcribe-2-q8_0").backend, "cohere_v2");
+        assert_eq!(
+            find_crispasr_model_spec("parakeet-ultra-q8_0").backend,
+            "parakeet"
+        );
+        assert_eq!(
+            find_crispasr_model_spec("cohere-transcribe-2-q8_0").backend,
+            "cohere_v2"
+        );
         assert!(find_crispasr_model_spec("cohere-transcribe-2-q8_0").disable_lid);
         assert!(!find_crispasr_model_spec("cohere-transcribe-2-q8_0").supports_hotwords);
-        assert_eq!(find_crispasr_model_spec("cohere-transcribe-q5_0").backend, "cohere");
+        assert_eq!(
+            find_crispasr_model_spec("cohere-transcribe-q5_0").backend,
+            "cohere"
+        );
         assert!(find_crispasr_model_spec("cohere-transcribe-q5_0").disable_lid);
         assert!(!find_crispasr_model_spec("cohere-transcribe-q5_0").supports_hotwords);
         assert_eq!(
@@ -2342,17 +2390,50 @@ mod tests {
 
         // Backend language mapping keeps Cohere v1 100% offline inside its 14-language whitelist
         // and uses native auto-detection for Cohere v2 when auto or unsupported
-        assert_eq!(resolve_crispasr_backend_language("nemotron", "de", "de"), "de-DE");
-        assert_eq!(resolve_crispasr_backend_language("nemotron", "auto", "de"), "auto");
-        assert_eq!(resolve_crispasr_backend_language("parakeet", "auto", "de"), "auto");
-        assert_eq!(resolve_crispasr_backend_language("parakeet", "de", "de"), "de");
-        assert_eq!(resolve_crispasr_backend_language("cohere", "de", "en"), "de");
-        assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "de"), "de");
-        assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "en"), "en");
-        assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "sv"), "en");
-        assert_eq!(resolve_crispasr_backend_language("cohere_v2", "de", "en"), "de");
-        assert_eq!(resolve_crispasr_backend_language("cohere_v2", "auto", "de"), "auto");
-        assert_eq!(resolve_crispasr_backend_language("cohere_v2", "sv", "de"), "auto");
+        assert_eq!(
+            resolve_crispasr_backend_language("nemotron", "de", "de"),
+            "de-DE"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("nemotron", "auto", "de"),
+            "auto"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("parakeet", "auto", "de"),
+            "auto"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("parakeet", "de", "de"),
+            "de"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("cohere", "de", "en"),
+            "de"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("cohere", "auto", "de"),
+            "de"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("cohere", "auto", "en"),
+            "en"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("cohere", "auto", "sv"),
+            "en"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("cohere_v2", "de", "en"),
+            "de"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("cohere_v2", "auto", "de"),
+            "auto"
+        );
+        assert_eq!(
+            resolve_crispasr_backend_language("cohere_v2", "sv", "de"),
+            "auto"
+        );
 
         // Cohere silence gate catches digital silence and lets real speech pass
         let silent_wav = encode_wav_pcm16_bytes(16_000, &vec![0.0f32; 8_000]);
@@ -2445,8 +2526,14 @@ mod tests {
         let utts = parse_verbose_json_utterances(&resp, 14_000);
         assert_eq!(utts.len(), 4, "Expected 4 clean sentences: {utts:?}");
         assert_eq!(utts[0].text, "Das ist ein Test für die Diktierfunktion.");
-        assert_eq!(utts[1].text, "Hier wird Nvidia's Nemotron 3.5 Transcribe verwendet.");
-        assert_eq!(utts[2].text, "Es läuft lokal auf meinem MacBook und soweit.");
+        assert_eq!(
+            utts[1].text,
+            "Hier wird Nvidia's Nemotron 3.5 Transcribe verwendet."
+        );
+        assert_eq!(
+            utts[2].text,
+            "Es läuft lokal auf meinem MacBook und soweit."
+        );
         // Even with a 600ms timestamp gap inside "fle" + "iß" + "ig", never split mid-word!
         assert_eq!(
             utts[3].text,

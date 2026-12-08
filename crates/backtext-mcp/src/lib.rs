@@ -26,13 +26,16 @@ impl McpServer {
         Self { storage, events }
     }
 
-    pub fn client_config_snippets(&self, binary_hint: Option<&str>) -> Result<McpClientConfigSnippets> {
+    pub fn client_config_snippets(
+        &self,
+        binary_hint: Option<&str>,
+    ) -> Result<McpClientConfigSnippets> {
         let policy = self.storage.get_mcp_policy()?;
         let token = self.storage.get_or_create_http_token().unwrap_or_default();
         let db_path = self.storage.db_path().display().to_string();
-        let bin_path = binary_hint
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "/Applications/backtext.app/Contents/MacOS/backtext-mcp".to_string());
+        let bin_path = binary_hint.map(|s| s.to_string()).unwrap_or_else(|| {
+            "/Applications/backtext.app/Contents/MacOS/backtext-mcp".to_string()
+        });
         let http_url = format!("http://127.0.0.1:{}/mcp", policy.http_port);
 
         let claude_desktop = json!({
@@ -94,6 +97,7 @@ impl McpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn audit_event(
         &self,
         client_name: &str,
@@ -154,7 +158,10 @@ impl McpServer {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| (-32602, "Missing tool name".to_string()))?;
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 self.execute_tool(name, &args, client_name, transport)
                     .map_err(internal)
             }
@@ -194,7 +201,10 @@ impl McpServer {
                         format!("Blocked resource '{uri}' (MCP disabled)"),
                         start.elapsed(),
                     );
-                    return Err((-32603, "backtext MCP server is currently paused by user policy.".into()));
+                    return Err((
+                        -32603,
+                        "backtext MCP server is currently paused by user policy.".into(),
+                    ));
                 }
                 let history_cutoff = if policy.max_history_days > 0 {
                     Some(Utc::now() - chrono::Duration::days(policy.max_history_days as i64))
@@ -231,7 +241,14 @@ impl McpServer {
                         mtgs.iter()
                             .filter(|m| history_cutoff.map(|c| m.started_at >= c).unwrap_or(true))
                             .take(5)
-                            .map(|m| format!("## {} ({})\n{}\n", m.title, m.started_at.to_rfc3339(), m.executive_summary))
+                            .map(|m| {
+                                format!(
+                                    "## {} ({})\n{}\n",
+                                    m.title,
+                                    m.started_at.to_rfc3339(),
+                                    m.executive_summary
+                                )
+                            })
                             .collect::<Vec<_>>()
                             .join("\n")
                     }
@@ -291,7 +308,10 @@ impl McpServer {
                         format!("Blocked prompt '{raw_name}' (MCP disabled)"),
                         start.elapsed(),
                     );
-                    return Err((-32603, "backtext MCP server is currently paused by user policy.".into()));
+                    return Err((
+                        -32603,
+                        "backtext MCP server is currently paused by user policy.".into(),
+                    ));
                 }
                 let slug = if raw_name.starts_with('/') {
                     raw_name.to_string()
@@ -361,7 +381,9 @@ impl McpServer {
 
         if !policy.enabled {
             record_audit(false, 0, "MCP server disabled by user policy".into());
-            return Ok(Self::tool_error("backtext MCP server is currently paused by user policy."));
+            return Ok(Self::tool_error(
+                "backtext MCP server is currently paused by user policy.",
+            ));
         }
 
         let history_cutoff = if policy.max_history_days > 0 {
@@ -381,19 +403,29 @@ impl McpServer {
             "get_live_context" => {
                 if !policy.allow_live_context {
                     record_audit(false, 0, "Blocked by allow_live_context=false".into());
-                    return Ok(Self::tool_error("Live screen context access is disabled in backtext MCP Governance."));
+                    return Ok(Self::tool_error(
+                        "Live screen context access is disabled in backtext MCP Governance.",
+                    ));
                 }
                 let lookback_mins = args
                     .get("lookback_minutes")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(90);
                 let md = self.build_live_context_markdown(lookback_mins)?;
-                record_audit(true, 1, format!("lookback_minutes={}", lookback_mins.clamp(1, 10_080)));
+                record_audit(
+                    true,
+                    1,
+                    format!("lookback_minutes={}", lookback_mins.clamp(1, 10_080)),
+                );
                 Ok(Self::tool_text(md))
             }
             "search_memory" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).clamp(1, 50) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(8)
+                    .clamp(1, 50) as usize;
                 let source = args
                     .get("source_kind")
                     .and_then(|v| v.as_str())
@@ -401,7 +433,11 @@ impl McpServer {
                     .filter(|s| !s.is_empty() && *s != "all");
                 if let Some(sk) = source {
                     if !is_source_allowed(sk) {
-                        record_audit(false, 0, format!("Blocked search_memory for disallowed source_kind={sk}"));
+                        record_audit(
+                            false,
+                            0,
+                            format!("Blocked search_memory for disallowed source_kind={sk}"),
+                        );
                         return Ok(Self::tool_error(&format!(
                             "Source kind '{sk}' is restricted by backtext MCP Governance."
                         )));
@@ -435,7 +471,11 @@ impl McpServer {
                 Ok(Self::tool_text(md))
             }
             "list_meetings" => {
-                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 50) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10)
+                    .clamp(1, 50) as usize;
                 let meetings: Vec<Meeting> = self
                     .storage
                     .list_meetings()?
@@ -470,26 +510,55 @@ impl McpServer {
                 Ok(Self::tool_text(md))
             }
             "get_meeting_context" => {
-                let meeting_id = args.get("meeting_id").and_then(|v| v.as_str()).unwrap_or("");
+                let meeting_id = args
+                    .get("meeting_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let Some(detail) = self.storage.get_meeting_detail(meeting_id)? else {
                     record_audit(true, 0, format!("meeting_id='{meeting_id}' (not found)"));
-                    return Ok(Self::tool_error(&format!("Meeting '{meeting_id}' not found.")));
+                    return Ok(Self::tool_error(&format!(
+                        "Meeting '{meeting_id}' not found."
+                    )));
                 };
-                if history_cutoff.map(|c| detail.meeting.started_at < c).unwrap_or(false) {
-                    record_audit(false, 0, format!("Blocked meeting_id='{meeting_id}' outside max_history_days"));
-                    return Ok(Self::tool_error("Meeting falls outside MCP max_history_days policy window."));
+                if history_cutoff
+                    .map(|c| detail.meeting.started_at < c)
+                    .unwrap_or(false)
+                {
+                    record_audit(
+                        false,
+                        0,
+                        format!("Blocked meeting_id='{meeting_id}' outside max_history_days"),
+                    );
+                    return Ok(Self::tool_error(
+                        "Meeting falls outside MCP max_history_days policy window.",
+                    ));
                 }
                 let m = &detail.meeting;
                 let parts = m
                     .participants
                     .iter()
-                    .map(|p| format!("{} ({}, {:.0}%)", p.display_name, p.identification_source.as_str(), p.confidence * 100.0))
+                    .map(|p| {
+                        format!(
+                            "{} ({}, {:.0}%)",
+                            p.display_name,
+                            p.identification_source.as_str(),
+                            p.confidence * 100.0
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 let actions = m
                     .action_items
                     .iter()
-                    .map(|a| format!("- [{}] **{}**: {} ({})", if a.completed { "x" } else { " " }, a.owner, a.task, a.due_hint.as_deref().unwrap_or("offen")))
+                    .map(|a| {
+                        format!(
+                            "- [{}] **{}**: {} ({})",
+                            if a.completed { "x" } else { " " },
+                            a.owner,
+                            a.task,
+                            a.due_hint.as_deref().unwrap_or("offen")
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 let md = format!(
@@ -502,17 +571,35 @@ impl McpServer {
             "get_meeting_transcript" => {
                 if !policy.allow_raw_transcripts {
                     record_audit(false, 0, "Blocked by allow_raw_transcripts=false".into());
-                    return Ok(Self::tool_error("Raw transcript access is restricted by backtext MCP Governance."));
+                    return Ok(Self::tool_error(
+                        "Raw transcript access is restricted by backtext MCP Governance.",
+                    ));
                 }
-                let meeting_id = args.get("meeting_id").and_then(|v| v.as_str()).unwrap_or("");
+                let meeting_id = args
+                    .get("meeting_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let speaker_filter = args.get("speaker").and_then(|v| v.as_str());
                 let Some(detail) = self.storage.get_meeting_detail(meeting_id)? else {
                     record_audit(true, 0, format!("meeting_id='{meeting_id}' (not found)"));
-                    return Ok(Self::tool_error(&format!("Meeting '{meeting_id}' not found.")));
+                    return Ok(Self::tool_error(&format!(
+                        "Meeting '{meeting_id}' not found."
+                    )));
                 };
-                if history_cutoff.map(|c| detail.meeting.started_at < c).unwrap_or(false) {
-                    record_audit(false, 0, format!("Blocked transcript meeting_id='{meeting_id}' outside max_history_days"));
-                    return Ok(Self::tool_error("Meeting falls outside MCP max_history_days policy window."));
+                if history_cutoff
+                    .map(|c| detail.meeting.started_at < c)
+                    .unwrap_or(false)
+                {
+                    record_audit(
+                        false,
+                        0,
+                        format!(
+                            "Blocked transcript meeting_id='{meeting_id}' outside max_history_days"
+                        ),
+                    );
+                    return Ok(Self::tool_error(
+                        "Meeting falls outside MCP max_history_days policy window.",
+                    ));
                 }
                 let segs: Vec<&TranscriptSegment> = detail
                     .transcript
@@ -547,16 +634,28 @@ impl McpServer {
             "get_meeting_screenshots" => {
                 if !policy.allow_screenshare_ocr {
                     record_audit(false, 0, "Blocked by allow_screenshare_ocr=false".into());
-                    return Ok(Self::tool_error("Screen-share OCR access is disabled by policy."));
+                    return Ok(Self::tool_error(
+                        "Screen-share OCR access is disabled by policy.",
+                    ));
                 }
-                let meeting_id = args.get("meeting_id").and_then(|v| v.as_str()).unwrap_or("");
+                let meeting_id = args
+                    .get("meeting_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let Some(detail) = self.storage.get_meeting_detail(meeting_id)? else {
                     record_audit(true, 0, format!("meeting_id='{meeting_id}' (not found)"));
-                    return Ok(Self::tool_error(&format!("Meeting '{meeting_id}' not found.")));
+                    return Ok(Self::tool_error(&format!(
+                        "Meeting '{meeting_id}' not found."
+                    )));
                 };
-                if history_cutoff.map(|c| detail.meeting.started_at < c).unwrap_or(false) {
+                if history_cutoff
+                    .map(|c| detail.meeting.started_at < c)
+                    .unwrap_or(false)
+                {
                     record_audit(false, 0, format!("Blocked screenshots meeting_id='{meeting_id}' outside max_history_days"));
-                    return Ok(Self::tool_error("Meeting falls outside MCP max_history_days policy window."));
+                    return Ok(Self::tool_error(
+                        "Meeting falls outside MCP max_history_days policy window.",
+                    ));
                 }
                 let count = detail.screenshares.len();
                 let body = detail
@@ -610,7 +709,10 @@ impl McpServer {
                 Ok(Self::tool_text(md))
             }
             "get_project_context" => {
-                let project = args.get("project").and_then(|v| v.as_str()).unwrap_or("backtext");
+                let project = args
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("backtext");
                 let max_age = if policy.max_history_days > 0 {
                     Some(policy.max_history_days)
                 } else {
@@ -644,16 +746,26 @@ impl McpServer {
             "remember_agent_insight" => {
                 if !policy.allow_agent_writeback {
                     record_audit(false, 0, "Blocked by allow_agent_writeback=false".into());
-                    return Ok(Self::tool_error("Agent write-back is disabled in backtext settings."));
+                    return Ok(Self::tool_error(
+                        "Agent write-back is disabled in backtext settings.",
+                    ));
                 }
                 let raw_title = args
                     .get("title")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Agent Insight")
                     .trim();
-                let raw_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let raw_content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 if raw_content.is_empty() {
-                    record_audit(false, 0, "Rejected empty remember_agent_insight content".into());
+                    record_audit(
+                        false,
+                        0,
+                        "Rejected empty remember_agent_insight content".into(),
+                    );
                     return Ok(Self::tool_error("Parameter 'content' must not be empty."));
                 }
                 let bounded_title: String = raw_title.chars().take(200).collect();
@@ -674,7 +786,8 @@ impl McpServer {
                     snapshot_count: 1,
                 };
                 self.storage.upsert_context_episode(&ep)?;
-                self.events.publish(BacktextEvent::ContextEpisodeUpdated(ep.clone()));
+                self.events
+                    .publish(BacktextEvent::ContextEpisodeUpdated(ep.clone()));
                 record_audit(true, 1, format!("Saved insight '{clean_title}'"));
                 Ok(Self::tool_text(format!(
                     "Saved insight `{}` (`{}`) to backtext memory.",
@@ -732,7 +845,10 @@ impl McpServer {
             if let Some(ref url) = front.browser_url {
                 md.push_str(&format!("- **Aktive URL:** {url}\n"));
             }
-            md.push_str(&format!("- **Sichtbarer Kontext:** {}\n\n", front.extracted_text));
+            md.push_str(&format!(
+                "- **Sichtbarer Kontext:** {}\n\n",
+                front.extracted_text
+            ));
         }
 
         if !episodes.is_empty() {
@@ -759,7 +875,10 @@ impl McpServer {
             if !clips.is_empty() {
                 md.push_str("## Relevante Zwischenablage (gefiltert)\n");
                 for c in &clips {
-                    md.push_str(&format!("- `[{} · {}]` {}\n", c.source_app, c.content_kind, c.text_preview));
+                    md.push_str(&format!(
+                        "- `[{} · {}]` {}\n",
+                        c.source_app, c.content_kind, c.text_preview
+                    ));
                 }
                 md.push('\n');
             }
@@ -1058,7 +1177,10 @@ mod tests {
             .unwrap();
         assert_eq!(insight_resp["result"]["isError"], false);
         let eps = store.list_context_episodes(5).unwrap();
-        let saved = eps.iter().find(|e| e.title.contains("Deploy note")).unwrap();
+        let saved = eps
+            .iter()
+            .find(|e| e.title.contains("Deploy note"))
+            .unwrap();
         assert!(!saved.summary.contains("sk-ant-api03"));
 
         // Disable live context & transcripts and confirm search_memory & resources/read enforce policy

@@ -129,10 +129,14 @@ pub fn parse_antigravity_models_output(raw: &str) -> Vec<String> {
             .trim_matches(|ch: char| ch == '*' || ch == '•' || ch == '|' || ch == ',');
         let valid_slug = first.len() >= 4
             && first.contains('-')
-            && first.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
             && first
                 .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_' | '/'));
+                .next()
+                .map(|c| c.is_ascii_lowercase())
+                .unwrap_or(false)
+            && first.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_' | '/')
+            });
         if valid_slug && !slugs.iter().any(|s| s == first) {
             slugs.push(first.to_string());
         }
@@ -205,8 +209,8 @@ fn validate_http_url(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("URL darf nicht leer sein");
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| anyhow::anyhow!("Ungültige HTTP-URL: {e}"))?;
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| anyhow::anyhow!("Ungültige HTTP-URL: {e}"))?;
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some() => Ok(trimmed.to_string()),
         _ => bail!("Nur http:// oder https:// URLs sind erlaubt"),
@@ -226,12 +230,10 @@ fn sanitize_http_error_snippet(body: &str) -> String {
             .expect("valid query secret regex")
     });
     let re_b = BEARER_RE.get_or_init(|| {
-        Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+")
-            .expect("valid bearer regex")
+        Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer regex")
     });
     let re_t = TOKEN_RE.get_or_init(|| {
-        Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{12,})")
-            .expect("valid token regex")
+        Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{12,})").expect("valid token regex")
     });
 
     let step1 = re_q.replace_all(body, "${1}[REDACTED]");
@@ -246,7 +248,12 @@ pub async fn list_ollama_models(http: &reqwest::Client, ollama_url: &str) -> Vec
         return Vec::new();
     };
     let url = format!("{base}/api/tags");
-    let Ok(resp) = http.get(&url).timeout(Duration::from_millis(900)).send().await else {
+    let Ok(resp) = http
+        .get(&url)
+        .timeout(Duration::from_millis(900))
+        .send()
+        .await
+    else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -277,7 +284,7 @@ pub fn parse_openrouter_models_json(v: &serde_json::Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    ids.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    ids.sort_by_key(|a| a.to_lowercase());
     ids.dedup();
     if let Some(pos) = ids.iter().position(|id| id == "openrouter/auto") {
         let auto_id = ids.remove(pos);
@@ -317,7 +324,7 @@ pub fn parse_primalabs_models_json(v: &serde_json::Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    ids.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    ids.sort_by_key(|a| a.to_lowercase());
     ids.dedup();
     ids
 }
@@ -352,7 +359,7 @@ pub fn parse_openai_chat_models_json(v: &serde_json::Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    ids.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    ids.sort_by_key(|a| a.to_lowercase());
     ids.dedup();
     ids
 }
@@ -485,8 +492,9 @@ pub async fn list_provider_models(
                                             m["supportedGenerationMethods"]
                                                 .as_array()
                                                 .map(|ms| {
-                                                    ms.iter()
-                                                        .any(|x| x.as_str() == Some("generateContent"))
+                                                    ms.iter().any(|x| {
+                                                        x.as_str() == Some("generateContent")
+                                                    })
                                                 })
                                                 .unwrap_or(false)
                                         })
@@ -499,7 +507,7 @@ pub async fn list_provider_models(
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            live.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                            live.sort_by_key(|a| a.to_lowercase());
                             live.dedup();
                             if !live.is_empty() {
                                 return live;
@@ -577,7 +585,7 @@ pub fn project_to_256(raw: &[f32]) -> Vec<f32> {
     }
     let mut out = vec![0.0_f32; EMBEDDING_DIM];
     for (idx, &val) in raw.iter().enumerate() {
-        let sign = if (idx / EMBEDDING_DIM) % 2 == 0 {
+        let sign = if (idx / EMBEDDING_DIM).is_multiple_of(2) {
             1.0
         } else {
             -1.0
@@ -772,7 +780,8 @@ pub async fn stream_completion(
                     }
                 }
                 None if explicit_mode => {
-                    last_error = Some("Kein Anthropic API-Key in den Einstellungen hinterlegt.".into());
+                    last_error =
+                        Some("Kein Anthropic API-Key in den Einstellungen hinterlegt.".into());
                 }
                 None => {}
             },
@@ -801,12 +810,15 @@ pub async fn stream_completion(
                                 last_error: None,
                             };
                         }
-                        Ok(_) => last_error = Some("OpenRouter lieferte eine leere Antwort.".into()),
+                        Ok(_) => {
+                            last_error = Some("OpenRouter lieferte eine leere Antwort.".into())
+                        }
                         Err(e) => last_error = Some(format!("OpenRouter ({model}): {e}")),
                     }
                 }
                 None if explicit_mode => {
-                    last_error = Some("Kein OpenRouter API-Key in den Einstellungen hinterlegt.".into());
+                    last_error =
+                        Some("Kein OpenRouter API-Key in den Einstellungen hinterlegt.".into());
                 }
                 None => {}
             },
@@ -837,7 +849,8 @@ pub async fn stream_completion(
                     }
                 }
                 None if explicit_mode => {
-                    last_error = Some("Kein PrimaLabs API-Key in den Einstellungen hinterlegt.".into());
+                    last_error =
+                        Some("Kein PrimaLabs API-Key in den Einstellungen hinterlegt.".into());
                 }
                 None => {}
             },
@@ -868,7 +881,8 @@ pub async fn stream_completion(
                     }
                 }
                 None if explicit_mode => {
-                    last_error = Some("Kein OpenAI API-Key in den Einstellungen hinterlegt.".into());
+                    last_error =
+                        Some("Kein OpenAI API-Key in den Einstellungen hinterlegt.".into());
                 }
                 None => {}
             },
@@ -889,7 +903,8 @@ pub async fn stream_completion(
                     }
                 }
                 None if explicit_mode => {
-                    last_error = Some("Kein Google Gemini API-Key in den Einstellungen hinterlegt.".into());
+                    last_error =
+                        Some("Kein Google Gemini API-Key in den Einstellungen hinterlegt.".into());
                 }
                 None => {}
             },
@@ -920,7 +935,8 @@ pub async fn stream_completion(
                             }
                             Ok(_) => {
                                 if explicit_mode {
-                                    last_error = Some(format!("{label} lieferte eine leere Antwort."));
+                                    last_error =
+                                        Some(format!("{label} lieferte eine leere Antwort."));
                                 }
                             }
                             Err(e) => {
@@ -1154,8 +1170,7 @@ async fn stream_gemini(
             buf = buf[pos + 1..].to_string();
             if let Some(json_str) = line.strip_prefix("data: ") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if let Some(delta) =
-                        v["candidates"][0]["content"]["parts"][0]["text"].as_str()
+                    if let Some(delta) = v["candidates"][0]["content"]["parts"][0]["text"].as_str()
                     {
                         full.push_str(delta);
                         emit_delta(stream_ctx, delta, false);
@@ -1234,7 +1249,8 @@ async fn stream_subscription_cli(
     };
 
     let cli_workdir = if provider == "antigravity_cli" || provider == "codex_cli" {
-        let dir = std::env::temp_dir().join(format!("backtext_cli_{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("backtext_cli_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         {
@@ -1345,7 +1361,9 @@ async fn stream_subscription_cli(
         }
 
         if let Some(ref out_path) = codex_out_file {
-            let file_text = tokio::fs::read_to_string(out_path).await.unwrap_or_default();
+            let file_text = tokio::fs::read_to_string(out_path)
+                .await
+                .unwrap_or_default();
             let _ = tokio::fs::remove_file(out_path).await;
             if !file_text.trim().is_empty() {
                 emit_delta(stream_ctx, file_text.trim(), false);
@@ -1398,7 +1416,9 @@ async fn test_subscription_cli_connection(
             .output(),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("{label} (`{binary_name}`) antwortet nicht (--version Timeout)."))??;
+    .map_err(|_| {
+        anyhow::anyhow!("{label} (`{binary_name}`) antwortet nicht (--version Timeout).")
+    })??;
 
     let ver_raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let ver = if ver_raw.is_empty() {
@@ -1412,7 +1432,10 @@ async fn test_subscription_cli_connection(
             "{label} erkannt ({ver_line}). Abo-Login via `{login_cmd}`."
         ))
     } else {
-        bail!("{label} gefunden ({}), aber `--version` schlug fehl: {ver_line}", bin_path.display())
+        bail!(
+            "{label} gefunden ({}), aber `--version` schlug fehl: {ver_line}",
+            bin_path.display()
+        )
     }
 }
 
@@ -1646,9 +1669,11 @@ mod tests {
 
     #[test]
     fn provider_model_selection_respects_explicit_and_hybrid_routing() {
-        let mut cfg = AiProviderSettings::default();
-        cfg.llm_provider = "primalabs".into();
-        cfg.llm_model = "primalabs-ai/Kimi-K3.1-Pro".into();
+        let mut cfg = AiProviderSettings {
+            llm_provider: "primalabs".into(),
+            llm_model: "primalabs-ai/Kimi-K3.1-Pro".into(),
+            ..Default::default()
+        };
         assert_eq!(
             select_model_for_provider("primalabs", &cfg),
             "primalabs-ai/Kimi-K3.1-Pro"
@@ -1660,7 +1685,10 @@ mod tests {
 
         cfg.llm_provider = "codex_cli".into();
         cfg.llm_model = "gpt-5.3-codex".into();
-        assert_eq!(select_model_for_provider("codex_cli", &cfg), "gpt-5.3-codex");
+        assert_eq!(
+            select_model_for_provider("codex_cli", &cfg),
+            "gpt-5.3-codex"
+        );
 
         cfg.llm_provider = "antigravity_cli".into();
         cfg.llm_model = "gemini-3.8-flash-high".into();
@@ -1672,7 +1700,10 @@ mod tests {
         // Legacy saved `gemini_cli` seamlessly routes through `antigravity_cli`
         cfg.llm_provider = "gemini_cli".into();
         cfg.llm_model = "default".into();
-        assert_eq!(select_model_for_provider("antigravity_cli", &cfg), "default");
+        assert_eq!(
+            select_model_for_provider("antigravity_cli", &cfg),
+            "default"
+        );
 
         cfg.llm_provider = "hybrid_auto".into();
         cfg.llm_model = "claude-sonnet-4-20250514".into();
@@ -1688,7 +1719,10 @@ mod tests {
             select_model_for_provider("codex_cli", &cfg),
             "gpt-5.3-codex"
         );
-        assert_eq!(select_model_for_provider("antigravity_cli", &cfg), "default");
+        assert_eq!(
+            select_model_for_provider("antigravity_cli", &cfg),
+            "default"
+        );
     }
 
     #[test]
@@ -1719,7 +1753,11 @@ mod tests {
         }
         or_items.push(serde_json::json!({ "id": "openrouter/auto" }));
         let or_list = parse_openrouter_models_json(&serde_json::json!({ "data": or_items }));
-        assert_eq!(or_list.len(), 86, "OpenRouter list must never truncate at 40");
+        assert_eq!(
+            or_list.len(),
+            86,
+            "OpenRouter list must never truncate at 40"
+        );
         assert_eq!(or_list[0], "openrouter/auto");
 
         let pl_json = serde_json::json!({
@@ -1731,7 +1769,10 @@ mod tests {
             ]
         });
         let pl_list = parse_primalabs_models_json(&pl_json);
-        assert_eq!(pl_list, vec!["primalabs-ai/active-1", "primalabs-ai/available-2"]);
+        assert_eq!(
+            pl_list,
+            vec!["primalabs-ai/active-1", "primalabs-ai/available-2"]
+        );
 
         let oai_json = serde_json::json!({
             "data": [

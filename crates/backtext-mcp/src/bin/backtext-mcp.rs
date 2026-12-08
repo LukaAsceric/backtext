@@ -23,7 +23,10 @@ fn parse_db_arg() -> PathBuf {
         .join("backtext.db")
 }
 
-fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<Option<Result<String, ()>>> {
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> io::Result<Option<Result<String, ()>>> {
     let mut buf = Vec::new();
     let mut limited = reader.take((max_bytes + 1) as u64);
     let n = limited.read_until(b'\n', &mut buf)?;

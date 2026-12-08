@@ -1,303 +1,569 @@
-    use super::*;
-    use crate::search::sanitize_fts_query;
-    use rusqlite::params;
+use super::*;
+use crate::search::sanitize_fts_query;
+use rusqlite::params;
 
-    #[test]
-    fn hybrid_search_finds_seeded_meeting_and_screenshare() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let hits = store
-            .search_hybrid("ScreenCaptureKit dHash Vision OCR", 10, None, None, None)
-            .unwrap();
-        assert!(!hits.is_empty());
-        assert!(hits.iter().any(|h| h.source_kind == "screenshare" || h.source_kind == "meeting"));
-    }
+#[test]
+fn hybrid_search_finds_seeded_meeting_and_screenshare() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let hits = store
+        .search_hybrid("ScreenCaptureKit dHash Vision OCR", 10, None, None, None)
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits
+        .iter()
+        .any(|h| h.source_kind == "screenshare" || h.source_kind == "meeting"));
+}
 
-    #[test]
-    fn voiceprint_matching_and_manual_learning_work() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let probe = embed_text_local_256("voiceprint::markus_klein_baritone_de_pitch_122hz");
-        let matched = store
-            .match_voiceprint(&probe, &["markus@kernwerk.dev".to_string()], 0.75)
-            .unwrap();
-        assert!(matched.is_some());
-        let (person, conf) = matched.unwrap();
-        assert_eq!(person.full_name, "Markus Klein");
-        assert!(conf > 0.90);
-    }
+#[test]
+fn voiceprint_matching_and_manual_learning_work() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let probe = embed_text_local_256("voiceprint::markus_klein_baritone_de_pitch_122hz");
+    let matched = store
+        .match_voiceprint(&probe, &["markus@kernwerk.dev".to_string()], 0.75)
+        .unwrap();
+    assert!(matched.is_some());
+    let (person, conf) = matched.unwrap();
+    assert_eq!(person.full_name, "Markus Klein");
+    assert!(conf > 0.90);
+}
 
-    #[test]
-    fn purge_recent_context_clears_recent_items_only() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let purged = store.purge_recent_context(25).unwrap();
-        assert!(purged >= 1);
-        let meetings = store.list_meetings().unwrap();
-        assert!(meetings.len() >= 2, "Meetings should remain intact when purging ambient snapshots");
-    }
+#[test]
+fn purge_recent_context_clears_recent_items_only() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let purged = store.purge_recent_context(25).unwrap();
+    assert!(purged >= 1);
+    let meetings = store.list_meetings().unwrap();
+    assert!(
+        meetings.len() >= 2,
+        "Meetings should remain intact when purging ambient snapshots"
+    );
+}
 
-    #[test]
-    fn sqlcipher_encrypts_database_at_rest_and_clears_demo_data() {
-        let dir = std::env::temp_dir().join(format!("backtext_sqlcipher_{}", uuid::Uuid::new_v4().simple()));
-        let db_path = dir.join("backtext.db");
-        {
-            let store = StorageEngine::open(&db_path).unwrap();
-            assert!(store.is_encrypted(), "Expected SQLCipher AES-256 encryption to be active");
-            assert!(store.has_demo_data().unwrap());
-            let removed = store.clear_demo_data().unwrap();
-            assert!(removed > 0);
-            assert!(!store.has_demo_data().unwrap());
-        }
-        // Raw file bytes on disk MUST NOT start with plaintext SQLite header
+#[test]
+fn sqlcipher_encrypts_database_at_rest_and_clears_demo_data() {
+    let dir = std::env::temp_dir().join(format!(
+        "backtext_sqlcipher_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db_path = dir.join("backtext.db");
+    {
+        let store = StorageEngine::open(&db_path).unwrap();
         assert!(
-            !file_is_plaintext_sqlite(&db_path),
-            "Encrypted SQLCipher DB should never expose plaintext SQLite header"
+            store.is_encrypted(),
+            "Expected SQLCipher AES-256 encryption to be active"
         );
-        // Reopening with persisted vault key succeeds transparently
-        let reopened = StorageEngine::open(&db_path).unwrap();
-        assert!(reopened.is_encrypted());
-        assert!(!reopened.has_demo_data().unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(store.has_demo_data().unwrap());
+        let removed = store.clear_demo_data().unwrap();
+        assert!(removed > 0);
+        assert!(!store.has_demo_data().unwrap());
     }
+    // Raw file bytes on disk MUST NOT start with plaintext SQLite header
+    assert!(
+        !file_is_plaintext_sqlite(&db_path),
+        "Encrypted SQLCipher DB should never expose plaintext SQLite header"
+    );
+    // Reopening with persisted vault key succeeds transparently
+    let reopened = StorageEngine::open(&db_path).unwrap();
+    assert!(reopened.is_encrypted());
+    assert!(!reopened.has_demo_data().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    #[test]
-    fn rename_delete_meeting_and_provider_keys_work() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let meetings = store.list_meetings().unwrap();
-        let first_id = meetings[0].id.clone();
+#[test]
+fn rename_delete_meeting_and_provider_keys_work() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let meetings = store.list_meetings().unwrap();
+    let first_id = meetings[0].id.clone();
 
-        store.update_meeting_title(&first_id, "Q4 Launch Sync").unwrap();
-        let renamed = store.get_meeting_detail(&first_id).unwrap().unwrap();
-        assert_eq!(renamed.meeting.title, "Q4 Launch Sync");
+    store
+        .update_meeting_title(&first_id, "Q4 Launch Sync")
+        .unwrap();
+    let renamed = store.get_meeting_detail(&first_id).unwrap().unwrap();
+    assert_eq!(renamed.meeting.title, "Q4 Launch Sync");
 
-        store.secrets().set_secret(secrets::KEY_OPENROUTER, "sk-or-test").unwrap();
-        store.secrets().set_secret(secrets::KEY_PRIMALABS, "pl-test-key").unwrap();
-        let mut cfg = store.get_ai_settings().unwrap();
-        assert!(cfg.openrouter_api_key_set);
-        assert!(cfg.primalabs_api_key_set);
-        cfg.hover_shortcut = "CommandOrControl+Shift+Space".into();
-        store.save_ai_settings(&cfg).unwrap();
-        assert_eq!(
-            store.get_ai_settings().unwrap().hover_shortcut,
-            "CommandOrControl+Shift+Space"
-        );
+    store
+        .secrets()
+        .set_secret(secrets::KEY_OPENROUTER, "sk-or-test")
+        .unwrap();
+    store
+        .secrets()
+        .set_secret(secrets::KEY_PRIMALABS, "pl-test-key")
+        .unwrap();
+    let mut cfg = store.get_ai_settings().unwrap();
+    assert!(cfg.openrouter_api_key_set);
+    assert!(cfg.primalabs_api_key_set);
+    cfg.hover_shortcut = "CommandOrControl+Shift+Space".into();
+    store.save_ai_settings(&cfg).unwrap();
+    assert_eq!(
+        store.get_ai_settings().unwrap().hover_shortcut,
+        "CommandOrControl+Shift+Space"
+    );
 
-        assert!(store.delete_meeting(&first_id).unwrap());
-        assert!(store.get_meeting_detail(&first_id).unwrap().is_none());
-    }
+    assert!(store.delete_meeting(&first_id).unwrap());
+    assert!(store.get_meeting_detail(&first_id).unwrap().is_none());
+}
 
-    #[test]
-    fn templates_folders_auto_series_and_dictation_history_work() {
-        let store = StorageEngine::open_in_memory().unwrap();
+#[test]
+fn templates_folders_auto_series_and_dictation_history_work() {
+    let store = StorageEngine::open_in_memory().unwrap();
 
-        // 7 built-in templates seeded automatically
-        let tpls = store.list_meeting_templates().unwrap();
-        assert!(tpls.len() >= 7);
-        assert!(tpls.iter().any(|t| t.id == "architecture"));
+    // 7 built-in templates seeded automatically
+    let tpls = store.list_meeting_templates().unwrap();
+    assert!(tpls.len() >= 7);
+    assert!(tpls.iter().any(|t| t.id == "architecture"));
 
-        // Custom template CRUD
-        let custom = MeetingTemplate {
-            id: "tpl_custom_qbr".into(),
-            name_de: "Kunden-QBR".into(),
-            name_en: "Customer QBR".into(),
-            description_de: "Quartalsreview".into(),
-            description_en: "Quarterly review".into(),
-            icon_key: "sparkles".into(),
-            sections_prompt: "### KPIs\n### Risiken\n### Action Items".into(),
-            is_builtin: false,
-            created_at: Utc::now(),
-        };
-        store.upsert_meeting_template(&custom).unwrap();
-        assert!(store.get_meeting_template("tpl_custom_qbr").unwrap().is_some());
-        store.update_meeting_template_id("mtg_arch_sync", "tpl_custom_qbr").unwrap();
-        let detail = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
-        assert_eq!(detail.meeting.template_id, "tpl_custom_qbr");
+    // Custom template CRUD
+    let custom = MeetingTemplate {
+        id: "tpl_custom_qbr".into(),
+        name_de: "Kunden-QBR".into(),
+        name_en: "Customer QBR".into(),
+        description_de: "Quartalsreview".into(),
+        description_en: "Quarterly review".into(),
+        icon_key: "sparkles".into(),
+        sections_prompt: "### KPIs\n### Risiken\n### Action Items".into(),
+        is_builtin: false,
+        created_at: Utc::now(),
+    };
+    store.upsert_meeting_template(&custom).unwrap();
+    assert!(store
+        .get_meeting_template("tpl_custom_qbr")
+        .unwrap()
+        .is_some());
+    store
+        .update_meeting_template_id("mtg_arch_sync", "tpl_custom_qbr")
+        .unwrap();
+    let detail = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+    assert_eq!(detail.meeting.template_id, "tpl_custom_qbr");
 
-        // Recurring series detection + auto-series folder linking
-        let expected_series_key = detail.meeting.series_key.clone().expect("series_key should be computed");
-        let meetings = store.list_meetings().unwrap();
-        let arch_series = meetings
-            .iter()
-            .filter(|m| m.series_key.as_deref() == Some(expected_series_key.as_str()))
-            .count();
-        assert!(arch_series >= 2, "Expected current + previous seeded meeting in recurring series");
+    // Recurring series detection + auto-series folder linking
+    let expected_series_key = detail
+        .meeting
+        .series_key
+        .clone()
+        .expect("series_key should be computed");
+    let meetings = store.list_meetings().unwrap();
+    let arch_series = meetings
+        .iter()
+        .filter(|m| m.series_key.as_deref() == Some(expected_series_key.as_str()))
+        .count();
+    assert!(
+        arch_series >= 2,
+        "Expected current + previous seeded meeting in recurring series"
+    );
 
-        let custom_folder = MeetingFolder {
-            id: "fld_series_test".into(),
-            name: "Architektur Serie".into(),
-            color: "#2F6B53".into(),
-            description: "Automatisch verknüpft".into(),
-            auto_series_keys: vec![],
-            created_at: Utc::now(),
-            meeting_count: 0,
-        };
-        store.upsert_meeting_folder(&custom_folder).unwrap();
-        let folders = store.add_series_auto_folder("fld_series_test", &expected_series_key).unwrap();
-        let linked = folders.iter().find(|f| f.id == "fld_series_test").unwrap();
-        assert!(linked.meeting_count >= 2);
+    let custom_folder = MeetingFolder {
+        id: "fld_series_test".into(),
+        name: "Architektur Serie".into(),
+        color: "#2F6B53".into(),
+        description: "Automatisch verknüpft".into(),
+        auto_series_keys: vec![],
+        created_at: Utc::now(),
+        meeting_count: 0,
+    };
+    store.upsert_meeting_folder(&custom_folder).unwrap();
+    let folders = store
+        .add_series_auto_folder("fld_series_test", &expected_series_key)
+        .unwrap();
+    let linked = folders.iter().find(|f| f.id == "fld_series_test").unwrap();
+    assert!(linked.meeting_count >= 2);
 
-        // Dictation history persistence
-        let entry = DictationEntry {
-            id: "dict_test_1".into(),
-            raw_text: "ähm test mit backtext".into(),
-            cleaned_text: "Test mit backtext.".into(),
-            target_app: "Slack".into(),
-            duration_ms: 2100,
-            pasted: true,
-            created_at: Utc::now(),
-        };
-        store.insert_dictation_entry(&entry).unwrap();
-        let hist = store.list_dictation_history(10).unwrap();
-        assert_eq!(hist.len(), 1);
-        assert_eq!(hist[0].cleaned_text, "Test mit backtext.");
-    }
+    // Dictation history persistence
+    let entry = DictationEntry {
+        id: "dict_test_1".into(),
+        raw_text: "ähm test mit backtext".into(),
+        cleaned_text: "Test mit backtext.".into(),
+        target_app: "Slack".into(),
+        duration_ms: 2100,
+        pasted: true,
+        created_at: Utc::now(),
+    };
+    store.insert_dictation_entry(&entry).unwrap();
+    let hist = store.list_dictation_history(10).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].cleaned_text, "Test mit backtext.");
+}
 
-    #[test]
-    fn expired_unrecorded_calendar_meetings_are_pruned_while_noted_and_future_stay() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let now = Utc::now();
+#[test]
+fn expired_unrecorded_calendar_meetings_are_pruned_while_noted_and_future_stay() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
 
-        // 1. Past calendar event with NO recording and NO notes -> MUST be pruned
+    // 1. Past calendar event with NO recording and NO notes -> MUST be pruned
+    store
+        .upsert_calendar_event_meeting(
+            "evt_past_empty",
+            "Past Unrecorded Sync",
+            now - chrono::Duration::hours(3),
+            Some(now - chrono::Duration::hours(2)),
+            "Zoom (Kalender)",
+            &[],
+        )
+        .unwrap();
+
+    // 2. Past calendar event WITH user notes -> MUST be preserved
+    store
+        .upsert_calendar_event_meeting(
+            "evt_past_noted",
+            "Past Noted Sync",
+            now - chrono::Duration::hours(3),
+            Some(now - chrono::Duration::hours(2)),
+            "Google Meet (Kalender)",
+            &[],
+        )
+        .unwrap();
+    let noted_id = store
+        .list_meetings()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.calendar_event_id.as_deref() == Some("evt_past_noted"))
+        .unwrap()
+        .id;
+    store
+        .update_meeting_user_notes(&noted_id, "- Wichtige eigene Notiz")
+        .unwrap();
+
+    // 3. Future calendar event -> MUST be preserved
+    store
+        .upsert_calendar_event_meeting(
+            "evt_future",
+            "Upcoming Sync",
+            now + chrono::Duration::hours(2),
+            Some(now + chrono::Duration::hours(3)),
+            "Microsoft Teams (Kalender)",
+            &[],
+        )
+        .unwrap();
+
+    let pruned = store
+        .prune_expired_unrecorded_calendar_meetings(15)
+        .unwrap();
+    assert_eq!(
+        pruned.len(),
+        1,
+        "Only the empty past calendar meeting should be pruned"
+    );
+
+    let remaining = store.list_meetings().unwrap();
+    assert!(!remaining
+        .iter()
+        .any(|m| m.calendar_event_id.as_deref() == Some("evt_past_empty")));
+    assert!(remaining
+        .iter()
+        .any(|m| m.calendar_event_id.as_deref() == Some("evt_past_noted")));
+    assert!(remaining
+        .iter()
+        .any(|m| m.calendar_event_id.as_deref() == Some("evt_future")));
+
+    // Verify learned preference deletion & demo cleanup
+    let pref = LearnedPreference {
+        id: "lp_custom_1".into(),
+        category: "Stil".into(),
+        fact_text: "Immer konkrete Next Steps am Ende nennen.".into(),
+        confidence: 1.0,
+        source_ref: Some("Manuell".into()),
+        is_active: true,
+        created_at: now,
+    };
+    store.upsert_learned_preference(&pref).unwrap();
+    assert!(store
+        .list_learned_preferences()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == "lp_custom_1"));
+    assert!(store.delete_learned_preference("lp_custom_1").unwrap());
+    assert!(!store
+        .list_learned_preferences()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == "lp_custom_1"));
+}
+
+#[test]
+fn meeting_note_revisions_record_restore_and_cascade_cleanly() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let detail = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+    assert!(
+        detail.note_revisions.len() >= 2,
+        "Demo meeting should start with seeded v1 & v2 revisions"
+    );
+    assert_eq!(detail.note_revisions[0].version_number, 2);
+    assert_eq!(detail.note_revisions[1].version_number, 1);
+    assert_eq!(
+        detail.note_revisions[0].provider_model,
+        "anthropic:claude-sonnet-4-20250514"
+    );
+    assert_eq!(
+        detail.note_revisions[1].provider_model,
+        "local_hybrid_synthesizer"
+    );
+
+    // Recording a new AI rewrite creates v3
+    let rev3 = store
+        .record_meeting_note_revision(
+            "mtg_arch_sync",
+            "### Kompakte Fassung\n- Fokus auf MCP < 10ms [01:44]",
+            "Kompakte Fassung",
+            "architecture",
+            "antigravity_cli:gemini-3.8-flash-high",
+            "rewrite",
+            Some("Kürze auf die 3 wichtigsten Fakten"),
+        )
+        .unwrap()
+        .expect("v3 should be created");
+    assert_eq!(rev3.version_number, 3);
+    assert_eq!(rev3.provider_model, "antigravity_cli:gemini-3.8-flash-high");
+
+    // Restoring v1 updates active enhanced_markdown AND creates non-destructive v4 restore revision
+    let v1_id = detail.note_revisions[1].id.clone();
+    let v1_md = detail.note_revisions[1].enhanced_markdown.clone();
+    let restored = store
+        .restore_meeting_note_revision("mtg_arch_sync", &v1_id)
+        .unwrap()
+        .expect("restore should return updated detail");
+    assert_eq!(restored.meeting.enhanced_markdown, v1_md);
+    assert_eq!(restored.note_revisions.len(), 4);
+    assert_eq!(restored.note_revisions[0].version_number, 4);
+    assert_eq!(restored.note_revisions[0].trigger_kind, "restore");
+    assert_eq!(
+        restored.note_revisions[0].trigger_note.as_deref(),
+        Some("Wiederhergestellt aus v1")
+    );
+
+    // Replacing system transcript segments preserves Mic (SELF) segments & updates system speakers
+    let new_sys_segs = vec![
+        TranscriptSegment {
+            id: "seg_diar_1".into(),
+            meeting_id: "mtg_arch_sync".into(),
+            speaker_label: "SPK_1".into(),
+            speaker_name: "Sprecher 1".into(),
+            person_id: None,
+            channel: AudioChannel::System,
+            start_ms: 1000,
+            end_ms: 5000,
+            text: "Hallo Holger, wie geht es dir?".into(),
+            confidence: 0.96,
+        },
+        TranscriptSegment {
+            id: "seg_diar_2".into(),
+            meeting_id: "mtg_arch_sync".into(),
+            speaker_label: "SPK_2".into(),
+            speaker_name: "Sprecher 2".into(),
+            person_id: None,
+            channel: AudioChannel::System,
+            start_ms: 5200,
+            end_ms: 9500,
+            text: "Wunderschönen guten Tag lieber Thomas!".into(),
+            confidence: 0.96,
+        },
+    ];
+    let new_remote_parts = vec![
+        MeetingParticipant {
+            speaker_label: "SPK_1".into(),
+            display_name: "Sprecher 1".into(),
+            person_id: None,
+            email: None,
+            is_self: false,
+            identification_source: IdentificationSource::UnidentifiedCluster,
+            confidence: 0.92,
+            talk_time_ms: 4000,
+        },
+        MeetingParticipant {
+            speaker_label: "SPK_2".into(),
+            display_name: "Sprecher 2".into(),
+            person_id: None,
+            email: None,
+            is_self: false,
+            identification_source: IdentificationSource::UnidentifiedCluster,
+            confidence: 0.92,
+            talk_time_ms: 4300,
+        },
+    ];
+    store
+        .replace_system_transcript_segments("mtg_arch_sync", &new_sys_segs, &new_remote_parts)
+        .unwrap();
+    let after_diar = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+    let sys_segs: Vec<_> = after_diar
+        .transcript
+        .iter()
+        .filter(|s| s.channel == AudioChannel::System)
+        .collect();
+    let mic_segs: Vec<_> = after_diar
+        .transcript
+        .iter()
+        .filter(|s| s.channel == AudioChannel::Microphone)
+        .collect();
+    assert_eq!(sys_segs.len(), 2);
+    assert!(!mic_segs.is_empty(), "SELF mic segments must be preserved");
+    assert!(after_diar
+        .meeting
+        .participants
+        .iter()
+        .any(|p| p.speaker_label == "SPK_2"));
+
+    // Deleting meeting cascades note revisions cleanly
+    assert!(store.delete_meeting("mtg_arch_sync").unwrap());
+    assert!(store
+        .list_meeting_note_revisions("mtg_arch_sync")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn neural_and_dsp_voiceprint_spaces_stay_isolated_and_upgrade_cleanly() {
+    let store = StorageEngine::open_in_memory().unwrap();
+
+    // Seeded Anna Weber starts with legacy `dsp_v1` voiceprint
+    let anna = store
+        .list_persons()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "per_anna")
+        .unwrap();
+    assert_eq!(anna.voiceprint_model, VOICEPRINT_MODEL_DSP);
+    assert!(anna.voiceprint_samples > 1);
+
+    let anna_dsp_vec = store
+        .list_person_voiceprints()
+        .unwrap()
+        .into_iter()
+        .find(|(p, _)| p.id == "per_anna")
+        .unwrap()
+        .1;
+
+    // 1. Strict isolation: querying with `wespeaker_v2` MUST NOT match Anna's legacy `dsp_v1` vector
+    //    even when passing the EXACT SAME raw vector!
+    let cross_hit = store
+        .match_voiceprint_for_model(&anna_dsp_vec, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.50)
+        .unwrap();
+    assert!(
+        cross_hit.is_none(),
+        "Neural probe must NEVER match a legacy dsp_v1 voiceprint"
+    );
+
+    // 2. Self voiceprint isolation & preservation across profile text edits
+    let mut self_neural = vec![0.0f32; EMBEDDING_DIM];
+    self_neural[3] = 0.8;
+    self_neural[11] = 0.6;
+    l2_normalize(&mut self_neural);
+    let prof_after = store
+        .save_self_voiceprint_embedding_with_model(&self_neural, VOICEPRINT_MODEL_NEURAL)
+        .unwrap();
+    assert_eq!(prof_after.self_voiceprint_model, VOICEPRINT_MODEL_NEURAL);
+    assert!(
         store
-            .upsert_calendar_event_meeting(
-                "evt_past_empty",
-                "Past Unrecorded Sync",
-                now - chrono::Duration::hours(3),
-                Some(now - chrono::Duration::hours(2)),
-                "Zoom (Kalender)",
-                &[],
-            )
-            .unwrap();
-
-        // 2. Past calendar event WITH user notes -> MUST be preserved
-        store
-            .upsert_calendar_event_meeting(
-                "evt_past_noted",
-                "Past Noted Sync",
-                now - chrono::Duration::hours(3),
-                Some(now - chrono::Duration::hours(2)),
-                "Google Meet (Kalender)",
-                &[],
-            )
-            .unwrap();
-        let noted_id = store
-            .list_meetings()
+            .match_self_voiceprint_for_model(&self_neural, VOICEPRINT_MODEL_DSP, 0.50)
             .unwrap()
-            .into_iter()
-            .find(|m| m.calendar_event_id.as_deref() == Some("evt_past_noted"))
-            .unwrap()
-            .id;
-        store
-            .update_meeting_user_notes(&noted_id, "- Wichtige eigene Notiz")
-            .unwrap();
+            .is_none(),
+        "DSP probe must NEVER match a neural self voiceprint"
+    );
+    assert!(store
+        .match_self_voiceprint_for_model(&self_neural, VOICEPRINT_MODEL_NEURAL, 0.60)
+        .unwrap()
+        .is_some());
 
-        // 3. Future calendar event -> MUST be preserved
-        store
-            .upsert_calendar_event_meeting(
-                "evt_future",
-                "Upcoming Sync",
-                now + chrono::Duration::hours(2),
-                Some(now + chrono::Duration::hours(3)),
-                "Microsoft Teams (Kalender)",
-                &[],
-            )
-            .unwrap();
+    // Simulate frontend `save_user_profile` edit where `self_voiceprint` is omitted (None)
+    let mut edited_prof = store.get_user_profile().unwrap();
+    edited_prof.self_voiceprint = None;
+    edited_prof.self_voiceprint_model = VOICEPRINT_MODEL_DSP.to_string(); // stale default from old client
+    edited_prof.role = "Principal Engineer".to_string();
+    store.save_user_profile(&edited_prof).unwrap();
+    let reloaded_prof = store.get_user_profile().unwrap();
+    assert_eq!(
+        reloaded_prof.self_voiceprint_model, VOICEPRINT_MODEL_NEURAL,
+        "Regular profile edits without new audio must preserve self_voiceprint_model"
+    );
 
-        let pruned = store.prune_expired_unrecorded_calendar_meetings(15).unwrap();
-        assert_eq!(pruned.len(), 1, "Only the empty past calendar meeting should be pruned");
+    // 3. Clean DSP -> Neural upgrade via persisted meeting participant neural centroid
+    let mut anna_neural = vec![0.0f32; EMBEDDING_DIM];
+    anna_neural[20] = 0.7;
+    anna_neural[42] = 0.7;
+    l2_normalize(&mut anna_neural);
+    store
+        .save_meeting_participant_voiceprint_with_model(
+            "mtg_arch_sync",
+            "SPK_2",
+            &anna_neural,
+            VOICEPRINT_MODEL_NEURAL,
+        )
+        .unwrap();
 
-        let remaining = store.list_meetings().unwrap();
-        assert!(!remaining.iter().any(|m| m.calendar_event_id.as_deref() == Some("evt_past_empty")));
-        assert!(remaining.iter().any(|m| m.calendar_event_id.as_deref() == Some("evt_past_noted")));
-        assert!(remaining.iter().any(|m| m.calendar_event_id.as_deref() == Some("evt_future")));
+    let upgraded = store
+        .assign_speaker_identity_with_model(
+            "mtg_arch_sync",
+            "SPK_2",
+            "Anna Weber",
+            Some("anna.weber@nordlicht.io"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(upgraded.voiceprint_model, VOICEPRINT_MODEL_NEURAL);
+    assert_eq!(
+        upgraded.voiceprint_samples, 1,
+        "Upgrading DSP -> Neural must replace rather than average incompatible vector spaces"
+    );
+    assert!(upgraded.voiceprint_confidence >= 0.90);
 
-        // Verify learned preference deletion & demo cleanup
-        let pref = LearnedPreference {
-            id: "lp_custom_1".into(),
-            category: "Stil".into(),
-            fact_text: "Immer konkrete Next Steps am Ende nennen.".into(),
-            confidence: 1.0,
-            source_ref: Some("Manuell".into()),
-            is_active: true,
-            created_at: now,
-        };
-        store.upsert_learned_preference(&pref).unwrap();
-        assert!(store.list_learned_preferences().unwrap().iter().any(|p| p.id == "lp_custom_1"));
-        assert!(store.delete_learned_preference("lp_custom_1").unwrap());
-        assert!(!store.list_learned_preferences().unwrap().iter().any(|p| p.id == "lp_custom_1"));
-    }
+    // 4. Existing Neural profile MUST NOT be downgraded if a fallback DSP vector arrives later
+    let after_dsp_fallback = store
+        .assign_speaker_identity_with_model(
+            "mtg_arch_sync",
+            "SPK_2",
+            "Anna Weber",
+            Some("anna.weber@nordlicht.io"),
+            Some((&anna_dsp_vec, VOICEPRINT_MODEL_DSP)),
+        )
+        .unwrap();
+    assert_eq!(
+        after_dsp_fallback.voiceprint_model, VOICEPRINT_MODEL_NEURAL,
+        "Fallback DSP vector must never downgrade an enrolled neural voiceprint"
+    );
+    assert_eq!(after_dsp_fallback.voiceprint_samples, 1);
 
-    #[test]
-    fn meeting_note_revisions_record_restore_and_cascade_cleanly() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let detail = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
-        assert!(
-            detail.note_revisions.len() >= 2,
-            "Demo meeting should start with seeded v1 & v2 revisions"
-        );
-        assert_eq!(detail.note_revisions[0].version_number, 2);
-        assert_eq!(detail.note_revisions[1].version_number, 1);
-        assert_eq!(detail.note_revisions[0].provider_model, "anthropic:claude-sonnet-4-20250514");
-        assert_eq!(detail.note_revisions[1].provider_model, "local_hybrid_synthesizer");
+    // 5. Neural matching works at calibrated 0.58 threshold & enforces 0.06 runner-up margin guard
+    let mut probe_anna = anna_neural.clone();
+    probe_anna[99] = 1.15; // pushes cosine similarity to ~0.65 (typical cross-mic WeSpeaker score)
+    l2_normalize(&mut probe_anna);
+    let sim_check = cosine_similarity(&probe_anna, &anna_neural);
+    assert!(sim_check > 0.58 && sim_check < 0.72, "sim={sim_check:.3}");
 
-        // Recording a new AI rewrite creates v3
-        let rev3 = store
-            .record_meeting_note_revision(
-                "mtg_arch_sync",
-                "### Kompakte Fassung\n- Fokus auf MCP < 10ms [01:44]",
-                "Kompakte Fassung",
-                "architecture",
-                "antigravity_cli:gemini-3.8-flash-high",
-                "rewrite",
-                Some("Kürze auf die 3 wichtigsten Fakten"),
-            )
-            .unwrap()
-            .expect("v3 should be created");
-        assert_eq!(rev3.version_number, 3);
-        assert_eq!(rev3.provider_model, "antigravity_cli:gemini-3.8-flash-high");
+    let matched = store
+        .match_voiceprint_for_model(&probe_anna, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.58)
+        .unwrap()
+        .expect("Neural WeSpeaker probe at ~0.65 must match Anna");
+    assert_eq!(matched.0.id, "per_anna");
+}
 
-        // Restoring v1 updates active enhanced_markdown AND creates non-destructive v4 restore revision
-        let v1_id = detail.note_revisions[1].id.clone();
-        let v1_md = detail.note_revisions[1].enhanced_markdown.clone();
-        let restored = store
-            .restore_meeting_note_revision("mtg_arch_sync", &v1_id)
-            .unwrap()
-            .expect("restore should return updated detail");
-        assert_eq!(restored.meeting.enhanced_markdown, v1_md);
-        assert_eq!(restored.note_revisions.len(), 4);
-        assert_eq!(restored.note_revisions[0].version_number, 4);
-        assert_eq!(restored.note_revisions[0].trigger_kind, "restore");
-        assert_eq!(
-            restored.note_revisions[0].trigger_note.as_deref(),
-            Some("Wiederhergestellt aus v1")
-        );
-
-        // Replacing system transcript segments preserves Mic (SELF) segments & updates system speakers
-        let new_sys_segs = vec![
-            TranscriptSegment {
-                id: "seg_diar_1".into(),
-                meeting_id: "mtg_arch_sync".into(),
-                speaker_label: "SPK_1".into(),
-                speaker_name: "Sprecher 1".into(),
+#[test]
+fn duplicate_speakers_auto_merge_on_same_person_and_explicit_merge() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+    let mid = "mtg_merge_speakers";
+    let meeting = Meeting {
+        id: mid.into(),
+        title: "Speaker Merge Test".into(),
+        calendar_event_id: None,
+        detected_app: "Microsoft Teams".into(),
+        project_tag: None,
+        started_at: now,
+        ended_at: Some(now + chrono::Duration::minutes(15)),
+        status: MeetingStatus::Completed,
+        template_id: "general".into(),
+        prep_brief: None,
+        raw_user_notes: String::new(),
+        executive_summary: String::new(),
+        enhanced_markdown: String::new(),
+        action_items: vec![],
+        participants: vec![
+            MeetingParticipant {
+                speaker_label: "SELF".into(),
+                display_name: "Luka (Ich)".into(),
                 person_id: None,
-                channel: AudioChannel::System,
-                start_ms: 1000,
-                end_ms: 5000,
-                text: "Hallo Holger, wie geht es dir?".into(),
-                confidence: 0.96,
+                email: None,
+                is_self: true,
+                identification_source: IdentificationSource::MicSelf,
+                confidence: 1.0,
+                talk_time_ms: 10_000,
             },
-            TranscriptSegment {
-                id: "seg_diar_2".into(),
-                meeting_id: "mtg_arch_sync".into(),
-                speaker_label: "SPK_2".into(),
-                speaker_name: "Sprecher 2".into(),
-                person_id: None,
-                channel: AudioChannel::System,
-                start_ms: 5200,
-                end_ms: 9500,
-                text: "Wunderschönen guten Tag lieber Thomas!".into(),
-                confidence: 0.96,
-            },
-        ];
-        let new_remote_parts = vec![
             MeetingParticipant {
                 speaker_label: "SPK_1".into(),
                 display_name: "Sprecher 1".into(),
@@ -305,8 +571,8 @@
                 email: None,
                 is_self: false,
                 identification_source: IdentificationSource::UnidentifiedCluster,
-                confidence: 0.92,
-                talk_time_ms: 4000,
+                confidence: 0.72,
+                talk_time_ms: 25_000,
             },
             MeetingParticipant {
                 speaker_label: "SPK_2".into(),
@@ -315,173 +581,158 @@
                 email: None,
                 is_self: false,
                 identification_source: IdentificationSource::UnidentifiedCluster,
-                confidence: 0.92,
-                talk_time_ms: 4300,
+                confidence: 0.70,
+                talk_time_ms: 15_000,
             },
-        ];
-        store
-            .replace_system_transcript_segments("mtg_arch_sync", &new_sys_segs, &new_remote_parts)
-            .unwrap();
-        let after_diar = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
-        let sys_segs: Vec<_> = after_diar
-            .transcript
-            .iter()
-            .filter(|s| s.channel == AudioChannel::System)
-            .collect();
-        let mic_segs: Vec<_> = after_diar
-            .transcript
-            .iter()
-            .filter(|s| s.channel == AudioChannel::Microphone)
-            .collect();
-        assert_eq!(sys_segs.len(), 2);
-        assert!(!mic_segs.is_empty(), "SELF mic segments must be preserved");
-        assert!(after_diar.meeting.participants.iter().any(|p| p.speaker_label == "SPK_2"));
+            MeetingParticipant {
+                speaker_label: "SPK_3".into(),
+                display_name: "Sprecher 3".into(),
+                person_id: None,
+                email: None,
+                is_self: false,
+                identification_source: IdentificationSource::UnidentifiedCluster,
+                confidence: 0.68,
+                talk_time_ms: 5_000,
+            },
+        ],
+        transcript_count: 0,
+        screenshare_count: 0,
+        duration_ms: Some(900_000),
+        folder_ids: vec![],
+        series_key: None,
+    };
+    store.save_meeting(&meeting).unwrap();
 
-        // Deleting meeting cascades note revisions cleanly
-        assert!(store.delete_meeting("mtg_arch_sync").unwrap());
-        assert!(store.list_meeting_note_revisions("mtg_arch_sync").unwrap().is_empty());
+    let mut vp1 = vec![0.0f32; EMBEDDING_DIM];
+    vp1[5] = 0.8;
+    vp1[12] = 0.6;
+    l2_normalize(&mut vp1);
+    let mut vp2 = vec![0.0f32; EMBEDDING_DIM];
+    vp2[5] = 0.6;
+    vp2[12] = 0.8;
+    l2_normalize(&mut vp2);
+    store
+        .save_meeting_participant_voiceprint_with_model(mid, "SPK_1", &vp1, VOICEPRINT_MODEL_NEURAL)
+        .unwrap();
+    store
+        .save_meeting_participant_voiceprint_with_model(mid, "SPK_2", &vp2, VOICEPRINT_MODEL_NEURAL)
+        .unwrap();
+
+    for (id, lbl, name, start, end) in [
+        ("s1", "SPK_1", "Sprecher 1", 0, 10_000),
+        ("s2", "SPK_2", "Sprecher 2", 11_000, 20_000),
+        ("s3", "SPK_3", "Sprecher 3", 21_000, 26_000),
+    ] {
+        store
+            .insert_transcript_segment(&TranscriptSegment {
+                id: id.into(),
+                meeting_id: mid.into(),
+                speaker_label: lbl.into(),
+                speaker_name: name.into(),
+                person_id: None,
+                channel: AudioChannel::System,
+                start_ms: start,
+                end_ms: end,
+                text: format!("Beitrag von {lbl}"),
+                confidence: 0.9,
+            })
+            .unwrap();
     }
 
-    #[test]
-    fn neural_and_dsp_voiceprint_spaces_stay_isolated_and_upgrade_cleanly() {
-        let store = StorageEngine::open_in_memory().unwrap();
+    // 1. Assign SPK_1 and SPK_2 to the same person -> must auto-merge into ONE participant + combined talk_time + 2 voiceprint samples!
+    let p1 = store
+        .assign_speaker_identity_with_model(
+            mid,
+            "SPK_1",
+            "Max Mustermann",
+            Some("max@firma.de"),
+            None,
+        )
+        .unwrap();
+    let p2 = store
+        .assign_speaker_identity_with_model(
+            mid,
+            "SPK_2",
+            "Max Mustermann",
+            Some("max@firma.de"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(p1.id, p2.id);
+    assert_eq!(p2.voiceprint_samples, 2);
 
-        // Seeded Anna Weber starts with legacy `dsp_v1` voiceprint
-        let anna = store
-            .list_persons()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == "per_anna")
-            .unwrap();
-        assert_eq!(anna.voiceprint_model, VOICEPRINT_MODEL_DSP);
-        assert!(anna.voiceprint_samples > 1);
+    let detail = store.get_meeting_detail(mid).unwrap().unwrap();
+    let max_parts: Vec<_> = detail
+        .meeting
+        .participants
+        .iter()
+        .filter(|p| p.person_id.as_deref() == Some(p1.id.as_str()))
+        .collect();
+    assert_eq!(
+        max_parts.len(),
+        1,
+        "Duplicate clusters for the same person must merge into 1 participant"
+    );
+    assert_eq!(max_parts[0].talk_time_ms, 40_000);
+    let max_segs: Vec<_> = detail
+        .transcript
+        .iter()
+        .filter(|s| s.speaker_label == max_parts[0].speaker_label)
+        .collect();
+    assert_eq!(max_segs.len(), 2);
+    assert!(max_segs.iter().all(|s| s.speaker_name == "Max Mustermann"));
 
-        let anna_dsp_vec = store
-            .list_person_voiceprints()
-            .unwrap()
-            .into_iter()
-            .find(|(p, _)| p.id == "per_anna")
-            .unwrap()
-            .1;
+    // 2. Explicitly merge SPK_3 into SELF -> updates segment to SELF and sums talk_time into SELF
+    let merged = store
+        .merge_meeting_speakers(mid, "SPK_3", "SELF")
+        .unwrap()
+        .unwrap();
+    assert!(!merged
+        .meeting
+        .participants
+        .iter()
+        .any(|p| p.speaker_label == "SPK_3"));
+    let self_part = merged
+        .meeting
+        .participants
+        .iter()
+        .find(|p| p.speaker_label == "SELF")
+        .unwrap();
+    assert_eq!(self_part.talk_time_ms, 15_000);
+    let s3 = merged.transcript.iter().find(|s| s.id == "s3").unwrap();
+    assert_eq!(s3.speaker_label, "SELF");
+}
 
-        // 1. Strict isolation: querying with `wespeaker_v2` MUST NOT match Anna's legacy `dsp_v1` vector
-        //    even when passing the EXACT SAME raw vector!
-        let cross_hit = store
-            .match_voiceprint_for_model(&anna_dsp_vec, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.50)
-            .unwrap();
-        assert!(
-            cross_hit.is_none(),
-            "Neural probe must NEVER match a legacy dsp_v1 voiceprint"
-        );
+#[test]
+fn legacy_local_whisper_settings_auto_migrate_to_local_nemotron() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let mut settings = AiProviderSettings::default();
+    assert_eq!(settings.stt_provider, "local_nemotron");
 
-        // 2. Self voiceprint isolation & preservation across profile text edits
-        let mut self_neural = vec![0.0f32; EMBEDDING_DIM];
-        self_neural[3] = 0.8;
-        self_neural[11] = 0.6;
-        l2_normalize(&mut self_neural);
-        let prof_after = store
-            .save_self_voiceprint_embedding_with_model(&self_neural, VOICEPRINT_MODEL_NEURAL)
-            .unwrap();
-        assert_eq!(prof_after.self_voiceprint_model, VOICEPRINT_MODEL_NEURAL);
-        assert!(
-            store
-                .match_self_voiceprint_for_model(&self_neural, VOICEPRINT_MODEL_DSP, 0.50)
-                .unwrap()
-                .is_none(),
-            "DSP probe must NEVER match a neural self voiceprint"
-        );
-        assert!(
-            store
-                .match_self_voiceprint_for_model(&self_neural, VOICEPRINT_MODEL_NEURAL, 0.60)
-                .unwrap()
-                .is_some()
-        );
+    settings.stt_provider = "local_whisper".into();
+    store.save_ai_settings(&settings).unwrap();
 
-        // Simulate frontend `save_user_profile` edit where `self_voiceprint` is omitted (None)
-        let mut edited_prof = store.get_user_profile().unwrap();
-        edited_prof.self_voiceprint = None;
-        edited_prof.self_voiceprint_model = VOICEPRINT_MODEL_DSP.to_string(); // stale default from old client
-        edited_prof.role = "Principal Engineer".to_string();
-        store.save_user_profile(&edited_prof).unwrap();
-        let reloaded_prof = store.get_user_profile().unwrap();
-        assert_eq!(
-            reloaded_prof.self_voiceprint_model, VOICEPRINT_MODEL_NEURAL,
-            "Regular profile edits without new audio must preserve self_voiceprint_model"
-        );
+    let loaded = store.get_ai_settings().unwrap();
+    assert_eq!(
+        loaded.stt_provider, "local_nemotron",
+        "Legacy local_whisper provider must transparently migrate to local_nemotron"
+    );
+}
 
-        // 3. Clean DSP -> Neural upgrade via persisted meeting participant neural centroid
-        let mut anna_neural = vec![0.0f32; EMBEDDING_DIM];
-        anna_neural[20] = 0.7;
-        anna_neural[42] = 0.7;
-        l2_normalize(&mut anna_neural);
-        store
-            .save_meeting_participant_voiceprint_with_model(
-                "mtg_arch_sync",
-                "SPK_2",
-                &anna_neural,
-                VOICEPRINT_MODEL_NEURAL,
-            )
-            .unwrap();
-
-        let upgraded = store
-            .assign_speaker_identity_with_model(
-                "mtg_arch_sync",
-                "SPK_2",
-                "Anna Weber",
-                Some("anna.weber@nordlicht.io"),
-                None,
-            )
-            .unwrap();
-        assert_eq!(upgraded.voiceprint_model, VOICEPRINT_MODEL_NEURAL);
-        assert_eq!(
-            upgraded.voiceprint_samples, 1,
-            "Upgrading DSP -> Neural must replace rather than average incompatible vector spaces"
-        );
-        assert!(upgraded.voiceprint_confidence >= 0.90);
-
-        // 4. Existing Neural profile MUST NOT be downgraded if a fallback DSP vector arrives later
-        let after_dsp_fallback = store
-            .assign_speaker_identity_with_model(
-                "mtg_arch_sync",
-                "SPK_2",
-                "Anna Weber",
-                Some("anna.weber@nordlicht.io"),
-                Some((&anna_dsp_vec, VOICEPRINT_MODEL_DSP)),
-            )
-            .unwrap();
-        assert_eq!(
-            after_dsp_fallback.voiceprint_model, VOICEPRINT_MODEL_NEURAL,
-            "Fallback DSP vector must never downgrade an enrolled neural voiceprint"
-        );
-        assert_eq!(after_dsp_fallback.voiceprint_samples, 1);
-
-        // 5. Neural matching works at calibrated 0.58 threshold & enforces 0.06 runner-up margin guard
-        let mut probe_anna = anna_neural.clone();
-        probe_anna[99] = 1.15; // pushes cosine similarity to ~0.65 (typical cross-mic WeSpeaker score)
-        l2_normalize(&mut probe_anna);
-        let sim_check = cosine_similarity(&probe_anna, &anna_neural);
-        assert!(sim_check > 0.58 && sim_check < 0.72, "sim={sim_check:.3}");
-
-        let matched = store
-            .match_voiceprint_for_model(&probe_anna, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.58)
-            .unwrap()
-            .expect("Neural WeSpeaker probe at ~0.65 must match Anna");
-        assert_eq!(matched.0.id, "per_anna");
-    }
-
-    #[test]
-    fn duplicate_speakers_auto_merge_on_same_person_and_explicit_merge() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let now = Utc::now();
-        let mid = "mtg_merge_speakers";
-        let meeting = Meeting {
+#[test]
+fn speaker_merge_undo_restores_segments_participants_and_person_voiceprint() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let mid = "mtg_undo_merge_test";
+    let now = Utc::now();
+    store
+        .save_meeting(&Meeting {
             id: mid.into(),
-            title: "Speaker Merge Test".into(),
+            title: "Undo Merge Test".into(),
             calendar_event_id: None,
             detected_app: "Microsoft Teams".into(),
             project_tag: None,
             started_at: now,
-            ended_at: Some(now + chrono::Duration::minutes(15)),
+            ended_at: None,
             status: MeetingStatus::Completed,
             template_id: "general".into(),
             prep_brief: None,
@@ -491,16 +742,6 @@
             action_items: vec![],
             participants: vec![
                 MeetingParticipant {
-                    speaker_label: "SELF".into(),
-                    display_name: "Luka (Ich)".into(),
-                    person_id: None,
-                    email: None,
-                    is_self: true,
-                    identification_source: IdentificationSource::MicSelf,
-                    confidence: 1.0,
-                    talk_time_ms: 10_000,
-                },
-                MeetingParticipant {
                     speaker_label: "SPK_1".into(),
                     display_name: "Sprecher 1".into(),
                     person_id: None,
@@ -508,7 +749,7 @@
                     is_self: false,
                     identification_source: IdentificationSource::UnidentifiedCluster,
                     confidence: 0.72,
-                    talk_time_ms: 25_000,
+                    talk_time_ms: 15_000,
                 },
                 MeetingParticipant {
                     speaker_label: "SPK_2".into(),
@@ -518,532 +759,393 @@
                     is_self: false,
                     identification_source: IdentificationSource::UnidentifiedCluster,
                     confidence: 0.70,
-                    talk_time_ms: 15_000,
-                },
-                MeetingParticipant {
-                    speaker_label: "SPK_3".into(),
-                    display_name: "Sprecher 3".into(),
-                    person_id: None,
-                    email: None,
-                    is_self: false,
-                    identification_source: IdentificationSource::UnidentifiedCluster,
-                    confidence: 0.68,
-                    talk_time_ms: 5_000,
+                    talk_time_ms: 12_000,
                 },
             ],
             transcript_count: 0,
             screenshare_count: 0,
-            duration_ms: Some(900_000),
             folder_ids: vec![],
             series_key: None,
-        };
-        store.save_meeting(&meeting).unwrap();
+            duration_ms: None,
+        })
+        .unwrap();
 
-        let mut vp1 = vec![0.0f32; EMBEDDING_DIM];
-        vp1[5] = 0.8;
-        vp1[12] = 0.6;
-        l2_normalize(&mut vp1);
-        let mut vp2 = vec![0.0f32; EMBEDDING_DIM];
-        vp2[5] = 0.6;
-        vp2[12] = 0.8;
-        l2_normalize(&mut vp2);
+    let mut vp1 = vec![0.0f32; EMBEDDING_DIM];
+    vp1[3] = 1.0;
+    let mut vp2 = vec![0.0f32; EMBEDDING_DIM];
+    vp2[44] = 1.0;
+    store
+        .save_meeting_participant_voiceprint_with_model(mid, "SPK_1", &vp1, VOICEPRINT_MODEL_NEURAL)
+        .unwrap();
+    store
+        .save_meeting_participant_voiceprint_with_model(mid, "SPK_2", &vp2, VOICEPRINT_MODEL_NEURAL)
+        .unwrap();
+
+    for (id, lbl, name, start, end) in [
+        ("u1", "SPK_1", "Sprecher 1", 0, 15_000),
+        ("u2", "SPK_2", "Sprecher 2", 16_000, 28_000),
+    ] {
         store
-            .save_meeting_participant_voiceprint_with_model(mid, "SPK_1", &vp1, VOICEPRINT_MODEL_NEURAL)
-            .unwrap();
-        store
-            .save_meeting_participant_voiceprint_with_model(mid, "SPK_2", &vp2, VOICEPRINT_MODEL_NEURAL)
-            .unwrap();
-
-        for (id, lbl, name, start, end) in [
-            ("s1", "SPK_1", "Sprecher 1", 0, 10_000),
-            ("s2", "SPK_2", "Sprecher 2", 11_000, 20_000),
-            ("s3", "SPK_3", "Sprecher 3", 21_000, 26_000),
-        ] {
-            store
-                .insert_transcript_segment(&TranscriptSegment {
-                    id: id.into(),
-                    meeting_id: mid.into(),
-                    speaker_label: lbl.into(),
-                    speaker_name: name.into(),
-                    person_id: None,
-                    channel: AudioChannel::System,
-                    start_ms: start,
-                    end_ms: end,
-                    text: format!("Beitrag von {lbl}"),
-                    confidence: 0.9,
-                })
-                .unwrap();
-        }
-
-        // 1. Assign SPK_1 and SPK_2 to the same person -> must auto-merge into ONE participant + combined talk_time + 2 voiceprint samples!
-        let p1 = store
-            .assign_speaker_identity_with_model(mid, "SPK_1", "Max Mustermann", Some("max@firma.de"), None)
-            .unwrap();
-        let p2 = store
-            .assign_speaker_identity_with_model(mid, "SPK_2", "Max Mustermann", Some("max@firma.de"), None)
-            .unwrap();
-        assert_eq!(p1.id, p2.id);
-        assert_eq!(p2.voiceprint_samples, 2);
-
-        let detail = store.get_meeting_detail(mid).unwrap().unwrap();
-        let max_parts: Vec<_> = detail
-            .meeting
-            .participants
-            .iter()
-            .filter(|p| p.person_id.as_deref() == Some(p1.id.as_str()))
-            .collect();
-        assert_eq!(max_parts.len(), 1, "Duplicate clusters for the same person must merge into 1 participant");
-        assert_eq!(max_parts[0].talk_time_ms, 40_000);
-        let max_segs: Vec<_> = detail
-            .transcript
-            .iter()
-            .filter(|s| s.speaker_label == max_parts[0].speaker_label)
-            .collect();
-        assert_eq!(max_segs.len(), 2);
-        assert!(max_segs.iter().all(|s| s.speaker_name == "Max Mustermann"));
-
-        // 2. Explicitly merge SPK_3 into SELF -> updates segment to SELF and sums talk_time into SELF
-        let merged = store.merge_meeting_speakers(mid, "SPK_3", "SELF").unwrap().unwrap();
-        assert!(!merged.meeting.participants.iter().any(|p| p.speaker_label == "SPK_3"));
-        let self_part = merged.meeting.participants.iter().find(|p| p.speaker_label == "SELF").unwrap();
-        assert_eq!(self_part.talk_time_ms, 15_000);
-        let s3 = merged.transcript.iter().find(|s| s.id == "s3").unwrap();
-        assert_eq!(s3.speaker_label, "SELF");
-    }
-
-    #[test]
-    fn legacy_local_whisper_settings_auto_migrate_to_local_nemotron() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let mut settings = AiProviderSettings::default();
-        assert_eq!(settings.stt_provider, "local_nemotron");
-
-        settings.stt_provider = "local_whisper".into();
-        store.save_ai_settings(&settings).unwrap();
-
-        let loaded = store.get_ai_settings().unwrap();
-        assert_eq!(
-            loaded.stt_provider, "local_nemotron",
-            "Legacy local_whisper provider must transparently migrate to local_nemotron"
-        );
-    }
-
-    #[test]
-    fn speaker_merge_undo_restores_segments_participants_and_person_voiceprint() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let mid = "mtg_undo_merge_test";
-        let now = Utc::now();
-        store
-            .save_meeting(&Meeting {
-                id: mid.into(),
-                title: "Undo Merge Test".into(),
-                calendar_event_id: None,
-                detected_app: "Microsoft Teams".into(),
-                project_tag: None,
-                started_at: now,
-                ended_at: None,
-                status: MeetingStatus::Completed,
-                template_id: "general".into(),
-                prep_brief: None,
-                raw_user_notes: String::new(),
-                executive_summary: String::new(),
-                enhanced_markdown: String::new(),
-                action_items: vec![],
-                participants: vec![
-                    MeetingParticipant {
-                        speaker_label: "SPK_1".into(),
-                        display_name: "Sprecher 1".into(),
-                        person_id: None,
-                        email: None,
-                        is_self: false,
-                        identification_source: IdentificationSource::UnidentifiedCluster,
-                        confidence: 0.72,
-                        talk_time_ms: 15_000,
-                    },
-                    MeetingParticipant {
-                        speaker_label: "SPK_2".into(),
-                        display_name: "Sprecher 2".into(),
-                        person_id: None,
-                        email: None,
-                        is_self: false,
-                        identification_source: IdentificationSource::UnidentifiedCluster,
-                        confidence: 0.70,
-                        talk_time_ms: 12_000,
-                    },
-                ],
-                transcript_count: 0,
-                screenshare_count: 0,
-                folder_ids: vec![],
-                series_key: None,
-                duration_ms: None,
+            .insert_transcript_segment(&TranscriptSegment {
+                id: id.into(),
+                meeting_id: mid.into(),
+                speaker_label: lbl.into(),
+                speaker_name: name.into(),
+                person_id: None,
+                channel: AudioChannel::System,
+                start_ms: start,
+                end_ms: end,
+                text: format!("Text von {lbl}"),
+                confidence: 0.92,
             })
             .unwrap();
+    }
 
-        let mut vp1 = vec![0.0f32; EMBEDDING_DIM];
-        vp1[3] = 1.0;
-        let mut vp2 = vec![0.0f32; EMBEDDING_DIM];
-        vp2[44] = 1.0;
-        store
-            .save_meeting_participant_voiceprint_with_model(mid, "SPK_1", &vp1, VOICEPRINT_MODEL_NEURAL)
-            .unwrap();
-        store
-            .save_meeting_participant_voiceprint_with_model(mid, "SPK_2", &vp2, VOICEPRINT_MODEL_NEURAL)
-            .unwrap();
+    // Assign SPK_1 to Clara -> Clara gets pure vp1 (1 sample)
+    let clara = store
+        .assign_speaker_identity_with_model(mid, "SPK_1", "Clara Test", Some("clara@test.de"), None)
+        .unwrap();
+    assert_eq!(clara.voiceprint_samples, 1);
 
-        for (id, lbl, name, start, end) in [
-            ("u1", "SPK_1", "Sprecher 1", 0, 15_000),
-            ("u2", "SPK_2", "Sprecher 2", 16_000, 28_000),
-        ] {
-            store
-                .insert_transcript_segment(&TranscriptSegment {
-                    id: id.into(),
-                    meeting_id: mid.into(),
-                    speaker_label: lbl.into(),
-                    speaker_name: name.into(),
-                    person_id: None,
-                    channel: AudioChannel::System,
-                    start_ms: start,
-                    end_ms: end,
-                    text: format!("Text von {lbl}"),
-                    confidence: 0.92,
-                })
-                .unwrap();
-        }
+    // Accidentally merge SPK_2 (different voice vp2!) into SPK_1 (Clara)
+    let merged = store
+        .merge_meeting_speakers(mid, "SPK_2", "SPK_1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.meeting.participants.len(), 1);
+    assert_eq!(merged.speaker_merges.len(), 1);
+    assert_eq!(merged.speaker_merges[0].source_label, "SPK_2");
+    assert_eq!(merged.speaker_merges[0].segment_count, 1);
+    let clara_contaminated = store
+        .list_persons()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == clara.id)
+        .unwrap();
+    assert_eq!(clara_contaminated.voiceprint_samples, 2);
 
-        // Assign SPK_1 to Clara -> Clara gets pure vp1 (1 sample)
-        let clara = store
-            .assign_speaker_identity_with_model(mid, "SPK_1", "Clara Test", Some("clara@test.de"), None)
-            .unwrap();
-        assert_eq!(clara.voiceprint_samples, 1);
+    // Undo merge -> restores SPK_2, segment u2, talk_time_ms, AND Clara's clean 1-sample voiceprint!
+    let merge_id = merged.speaker_merges[0].id.clone();
+    let restored = store.undo_speaker_merge(mid, &merge_id).unwrap().unwrap();
+    assert!(restored.speaker_merges.is_empty());
+    assert_eq!(restored.meeting.participants.len(), 2);
+    let p2 = restored
+        .meeting
+        .participants
+        .iter()
+        .find(|p| p.speaker_label == "SPK_2")
+        .expect("SPK_2 must be restored");
+    assert_eq!(p2.talk_time_ms, 12_000);
+    let seg_u2 = restored.transcript.iter().find(|s| s.id == "u2").unwrap();
+    assert_eq!(seg_u2.speaker_label, "SPK_2");
+    assert_eq!(seg_u2.speaker_name, "Sprecher 2");
 
-        // Accidentally merge SPK_2 (different voice vp2!) into SPK_1 (Clara)
-        let merged = store.merge_meeting_speakers(mid, "SPK_2", "SPK_1").unwrap().unwrap();
-        assert_eq!(merged.meeting.participants.len(), 1);
-        assert_eq!(merged.speaker_merges.len(), 1);
-        assert_eq!(merged.speaker_merges[0].source_label, "SPK_2");
-        assert_eq!(merged.speaker_merges[0].segment_count, 1);
-        let clara_contaminated = store
-            .list_persons()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == clara.id)
-            .unwrap();
-        assert_eq!(clara_contaminated.voiceprint_samples, 2);
+    let clara_restored = store
+        .list_persons()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == clara.id)
+        .unwrap();
+    assert_eq!(
+        clara_restored.voiceprint_samples, 1,
+        "Person voiceprint samples must be restored to pre-merge state"
+    );
+    let (clara_vp_after, _) = store
+        .list_person_voiceprints()
+        .unwrap()
+        .into_iter()
+        .find(|(p, _)| p.id == clara.id)
+        .map(|(p, v)| (v, p))
+        .unwrap();
+    assert!(
+        cosine_similarity(&clara_vp_after, &vp1) > 0.99,
+        "Restored voiceprint must match pure pre-merge vp1"
+    );
 
-        // Undo merge -> restores SPK_2, segment u2, talk_time_ms, AND Clara's clean 1-sample voiceprint!
-        let merge_id = merged.speaker_merges[0].id.clone();
-        let restored = store.undo_speaker_merge(mid, &merge_id).unwrap().unwrap();
-        assert!(restored.speaker_merges.is_empty());
-        assert_eq!(restored.meeting.participants.len(), 2);
-        let p2 = restored
-            .meeting
-            .participants
-            .iter()
-            .find(|p| p.speaker_label == "SPK_2")
-            .expect("SPK_2 must be restored");
-        assert_eq!(p2.talk_time_ms, 12_000);
-        let seg_u2 = restored.transcript.iter().find(|s| s.id == "u2").unwrap();
-        assert_eq!(seg_u2.speaker_label, "SPK_2");
-        assert_eq!(seg_u2.speaker_name, "Sprecher 2");
-
-        let clara_restored = store
-            .list_persons()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == clara.id)
-            .unwrap();
-        assert_eq!(
-            clara_restored.voiceprint_samples, 1,
-            "Person voiceprint samples must be restored to pre-merge state"
-        );
-        let (clara_vp_after, _) = store
+    // Reset person voiceprint -> clears only voiceprint, keeps contact & meeting link!
+    let after_reset = store.reset_person_voiceprint(&clara.id).unwrap().unwrap();
+    assert_eq!(after_reset.full_name, "Clara Test");
+    assert_eq!(after_reset.email.as_deref(), Some("clara@test.de"));
+    assert_eq!(after_reset.voiceprint_samples, 0);
+    assert_eq!(after_reset.voiceprint_confidence, 0.0);
+    assert!(
+        !store
             .list_person_voiceprints()
             .unwrap()
-            .into_iter()
-            .find(|(p, _)| p.id == clara.id)
-            .map(|(p, v)| (v, p))
-            .unwrap();
-        assert!(
-            cosine_similarity(&clara_vp_after, &vp1) > 0.99,
-            "Restored voiceprint must match pure pre-merge vp1"
-        );
+            .iter()
+            .any(|(p, _)| p.id == clara.id),
+        "Reset person must no longer appear in active voiceprints"
+    );
+}
 
-        // Reset person voiceprint -> clears only voiceprint, keeps contact & meeting link!
-        let after_reset = store.reset_person_voiceprint(&clara.id).unwrap().unwrap();
-        assert_eq!(after_reset.full_name, "Clara Test");
-        assert_eq!(after_reset.email.as_deref(), Some("clara@test.de"));
-        assert_eq!(after_reset.voiceprint_samples, 0);
-        assert_eq!(after_reset.voiceprint_confidence, 0.0);
-        assert!(
-            !store
-                .list_person_voiceprints()
-                .unwrap()
-                .iter()
-                .any(|(p, _)| p.id == clara.id),
-            "Reset person must no longer appear in active voiceprints"
-        );
-    }
+#[test]
+fn reassign_single_transcript_segment_preserves_other_segments_and_voiceprints() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let mid = "mtg_reassign_seg_test";
+    let now = Utc::now();
+    store
+        .save_meeting(&Meeting {
+            id: mid.into(),
+            title: "Segment Reassign Test".into(),
+            calendar_event_id: None,
+            detected_app: "Zoom".into(),
+            project_tag: None,
+            started_at: now,
+            ended_at: None,
+            status: MeetingStatus::Completed,
+            template_id: "general".into(),
+            prep_brief: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![MeetingParticipant {
+                speaker_label: "SPK_1".into(),
+                display_name: "Sprecher 1".into(),
+                person_id: None,
+                email: None,
+                is_self: false,
+                identification_source: IdentificationSource::UnidentifiedCluster,
+                confidence: 0.75,
+                talk_time_ms: 20_000,
+            }],
+            transcript_count: 0,
+            screenshare_count: 0,
+            folder_ids: vec![],
+            series_key: None,
+            duration_ms: None,
+        })
+        .unwrap();
 
-    #[test]
-    fn reassign_single_transcript_segment_preserves_other_segments_and_voiceprints() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let mid = "mtg_reassign_seg_test";
-        let now = Utc::now();
+    for (id, start, end) in [("seg_a", 0, 10_000), ("seg_b", 11_000, 21_000)] {
         store
-            .save_meeting(&Meeting {
-                id: mid.into(),
-                title: "Segment Reassign Test".into(),
-                calendar_event_id: None,
-                detected_app: "Zoom".into(),
-                project_tag: None,
-                started_at: now,
-                ended_at: None,
-                status: MeetingStatus::Completed,
-                template_id: "general".into(),
-                prep_brief: None,
-                raw_user_notes: String::new(),
-                executive_summary: String::new(),
-                enhanced_markdown: String::new(),
-                action_items: vec![],
-                participants: vec![MeetingParticipant {
-                    speaker_label: "SPK_1".into(),
-                    display_name: "Sprecher 1".into(),
-                    person_id: None,
-                    email: None,
-                    is_self: false,
-                    identification_source: IdentificationSource::UnidentifiedCluster,
-                    confidence: 0.75,
-                    talk_time_ms: 20_000,
-                }],
-                transcript_count: 0,
-                screenshare_count: 0,
-                folder_ids: vec![],
-                series_key: None,
-                duration_ms: None,
+            .insert_transcript_segment(&TranscriptSegment {
+                id: id.into(),
+                meeting_id: mid.into(),
+                speaker_label: "SPK_1".into(),
+                speaker_name: "Sprecher 1".into(),
+                person_id: None,
+                channel: AudioChannel::System,
+                start_ms: start,
+                end_ms: end,
+                text: format!("Abschnitt {id}"),
+                confidence: 0.9,
             })
             .unwrap();
-
-        for (id, start, end) in [("seg_a", 0, 10_000), ("seg_b", 11_000, 21_000)] {
-            store
-                .insert_transcript_segment(&TranscriptSegment {
-                    id: id.into(),
-                    meeting_id: mid.into(),
-                    speaker_label: "SPK_1".into(),
-                    speaker_name: "Sprecher 1".into(),
-                    person_id: None,
-                    channel: AudioChannel::System,
-                    start_ms: start,
-                    end_ms: end,
-                    text: format!("Abschnitt {id}"),
-                    confidence: 0.9,
-                })
-                .unwrap();
-        }
-
-        // Move ONLY seg_b to "Jonas Berg" -> seg_a stays SPK_1, Jonas gets 0 voiceprint samples & 10s talk time!
-        let updated = store
-            .reassign_transcript_segments_speaker(
-                mid,
-                &["seg_b".to_string()],
-                Some("Jonas Berg"),
-                Some("jonas@firma.de"),
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-
-        let seg_a = updated.transcript.iter().find(|s| s.id == "seg_a").unwrap();
-        let seg_b = updated.transcript.iter().find(|s| s.id == "seg_b").unwrap();
-        assert_eq!(seg_a.speaker_label, "SPK_1");
-        assert_eq!(seg_b.speaker_name, "Jonas Berg");
-        assert_ne!(seg_b.speaker_label, "SPK_1");
-
-        let spk1 = updated
-            .meeting
-            .participants
-            .iter()
-            .find(|p| p.speaker_label == "SPK_1")
-            .unwrap();
-        let jonas_part = updated
-            .meeting
-            .participants
-            .iter()
-            .find(|p| p.display_name == "Jonas Berg")
-            .unwrap();
-        assert_eq!(spk1.talk_time_ms, 10_000);
-        assert_eq!(jonas_part.talk_time_ms, 10_000);
-
-        let jonas_person = store
-            .list_persons()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.full_name == "Jonas Berg")
-            .unwrap();
-        assert_eq!(
-            jonas_person.voiceprint_samples, 0,
-            "Single-segment reassignment must not contaminate voiceprints"
-        );
     }
 
-    #[test]
-    fn search_hybrid_finds_older_fts_match_past_500_newer_docs() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let old_ts = Utc::now() - Duration::days(30);
+    // Move ONLY seg_b to "Jonas Berg" -> seg_a stays SPK_1, Jonas gets 0 voiceprint samples & 10s talk time!
+    let updated = store
+        .reassign_transcript_segments_speaker(
+            mid,
+            &["seg_b".to_string()],
+            Some("Jonas Berg"),
+            Some("jonas@firma.de"),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+    let seg_a = updated.transcript.iter().find(|s| s.id == "seg_a").unwrap();
+    let seg_b = updated.transcript.iter().find(|s| s.id == "seg_b").unwrap();
+    assert_eq!(seg_a.speaker_label, "SPK_1");
+    assert_eq!(seg_b.speaker_name, "Jonas Berg");
+    assert_ne!(seg_b.speaker_label, "SPK_1");
+
+    let spk1 = updated
+        .meeting
+        .participants
+        .iter()
+        .find(|p| p.speaker_label == "SPK_1")
+        .unwrap();
+    let jonas_part = updated
+        .meeting
+        .participants
+        .iter()
+        .find(|p| p.display_name == "Jonas Berg")
+        .unwrap();
+    assert_eq!(spk1.talk_time_ms, 10_000);
+    assert_eq!(jonas_part.talk_time_ms, 10_000);
+
+    let jonas_person = store
+        .list_persons()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.full_name == "Jonas Berg")
+        .unwrap();
+    assert_eq!(
+        jonas_person.voiceprint_samples, 0,
+        "Single-segment reassignment must not contaminate voiceprints"
+    );
+}
+
+#[test]
+fn search_hybrid_finds_older_fts_match_past_500_newer_docs() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let old_ts = Utc::now() - Duration::days(30);
+    store
+        .index_memory_document(
+            "episode:old_needle",
+            "episode",
+            "Quantum Zebra Architecture Note",
+            "Unique phrase quantumzebra9942 lives in an older episode.",
+            "Unique phrase quantumzebra9942",
+            old_ts,
+            Some("backtext"),
+            &serde_json::json!({}),
+        )
+        .unwrap();
+
+    let now = Utc::now();
+    for i in 0..520 {
         store
             .index_memory_document(
-                "episode:old_needle",
-                "episode",
-                "Quantum Zebra Architecture Note",
-                "Unique phrase quantumzebra9942 lives in an older episode.",
-                "Unique phrase quantumzebra9942",
-                old_ts,
-                Some("backtext"),
+                &format!("snapshot:filler_{i}"),
+                "screen_context",
+                &format!("Routine status window {i}"),
+                "Routine status update without target keyword.",
+                "Routine status",
+                now + Duration::seconds(i),
+                None,
                 &serde_json::json!({}),
             )
             .unwrap();
-
-        let now = Utc::now();
-        for i in 0..520 {
-            store
-                .index_memory_document(
-                    &format!("snapshot:filler_{i}"),
-                    "screen_context",
-                    &format!("Routine status window {i}"),
-                    "Routine status update without target keyword.",
-                    "Routine status",
-                    now + Duration::seconds(i),
-                    None,
-                    &serde_json::json!({}),
-                )
-                .unwrap();
-        }
-
-        let hits = store
-            .search_hybrid("quantumzebra9942", 10, None, None, None)
-            .unwrap();
-        assert!(
-            hits.iter().any(|h| h.id == "episode:old_needle"),
-            "FTS join must surface older matching doc even when >500 newer docs exist"
-        );
     }
 
-    #[test]
-    fn purge_older_than_days_removes_expired_data_and_search_docs() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        let old_ts = Utc::now() - Duration::days(45);
-        let fresh_ts = Utc::now() - Duration::days(2);
+    let hits = store
+        .search_hybrid("quantumzebra9942", 10, None, None, None)
+        .unwrap();
+    assert!(
+        hits.iter().any(|h| h.id == "episode:old_needle"),
+        "FTS join must surface older matching doc even when >500 newer docs exist"
+    );
+}
 
-        store
-            .insert_context_snapshot(&ContextSnapshot {
-                id: "snap_old".into(),
-                captured_at: old_ts,
-                app_bundle_id: "com.apple.Safari".into(),
-                app_name: "Safari".into(),
-                window_title: "Old window".into(),
-                browser_url: None,
-                dwell_ms: 4000,
-                dhash_hex: "1111111111111111".into(),
-                extracted_text: "ExpiredSnapshotNeedle991".into(),
-                extraction_method: ExtractionMethod::Accessibility,
-                relevance_score: 0.7,
-                project_tag: None,
-                redacted_secrets_count: 0,
-                episode_id: None,
-            })
-            .unwrap();
-        store
-            .insert_context_snapshot(&ContextSnapshot {
-                id: "snap_fresh".into(),
-                captured_at: fresh_ts,
-                app_bundle_id: "com.apple.Safari".into(),
-                app_name: "Safari".into(),
-                window_title: "Fresh window".into(),
-                browser_url: None,
-                dwell_ms: 4000,
-                dhash_hex: "2222222222222222".into(),
-                extracted_text: "FreshSnapshotNeedle992".into(),
-                extraction_method: ExtractionMethod::Accessibility,
-                relevance_score: 0.7,
-                project_tag: None,
-                redacted_secrets_count: 0,
-                episode_id: None,
-            })
-            .unwrap();
-        store
-            .insert_dictation_entry(&DictationEntry {
-                id: "dict_old".into(),
-                raw_text: "old dictation".into(),
-                cleaned_text: "old dictation".into(),
-                target_app: "Notes".into(),
-                duration_ms: 1000,
-                pasted: true,
-                created_at: old_ts,
-            })
-            .unwrap();
-        store
-            .record_mcp_audit(&McpAuditEntry {
-                id: "aud_old".into(),
-                client_name: "test".into(),
-                transport: "stdio".into(),
-                tool_name: "get_live_context".into(),
-                query_summary: "old".into(),
-                items_returned: 1,
-                duration_ms: 1,
-                allowed: true,
-                created_at: old_ts,
-            })
-            .unwrap();
+#[test]
+fn purge_older_than_days_removes_expired_data_and_search_docs() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let old_ts = Utc::now() - Duration::days(45);
+    let fresh_ts = Utc::now() - Duration::days(2);
 
-        let deleted = store.purge_older_than_days(30).unwrap();
-        assert!(deleted >= 3, "Expected old snapshot, dictation, and audit rows deleted");
-        assert!(store.purge_older_than_days(0).unwrap() == 0);
+    store
+        .insert_context_snapshot(&ContextSnapshot {
+            id: "snap_old".into(),
+            captured_at: old_ts,
+            app_bundle_id: "com.apple.Safari".into(),
+            app_name: "Safari".into(),
+            window_title: "Old window".into(),
+            browser_url: None,
+            dwell_ms: 4000,
+            dhash_hex: "1111111111111111".into(),
+            extracted_text: "ExpiredSnapshotNeedle991".into(),
+            extraction_method: ExtractionMethod::Accessibility,
+            relevance_score: 0.7,
+            project_tag: None,
+            redacted_secrets_count: 0,
+            episode_id: None,
+        })
+        .unwrap();
+    store
+        .insert_context_snapshot(&ContextSnapshot {
+            id: "snap_fresh".into(),
+            captured_at: fresh_ts,
+            app_bundle_id: "com.apple.Safari".into(),
+            app_name: "Safari".into(),
+            window_title: "Fresh window".into(),
+            browser_url: None,
+            dwell_ms: 4000,
+            dhash_hex: "2222222222222222".into(),
+            extracted_text: "FreshSnapshotNeedle992".into(),
+            extraction_method: ExtractionMethod::Accessibility,
+            relevance_score: 0.7,
+            project_tag: None,
+            redacted_secrets_count: 0,
+            episode_id: None,
+        })
+        .unwrap();
+    store
+        .insert_dictation_entry(&DictationEntry {
+            id: "dict_old".into(),
+            raw_text: "old dictation".into(),
+            cleaned_text: "old dictation".into(),
+            target_app: "Notes".into(),
+            duration_ms: 1000,
+            pasted: true,
+            created_at: old_ts,
+        })
+        .unwrap();
+    store
+        .record_mcp_audit(&McpAuditEntry {
+            id: "aud_old".into(),
+            client_name: "test".into(),
+            transport: "stdio".into(),
+            tool_name: "get_live_context".into(),
+            query_summary: "old".into(),
+            items_returned: 1,
+            duration_ms: 1,
+            allowed: true,
+            created_at: old_ts,
+        })
+        .unwrap();
 
-        let old_hits = store
-            .search_hybrid("ExpiredSnapshotNeedle991", 5, None, None, None)
-            .unwrap();
-        assert!(old_hits.iter().all(|h| h.id != "snapshot:snap_old"));
-        let fresh_hits = store
-            .search_hybrid("FreshSnapshotNeedle992", 5, None, None, None)
-            .unwrap();
-        assert!(fresh_hits.iter().any(|h| h.id == "snapshot:snap_fresh"));
-        assert!(store.list_mcp_audit_logs(10).unwrap().iter().all(|a| a.id != "aud_old"));
-        assert!(store.list_dictation_history(10).unwrap().iter().all(|d| d.id != "dict_old"));
-    }
+    let deleted = store.purge_older_than_days(30).unwrap();
+    assert!(
+        deleted >= 3,
+        "Expected old snapshot, dictation, and audit rows deleted"
+    );
+    assert!(store.purge_older_than_days(0).unwrap() == 0);
 
-    #[test]
-    fn corrupt_mcp_policy_fails_closed() {
-        let store = StorageEngine::open_in_memory().unwrap();
-        {
-            let conn = store.conn.lock();
-            conn.execute(
+    let old_hits = store
+        .search_hybrid("ExpiredSnapshotNeedle991", 5, None, None, None)
+        .unwrap();
+    assert!(old_hits.iter().all(|h| h.id != "snapshot:snap_old"));
+    let fresh_hits = store
+        .search_hybrid("FreshSnapshotNeedle992", 5, None, None, None)
+        .unwrap();
+    assert!(fresh_hits.iter().any(|h| h.id == "snapshot:snap_fresh"));
+    assert!(store
+        .list_mcp_audit_logs(10)
+        .unwrap()
+        .iter()
+        .all(|a| a.id != "aud_old"));
+    assert!(store
+        .list_dictation_history(10)
+        .unwrap()
+        .iter()
+        .all(|d| d.id != "dict_old"));
+}
+
+#[test]
+fn corrupt_mcp_policy_fails_closed() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    {
+        let conn = store.conn.lock();
+        conn.execute(
                 "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('mcp_policy', '{corrupt json', ?1)
                  ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
                 params![Utc::now().to_rfc3339()],
             )
             .unwrap();
-        }
-        let policy = store.get_mcp_policy().unwrap();
-        assert!(!policy.enabled);
-        assert!(!policy.allow_live_context);
-        assert!(!policy.allow_raw_transcripts);
-        assert!(!policy.allow_agent_writeback);
     }
+    let policy = store.get_mcp_policy().unwrap();
+    assert!(!policy.enabled);
+    assert!(!policy.allow_live_context);
+    assert!(!policy.allow_raw_transcripts);
+    assert!(!policy.allow_agent_writeback);
+}
 
-    #[test]
-    fn sanitize_fts_query_handles_operators_and_punctuation_safely() {
-        let sanitized = sanitize_fts_query("-- foo \"bar\" OR baz");
-        assert!(sanitized.contains("\"foo\""));
-        assert!(sanitized.contains("\"bar\""));
-        assert!(sanitized.contains("\"baz\""));
-        assert!(!sanitized.contains("--"));
+#[test]
+fn sanitize_fts_query_handles_operators_and_punctuation_safely() {
+    let sanitized = sanitize_fts_query("-- foo \"bar\" OR baz");
+    assert!(sanitized.contains("\"foo\""));
+    assert!(sanitized.contains("\"bar\""));
+    assert!(sanitized.contains("\"baz\""));
+    assert!(!sanitized.contains("--"));
 
-        let store = StorageEngine::open_in_memory().unwrap();
-        // Must execute without raising an FTS5 syntax error
-        let _ = store
-            .search_hybrid("-- foo \"bar\" OR baz ) ( * :", 10, None, None, None)
-            .unwrap();
-    }
-
-
-
-
+    let store = StorageEngine::open_in_memory().unwrap();
+    // Must execute without raising an FTS5 syntax error
+    let _ = store
+        .search_hybrid("-- foo \"bar\" OR baz ) ( * :", 10, None, None, None)
+        .unwrap();
+}

@@ -179,9 +179,10 @@ impl StorageEngine {
                         }
                     }
                     Err(e) => {
-                        result
-                            .warnings
-                            .push(format!("{}: ZIP konnte nicht entpackt werden ({e})", file.name));
+                        result.warnings.push(format!(
+                            "{}: ZIP konnte nicht entpackt werden ({e})",
+                            file.name
+                        ));
                     }
                 }
             } else {
@@ -191,30 +192,25 @@ impl StorageEngine {
                     match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
                         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                         Err(e) => {
-                            result
-                                .warnings
-                                .push(format!("{}: Datei konnte nicht dekodiert werden ({e})", file.name));
+                            result.warnings.push(format!(
+                                "{}: Datei konnte nicht dekodiert werden ({e})",
+                                file.name
+                            ));
                             continue;
                         }
                     }
                 } else {
                     continue;
                 };
-                parse_single_text_file(
-                    &file.name,
-                    &text,
-                    None,
-                    &mut parsed,
-                    &mut result.warnings,
-                );
+                parse_single_text_file(&file.name, &text, None, &mut parsed, &mut result.warnings);
             }
         }
 
         if parsed.is_empty() {
             if result.warnings.is_empty() {
-                result
-                    .warnings
-                    .push("Keine Granola-Meetings in den ausgewählten Dateien gefunden.".to_string());
+                result.warnings.push(
+                    "Keine Granola-Meetings in den ausgewählten Dateien gefunden.".to_string(),
+                );
             }
             on_progress(GranolaImportProgressUpdate {
                 stage: "done".into(),
@@ -483,7 +479,11 @@ impl StorageEngine {
 
                 linked_person_ids.insert(person.id.clone());
                 let label = format!("GRN_P{}", idx + 1);
-                let mapping = (label.clone(), person.full_name.clone(), Some(person.id.clone()));
+                let mapping = (
+                    label.clone(),
+                    person.full_name.clone(),
+                    Some(person.id.clone()),
+                );
                 speaker_person_map.insert(name_low.clone(), mapping.clone());
                 if let Some(ref e_low) = email_low {
                     speaker_person_map.insert(e_low.clone(), mapping.clone());
@@ -599,47 +599,48 @@ impl StorageEngine {
                         spk_clean.to_string()
                     };
                     let key = display.to_lowercase();
-                    let (lbl, canon_name, pid) =
-                        if let Some(existing) = extra_speaker_labels.get(&key) {
-                            existing.clone()
-                        } else {
-                            let matched_dir_person =
-                                if !is_generic_remote && !looks_like_generic_speaker_tag(&display) {
-                                    person_by_name.get(&key).cloned()
-                                } else {
-                                    None
-                                };
-                            let next_lbl = format!("SPK_{}", extra_speaker_labels.len() + 1);
-                            let (canon, pid, email, src) = if let Some(dp) = matched_dir_person {
-                                linked_person_ids.insert(dp.id.clone());
-                                (
-                                    dp.full_name,
-                                    Some(dp.id),
-                                    dp.email,
-                                    IdentificationSource::CalendarPrior,
-                                )
+                    let (lbl, canon_name, pid) = if let Some(existing) =
+                        extra_speaker_labels.get(&key)
+                    {
+                        existing.clone()
+                    } else {
+                        let matched_dir_person =
+                            if !is_generic_remote && !looks_like_generic_speaker_tag(&display) {
+                                person_by_name.get(&key).cloned()
                             } else {
-                                (
-                                    display.clone(),
-                                    None,
-                                    None,
-                                    IdentificationSource::UnidentifiedCluster,
-                                )
+                                None
                             };
-                            let entry = (next_lbl.clone(), canon.clone(), pid.clone());
-                            extra_speaker_labels.insert(key, entry.clone());
-                            participants.push(MeetingParticipant {
-                                speaker_label: next_lbl,
-                                display_name: canon,
-                                person_id: pid,
-                                email,
-                                is_self: false,
-                                identification_source: src,
-                                confidence: 0.85,
-                                talk_time_ms: 0,
-                            });
-                            entry
+                        let next_lbl = format!("SPK_{}", extra_speaker_labels.len() + 1);
+                        let (canon, pid, email, src) = if let Some(dp) = matched_dir_person {
+                            linked_person_ids.insert(dp.id.clone());
+                            (
+                                dp.full_name,
+                                Some(dp.id),
+                                dp.email,
+                                IdentificationSource::CalendarPrior,
+                            )
+                        } else {
+                            (
+                                display.clone(),
+                                None,
+                                None,
+                                IdentificationSource::UnidentifiedCluster,
+                            )
                         };
+                        let entry = (next_lbl.clone(), canon.clone(), pid.clone());
+                        extra_speaker_labels.insert(key, entry.clone());
+                        participants.push(MeetingParticipant {
+                            speaker_label: next_lbl,
+                            display_name: canon,
+                            person_id: pid,
+                            email,
+                            is_self: false,
+                            identification_source: src,
+                            confidence: 0.85,
+                            talk_time_ms: 0,
+                        });
+                        entry
+                    };
                     (lbl, canon_name, pid, AudioChannel::System)
                 };
 
@@ -682,7 +683,11 @@ impl StorageEngine {
             let duration_ms = ended_at
                 .and_then(|e| {
                     let diff = (e - item.started_at).num_milliseconds();
-                    if diff > 0 { Some(diff as u64) } else { None }
+                    if diff > 0 {
+                        Some(diff as u64)
+                    } else {
+                        None
+                    }
                 })
                 .or(max_seg_ms);
 
@@ -744,11 +749,7 @@ impl StorageEngine {
                 imported_segments: result.imported_segments,
                 current_title: Some(item.title),
                 progress_pct: pct,
-                message: format!(
-                    "Importiere Meeting {} / {}…",
-                    item_idx + 1,
-                    total_meetings
-                ),
+                message: format!("Importiere Meeting {} / {}…", item_idx + 1, total_meetings),
             });
         }
 
@@ -765,7 +766,11 @@ impl StorageEngine {
             message: format!(
                 "{} Meeting{} erfolgreich importiert.",
                 result.imported_meetings,
-                if result.imported_meetings == 1 { "" } else { "s" }
+                if result.imported_meetings == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             ),
         });
         Ok(result)
@@ -1002,10 +1007,11 @@ fn parse_duration_hint_ms(raw: &str, col_name: &str) -> Option<u64> {
         return Some(ms);
     }
     let cleaned = s.replace(',', ".");
-    let num: f64 = cleaned
-        .split_whitespace()
-        .next()
-        .and_then(|tok| tok.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.').parse().ok())?;
+    let num: f64 = cleaned.split_whitespace().next().and_then(|tok| {
+        tok.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+            .parse()
+            .ok()
+    })?;
     if num <= 0.0 {
         return None;
     }
@@ -1051,9 +1057,9 @@ fn parse_granola_csv(content: &str) -> Vec<ParsedGranolaMeeting> {
     };
 
     let find_col_contains = |needle: &str, exclude: &[&str]| -> Option<usize> {
-        headers.iter().position(|h| {
-            h.contains(needle) && !exclude.iter().any(|ex| h.contains(ex))
-        })
+        headers
+            .iter()
+            .position(|h| h.contains(needle) && !exclude.iter().any(|ex| h.contains(ex)))
     };
 
     let idx_id = find_col(&[
@@ -1212,7 +1218,8 @@ fn parse_granola_csv(content: &str) -> Vec<ParsedGranolaMeeting> {
         };
 
         let raw_notes = strip_granola_footer(&normalize_maybe_html_or_prosemirror(&get(idx_notes)));
-        let enhanced = strip_granola_footer(&normalize_maybe_html_or_prosemirror(&get(idx_summary)));
+        let enhanced =
+            strip_granola_footer(&normalize_maybe_html_or_prosemirror(&get(idx_summary)));
         let transcript_raw = get(idx_transcript);
         let raw_title = get(idx_title);
 
@@ -1297,21 +1304,21 @@ fn parse_granola_json(content: &str) -> Result<Vec<ParsedGranolaMeeting>> {
     let root: Value = serde_json::from_str(content)?;
 
     // Case A: Granola desktop cache-v3.json / cache-v4.json (double-encoded `"cache"` string)
-    let state_opt: Option<Value> = if let Some(cache_str) = root.get("cache").and_then(|v| v.as_str())
-    {
-        serde_json::from_str::<Value>(cache_str)
-            .ok()
-            .and_then(|inner| inner.get("state").cloned().or(Some(inner)))
-    } else if let Some(cache_obj) = root.get("cache").and_then(|v| v.as_object()) {
-        cache_obj
-            .get("state")
-            .cloned()
-            .or_else(|| Some(Value::Object(cache_obj.clone())))
-    } else if root.get("state").is_some() {
-        root.get("state").cloned()
-    } else {
-        None
-    };
+    let state_opt: Option<Value> =
+        if let Some(cache_str) = root.get("cache").and_then(|v| v.as_str()) {
+            serde_json::from_str::<Value>(cache_str)
+                .ok()
+                .and_then(|inner| inner.get("state").cloned().or(Some(inner)))
+        } else if let Some(cache_obj) = root.get("cache").and_then(|v| v.as_object()) {
+            cache_obj
+                .get("state")
+                .cloned()
+                .or_else(|| Some(Value::Object(cache_obj.clone())))
+        } else if root.get("state").is_some() {
+            root.get("state").cloned()
+        } else {
+            None
+        };
 
     if let Some(state) = state_opt {
         if let Some(docs_val) = state.get("documents") {
@@ -1383,11 +1390,7 @@ fn parse_granola_cache_state(state: &Value, docs_val: &Value) -> Vec<ParsedGrano
     let mut out = Vec::new();
     if let Some(docs_obj) = docs_val.as_object() {
         for (doc_id, doc) in docs_obj {
-            if doc
-                .get("deleted_at")
-                .map(|v| !v.is_null())
-                .unwrap_or(false)
-            {
+            if doc.get("deleted_at").map(|v| !v.is_null()).unwrap_or(false) {
                 continue;
             }
             let tr = transcripts_map.and_then(|m| m.get(doc_id));
@@ -1699,7 +1702,11 @@ fn push_json_attendee(out: &mut Vec<ParsedAttendee>, val: &Value) {
         out.extend(parse_attendees_string(s));
         return;
     }
-    if val.get("resource").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if val
+        .get("resource")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         return;
     }
     let email = val
@@ -1720,14 +1727,24 @@ fn push_json_attendee(out: &mut Vec<ParsedAttendee>, val: &Value) {
     }
 
     let details_person = val.get("details").and_then(|d| d.get("person"));
-    let composed_given_family = details_person
-        .and_then(|p| p.get("name"))
-        .and_then(|n| {
-            let given = n.get("givenName").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let family = n.get("familyName").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let full = format!("{given} {family}").trim().to_string();
-            if full.is_empty() { None } else { Some(full) }
-        });
+    let composed_given_family = details_person.and_then(|p| p.get("name")).and_then(|n| {
+        let given = n
+            .get("givenName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let family = n
+            .get("familyName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let full = format!("{given} {family}").trim().to_string();
+        if full.is_empty() {
+            None
+        } else {
+            Some(full)
+        }
+    });
 
     let name = val
         .get("name")
@@ -1754,7 +1771,10 @@ fn push_json_attendee(out: &mut Vec<ParsedAttendee>, val: &Value) {
 
     let company = val
         .get("company")
-        .and_then(|v| v.as_str().or_else(|| v.get("name").and_then(|n| n.as_str())))
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("name").and_then(|n| n.as_str()))
+        })
         .or_else(|| {
             val.get("details")
                 .and_then(|d| d.get("company"))
@@ -1825,7 +1845,9 @@ fn dedup_attendees(list: &mut Vec<ParsedAttendee>) {
     *list = merged;
 }
 
-fn parse_json_transcript_value_with_origin(val: &Value) -> (Vec<ParsedSegment>, Option<DateTime<Utc>>) {
+fn parse_json_transcript_value_with_origin(
+    val: &Value,
+) -> (Vec<ParsedSegment>, Option<DateTime<Utc>>) {
     if let Some(s) = val.as_str() {
         return parse_transcript_with_origin_dt(s);
     }
@@ -1907,13 +1929,14 @@ fn parse_json_transcript_value_with_origin(val: &Value) -> (Vec<ParsedSegment>, 
                     .filter(|s| !s.is_empty())
             });
 
-        let spk_low = explicit_speaker
-            .as_deref()
-            .unwrap_or("")
-            .to_lowercase();
-        let channel = if matches!(source.as_str(), "microphone" | "mic" | "me" | "local" | "user")
-            || matches!(spk_low.as_str(), "me" | "ich" | "you" | "microphone" | "mic")
-        {
+        let spk_low = explicit_speaker.as_deref().unwrap_or("").to_lowercase();
+        let channel = if matches!(
+            source.as_str(),
+            "microphone" | "mic" | "me" | "local" | "user"
+        ) || matches!(
+            spk_low.as_str(),
+            "me" | "ich" | "you" | "microphone" | "mic"
+        ) {
             AudioChannel::Microphone
         } else {
             AudioChannel::System
@@ -2004,7 +2027,12 @@ fn extract_rich_content_to_markdown(val: &Value) -> String {
     String::new()
 }
 
-fn render_prosemirror_node(node: &Value, out: &mut String, indent: usize, ordered_idx: Option<usize>) {
+fn render_prosemirror_node(
+    node: &Value,
+    out: &mut String,
+    indent: usize,
+    ordered_idx: Option<usize>,
+) {
     let ntype = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let children = node.get("content").and_then(|v| v.as_array());
 
@@ -2196,7 +2224,12 @@ fn normalize_maybe_html_or_prosemirror(raw: &str) -> String {
         }
     }
     // Lightweight HTML -> Markdown conversion for Granola panel original_content
-    if trimmed.contains("<p") || trimmed.contains("<li") || trimmed.contains("<h1") || trimmed.contains("<h2") || trimmed.contains("<h3") {
+    if trimmed.contains("<p")
+        || trimmed.contains("<li")
+        || trimmed.contains("<h1")
+        || trimmed.contains("<h2")
+        || trimmed.contains("<h3")
+    {
         return simple_html_to_markdown(trimmed);
     }
     trimmed.to_string()
@@ -2361,7 +2394,10 @@ fn parse_granola_markdown(filename: &str, content: &str) -> Option<ParsedGranola
     for key in ["folders", "folder", "lists", "tags"] {
         if let Some(items) = list_fields.get(key) {
             for item in items {
-                if !item.is_empty() && !folders.iter().any(|f: &String| f.eq_ignore_ascii_case(item))
+                if !item.is_empty()
+                    && !folders
+                        .iter()
+                        .any(|f: &String| f.eq_ignore_ascii_case(item))
                 {
                     folders.push(item.clone());
                 }
@@ -2459,10 +2495,10 @@ fn parse_granola_markdown(filename: &str, content: &str) -> Option<ParsedGranola
 
 fn strip_yaml_quotes(s: &str) -> String {
     let t = s.trim();
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        if t.len() >= 2 {
-            return t[1..t.len() - 1].trim().to_string();
-        }
+    if ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+        && t.len() >= 2
+    {
+        return t[1..t.len() - 1].trim().to_string();
     }
     t.to_string()
 }
@@ -2508,7 +2544,9 @@ fn parse_transcript_with_origin_dt(raw: &str) -> (Vec<ParsedSegment>, Option<Dat
         if let Some((ts_ms, rest)) = strip_leading_timestamp(l) {
             parsed_ts = Some(ts_ms);
             l = rest
-                .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == '|')
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == '|'
+                })
                 .trim();
         } else if let Some((dt, rest)) = strip_leading_iso_timestamp(l) {
             let ms = dt.timestamp_millis();
@@ -2518,7 +2556,9 @@ fn parse_transcript_with_origin_dt(raw: &str) -> (Vec<ParsedSegment>, Option<Dat
             let base = *base_origin_ms.get_or_insert(ms);
             parsed_ts = Some((ms - base).max(0) as u64);
             l = rest
-                .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == '|')
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || c == '-' || c == '–' || c == '—' || c == '|'
+                })
                 .trim();
         }
 
@@ -2692,7 +2732,8 @@ fn is_plausible_speaker_name(s: &str) -> bool {
         return false;
     }
     // Speaker labels rarely exceed 5 words or end with sentence punctuation
-    if t.split_whitespace().count() > 5 || t.ends_with('.') || t.ends_with('?') || t.ends_with('!') {
+    if t.split_whitespace().count() > 5 || t.ends_with('.') || t.ends_with('?') || t.ends_with('!')
+    {
         return false;
     }
     t.chars().any(|c| c.is_alphabetic())
@@ -2854,7 +2895,11 @@ fn parse_attendees_string(raw: &str) -> Vec<ParsedAttendee> {
                     };
                     out.push(ParsedAttendee {
                         name: final_name,
-                        email: if email.contains('@') { Some(email) } else { None },
+                        email: if email.contains('@') {
+                            Some(email)
+                        } else {
+                            None
+                        },
                         company: None,
                         role: None,
                     });
@@ -2912,8 +2957,11 @@ fn parse_folder_list_string(raw: &str) -> Vec<String> {
             return arr
                 .iter()
                 .filter_map(|v| {
-                    v.as_str()
-                        .or_else(|| v.get("title").or_else(|| v.get("name")).and_then(|n| n.as_str()))
+                    v.as_str().or_else(|| {
+                        v.get("title")
+                            .or_else(|| v.get("name"))
+                            .and_then(|n| n.as_str())
+                    })
                 })
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -3165,7 +3213,8 @@ fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
         if pos + 46 + name_len > bytes.len() {
             break;
         }
-        let entry_name = String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len]).into_owned();
+        let entry_name =
+            String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len]).into_owned();
         pos += 46 + name_len + extra_len + comment_len;
 
         // Skip directories, macOS AppleDouble resource forks, and non-text binaries before inflating
@@ -3213,13 +3262,15 @@ fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
         let decoded = match method {
             0 => {
                 if raw_slice.len() > MAX_ENTRY_UNCOMPRESSED_BYTES {
-                    anyhow::bail!("ZIP-Eintrag '{entry_name}' überschreitet das Größenlimit von 25 MiB");
+                    anyhow::bail!(
+                        "ZIP-Eintrag '{entry_name}' überschreitet das Größenlimit von 25 MiB"
+                    );
                 }
                 raw_slice.to_vec()
             }
             8 => {
-                let mut dec = DeflateDecoder::new(raw_slice)
-                    .take((MAX_ENTRY_UNCOMPRESSED_BYTES + 1) as u64);
+                let mut dec =
+                    DeflateDecoder::new(raw_slice).take((MAX_ENTRY_UNCOMPRESSED_BYTES + 1) as u64);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out).map_err(|err| {
                     anyhow::anyhow!("Fehler beim Entpacken von '{entry_name}': {err}")
@@ -3237,7 +3288,9 @@ fn extract_zip_text_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> {
         total_uncompressed = total_uncompressed
             .checked_add(decoded.len())
             .filter(|&tot| tot <= MAX_TOTAL_UNCOMPRESSED_BYTES)
-            .ok_or_else(|| anyhow::anyhow!("Entpacktes ZIP-Archiv überschreitet Gesamtlimit von 200 MiB"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("Entpacktes ZIP-Archiv überschreitet Gesamtlimit von 200 MiB")
+            })?;
 
         let mut crc = flate2::Crc::new();
         crc.update(&decoded);
@@ -3336,7 +3389,9 @@ mod tests {
             content_base64: None,
         };
 
-        let first = storage.import_granola_files(&[file.clone()], None).unwrap();
+        let first = storage
+            .import_granola_files(std::slice::from_ref(&file), None)
+            .unwrap();
         assert_eq!(first.imported_meetings, 1);
         assert_eq!(first.skipped_duplicates, 0);
         assert_eq!(first.imported_segments, 2);
@@ -3429,7 +3484,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(detail.meeting.title, "Design Critique: Privacy Shield");
-        assert!(detail.meeting.raw_user_notes.contains("Keep controls simple"));
+        assert!(detail
+            .meeting
+            .raw_user_notes
+            .contains("Keep controls simple"));
         assert!(detail
             .meeting
             .enhanced_markdown
@@ -3512,8 +3570,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(detail.meeting.title, "Enterprise Kickoff");
-        assert_eq!(detail.meeting.started_at.format("%Y-%m-%d %H:%M").to_string(), "2025-12-03 14:30");
-        assert!(!detail.meeting.enhanced_markdown.contains("notes.granola.ai"));
+        assert_eq!(
+            detail
+                .meeting
+                .started_at
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2025-12-03 14:30"
+        );
+        assert!(!detail
+            .meeting
+            .enhanced_markdown
+            .contains("notes.granola.ai"));
 
         // Verify multi-speaker attribution including continuation line & first-name matching!
         assert_eq!(detail.transcript[0].speaker_name, "Sarah Lindner");
@@ -3523,13 +3591,19 @@ mod tests {
         assert_eq!(detail.transcript[3].start_ms, 25_000);
 
         let persons = storage.list_persons().unwrap();
-        let sarah = persons.iter().find(|p| p.full_name == "Sarah Lindner").unwrap();
+        let sarah = persons
+            .iter()
+            .find(|p| p.full_name == "Sarah Lindner")
+            .unwrap();
         assert_eq!(sarah.company.as_deref(), Some("Velox GmbH"));
         assert_eq!(sarah.role_notes, "VP Product");
 
         // Verify fast indexed delete_meeting cleans up meeting, transcript & search index
         assert!(storage.delete_meeting(&detail.meeting.id).unwrap());
-        assert!(storage.get_meeting_detail(&detail.meeting.id).unwrap().is_none());
+        assert!(storage
+            .get_meeting_detail(&detail.meeting.id)
+            .unwrap()
+            .is_none());
         let hits = storage
             .search_hybrid("Enterprise Kickoff", 10, None, None, None)
             .unwrap();
@@ -3586,13 +3660,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(detail.meeting.title, "1:1 Luka / Clara");
-        assert_eq!(detail.meeting.started_at.format("%Y-%m-%d %H:%M").to_string(), "2026-05-15 09:00");
+        assert_eq!(
+            detail
+                .meeting
+                .started_at
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2026-05-15 09:00"
+        );
         assert_eq!(detail.meeting.duration_ms, Some(45 * 60 * 1000));
         // 1:1 system utterance attributed to Clara Hoffmann instead of phantom "Sprecher 1"
         assert_eq!(detail.transcript[0].speaker_name, "Clara Hoffmann");
         assert_eq!(detail.transcript[1].channel, AudioChannel::Microphone);
         // Conference room resource was filtered out
-        assert!(!detail.meeting.participants.iter().any(|p| p.display_name.contains("Room 4A")));
+        assert!(!detail
+            .meeting
+            .participants
+            .iter()
+            .any(|p| p.display_name.contains("Room 4A")));
         // Built-in detailed template is present
         let templates = storage.list_meeting_templates().unwrap();
         assert!(templates.iter().any(|t| t.id == "detailed"));
@@ -3653,7 +3738,10 @@ mod tests {
     fn folder_hint_rejects_traversal_and_drive_prefixes() {
         assert_eq!(folder_hint_from_zip_path("notes/../secret/file.md"), None);
         assert_eq!(folder_hint_from_zip_path("C:\\evil\\file.md"), None);
-        assert_eq!(folder_hint_from_zip_path("granola-export/Product\\meeting.md"), Some("Product".to_string()));
+        assert_eq!(
+            folder_hint_from_zip_path("granola-export/Product\\meeting.md"),
+            Some("Product".to_string())
+        );
         assert_eq!(folder_hint_from_zip_path("./meeting.md"), None);
     }
 

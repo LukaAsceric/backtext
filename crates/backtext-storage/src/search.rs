@@ -15,7 +15,9 @@ pub(crate) fn encode_f32_vec(vec: &[f32]) -> Vec<u8> {
 
 pub(crate) fn decode_f32_vec(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
 }
@@ -225,7 +227,8 @@ pub(crate) fn delete_memory_docs_in_conn(conn: &Connection, doc_ids: &[String]) 
     }
     let mut legacy_missing: Vec<&str> = Vec::new();
     {
-        let mut sel_rid = conn.prepare_cached("SELECT fts_rowid FROM memory_vectors WHERE doc_id = ?1")?;
+        let mut sel_rid =
+            conn.prepare_cached("SELECT fts_rowid FROM memory_vectors WHERE doc_id = ?1")?;
         let mut del_fts_rid = conn.prepare_cached("DELETE FROM memory_fts WHERE rowid = ?1")?;
         let mut del_vec = conn.prepare_cached("DELETE FROM memory_vectors WHERE doc_id = ?1")?;
 
@@ -263,6 +266,7 @@ impl StorageEngine {
     // Indexing Helper (Hybrid FTS5 + 256-dim Vector Index)
     // -------------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn index_memory_document(
         &self,
         doc_id: &str,
@@ -304,12 +308,14 @@ impl StorageEngine {
         use rusqlite::types::Value as SqlValue;
 
         let limit = limit.clamp(1, 50);
-        let cutoff_iso = max_age_days
-            .map(|days| (Utc::now() - Duration::days(days as i64)).to_rfc3339());
+        let cutoff_iso =
+            max_age_days.map(|days| (Utc::now() - Duration::days(days as i64)).to_rfc3339());
         let query_vec = embed_text_local_256(query);
         let fts_query = sanitize_fts_query(query);
 
-        let sf_clean = source_filter.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let sf_clean = source_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
         let pf_clean = project_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let mut filter_clauses: Vec<String> = Vec::new();
@@ -320,7 +326,10 @@ impl StorageEngine {
         }
         if let Some(pf) = pf_clean {
             filter_vals.push(SqlValue::Text(pf.to_lowercase()));
-            filter_clauses.push(format!("LOWER(COALESCE(v.project_tag, '')) = ?{}", filter_vals.len()));
+            filter_clauses.push(format!(
+                "LOWER(COALESCE(v.project_tag, '')) = ?{}",
+                filter_vals.len()
+            ));
         }
         if let Some(ref cutoff) = cutoff_iso {
             filter_vals.push(SqlValue::Text(cutoff.clone()));
@@ -355,8 +364,10 @@ impl StorageEngine {
             );
             let mut all_params = filter_vals.clone();
             all_params.push(SqlValue::Text(fts_query));
-            let param_refs: Vec<&dyn rusqlite::ToSql> =
-                all_params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            let param_refs: Vec<&dyn rusqlite::ToSql> = all_params
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
 
             let mut stmt = conn.prepare(&fts_sql)?;
             let fts_rows = stmt.query_map(param_refs.as_slice(), |row| {
@@ -373,7 +384,8 @@ impl StorageEngine {
             })?;
 
             for (rank_idx, row) in fts_rows.enumerate() {
-                let (doc_id, source_kind, title, snippet, ts_str, project_tag, meta_str, blob) = row?;
+                let (doc_id, source_kind, title, snippet, ts_str, project_tag, meta_str, blob) =
+                    row?;
                 let score = 1.0 / (40.0 + (rank_idx as f32));
                 *rrf_scores.entry(doc_id.clone()).or_insert(0.0) += score * 1.35;
                 if seen_ids.insert(doc_id.clone()) {
@@ -411,8 +423,10 @@ impl StorageEngine {
              ORDER BY v.timestamp DESC
              LIMIT 500"
         );
-        let param_refs: Vec<&dyn rusqlite::ToSql> =
-            filter_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let param_refs: Vec<&dyn rusqlite::ToSql> = filter_vals
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
         let mut stmt = conn.prepare(&vec_sql)?;
         let rows = stmt.query_map(param_refs.as_slice(), |row| {
             Ok((
@@ -461,7 +475,8 @@ impl StorageEngine {
         for (rank_idx, cand) in candidates.iter().enumerate() {
             if cand.vec_sim > 0.05 || query.trim().is_empty() {
                 let rrf = 1.0 / (45.0 + (rank_idx as f32));
-                *rrf_scores.entry(cand.hit.id.clone()).or_insert(0.0) += rrf + (cand.vec_sim * 0.25);
+                *rrf_scores.entry(cand.hit.id.clone()).or_insert(0.0) +=
+                    rrf + (cand.vec_sim * 0.25);
             }
         }
 

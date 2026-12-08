@@ -1,7 +1,7 @@
 //! Recording-wide multi-speaker diarization engine:
 //! 1. Primary (macOS Apple Silicon): Bundled `speakrs` (pyannote community-1 + WeSpeaker ResNet34
 //!    + PLDA + VBx) running natively on Apple CoreML (7.1% DER, 529x realtime, zero Python), with
-//!    automatic CPU fallback.
+//!      automatic CPU fallback.
 //! 2. Offline / Zero-Dependency Fallback: Pure-Rust Session-Mean-Normalized (CMVN) + 1st Principal
 //!    Component + Fisher Bimodality Verification over per-utterance 256-dim acoustic voiceprints,
 //!    which cancels shared podcast/call room EQ so even two same-gender speakers separate cleanly
@@ -57,7 +57,9 @@ pub fn detect_speakrs_binary_path() -> Option<PathBuf> {
             candidates.push(dir.join("../Resources/speakrs"));
         }
     }
-    candidates.push(PathBuf::from("/Applications/backtext.app/Contents/MacOS/speakrs"));
+    candidates.push(PathBuf::from(
+        "/Applications/backtext.app/Contents/MacOS/speakrs",
+    ));
     if let Ok(home) = std::env::var("HOME") {
         candidates.push(PathBuf::from(&home).join(".local/bin/speakrs"));
         candidates.push(PathBuf::from(&home).join(".cargo/bin/speakrs"));
@@ -213,10 +215,8 @@ pub fn assign_windows_to_turns_with_ids(
                 .map(|t| {
                     let dist = if mid < t.start_ms {
                         t.start_ms - mid
-                    } else if mid > t.end_ms {
-                        mid - t.end_ms
                     } else {
-                        0
+                        mid.saturating_sub(t.end_ms)
                     };
                     (dist, t.speaker_id.as_str())
                 })
@@ -239,15 +239,21 @@ pub fn assign_windows_to_turns_with_ids(
     // when tightly sandwiched by the exact same surrounding speaker.
     if raw_ids.len() >= 3 {
         for i in 1..raw_ids.len() - 1 {
-            let win_dur = windows[i].audio_end_ms.saturating_sub(windows[i].audio_start_ms);
+            let win_dur = windows[i]
+                .audio_end_ms
+                .saturating_sub(windows[i].audio_start_ms);
             if win_dur < 900
                 && best_overlaps[i] < 380
                 && raw_ids[i - 1].is_some()
                 && raw_ids[i - 1] == raw_ids[i + 1]
                 && raw_ids[i] != raw_ids[i - 1]
             {
-                let gap_before = windows[i].audio_start_ms.saturating_sub(windows[i - 1].audio_end_ms);
-                let gap_after = windows[i + 1].audio_start_ms.saturating_sub(windows[i].audio_end_ms);
+                let gap_before = windows[i]
+                    .audio_start_ms
+                    .saturating_sub(windows[i - 1].audio_end_ms);
+                let gap_after = windows[i + 1]
+                    .audio_start_ms
+                    .saturating_sub(windows[i].audio_end_ms);
                 if gap_before <= 800 && gap_after <= 800 {
                     raw_ids[i] = raw_ids[i - 1].clone();
                 }
@@ -500,9 +506,9 @@ fn try_bipartition_indices(
     let fisher = (mean_pa - mean_pb).powi(2) / (var_pa + var_pb + 1e-4);
 
     // Require BOTH clear acoustic gain AND bimodal separation (prevents 1-speaker false splits!)
-    if fisher >= min_fisher && cosine_gain >= min_gain {
-        Some((group_a, group_b))
-    } else if between_sim < 0.62 && cosine_gain >= (min_gain * 0.85) && fisher >= 2.2 {
+    if (fisher >= min_fisher && cosine_gain >= min_gain)
+        || (between_sim < 0.62 && cosine_gain >= (min_gain * 0.85) && fisher >= 2.2)
+    {
         Some((group_a, group_b))
     } else {
         None
@@ -632,7 +638,11 @@ pub fn recluster_embeddings_session_normalized(
     for members in &clusters {
         let mut c = vec![0.0f32; dim];
         for &di in members {
-            for ((acc, &v), &m) in c.iter_mut().zip(dense_vecs[di].iter()).zip(session_mean.iter()) {
+            for ((acc, &v), &m) in c
+                .iter_mut()
+                .zip(dense_vecs[di].iter())
+                .zip(session_mean.iter())
+            {
                 *acc += v - m;
             }
         }
@@ -698,6 +708,7 @@ mod tests {
     use super::*;
     use crate::audio_dsp::extract_acoustic_voiceprint_256;
 
+    #[allow(clippy::too_many_arguments)]
     fn synth_podcast_voice(
         sr: u32,
         secs: f32,
@@ -712,7 +723,8 @@ mod tests {
         let mut out = vec![0.0f32; total];
         for (i, sample) in out.iter_mut().enumerate() {
             let t = i as f32 / sr as f32;
-            let pitch = f0 * (1.0 + 0.05 * (2.0 * std::f32::consts::PI * 1.4 * t + phase_seed).sin());
+            let pitch =
+                f0 * (1.0 + 0.05 * (2.0 * std::f32::consts::PI * 1.4 * t + phase_seed).sin());
             let mut v = 0.0f32;
             for h in 1..=26 {
                 let freq = pitch * h as f32;
@@ -729,7 +741,11 @@ mod tests {
                 let amp = (0.12 + g1 + g2 + g3 + shared_eq) / (h as f32).powf(0.45);
                 v += amp * (2.0 * std::f32::consts::PI * freq * t + phase_seed * h as f32).sin();
             }
-            let syll = 0.45 + 0.55 * (2.0 * std::f32::consts::PI * 3.1 * t + phase_seed).sin().abs();
+            let syll = 0.45
+                + 0.55
+                    * (2.0 * std::f32::consts::PI * 3.1 * t + phase_seed)
+                        .sin()
+                        .abs();
             *sample = (v * 0.09 * syll).clamp(-0.95, 0.95);
         }
         out
@@ -750,10 +766,22 @@ SPEAKER system_full 1 17.000 5.000 <NA> <NA> SPEAKER_00 <NA> <NA>
         assert_eq!(turns[0].end_ms, 5600);
 
         let windows = vec![
-            DiarizationWindow { audio_start_ms: 250, audio_end_ms: 5300 },
-            DiarizationWindow { audio_start_ms: 5800, audio_end_ms: 11500 },
-            DiarizationWindow { audio_start_ms: 12100, audio_end_ms: 16500 },
-            DiarizationWindow { audio_start_ms: 17100, audio_end_ms: 21800 },
+            DiarizationWindow {
+                audio_start_ms: 250,
+                audio_end_ms: 5300,
+            },
+            DiarizationWindow {
+                audio_start_ms: 5800,
+                audio_end_ms: 11500,
+            },
+            DiarizationWindow {
+                audio_start_ms: 12100,
+                audio_end_ms: 16500,
+            },
+            DiarizationWindow {
+                audio_start_ms: 17100,
+                audio_end_ms: 21800,
+            },
         ];
         let assigned = assign_windows_to_turns(&windows, &turns);
         // First chronological speaker (SPEAKER_01) maps to 0, second (SPEAKER_00) maps to 1

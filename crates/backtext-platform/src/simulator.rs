@@ -199,7 +199,7 @@ impl PlatformSensors for SimulatorPlatformSensors {
                         }).is_err() {
                             break;
                         }
-                        if tick % interval_ticks == 0 {
+                        if tick.is_multiple_of(interval_ticks) {
                             seq += 1;
                             let mic_path = format!("{out_dir_owned}/chunk_{seq}_mic.wav");
                             let sys_path = format!("{out_dir_owned}/chunk_{seq}_system.wav");
@@ -223,10 +223,7 @@ impl PlatformSensors for SimulatorPlatformSensors {
         Ok(DualAudioStreamSession::new(rx, stop_tx))
     }
 
-    async fn start_dictation_capture(
-        &self,
-        out_wav_path: &str,
-    ) -> Result<DictationCaptureSession> {
+    async fn start_dictation_capture(&self, out_wav_path: &str) -> Result<DictationCaptureSession> {
         let wav_owned = out_wav_path.to_string();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();
@@ -299,7 +296,9 @@ impl PlatformSensors for SimulatorPlatformSensors {
     }
 
     async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
-        Ok(format!("Simulated Apple Vision OCR output for {image_path}"))
+        Ok(format!(
+            "Simulated Apple Vision OCR output for {image_path}"
+        ))
     }
 
     async fn send_native_notification(&self, _title: &str, _body: &str) -> Result<()> {

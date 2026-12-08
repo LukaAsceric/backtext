@@ -59,8 +59,8 @@ pub fn scheduled_meeting_matches_time(
         return false;
     }
     let secs_from_start = (now - starts_at).num_seconds();
-    secs_from_start >= -(SCHEDULED_MATCH_EARLY_TOLERANCE_MINS * 60)
-        && secs_from_start <= SCHEDULED_MATCH_LATE_TOLERANCE_MINS * 60
+    (-(SCHEDULED_MATCH_EARLY_TOLERANCE_MINS * 60)..=SCHEDULED_MATCH_LATE_TOLERANCE_MINS * 60)
+        .contains(&secs_from_start)
 }
 
 fn title_has_meaningful_overlap(a: &str, b: &str) -> bool {
@@ -109,13 +109,12 @@ pub fn select_best_matching_calendar_event<'a>(
         .iter()
         .filter(|ev| scheduled_meeting_matches_time(now, ev.starts_at, Some(ev.ends_at)))
         .min_by_key(|ev| {
-            let title_rank: u8 = if !title_hint.is_empty()
-                && title_has_meaningful_overlap(title_hint, &ev.title)
-            {
-                0
-            } else {
-                1
-            };
+            let title_rank: u8 =
+                if !title_hint.is_empty() && title_has_meaningful_overlap(title_hint, &ev.title) {
+                    0
+                } else {
+                    1
+                };
             let delta_secs = (ev.starts_at - now).num_seconds().abs();
             (title_rank, delta_secs)
         })
@@ -280,9 +279,7 @@ impl MeetingDetector {
                 if (now - since).num_seconds() >= self.candidate_hold_secs && auto_record {
                     self.auto_end_armed = true;
                     self.observed_meeting_app = signal.detected_meeting_app.is_some();
-                    let final_title = matched_cal
-                        .map(|c| c.title.clone())
-                        .unwrap_or(title_hint);
+                    let final_title = matched_cal.map(|c| c.title.clone()).unwrap_or(title_hint);
                     return DetectorTransition::StartMeeting {
                         title: final_title,
                         app: app_hint,
@@ -500,10 +497,7 @@ impl SpeakerAttributionSession {
     }
 
     /// Returns the accumulated voiceprint centroid AND its model family (`wespeaker_v2` / `dsp_v1`).
-    pub fn cluster_centroid_with_model_for_label(
-        &self,
-        label: &str,
-    ) -> Option<(Vec<f32>, String)> {
+    pub fn cluster_centroid_with_model_for_label(&self, label: &str) -> Option<(Vec<f32>, String)> {
         self.clusters
             .iter()
             .find(|c| c.label == label)
@@ -591,7 +585,11 @@ impl SpeakerAttributionSession {
         }
 
         let src_cluster = self.clusters.remove(src_idx);
-        let adjusted_tgt_idx = if src_idx < tgt_idx { tgt_idx - 1 } else { tgt_idx };
+        let adjusted_tgt_idx = if src_idx < tgt_idx {
+            tgt_idx - 1
+        } else {
+            tgt_idx
+        };
 
         if let Some(tgt) = self.clusters.get_mut(adjusted_tgt_idx) {
             let src_norm: f32 = src_cluster.centroid.iter().map(|x| x * x).sum();
@@ -637,11 +635,7 @@ impl SpeakerAttributionSession {
             .iter()
             .enumerate()
             .filter(|(i, _)| Some(*i) != exclude_idx)
-            .filter_map(|(_, c)| {
-                c.resolved_person
-                    .as_ref()
-                    .and_then(|r| r.person_id.clone())
-            })
+            .filter_map(|(_, c)| c.resolved_person.as_ref().and_then(|r| r.person_id.clone()))
             .collect()
     }
 
@@ -721,6 +715,7 @@ impl SpeakerAttributionSession {
     }
 
     /// Attributes an incoming speech segment using legacy DSP (`dsp_v1`) voiceprint thresholds.
+    #[allow(clippy::too_many_arguments)]
     pub fn attribute_segment(
         &mut self,
         storage: &StorageEngine,
@@ -798,7 +793,8 @@ impl SpeakerAttributionSession {
         }
 
         // Separate synthetic STT diarization hints (`DG_SPK_0`) from real human visual speaker names
-        let (diarization_tag, real_visual_name) = match visual_active_speaker_hint.map(|s| s.trim()) {
+        let (diarization_tag, real_visual_name) = match visual_active_speaker_hint.map(|s| s.trim())
+        {
             Some(h) if h.starts_with("DG_SPK_") || h.starts_with("SPK_") => (Some(h), None),
             Some(h) if !h.is_empty() => (None, Some(h)),
             _ => (None, None),
@@ -829,10 +825,12 @@ impl SpeakerAttributionSession {
             };
 
             // Keep an internal cluster entry synchronized without mixing incompatible model spaces
-            let cluster_idx = if let Some(pos) = self.clusters.iter().position(|c| c.label == label) {
+            let cluster_idx = if let Some(pos) = self.clusters.iter().position(|c| c.label == label)
+            {
                 let c = &mut self.clusters[pos];
                 if c.voiceprint_model == vp_model {
-                    c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
+                    c.centroid =
+                        update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
                     c.samples += 1;
                 } else if vp_model == VOICEPRINT_MODEL_NEURAL {
                     let mut cent = voice_embedding.to_vec();
@@ -856,7 +854,8 @@ impl SpeakerAttributionSession {
                 self.clusters.len() - 1
             };
             if let Some(tag) = diarization_tag {
-                self.chunk_tag_to_cluster.insert(tag.to_string(), cluster_idx);
+                self.chunk_tag_to_cluster
+                    .insert(tag.to_string(), cluster_idx);
             }
             self.last_remote_cluster_idx = Some(cluster_idx);
 
@@ -944,8 +943,8 @@ impl SpeakerAttributionSession {
         let has_valid_embedding = emb_norm_sq > 0.05;
 
         // If this exact Deepgram tag was already bound inside the CURRENT audio chunk, reuse it!
-        let existing_chunk_binding = diarization_tag
-            .and_then(|tag| self.chunk_tag_to_cluster.get(tag).copied());
+        let existing_chunk_binding =
+            diarization_tag.and_then(|tag| self.chunk_tag_to_cluster.get(tag).copied());
 
         // Clusters already claimed by OTHER Deepgram tags in this same chunk (cannot-link set)
         let forbidden_in_chunk: Vec<usize> = match diarization_tag {
@@ -991,7 +990,9 @@ impl SpeakerAttributionSession {
             self.clusters.len() < max_acoustic_clusters
         } else if is_short_snippet || !has_valid_embedding {
             false
-        } else if best_sim < thresh.cluster_spawn_clear && self.clusters.len() < max_acoustic_clusters {
+        } else if best_sim < thresh.cluster_spawn_clear
+            && self.clusters.len() < max_acoustic_clusters
+        {
             true
         } else if best_sim < thresh.cluster_spawn_ambiguous
             && self.clusters.len() < max_acoustic_clusters
@@ -1045,14 +1046,13 @@ impl SpeakerAttributionSession {
         };
 
         let idx = if !should_spawn_new {
-            let target = best_idx
-                .or(self.last_remote_cluster_idx)
-                .unwrap_or(0);
+            let target = best_idx.or(self.last_remote_cluster_idx).unwrap_or(0);
             let mut centroid_updated_count: Option<u32> = None;
             if has_valid_embedding && best_sim >= thresh.cluster_reinforce && duration_ms >= 1_500 {
                 let c = &mut self.clusters[target];
                 if c.voiceprint_model == vp_model {
-                    c.centroid = update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
+                    c.centroid =
+                        update_voiceprint_centroid(&c.centroid, c.samples, voice_embedding);
                     c.samples += 1;
                     centroid_updated_count = Some(c.samples);
                 } else if vp_model == VOICEPRINT_MODEL_NEURAL {
@@ -1110,7 +1110,10 @@ impl SpeakerAttributionSession {
                         matched.confidence,
                     );
                     if let Some(prev_talk) = self.talk_time_by_label.remove(&old_label) {
-                        *self.talk_time_by_label.entry(new_label.clone()).or_insert(0) += prev_talk;
+                        *self
+                            .talk_time_by_label
+                            .entry(new_label.clone())
+                            .or_insert(0) += prev_talk;
                     }
                     self.clusters[target].label = new_label;
                     self.clusters[target].resolved_person = Some(matched);
@@ -1186,7 +1189,10 @@ impl SpeakerAttributionSession {
         if let Some(clean_name) = real_visual_name {
             let votes = {
                 let c = &mut self.clusters[idx];
-                let entry = c.visual_name_votes.entry(clean_name.to_string()).or_insert(0);
+                let entry = c
+                    .visual_name_votes
+                    .entry(clean_name.to_string())
+                    .or_insert(0);
                 *entry += 1;
                 *entry
             };
@@ -1231,7 +1237,8 @@ impl SpeakerAttributionSession {
             .or_insert(0);
         *total += duration_ms;
 
-        let (person_id, display_name, email, is_self, source, conf) = match &cluster.resolved_person {
+        let (person_id, display_name, email, is_self, source, conf) = match &cluster.resolved_person
+        {
             Some(r) => (
                 r.person_id.clone(),
                 r.display_name.clone(),
@@ -1524,14 +1531,15 @@ mod tests {
     #[test]
     fn strict_scheduled_matching_requires_matching_date_and_start_time_tolerance() {
         let now = Utc::now();
-        let mk_event = |id: &str, title: &str, start_offset_min: i64, dur_min: i64| CalendarMeetingEvent {
-            event_id: id.into(),
-            title: title.into(),
-            starts_at: now + Duration::minutes(start_offset_min),
-            ends_at: now + Duration::minutes(start_offset_min + dur_min),
-            conference_url: None,
-            attendees: vec![],
-        };
+        let mk_event =
+            |id: &str, title: &str, start_offset_min: i64, dur_min: i64| CalendarMeetingEvent {
+                event_id: id.into(),
+                title: title.into(),
+                starts_at: now + Duration::minutes(start_offset_min),
+                ends_at: now + Duration::minutes(start_offset_min + dur_min),
+                conference_url: None,
+                attendees: vec![],
+            };
 
         // 1. Within [-10m, +15m] of start & still running -> MATCH
         assert!(scheduled_meeting_matches_time(
@@ -1586,10 +1594,16 @@ mod tests {
             mk_event("evt_close", "Sprint Review", -3, 45),
             mk_event("evt_other", "Quick Check", 8, 30),
         ];
-        let best = select_best_matching_calendar_event(now, &events, Some("Microsoft Teams")).unwrap();
+        let best =
+            select_best_matching_calendar_event(now, &events, Some("Microsoft Teams")).unwrap();
         assert_eq!(best.event_id, "evt_close");
 
-        let best_by_title = select_best_matching_calendar_event(now, &events, Some("Quick Check | Microsoft Teams")).unwrap();
+        let best_by_title = select_best_matching_calendar_event(
+            now,
+            &events,
+            Some("Quick Check | Microsoft Teams"),
+        )
+        .unwrap();
         assert_eq!(best_by_title.event_id, "evt_other");
     }
 
@@ -1699,7 +1713,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(seg_anna.speaker_name, "Anna Weber");
-        assert_eq!(part_anna.identification_source, IdentificationSource::Voiceprint);
+        assert_eq!(
+            part_anna.identification_source,
+            IdentificationSource::Voiceprint
+        );
 
         // 3. New unknown voice + Calendar-matched Visual Active-Speaker tile -> Sophie Brandt
         let sophie_vec = embed_text_local_256("voiceprint::sophie_brandt_new_voice_220hz");
@@ -1777,8 +1794,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(s1.speaker_label, "SPK_1");
-        assert_eq!(s2.speaker_label, "SPK_1", "Moderate voice drift must not spawn phantom SPK_2");
-        assert_eq!(s3.speaker_label, "SPK_1", "Short backchannel must not spawn phantom speaker");
+        assert_eq!(
+            s2.speaker_label, "SPK_1",
+            "Moderate voice drift must not spawn phantom SPK_2"
+        );
+        assert_eq!(
+            s3.speaker_label, "SPK_1",
+            "Short backchannel must not spawn phantom speaker"
+        );
     }
 
     #[test]
@@ -1809,16 +1832,48 @@ mod tests {
         let male_b2 = make_voice(150.0, 1.30);
 
         let (s1, _) = session
-            .attribute_segment(&store, AudioChannel::System, 0, 4000, "Hier an diesem Ladepark stehen wir gerade.", &male_a1, None)
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                0,
+                4000,
+                "Hier an diesem Ladepark stehen wir gerade.",
+                &male_a1,
+                None,
+            )
             .unwrap();
         let (s2, _) = session
-            .attribute_segment(&store, AudioChannel::System, 4500, 8500, "Ja genau, die Säule lädt aktuell mit hundertneunzig Kilowatt.", &male_b1, None)
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                4500,
+                8500,
+                "Ja genau, die Säule lädt aktuell mit hundertneunzig Kilowatt.",
+                &male_b1,
+                None,
+            )
             .unwrap();
         let (s3, _) = session
-            .attribute_segment(&store, AudioChannel::System, 9000, 13_000, "Und der Verbrauch liegt tatsächlich unter zwanzig Kilowattstunden.", &male_a2, None)
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                9000,
+                13_000,
+                "Und der Verbrauch liegt tatsächlich unter zwanzig Kilowattstunden.",
+                &male_a2,
+                None,
+            )
             .unwrap();
         let (s4, _) = session
-            .attribute_segment(&store, AudioChannel::System, 13_500, 17_500, "Das ist für die Geschwindigkeit wirklich ein starker Wert.", &male_b2, None)
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                13_500,
+                17_500,
+                "Das ist für die Geschwindigkeit wirklich ein starker Wert.",
+                &male_b2,
+                None,
+            )
             .unwrap();
 
         let sim_aa = cosine_similarity(&male_a1, &male_a2);
@@ -1829,8 +1884,14 @@ mod tests {
             s2.speaker_label, "SPK_2",
             "Distinct 2nd speaker must separate cleanly (sim_aa={sim_aa:.3}, sim_bb={sim_bb:.3}, sim_ab={sim_ab:.3})"
         );
-        assert_eq!(s3.speaker_label, "SPK_1", "Returning 1st speaker must match SPK_1");
-        assert_eq!(s4.speaker_label, "SPK_2", "Returning 2nd speaker must match SPK_2");
+        assert_eq!(
+            s3.speaker_label, "SPK_1",
+            "Returning 1st speaker must match SPK_1"
+        );
+        assert_eq!(
+            s4.speaker_label, "SPK_2",
+            "Returning 2nd speaker must match SPK_2"
+        );
     }
 
     #[test]
@@ -1846,25 +1907,63 @@ mod tests {
         // Chunk 1: A is DG_SPK_0, B is DG_SPK_1
         session.begin_audio_chunk();
         let (c1_a, _) = session
-            .attribute_segment(&store, AudioChannel::System, 0, 3500, "Erster Beitrag von Sprecher A im Call.", &vp_a, Some("DG_SPK_0"))
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                0,
+                3500,
+                "Erster Beitrag von Sprecher A im Call.",
+                &vp_a,
+                Some("DG_SPK_0"),
+            )
             .unwrap();
         let (c1_b, _) = session
-            .attribute_segment(&store, AudioChannel::System, 4000, 7500, "Antwort von Sprecher B im selben Chunk.", &vp_b, Some("DG_SPK_1"))
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                4000,
+                7500,
+                "Antwort von Sprecher B im selben Chunk.",
+                &vp_b,
+                Some("DG_SPK_1"),
+            )
             .unwrap();
 
         // Chunk 2: B talks first so Deepgram resets labels -> B is now DG_SPK_0, A is DG_SPK_1!
         session.begin_audio_chunk();
         let (c2_b, _) = session
-            .attribute_segment(&store, AudioChannel::System, 12_000, 15_500, "Sprecher B startet den zweiten Audio Chunk.", &vp_b, Some("DG_SPK_0"))
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                12_000,
+                15_500,
+                "Sprecher B startet den zweiten Audio Chunk.",
+                &vp_b,
+                Some("DG_SPK_0"),
+            )
             .unwrap();
         let (c2_a, _) = session
-            .attribute_segment(&store, AudioChannel::System, 16_000, 19_500, "Sprecher A antwortet darauf im zweiten Chunk.", &vp_a, Some("DG_SPK_1"))
+            .attribute_segment(
+                &store,
+                AudioChannel::System,
+                16_000,
+                19_500,
+                "Sprecher A antwortet darauf im zweiten Chunk.",
+                &vp_a,
+                Some("DG_SPK_1"),
+            )
             .unwrap();
 
         assert_eq!(c1_a.speaker_label, "SPK_1");
         assert_eq!(c1_b.speaker_label, "SPK_2");
-        assert_eq!(c2_b.speaker_label, "SPK_2", "B must stay SPK_2 even when Deepgram resets tag to DG_SPK_0");
-        assert_eq!(c2_a.speaker_label, "SPK_1", "A must stay SPK_1 even when Deepgram resets tag to DG_SPK_1");
+        assert_eq!(
+            c2_b.speaker_label, "SPK_2",
+            "B must stay SPK_2 even when Deepgram resets tag to DG_SPK_0"
+        );
+        assert_eq!(
+            c2_a.speaker_label, "SPK_1",
+            "A must stay SPK_1 even when Deepgram resets tag to DG_SPK_1"
+        );
     }
 
     #[test]
@@ -1874,7 +1973,7 @@ mod tests {
         assert!(!dedup.should_capture_frame(0, 2_500));
         let slide_1 = 0xF0F0_F0F0_0000_1111_u64;
         assert!(!dedup.should_capture_frame(slide_1, 1000)); // starts settle timer
-        assert!(dedup.should_capture_frame(slide_1, 2600));  // settled >= 1500ms -> capture!
+        assert!(dedup.should_capture_frame(slide_1, 2600)); // settled >= 1500ms -> capture!
         assert!(!dedup.should_capture_frame(slide_1 ^ 0b11, 5000)); // only 2 bits diff -> skip!
     }
 
@@ -1971,7 +2070,10 @@ mod tests {
         noisy_1[6] = 0.74;
         l2_normalize(&mut noisy_1);
         let sim1 = cosine_similarity(&noisy_1, &thomas_vp);
-        assert!(sim1 < 0.70 && sim1 > 0.60, "Expected borderline noisy sim, got {sim1:.3}");
+        assert!(
+            sim1 < 0.70 && sim1 > 0.60,
+            "Expected borderline noisy sim, got {sim1:.3}"
+        );
 
         let (seg1, part1) = session
             .attribute_segment(
@@ -1997,7 +2099,10 @@ mod tests {
         noisy_2b[7] = 0.74;
         l2_normalize(&mut noisy_2b);
         let sim2 = cosine_similarity(&noisy_2b, &thomas_vp);
-        assert!(sim2 < 0.72 && sim2 > 0.60, "Expected borderline sim2 < 0.72, got {sim2:.3}");
+        assert!(
+            sim2 < 0.72 && sim2 > 0.60,
+            "Expected borderline sim2 < 0.72, got {sim2:.3}"
+        );
 
         let (seg2, part2) = session
             .attribute_segment(
@@ -2011,7 +2116,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(part2.display_name, "Thomas Berger");
-        assert_eq!(part2.identification_source, IdentificationSource::Voiceprint);
+        assert_eq!(
+            part2.identification_source,
+            IdentificationSource::Voiceprint
+        );
         assert_eq!(seg2.speaker_name, "Thomas Berger");
 
         // Verify earlier SPK_1 segment was ALSO retroactively promoted in storage!
@@ -2085,7 +2193,10 @@ mod tests {
         elena_cross_mic[88] = 1.2;
         l2_normalize(&mut elena_cross_mic);
         let sim = cosine_similarity(&elena_cross_mic, &elena_neural);
-        assert!(sim > 0.58 && sim < 0.70, "Expected realistic cross-mic WeSpeaker sim ~0.63, got {sim:.3}");
+        assert!(
+            sim > 0.58 && sim < 0.70,
+            "Expected realistic cross-mic WeSpeaker sim ~0.63, got {sim:.3}"
+        );
 
         let (seg, part) = session
             .attribute_segment_with_model(
@@ -2110,7 +2221,6 @@ mod tests {
         assert_eq!(cent_model, VOICEPRINT_MODEL_NEURAL);
     }
 }
-
 
 #[cfg(test)]
 mod meeting_end_and_calendar_tests;

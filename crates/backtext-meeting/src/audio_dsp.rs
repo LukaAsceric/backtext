@@ -20,7 +20,10 @@ pub fn read_wav_pcm16(path: impl AsRef<Path>) -> Result<(u32, Vec<f32>)> {
     let meta = std::fs::metadata(path.as_ref())
         .with_context(|| format!("Failed to stat WAV file {:?}", path.as_ref()))?;
     if meta.len() > MAX_WAV_BYTES {
-        bail!("WAV file exceeds 512 MiB safety limit ({} bytes)", meta.len());
+        bail!(
+            "WAV file exceeds 512 MiB safety limit ({} bytes)",
+            meta.len()
+        );
     }
     let bytes = std::fs::read(path.as_ref())
         .with_context(|| format!("Failed to read WAV file {:?}", path.as_ref()))?;
@@ -38,8 +41,12 @@ pub fn read_wav_pcm16(path: impl AsRef<Path>) -> Result<(u32, Vec<f32>)> {
 
     while pos.saturating_add(8) <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-            as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         let payload_start = pos + 8;
         let payload_end = payload_start
             .checked_add(size)
@@ -74,7 +81,7 @@ pub fn read_wav_pcm16(path: impl AsRef<Path>) -> Result<(u32, Vec<f32>)> {
     if audio_format != 1 || bits_per_sample != 16 {
         bail!("Unsupported WAV format: audio_format={audio_format}, bits_per_sample={bits_per_sample} (expected 16-bit PCM)");
     }
-    if channels == 0 || channels > 16 || sample_rate < 1_000 || sample_rate > 384_000 {
+    if channels == 0 || channels > 16 || !(1_000..=384_000).contains(&sample_rate) {
         bail!("Invalid WAV audio parameters: channels={channels}, sample_rate={sample_rate}");
     }
 
@@ -284,7 +291,7 @@ pub fn extract_acoustic_voiceprint_256(samples: &[f32], sample_rate: u32) -> Vec
         .collect();
 
     let frame_len = ((sample_rate as usize) * 25) / 1000; // 25ms
-    let base_hop = ((sample_rate as usize) * 15) / 1000;  // 15ms
+    let base_hop = ((sample_rate as usize) * 15) / 1000; // 15ms
     if frame_len < 64 || samples.len() < frame_len {
         return embedding;
     }
@@ -338,11 +345,7 @@ pub fn extract_acoustic_voiceprint_256(samples: &[f32], sample_rate: u32) -> Vec
             continue;
         }
 
-        let windowed: Vec<f32> = pre_slice
-            .iter()
-            .zip(&hamming)
-            .map(|(s, w)| s * w)
-            .collect();
+        let windowed: Vec<f32> = pre_slice.iter().zip(&hamming).map(|(s, w)| s * w).collect();
 
         // 1. 32-band Mel Log-Energies + Spectral Centroid
         let mut log_mels = [0.0_f32; NUM_MELS];
@@ -365,9 +368,8 @@ pub fn extract_acoustic_voiceprint_256(samples: &[f32], sample_rate: u32) -> Vec
         for k in 0..NUM_MFCC {
             let coeff_idx = (k + 1) as f32;
             let mut sum = 0.0_f32;
-            for m in 0..NUM_MELS {
-                sum += log_mels[m]
-                    * (PI * coeff_idx * ((m as f32) + 0.5) / (NUM_MELS as f32)).cos();
+            for (m, &mel_val) in log_mels.iter().enumerate().take(NUM_MELS) {
+                sum += mel_val * (PI * coeff_idx * ((m as f32) + 0.5) / (NUM_MELS as f32)).cos();
             }
             let val = sum / (NUM_MELS as f32).sqrt();
             mfcc_mean[k] += val;
@@ -379,10 +381,10 @@ pub fn extract_acoustic_voiceprint_256(samples: &[f32], sample_rate: u32) -> Vec
             let lf0 = f0.log2();
             log_f0_values.push(lf0);
             let bin_pos = ((lf0 - log_f0_min) / log_f0_span) * 31.0;
-            for b in 0..32 {
+            for (b, pitch_bin) in pitch_bins.iter_mut().enumerate() {
                 let d = (b as f32) - bin_pos;
                 let weight = (-0.5 * (d / 1.55).powi(2)).exp();
-                pitch_bins[b] += weight;
+                *pitch_bin += weight;
             }
         }
 
@@ -534,9 +536,7 @@ pub fn extract_voiceprint_for_window(
     let start_idx = ((start_ms as usize) * (sample_rate as usize)) / 1000;
     let mut end_idx = ((end_ms as usize) * (sample_rate as usize)) / 1000;
     let min_window = ((sample_rate as usize) * 400) / 1000;
-    if end_idx <= start_idx {
-        end_idx = start_idx + min_window;
-    } else if end_idx - start_idx < min_window {
+    if end_idx <= start_idx || end_idx - start_idx < min_window {
         end_idx = start_idx + min_window;
     }
     let clamped_start = start_idx.min(samples.len());
@@ -695,10 +695,9 @@ pub fn suppress_speaker_echo_in_mic(
                     let mut e_m = 0.0_f32;
                     let mut e_s = 0.0_f32;
                     let mut count = 0usize;
-                    for k in ctx_lo..ctx_hi {
+                    for (k, &mv) in mic_env.iter().enumerate().take(ctx_hi).skip(ctx_lo) {
                         let sk = k as isize + shift;
                         if sk >= 0 && (sk as usize) < sys_env.len() {
-                            let mv = mic_env[k];
                             let sv = sys_env[sk as usize];
                             dot += mv * sv;
                             e_m += mv * mv;
@@ -769,8 +768,14 @@ mod tests {
 
         let same_sim = cosine_similarity(&vp_a1, &vp_a2);
         let diff_sim = cosine_similarity(&vp_a1, &vp_b);
-        assert!(same_sim > 0.90, "Same speaker similarity expected > 0.90, got {same_sim}");
-        assert!(same_sim > diff_sim + 0.15, "Expected clear separation: same={same_sim} vs diff={diff_sim}");
+        assert!(
+            same_sim > 0.90,
+            "Same speaker similarity expected > 0.90, got {same_sim}"
+        );
+        assert!(
+            same_sim > diff_sim + 0.15,
+            "Expected clear separation: same={same_sim} vs diff={diff_sim}"
+        );
     }
 
     #[test]
@@ -785,8 +790,14 @@ mod tests {
 
         let sim_same = cosine_similarity(&vp_first, &ref_first);
         let sim_cross = cosine_similarity(&vp_first, &vp_second);
-        assert!(sim_same > 0.85, "Expected first utterance to match speaker 1, got {sim_same}");
-        assert!(sim_same > sim_cross + 0.15, "Expected sub-chunk speakers separated: {sim_same} vs {sim_cross}");
+        assert!(
+            sim_same > 0.85,
+            "Expected first utterance to match speaker 1, got {sim_same}"
+        );
+        assert!(
+            sim_same > sim_cross + 0.15,
+            "Expected sub-chunk speakers separated: {sim_same} vs {sim_cross}"
+        );
     }
 
     #[test]
@@ -877,7 +888,9 @@ mod tests {
 
         assert!(detect_speech_spans(&[], 16_000, 0.01, 100, 100).is_empty());
         assert!(detect_speech_spans(&[0.5; 400], 0, 0.01, 100, 100).is_empty());
-        assert!(extract_acoustic_voiceprint_256(&[0.5; 1000], 0).iter().all(|&v| v == 0.0));
+        assert!(extract_acoustic_voiceprint_256(&[0.5; 1000], 0)
+            .iter()
+            .all(|&v| v == 0.0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -247,10 +247,8 @@ impl StorageEngine {
 
     pub fn delete_learned_preference(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let affected = conn.execute(
-            "DELETE FROM learned_preferences WHERE id = ?1",
-            params![id],
-        )?;
+        let affected =
+            conn.execute("DELETE FROM learned_preferences WHERE id = ?1", params![id])?;
         Ok(affected > 0)
     }
 
@@ -717,13 +715,19 @@ impl StorageEngine {
                 "SELECT 'transcript:' || id FROM transcript_segments
                  WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             )?;
-            demo_doc_ids.extend(s1.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            demo_doc_ids.extend(
+                s1.query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
 
             let mut s2 = tx.prepare(
                 "SELECT 'screenshare:' || id FROM screenshare_frames
                  WHERE meeting_id IN ('mtg_arch_sync', 'mtg_upcoming_velox', 'mtg_arch_sync_prev')",
             )?;
-            demo_doc_ids.extend(s2.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            demo_doc_ids.extend(
+                s2.query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
         }
         delete_memory_docs_in_conn(&tx, &demo_doc_ids)?;
 

@@ -22,9 +22,7 @@ pub fn render_personalization_dossier(
             "- **Rolle & Organisation:** {} @ {}\n",
             profile.role, profile.organization
         ));
-        out.push_str(&format!(
-            "- **Bevorzugte Ausgabesprache:** Deutsch (`de`)\n"
-        ));
+        out.push_str("- **Bevorzugte Ausgabesprache:** Deutsch (`de`)\n");
         out.push_str(&format!(
             "- **Schreibstil:** {}\n- **Tonfall-Leitlinien:** {}\n",
             profile.writing_style, profile.tone_instructions
@@ -68,9 +66,7 @@ pub fn render_personalization_dossier(
                     "- `{}` (Projekt: {}, Kategorie: {})\n",
                     entry.term, proj, entry.category
                 )),
-                (None, None) => {
-                    out.push_str(&format!("- `{}` ({})\n", entry.term, entry.category))
-                }
+                (None, None) => out.push_str(&format!("- `{}` ({})\n", entry.term, entry.category)),
             }
         }
     }
@@ -221,13 +217,17 @@ mod tests {
 
     #[test]
     fn german_compound_words_share_vector_similarity() {
-        let a = embed_text_local_256("Automatische Kontexterfassung und Texterkennung im Hintergrund");
+        let a =
+            embed_text_local_256("Automatische Kontexterfassung und Texterkennung im Hintergrund");
         let b = embed_text_local_256("Hintergrund Kontext und OCR Texterkennung für Agenten");
         let unrelated = embed_text_local_256("Quartalsabschluss Buchhaltung Steuerformular 2024");
 
         let sim_related = cosine_similarity(&a, &b);
         let sim_unrelated = cosine_similarity(&a, &unrelated);
-        assert!(sim_related > 0.35, "Expected high similarity, got {sim_related}");
+        assert!(
+            sim_related > 0.35,
+            "Expected high similarity, got {sim_related}"
+        );
         assert!(sim_related > sim_unrelated + 0.25);
     }
 

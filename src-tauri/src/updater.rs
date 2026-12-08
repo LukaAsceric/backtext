@@ -107,16 +107,15 @@ async fn run_cmd_checked(program: &str, args: &[&str]) -> Result<String> {
 #[cfg(target_os = "macos")]
 async fn codesign_app_bundle(app_path: &std::path::Path, identity: &str) -> Result<()> {
     let macos_dir = app_path.join("Contents").join("MacOS");
-    for helper in [
-        "backtext-macos-sensor",
-        "backtext-mcp",
-        "crispasr",
-    ] {
+    for helper in ["backtext-macos-sensor", "backtext-mcp", "crispasr"] {
         let p = macos_dir.join(helper);
         if p.exists() {
             let p_str = p.to_string_lossy().to_string();
-            run_cmd_checked("/usr/bin/codesign", &["--force", "--sign", identity, &p_str])
-                .await?;
+            run_cmd_checked(
+                "/usr/bin/codesign",
+                &["--force", "--sign", identity, &p_str],
+            )
+            .await?;
         }
     }
     let app_str = app_path.to_string_lossy().to_string();
@@ -204,24 +203,46 @@ extendedKeyUsage = critical, codeSigning\n"
                 run_cmd_checked(
                     "/usr/bin/openssl",
                     &[
-                        "pkcs12", "-export", "-inkey", &key_s, "-in", &cert_s, "-out", &p12_s,
-                        "-passout", &pkcs12_passout,
+                        "pkcs12",
+                        "-export",
+                        "-inkey",
+                        &key_s,
+                        "-in",
+                        &cert_s,
+                        "-out",
+                        &p12_s,
+                        "-passout",
+                        &pkcs12_passout,
                     ],
                 )
                 .await?;
                 run_cmd_checked(
                     "/usr/bin/security",
                     &[
-                        "import", &p12_s, "-k", &keychain, "-P", &p12_pass,
-                        "-T", "/usr/bin/codesign", "-T", "/usr/bin/security",
+                        "import",
+                        &p12_s,
+                        "-k",
+                        &keychain,
+                        "-P",
+                        &p12_pass,
+                        "-T",
+                        "/usr/bin/codesign",
+                        "-T",
+                        "/usr/bin/security",
                     ],
                 )
                 .await?;
                 run_cmd_checked(
                     "/usr/bin/security",
                     &[
-                        "add-trusted-cert", "-r", "trustRoot", "-p", "codeSign",
-                        "-k", &keychain, &cert_s,
+                        "add-trusted-cert",
+                        "-r",
+                        "trustRoot",
+                        "-p",
+                        "codeSign",
+                        "-k",
+                        &keychain,
+                        &cert_s,
                     ],
                 )
                 .await?;
@@ -237,7 +258,11 @@ extendedKeyUsage = critical, codeSigning\n"
         let app_path = std::path::PathBuf::from("/Applications/backtext.app");
         let mut resigned_app = false;
         if app_path.exists() && has_local_signing_cert() && !is_app_developer_id_signed(&app_path) {
-            let _ = run_cmd_checked("/usr/bin/xattr", &["-dr", "com.apple.quarantine", "/Applications/backtext.app"]).await;
+            let _ = run_cmd_checked(
+                "/usr/bin/xattr",
+                &["-dr", "com.apple.quarantine", "/Applications/backtext.app"],
+            )
+            .await;
             codesign_app_bundle(&app_path, PERSISTENT_SIGNING_IDENTITY).await?;
             resigned_app = true;
         }
@@ -328,13 +353,14 @@ pub async fn download_and_install_update(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (http, asset_name, parsed_url);
-        let msg = "Der automatische 1-Klick-Installer ist für macOS (.app.zip) ausgelegt.".to_string();
+        let msg =
+            "Der automatische 1-Klick-Installer ist für macOS (.app.zip) ausgelegt.".to_string();
         emit_progress(events, "error", 0, &msg, Some(msg.clone()));
-        return Ok(serde_json::json!({
+        Ok(serde_json::json!({
             "ok": false,
             "relaunching": false,
             "message": msg
-        }));
+        }))
     }
 
     #[cfg(target_os = "macos")]
@@ -352,8 +378,8 @@ pub async fn download_and_install_update(
             None,
         );
 
-        let work_dir = std::env::temp_dir()
-            .join(format!("backtext-update-{}", uuid::Uuid::new_v4().simple()));
+        let work_dir =
+            std::env::temp_dir().join(format!("backtext-update-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&work_dir)?;
         let _ = std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700));
         let zip_path = work_dir.join("update.zip");
@@ -575,8 +601,14 @@ mod tests {
         )
         .is_ok());
 
-        assert!(validate_update_download_url("http://github.com/LukaAsceric/backtext/releases/download/v1.8.6/app.zip").is_err());
-        assert!(validate_update_download_url("https://github.com/otheruser/evil/releases/download/v1.0/app.zip").is_err());
+        assert!(validate_update_download_url(
+            "http://github.com/LukaAsceric/backtext/releases/download/v1.8.6/app.zip"
+        )
+        .is_err());
+        assert!(validate_update_download_url(
+            "https://github.com/otheruser/evil/releases/download/v1.0/app.zip"
+        )
+        .is_err());
         assert!(validate_update_download_url("https://evil.example.com/backtext.app.zip").is_err());
         assert!(validate_update_download_url("   ").is_err());
     }

@@ -6,6 +6,8 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
 
+type PersonVoiceprintRow = (Option<Vec<u8>>, String, i64, f64);
+
 impl StorageEngine {
     // -------------------------------------------------------------------------
     // People & Speaker Voiceprints
@@ -346,10 +348,10 @@ impl StorageEngine {
 
             if let Some((target_talk, target_vp, target_model)) = existing_target {
                 let (old_talk, old_vp, old_model) = old_row.unwrap_or((0, None, None));
-                let target_is_neural = target_vp.is_some()
-                    && target_model.as_deref() == Some(VOICEPRINT_MODEL_NEURAL);
-                let old_is_neural = old_vp.is_some()
-                    && old_model.as_deref() == Some(VOICEPRINT_MODEL_NEURAL);
+                let target_is_neural =
+                    target_vp.is_some() && target_model.as_deref() == Some(VOICEPRINT_MODEL_NEURAL);
+                let old_is_neural =
+                    old_vp.is_some() && old_model.as_deref() == Some(VOICEPRINT_MODEL_NEURAL);
                 let (merged_vp, merged_model) = if target_is_neural {
                     (target_vp, target_model)
                 } else if old_is_neural {
@@ -728,7 +730,9 @@ impl StorageEngine {
             .map(|(s, m)| (s.to_vec(), normalize_voiceprint_model(m).to_string()));
         let resolved_embedding = match explicit_valid {
             Some(pair) => Some(pair),
-            None => self.get_meeting_participant_voiceprint_with_model(meeting_id, speaker_label)?,
+            None => {
+                self.get_meeting_participant_voiceprint_with_model(meeting_id, speaker_label)?
+            }
         };
 
         let existing = self.find_person_by_name_or_email(person_name, person_email)?;
@@ -798,7 +802,8 @@ impl StorageEngine {
                 .optional()?
                 .unwrap_or(0)
             };
-            let other_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, &other_label)?;
+            let other_vp =
+                self.get_meeting_participant_voiceprint_with_model(meeting_id, &other_label)?;
             let blended_vp = Self::blend_cluster_voiceprints(other_vp, resolved_embedding.clone());
 
             // Keep whichever speaker_label owns real talk time (so e.g. assigning `SPK_1` absorbs
@@ -893,7 +898,7 @@ impl StorageEngine {
     fn capture_person_voiceprint_snapshot(
         &self,
         person_id: &str,
-    ) -> Result<Option<(Option<Vec<u8>>, String, i64, f64)>> {
+    ) -> Result<Option<PersonVoiceprintRow>> {
         let conn = self.conn.lock();
         conn.query_row(
             "SELECT voiceprint_blob, voiceprint_model, voiceprint_samples, voiceprint_confidence
@@ -911,7 +916,7 @@ impl StorageEngine {
         source_label: &str,
         target_label: &str,
         target_display_override: Option<&str>,
-        person_vp_before: Option<(&str, Option<(Option<Vec<u8>>, String, i64, f64)>)>,
+        person_vp_before: Option<(&str, Option<PersonVoiceprintRow>)>,
     ) -> Result<Option<String>> {
         #[derive(serde::Serialize)]
         struct ParticipantSnapshot {
@@ -987,8 +992,10 @@ impl StorageEngine {
             )
             .optional()?;
 
-        let (Some((src_snap, src_vp_blob, src_vp_model)), Some((tgt_snap, tgt_vp_blob, tgt_vp_model))) =
-            (src_row, tgt_row)
+        let (
+            Some((src_snap, src_vp_blob, src_vp_model)),
+            Some((tgt_snap, tgt_vp_blob, tgt_vp_model)),
+        ) = (src_row, tgt_row)
         else {
             return Ok(None);
         };
@@ -1019,13 +1026,19 @@ impl StorageEngine {
         let tgt_json = serde_json::to_string(&tgt_snap)?;
         let segs_json = serde_json::to_string(&seg_snaps)?;
 
-        let (target_pid, vp_existed, vp_blob, vp_model, vp_samples, vp_conf) = match person_vp_before {
-            Some((pid, Some((blob, model, samples, conf)))) => {
-                (Some(pid.to_string()), 1i64, blob, Some(model), samples, conf)
-            }
-            Some((pid, None)) => (Some(pid.to_string()), 0i64, None, None, 0i64, 0.0f64),
-            None => (None, 0i64, None, None, 0i64, 0.0f64),
-        };
+        let (target_pid, vp_existed, vp_blob, vp_model, vp_samples, vp_conf) =
+            match person_vp_before {
+                Some((pid, Some((blob, model, samples, conf)))) => (
+                    Some(pid.to_string()),
+                    1i64,
+                    blob,
+                    Some(model),
+                    samples,
+                    conf,
+                ),
+                Some((pid, None)) => (Some(pid.to_string()), 0i64, None, None, 0i64, 0.0f64),
+                None => (None, 0i64, None, None, 0i64, 0.0f64),
+            };
 
         conn.execute(
             "INSERT INTO speaker_merge_history (
@@ -1155,8 +1168,10 @@ impl StorageEngine {
             return self.get_meeting_detail(meeting_id);
         };
 
-        let src_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, source_label)?;
-        let tgt_vp = self.get_meeting_participant_voiceprint_with_model(meeting_id, target_label)?;
+        let src_vp =
+            self.get_meeting_participant_voiceprint_with_model(meeting_id, source_label)?;
+        let tgt_vp =
+            self.get_meeting_participant_voiceprint_with_model(meeting_id, target_label)?;
 
         let person_vp_before = if !target_is_self {
             if let Some(ref pid) = target_person_id {
@@ -1263,8 +1278,7 @@ impl StorageEngine {
         }
 
         {
-            let conn = self.conn.lock();
-            let row: Option<(
+            type SpeakerMergeHistoryRow = (
                 String,
                 String,
                 Option<Vec<u8>>,
@@ -1278,7 +1292,9 @@ impl StorageEngine {
                 Option<String>,
                 i64,
                 f64,
-            )> = conn
+            );
+            let conn = self.conn.lock();
+            let row: Option<SpeakerMergeHistoryRow> = conn
                 .query_row(
                     "SELECT source_participant_json, target_participant_before_json,
                             source_voiceprint_blob, source_voiceprint_model,
@@ -1488,8 +1504,7 @@ impl StorageEngine {
             } else if let Some(name) = person_name_clean {
                 let clean_email = person_email.map(str::trim).filter(|s| !s.is_empty());
                 let clean_company = company.map(str::trim).filter(|s| !s.is_empty());
-                let existing_person =
-                    self.find_person_by_name_or_email(name, clean_email)?;
+                let existing_person = self.find_person_by_name_or_email(name, clean_email)?;
                 let person = if let Some(mut p) = existing_person {
                     p.last_seen_at = Some(Utc::now());
                     if clean_email.is_some() && p.email.is_none() {
@@ -1535,10 +1550,8 @@ impl StorageEngine {
                 let label = if let Some(lbl) = existing_label {
                     lbl
                 } else {
-                    let new_lbl = format!(
-                        "SPK_M_{}",
-                        &uuid::Uuid::new_v4().simple().to_string()[..8]
-                    );
+                    let new_lbl =
+                        format!("SPK_M_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
                     let conn = self.conn.lock();
                     conn.execute(
                         "INSERT INTO meeting_participants (
@@ -1586,7 +1599,11 @@ impl StorageEngine {
             )?;
             let mut stats: HashMap<String, (i64, i64)> = HashMap::new();
             let rows = sum_stmt.query_map(params![meeting_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })?;
             for r in rows.flatten() {
                 stats.insert(r.0, (r.1, r.2));

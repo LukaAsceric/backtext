@@ -60,7 +60,7 @@ async fn backtext_rpc(
         {
             let prev = {
                 let mut guard = bindings.last_ax_granted.lock();
-                std::mem::replace(&mut *guard, Some(ax_granted))
+                (*guard).replace(ax_granted)
             };
             let is_recording = bindings.recorder_task.lock().is_some();
             let transitioned_to_granted = ax_granted
@@ -351,16 +351,12 @@ fn set_dictation_action_shortcuts(app: &tauri::AppHandle, enable: bool) {
         let enter_sc = Shortcut::new(None, Code::Enter);
         let esc_sc = Shortcut::new(None, Code::Escape);
         let mut enter_guard = bindings.dictation_enter.lock();
-        if enter_guard.is_none() {
-            if gs.register(enter_sc).is_ok() {
-                *enter_guard = Some(enter_sc);
-            }
+        if enter_guard.is_none() && gs.register(enter_sc).is_ok() {
+            *enter_guard = Some(enter_sc);
         }
         let mut esc_guard = bindings.dictation_escape.lock();
-        if esc_guard.is_none() {
-            if gs.register(esc_sc).is_ok() {
-                *esc_guard = Some(esc_sc);
-            }
+        if esc_guard.is_none() && gs.register(esc_sc).is_ok() {
+            *esc_guard = Some(esc_sc);
         }
     } else {
         if let Some(sc) = bindings.dictation_enter.lock().take() {
@@ -589,11 +585,7 @@ fn start_shortcut_recording(
                 let next = macos_modifier_poll::poll_flags();
                 if next != prev {
                     prev = next;
-                    let _ = tauri::Emitter::emit(
-                        &app_clone,
-                        "shortcut-recorder-modifiers",
-                        next,
-                    );
+                    let _ = tauri::Emitter::emit(&app_clone, "shortcut-recorder-modifiers", next);
                 }
             }
         });
@@ -662,14 +654,14 @@ fn setup_menubar_tray(
     let open_hover = MenuItem::with_id(
         app,
         "open_hover",
-        &format!("Hover-Assistent ({shortcut_label})"),
+        format!("Hover-Assistent ({shortcut_label})"),
         true,
         None::<&str>,
     )?;
     let toggle_vt = MenuItem::with_id(
         app,
         "toggle_voice_typing",
-        &format!("Voice Typing starten/stoppen ({vt_label})"),
+        format!("Voice Typing starten/stoppen ({vt_label})"),
         true,
         None::<&str>,
     )?;
@@ -780,7 +772,10 @@ pub fn run() {
                         .try_state::<ShortcutBindings>()
                         .map(|b| {
                             (
-                                b.voice_typing.lock().map(|sc| sc == *shortcut).unwrap_or(false),
+                                b.voice_typing
+                                    .lock()
+                                    .map(|sc| sc == *shortcut)
+                                    .unwrap_or(false),
                                 b.dictation_enter
                                     .lock()
                                     .map(|sc| sc == *shortcut)
@@ -876,7 +871,9 @@ pub fn run() {
                     let _ = win.set_focus();
                 }
                 if let Some(notif) = performed.notification() {
-                    if let Some(meeting_id) = notif.extra().get("meeting_id").and_then(|v| v.as_str()) {
+                    if let Some(meeting_id) =
+                        notif.extra().get("meeting_id").and_then(|v| v.as_str())
+                    {
                         let _ = handle_for_notif.emit(
                             "backtext://open-meeting",
                             serde_json::json!({ "meeting_id": meeting_id }),
@@ -897,7 +894,10 @@ pub fn run() {
             setup_controller.update_telemetry(|t| t.autostart_enabled = autostart_active);
 
             // Register user-configured global hotkeys (Hover Overlay + System-Wide Voice Typing)
-            let saved_ai = setup_controller.storage.get_ai_settings().unwrap_or_default();
+            let saved_ai = setup_controller
+                .storage
+                .get_ai_settings()
+                .unwrap_or_default();
             let hover_spec = saved_ai.hover_shortcut.clone();
             let vt_spec = saved_ai.voice_typing_shortcut.clone();
             let vt_enabled = saved_ai.voice_typing_enabled;
@@ -1001,7 +1001,8 @@ pub fn run() {
                                     }
                                     // Keep HUD visible while listening or transcribing; hide quickly on cancel or 2.6s after paste
                                     if !active && !status.contains("Transkribiert & bereinigt") {
-                                        let delay_ms = if status == "Abgebrochen" { 180 } else { 2600 };
+                                        let delay_ms =
+                                            if status == "Abgebrochen" { 180 } else { 2600 };
                                         let handle_hide = app_handle_for_events.clone();
                                         let gen_ref = hud_gen.clone();
                                         tauri::async_runtime::spawn(async move {
