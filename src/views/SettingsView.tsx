@@ -76,6 +76,13 @@ interface SettingsViewProps {
   onTestProvider: (provider: string) => Promise<ProviderTestResult>;
   onFetchProviderModels: (provider: string) => Promise<string[]>;
   onDownloadNemotronModel: (modelId: string) => Promise<void>;
+  onRefreshSttCatalog?: () => Promise<WhisperModelInfo[] | void>;
+  onAddCustomGgufModel?: (opts: {
+    source: string;
+    name?: string | null;
+    backend?: string | null;
+  }) => Promise<WhisperModelInfo | void>;
+  onRemoveCustomGgufModel?: (modelId: string) => Promise<WhisperModelInfo[] | void>;
   onSetGlobalShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingTriggerMode: (mode: 'toggle' | 'hold') => Promise<'toggle' | 'hold'>;
@@ -260,6 +267,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onTestProvider,
   onFetchProviderModels,
   onDownloadNemotronModel,
+  onRefreshSttCatalog,
+  onAddCustomGgufModel,
+  onRemoveCustomGgufModel,
   onSetGlobalShortcut,
   onSetVoiceTypingShortcut,
   onSetVoiceTypingTriggerMode,
@@ -326,6 +336,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [fetchingModels, setFetchingModels] = useState(false);
 
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const [catalogFeedback, setCatalogFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const [showCustomGgufForm, setShowCustomGgufForm] = useState(false);
+  const [customGgufSource, setCustomGgufSource] = useState('');
+  const [customGgufName, setCustomGgufName] = useState('');
+  const [customGgufBackend, setCustomGgufBackend] = useState('');
+  const [addingCustomGguf, setAddingCustomGguf] = useState(false);
+  const [customGgufError, setCustomGgufError] = useState<string | null>(null);
+  const [removingModelId, setRemovingModelId] = useState<string | null>(null);
   const [shortcutFeedback, setShortcutFeedback] = useState<{ ok: boolean; msg: string } | null>(
     null,
   );
@@ -1439,15 +1461,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       ? 'Lokale High-Accuracy ASR-Modelle (Apple Metal)'
                       : 'Local High-Accuracy ASR Models (Apple Metal)'}
                   </span>
-                  <span
-                    id="crispasr-status-pill"
-                    className={`pill ${telemetry.crispasr_detected ? 'pill-sage' : 'pill-ochre'}`}
-                  >
-                    {telemetry.crispasr_detected
-                      ? lang === 'de'
-                        ? 'Apple Metal bereit'
-                        : 'Apple Metal ready'
-                      : 'crispasr fehlt'}
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      id="refresh-stt-catalog-btn"
+                      className="mini-btn"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      disabled={refreshingCatalog || !onRefreshSttCatalog}
+                      onClick={async () => {
+                        if (!onRefreshSttCatalog) return;
+                        setRefreshingCatalog(true);
+                        setCatalogFeedback(null);
+                        try {
+                          await onRefreshSttCatalog();
+                          setCatalogFeedback({
+                            type: 'ok',
+                            text:
+                              lang === 'de'
+                                ? 'Online-Katalog aktualisiert.'
+                                : 'Remote catalog updated.',
+                          });
+                        } catch (err) {
+                          setCatalogFeedback({ type: 'err', text: String(err) });
+                        } finally {
+                          setRefreshingCatalog(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw size={12} />
+                      <span>
+                        {refreshingCatalog
+                          ? lang === 'de'
+                            ? 'Prüfe…'
+                            : 'Checking…'
+                          : lang === 'de'
+                            ? 'Katalog aktualisieren'
+                            : 'Refresh catalog'}
+                      </span>
+                    </button>
+                    <span
+                      id="crispasr-status-pill"
+                      className={`pill ${telemetry.crispasr_detected ? 'pill-sage' : 'pill-ochre'}`}
+                    >
+                      {telemetry.crispasr_detected
+                        ? lang === 'de'
+                          ? 'Apple Metal bereit'
+                          : 'Apple Metal ready'
+                        : 'crispasr fehlt'}
+                    </span>
                   </span>
                 </h2>
                 <p className="settings-section-hint">
@@ -1456,10 +1517,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2 (2B) & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine.'}
                 </p>
 
+                {catalogFeedback && (
+                  <div
+                    id="stt-catalog-feedback"
+                    className={`pill ${catalogFeedback.type === 'ok' ? 'pill-sage' : 'pill-ochre'}`}
+                    style={{ marginBottom: 10 }}
+                  >
+                    {catalogFeedback.text}
+                  </div>
+                )}
+
                 {nemotronModels.map((m) => {
                   const isSelected =
                     aiForm.stt_provider === 'local_nemotron' &&
                     (aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16') === m.id;
+                  const backendSupported = m.backend_supported !== false;
                   return (
                     <div key={m.id} className="transcript-row">
                       <div
@@ -1467,7 +1539,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'center' }}
                       >
                         <div style={{ minWidth: 0, flex: 1 }}>
-                          <strong style={{ fontSize: 13 }}>{m.name}</strong>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <strong style={{ fontSize: 13 }}>{m.name}</strong>
+                            {m.source === 'remote' && (
+                              <span className="pill">
+                                {lang === 'de' ? 'Online-Katalog' : 'Remote catalog'}
+                              </span>
+                            )}
+                            {m.source === 'custom' && (
+                              <span className="pill pill-sage">
+                                {lang === 'de' ? 'Eigenes GGUF' : 'Custom GGUF'}
+                              </span>
+                            )}
+                            {!backendSupported && (
+                              <span className="pill pill-ochre">
+                                {lang === 'de' ? 'Engine-Update nötig' : 'Engine update needed'}
+                              </span>
+                            )}
+                          </div>
                           <div className="mono-ts">
                             {formatSizeMb(m.size_mb)} · {m.language_support}
                           </div>
@@ -1484,6 +1580,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 type="button"
                                 id={`activate-crispasr-${m.id}`}
                                 className="mini-btn"
+                                disabled={!backendSupported}
                                 onClick={() =>
                                   void saveAiPatch({
                                     stt_provider: 'local_nemotron',
@@ -1500,7 +1597,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               id={`download-crispasr-${m.id}`}
                               className="btn"
                               style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                              disabled={downloadingModelId !== null}
+                              disabled={downloadingModelId !== null || !backendSupported}
                               onClick={async () => {
                                 setDownloadingModelId(m.id);
                                 try {
@@ -1522,11 +1619,218 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </span>
                             </button>
                           )}
+                          {m.source === 'custom' && onRemoveCustomGgufModel && (
+                            <button
+                              type="button"
+                              id={`delete-custom-gguf-${m.id}`}
+                              className="mini-btn"
+                              disabled={removingModelId !== null}
+                              title={
+                                lang === 'de'
+                                  ? 'Eigenes Modell entfernen'
+                                  : 'Remove custom model'
+                              }
+                              aria-label={
+                                lang === 'de'
+                                  ? 'Eigenes Modell entfernen'
+                                  : 'Remove custom model'
+                              }
+                              onClick={async () => {
+                                setRemovingModelId(m.id);
+                                setCatalogFeedback(null);
+                                try {
+                                  await onRemoveCustomGgufModel(m.id);
+                                } catch (err) {
+                                  setCatalogFeedback({ type: 'err', text: String(err) });
+                                } finally {
+                                  setRemovingModelId(null);
+                                }
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
                   );
                 })}
+
+                <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div>
+                    <button
+                      type="button"
+                      id="toggle-add-custom-gguf-btn"
+                      className="mini-btn"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      onClick={() => {
+                        setShowCustomGgufForm((prev) => !prev);
+                        setCustomGgufError(null);
+                      }}
+                    >
+                      <Plus size={13} />
+                      <span>
+                        {lang === 'de' ? 'Eigenes GGUF hinzufügen' : 'Add custom GGUF'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {showCustomGgufForm && (
+                    <form
+                      id="custom-gguf-form"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        padding: 12,
+                        borderRadius: 10,
+                        border: '1px solid var(--border-subtle, rgba(128,128,128,0.2))',
+                      }}
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const source = customGgufSource.trim();
+                        if (!source || !onAddCustomGgufModel) {
+                          return;
+                        }
+                        setAddingCustomGguf(true);
+                        setCustomGgufError(null);
+                        try {
+                          const added = await onAddCustomGgufModel({
+                            source,
+                            name: customGgufName.trim() || null,
+                            backend: customGgufBackend.trim() || null,
+                          });
+                          if (added && added.id) {
+                            await saveAiPatch({
+                              stt_provider: 'local_nemotron',
+                              nemotron_model_id: added.id,
+                            });
+                          }
+                          setCustomGgufSource('');
+                          setCustomGgufName('');
+                          setCustomGgufBackend('');
+                          setShowCustomGgufForm(false);
+                        } catch (err) {
+                          setCustomGgufError(String(err));
+                        } finally {
+                          setAddingCustomGguf(false);
+                        }
+                      }}
+                    >
+                      <div className="form-grid" style={{ gap: 8 }}>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <span className="mono-ts">
+                            {lang === 'de'
+                              ? 'Lokaler Pfad oder HTTPS-URL (Hugging Face / GitHub .gguf)'
+                              : 'Local path or HTTPS URL (Hugging Face / GitHub .gguf)'}
+                          </span>
+                          <input
+                            id="custom-gguf-source-input"
+                            type="text"
+                            className="input"
+                            value={customGgufSource}
+                            onChange={(e) => setCustomGgufSource(e.target.value)}
+                            placeholder={
+                              lang === 'de'
+                                ? 'https://huggingface.co/.../model.gguf oder ~/Downloads/model.gguf'
+                                : 'https://huggingface.co/.../model.gguf or ~/Downloads/model.gguf'
+                            }
+                            required
+                          />
+                        </label>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <label
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 4,
+                              flex: '1 1 200px',
+                            }}
+                          >
+                            <span className="mono-ts">
+                              {lang === 'de' ? 'Anzeigename (optional)' : 'Display name (optional)'}
+                            </span>
+                            <input
+                              id="custom-gguf-name-input"
+                              type="text"
+                              className="input"
+                              value={customGgufName}
+                              onChange={(e) => setCustomGgufName(e.target.value)}
+                              placeholder="Cohere / Parakeet / Custom"
+                            />
+                          </label>
+                          <label
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 4,
+                              flex: '1 1 180px',
+                            }}
+                          >
+                            <span className="mono-ts">
+                              {lang === 'de' ? 'Backend-Architektur' : 'Backend architecture'}
+                            </span>
+                            <select
+                              id="custom-gguf-backend-select"
+                              className="input"
+                              value={customGgufBackend}
+                              onChange={(e) => setCustomGgufBackend(e.target.value)}
+                            >
+                              <option value="">
+                                {lang === 'de'
+                                  ? 'Auto-Erkennung (GGUF-Header)'
+                                  : 'Auto-detect (GGUF header)'}
+                              </option>
+                              <option value="cohere_v2">cohere_v2</option>
+                              <option value="cohere">cohere</option>
+                              <option value="parakeet">parakeet</option>
+                              <option value="nemotron">nemotron</option>
+                              <option value="whisper">whisper</option>
+                              <option value="qwen3">qwen3</option>
+                              <option value="voxtral">voxtral</option>
+                              <option value="granite">granite</option>
+                              <option value="canary">canary</option>
+                              <option value="moonshine">moonshine</option>
+                            </select>
+                          </label>
+                        </div>
+                      </div>
+                      {customGgufError && (
+                        <div id="custom-gguf-error" className="pill pill-ochre">
+                          {customGgufError}
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => {
+                            setShowCustomGgufForm(false);
+                            setCustomGgufError(null);
+                          }}
+                        >
+                          {lang === 'de' ? 'Abbrechen' : 'Cancel'}
+                        </button>
+                        <button
+                          type="submit"
+                          id="submit-custom-gguf-btn"
+                          className="btn"
+                          disabled={
+                            addingCustomGguf || !customGgufSource.trim() || !onAddCustomGgufModel
+                          }
+                        >
+                          {addingCustomGguf
+                            ? lang === 'de'
+                              ? 'Importiere…'
+                              : 'Importing…'
+                            : lang === 'de'
+                              ? 'Importieren & Aktivieren'
+                              : 'Import & Activate'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
               </section>
             </div>
           )}
