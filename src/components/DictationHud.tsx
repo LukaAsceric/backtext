@@ -14,6 +14,8 @@ function formatSttEngineLabel(provider?: string | null, localModelId?: string | 
           return 'Fluid Speech Pro';
         case 'parakeet-ultra-q8_0':
           return 'Parakeet Ultra';
+        case 'cohere-transcribe-2-q8_0':
+          return 'Cohere 2 (2B)';
         case 'cohere-transcribe-q5_0':
           return 'Cohere 2B';
         default:

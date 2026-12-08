@@ -699,7 +699,7 @@ pub(crate) struct CrispasrModelSpec {
     pub disable_lid: bool,
 }
 
-/// Verified, audited Apple-Metal GGUF models powered by the bundled `crispasr` (`v0.8.55`) engine.
+/// Verified, audited Apple-Metal GGUF models powered by the bundled `crispasr` (`v0.8.57`) engine.
 /// All GGUF conversions come from the official `cstr` CrispASR HuggingFace organization and were
 /// validated against upstream NeMo / Photon / PyTorch references.
 const CRISPASR_MODEL_SPECS: &[CrispasrModelSpec] = &[
@@ -726,8 +726,19 @@ const CRISPASR_MODEL_SPECS: &[CrispasrModelSpec] = &[
         disable_lid: true,
     },
     CrispasrModelSpec {
+        id: "cohere-transcribe-2-q8_0",
+        name: "Cohere Transcribe 2 (2B Q8_0 · Höchste Genauigkeit)",
+        short_label: "Cohere Transcribe 2 (2B)",
+        backend: "cohere_v2",
+        size_mb: 2355,
+        language_support: "14 Sprachen + Auto-LID (DE/EN) · 2,07 % DE-WER · 10ms Timestamps · ≥ 16 GB RAM · Metal",
+        download_url: "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf",
+        supports_hotwords: false,
+        disable_lid: true,
+    },
+    CrispasrModelSpec {
         id: "cohere-transcribe-q5_0",
-        name: "Cohere Transcribe 2B Q5_0 (Höchste Genauigkeit)",
+        name: "Cohere Transcribe v1 (03-2026) 2B Q5_0 (Kompakt · Legacy)",
         short_label: "Cohere Transcribe 2B",
         backend: "cohere",
         size_mb: 1658,
@@ -754,7 +765,12 @@ pub(crate) fn find_crispasr_model_spec(model_id: &str) -> &'static CrispasrModel
     CRISPASR_MODEL_SPECS
         .iter()
         .find(|s| s.id == trimmed)
-        .unwrap_or(&CRISPASR_MODEL_SPECS[3])
+        .or_else(|| {
+            CRISPASR_MODEL_SPECS
+                .iter()
+                .find(|s| s.id == "nemotron-3.5-asr-streaming-0.6b-f16")
+        })
+        .unwrap_or(&CRISPASR_MODEL_SPECS[0])
 }
 
 /// Maps backtext's ISO-639-1 STT language code (`"de"`, `"en"`, `"auto"`) to Nemotron 3.5's
@@ -772,9 +788,12 @@ pub fn map_nemotron_language(iso_lang: &str) -> &'static str {
 /// - `nemotron`: canonical locale tags (`"de-DE"`, `"en-US"`, `"auto"`).
 /// - `parakeet` (`Fluid Speech Pro`, `Parakeet Ultra`): native 25-EU auto-detection; explicit ISO
 ///   code or `"auto"` paired with `--lid-backend off`.
-/// - `cohere`: requires one of its 14 supported ISO-639-1 codes (`ar, de, el, en, es, fr, it, ja,
+/// - `cohere` (v1 03-2026): requires one of its 14 supported ISO-639-1 codes (`ar, de, el, en, es, fr, it, ja,
 ///   ko, nl, pl, pt, vi, zh`). Maps `"auto"` cleanly to the user's profile language (`de`/`en`)
 ///   so Cohere never triggers external LID downloads or silently decodes a wrong language.
+/// - `cohere_v2` (Cohere Transcribe 2 / Nano): supports native automatic language detection (`"auto"`)
+///   across its 14 languages without an external LID model, and rejects unsupported explicit codes.
+///   Passes explicit codes in its 14-language whitelist directly and falls back to `"auto"` otherwise.
 pub fn resolve_crispasr_backend_language(
     backend: &str,
     iso_lang: &str,
@@ -802,6 +821,14 @@ pub fn resolve_crispasr_backend_language(
                 return prof;
             }
             "en".to_string()
+        }
+        "cohere_v2" => {
+            let primary = norm(iso_lang);
+            if !primary.is_empty() && primary != "auto" && COHERE_LANGS.contains(&primary.as_str()) {
+                primary
+            } else {
+                "auto".to_string()
+            }
         }
         // `parakeet` (`fluid-speech-pro`, `parakeet-ultra`) natively handles all 25 EU languages
         // including DE/EN code-switching when `--lid-backend off` is passed.
@@ -977,7 +1004,7 @@ async fn ensure_crispasr_server_running(
     }
 
     // Wait up to 45s for 2B Cohere or 35s for 0.6B Metal models (load + shader compile + warmup)
-    let max_polls: usize = if backend == "cohere" { 180 } else { 140 };
+    let max_polls: usize = if matches!(backend, "cohere" | "cohere_v2") { 180 } else { 140 };
     for _ in 0..max_polls {
         if let Ok(resp) = http
             .get(&health_url)
@@ -1008,7 +1035,7 @@ async fn ensure_crispasr_server_running(
 }
 
 /// Lists available verified local Apple-Metal CrispASR GGUF models
-/// (Fluid Speech Pro 0.63B, Parakeet Ultra 0.6B, Cohere Transcribe 2B, Nemotron 3.5 ASR 0.6B).
+/// (Fluid Speech Pro 0.63B, Parakeet Ultra 0.6B, Cohere Transcribe 2 (2B), Cohere Transcribe v1 2B, Nemotron 3.5 ASR 0.6B).
 pub fn list_nemotron_models() -> Vec<WhisperModelInfo> {
     let dir = nemotron_models_directory();
 
@@ -1961,7 +1988,7 @@ async fn transcribe_via_crispasr_server(
 ) -> Result<Vec<TranscribedUtterance>> {
     let bytes = tokio::fs::read(wav_path).await?;
     // Guard against Cohere hallucinating filler text on pure digital silence
-    if backend == "cohere" && wav_pcm16_is_near_silent(&bytes) {
+    if matches!(backend, "cohere" | "cohere_v2") && wav_pcm16_is_near_silent(&bytes) {
         return Ok(Vec::new());
     }
     let dur_ms = estimate_wav_duration_ms(&bytes);
@@ -1988,7 +2015,7 @@ async fn transcribe_via_crispasr_server(
         }
     }
 
-    let timeout_secs = if backend == "cohere" { 60 } else { 30 };
+    let timeout_secs = if matches!(backend, "cohere" | "cohere_v2") { 60 } else { 30 };
     let resp = http
         .post(endpoint)
         .multipart(form)
@@ -2009,7 +2036,7 @@ async fn transcribe_local_crispasr_cli(
     server_lang: &str,
     disable_lid: bool,
 ) -> Result<Vec<TranscribedUtterance>> {
-    if backend == "cohere" {
+    if matches!(backend, "cohere" | "cohere_v2") {
         if let Ok(bytes) = tokio::fs::read(wav_path).await {
             if wav_pcm16_is_near_silent(&bytes) {
                 return Ok(Vec::new());
@@ -2208,19 +2235,22 @@ mod tests {
     #[test]
     fn nemotron_catalog_and_readiness_status_cover_cloud_and_post_transcribe() {
         let models = list_nemotron_models();
-        assert_eq!(models.len(), 4);
+        assert_eq!(models.len(), 5);
         assert_eq!(models[0].id, "fluid-speech-pro-q8_0");
         assert_eq!(models[0].size_mb, 645);
         assert!(models[0].download_url.contains("cstr/fluid-speech-pro-GGUF"));
         assert_eq!(models[1].id, "parakeet-ultra-q8_0");
         assert_eq!(models[1].size_mb, 643);
         assert!(models[1].download_url.contains("cstr/parakeet-ultra-GGUF"));
-        assert_eq!(models[2].id, "cohere-transcribe-q5_0");
-        assert_eq!(models[2].size_mb, 1658);
-        assert!(models[2].download_url.contains("cstr/cohere-transcribe-03-2026-GGUF"));
-        assert_eq!(models[3].id, "nemotron-3.5-asr-streaming-0.6b-f16");
-        assert_eq!(models[3].size_mb, 1227);
-        assert!(models[3].download_url.contains("bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2"));
+        assert_eq!(models[2].id, "cohere-transcribe-2-q8_0");
+        assert_eq!(models[2].size_mb, 2355);
+        assert!(models[2].download_url.contains("cstr/cohere-transcribe-2.0-GGUF"));
+        assert_eq!(models[3].id, "cohere-transcribe-q5_0");
+        assert_eq!(models[3].size_mb, 1658);
+        assert!(models[3].download_url.contains("cstr/cohere-transcribe-03-2026-GGUF"));
+        assert_eq!(models[4].id, "nemotron-3.5-asr-streaming-0.6b-f16");
+        assert_eq!(models[4].size_mb, 1227);
+        assert!(models[4].download_url.contains("bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2"));
 
         let vault = SecretVault::open_ephemeral();
         vault.set_secret(KEY_OPENROUTER, "sk-or-test-key").unwrap();
@@ -2264,6 +2294,9 @@ mod tests {
         assert!(find_crispasr_model_spec("fluid-speech-pro-q8_0").disable_lid);
         assert!(find_crispasr_model_spec("fluid-speech-pro-q8_0").supports_hotwords);
         assert_eq!(find_crispasr_model_spec("parakeet-ultra-q8_0").backend, "parakeet");
+        assert_eq!(find_crispasr_model_spec("cohere-transcribe-2-q8_0").backend, "cohere_v2");
+        assert!(find_crispasr_model_spec("cohere-transcribe-2-q8_0").disable_lid);
+        assert!(!find_crispasr_model_spec("cohere-transcribe-2-q8_0").supports_hotwords);
         assert_eq!(find_crispasr_model_spec("cohere-transcribe-q5_0").backend, "cohere");
         assert!(find_crispasr_model_spec("cohere-transcribe-q5_0").disable_lid);
         assert!(!find_crispasr_model_spec("cohere-transcribe-q5_0").supports_hotwords);
@@ -2272,8 +2305,13 @@ mod tests {
             "nemotron"
         );
         assert!(!find_crispasr_model_spec("nemotron-3.5-asr-streaming-0.6b-f16").disable_lid);
+        assert_eq!(
+            find_crispasr_model_spec("unknown-model-id").id,
+            "nemotron-3.5-asr-streaming-0.6b-f16"
+        );
 
-        // Backend language mapping keeps Cohere 100% offline & inside its 14-language whitelist
+        // Backend language mapping keeps Cohere v1 100% offline inside its 14-language whitelist
+        // and uses native auto-detection for Cohere v2 when auto or unsupported
         assert_eq!(resolve_crispasr_backend_language("nemotron", "de", "de"), "de-DE");
         assert_eq!(resolve_crispasr_backend_language("nemotron", "auto", "de"), "auto");
         assert_eq!(resolve_crispasr_backend_language("parakeet", "auto", "de"), "auto");
@@ -2282,6 +2320,9 @@ mod tests {
         assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "de"), "de");
         assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "en"), "en");
         assert_eq!(resolve_crispasr_backend_language("cohere", "auto", "sv"), "en");
+        assert_eq!(resolve_crispasr_backend_language("cohere_v2", "de", "en"), "de");
+        assert_eq!(resolve_crispasr_backend_language("cohere_v2", "auto", "de"), "auto");
+        assert_eq!(resolve_crispasr_backend_language("cohere_v2", "sv", "de"), "auto");
 
         // Cohere silence gate catches digital silence and lets real speech pass
         let silent_wav = encode_wav_pcm16_bytes(16_000, &vec![0.0f32; 8_000]);

@@ -1452,8 +1452,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </h2>
                 <p className="settings-section-hint">
                   {lang === 'de'
-                    ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine.'
-                    : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine.'}
+                    ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2 (2B) & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine.'
+                    : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2 (2B) & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine.'}
                 </p>
 
                 {nemotronModels.map((m) => {
