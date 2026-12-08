@@ -82,7 +82,7 @@ impl From<&CrispasrModelSpec> for DynamicCrispasrModelSpec {
             size_mb: spec.size_mb,
             language_support: spec.language_support.to_string(),
             download_url: spec.download_url.to_string(),
-            sha256: None,
+            sha256: spec.sha256.map(str::to_string),
             supports_hotwords: spec.supports_hotwords,
             disable_lid: spec.disable_lid,
             source: "builtin".to_string(),
@@ -1296,6 +1296,7 @@ mod tests {
     fn remote_catalog_validates_repo_manifest_and_blocks_unsafe_entries() {
         let raw_manifest = include_str!("../../../stt-models.json");
         let parsed = parse_and_validate_remote_catalog(raw_manifest).unwrap();
+        assert_eq!(parsed.len(), 2);
         assert!(parsed.iter().any(|m| m.id == "cohere-transcribe-2-q8_0"));
         assert!(parsed
             .iter()
@@ -1351,9 +1352,39 @@ mod tests {
         std::fs::create_dir_all(&models_dir).unwrap();
         std::fs::create_dir_all(&import_dir).unwrap();
 
-        // Populate remote cache from checked-in catalog -> Nano appears alongside built-ins
-        let remote_models =
-            parse_and_validate_remote_catalog(include_str!("../../../stt-models.json")).unwrap();
+        // Built-in catalog starts with the 2 Cohere Transcribe 2 variants
+        assert_eq!(CRISPASR_MODEL_SPECS.len(), 2);
+
+        // Populate remote cache with an additional future remote-only entry
+        let remote_json = r#"{
+            "schema_version": 1,
+            "models": [
+                {
+                    "id": "cohere-transcribe-2-q8_0",
+                    "name": "Cohere Transcribe 2 (2B Q8_0 · Höchste Genauigkeit)",
+                    "short_label": "Cohere Transcribe 2 (2B)",
+                    "backend": "cohere_v2",
+                    "size_mb": 2355,
+                    "language_support": "14 Sprachen + Auto-LID",
+                    "download_url": "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf",
+                    "sha256": "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820",
+                    "supports_hotwords": false,
+                    "disable_lid": true
+                },
+                {
+                    "id": "remote-preview-asr-q8_0",
+                    "name": "Remote Preview ASR Q8_0",
+                    "short_label": "Remote Preview",
+                    "backend": "cohere_v2",
+                    "size_mb": 900,
+                    "language_support": "Multilingual",
+                    "download_url": "https://huggingface.co/cstr/remote-preview-GGUF/resolve/main/remote-preview-asr-q8_0.gguf",
+                    "supports_hotwords": false,
+                    "disable_lid": true
+                }
+            ]
+        }"#;
+        let remote_models = parse_and_validate_remote_catalog(remote_json).unwrap();
         write_json_atomic_0600(
             &models_dir.join(REMOTE_CACHE_FILE),
             &CachedRemoteCatalog {
@@ -1363,12 +1394,12 @@ mod tests {
         )
         .unwrap();
         let merged = merged_crispasr_specs_in_dir(&models_dir, CRISPASR_MODEL_SPECS);
-        assert_eq!(merged.len(), 6);
-        let nano = merged
+        assert_eq!(merged.len(), 3);
+        let remote_only = merged
             .iter()
-            .find(|m| m.id == "cohere-transcribe-2-nano-q8_0")
+            .find(|m| m.id == "remote-preview-asr-q8_0")
             .unwrap();
-        assert_eq!(nano.source, "remote");
+        assert_eq!(remote_only.source, "remote");
 
         // Prepare a valid 1.1 MB GGUF file with parakeet-tdt architecture
         let src_file = import_dir.join("My Custom Parakeet.gguf");
@@ -1403,12 +1434,12 @@ mod tests {
         assert!(models_dir.join(format!("{}.gguf", added.id)).exists());
 
         let with_custom = merged_crispasr_specs_in_dir(&models_dir, CRISPASR_MODEL_SPECS);
-        assert_eq!(with_custom.len(), 7);
+        assert_eq!(with_custom.len(), 4);
 
         remove_custom_gguf_model_in_dir(&models_dir, &added.id).unwrap();
         assert!(!models_dir.join(format!("{}.gguf", added.id)).exists());
         let after_remove = merged_crispasr_specs_in_dir(&models_dir, CRISPASR_MODEL_SPECS);
-        assert_eq!(after_remove.len(), 6);
+        assert_eq!(after_remove.len(), 3);
 
         let _ = std::fs::remove_dir_all(&base);
     }

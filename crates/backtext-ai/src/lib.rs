@@ -7,10 +7,11 @@ pub use providers::{
     test_provider_connection, ProviderTestResult,
 };
 pub use stt::{
-    detect_crispasr_binary_path, detect_whisper_cli_path, detect_whisper_server_path,
-    download_nemotron_model, download_whisper_model, list_nemotron_models, list_whisper_models,
-    stop_crispasr_server, stop_whisper_server, stt_readiness_status,
-    transcribe_pcm_slices_via_openrouter, transcribe_wav_file, TranscribedUtterance,
+    delete_nemotron_model, detect_crispasr_binary_path, detect_whisper_cli_path,
+    detect_whisper_server_path, download_nemotron_model, download_whisper_model,
+    list_nemotron_models, list_whisper_models, stop_crispasr_server, stop_whisper_server,
+    stt_readiness_status, transcribe_pcm_slices_via_openrouter, transcribe_wav_file,
+    TranscribedUtterance,
 };
 pub use stt_catalog::{
     add_custom_gguf_model, list_crispasr_backends, refresh_remote_stt_catalog,

@@ -971,6 +971,19 @@ pub fn run() {
                                     if let Some(hud) =
                                         app_handle_for_events.get_webview_window("dictation")
                                     {
+                                        let is_detailed = app_handle_for_events
+                                            .try_state::<AppController>()
+                                            .and_then(|c| c.storage.get_ai_settings().ok())
+                                            .map(|s| s.voice_typing_hud_detail == "detailed")
+                                            .unwrap_or(false);
+                                        let (logical_w, logical_h) = if is_detailed {
+                                            (504.0_f64, 172.0_f64)
+                                        } else {
+                                            (236.0_f64, 56.0_f64)
+                                        };
+                                        let _ = hud.set_size(tauri::Size::Logical(
+                                            tauri::LogicalSize::new(logical_w, logical_h),
+                                        ));
                                         let _ = hud.set_content_protected(true);
                                         let _ = hud.set_focusable(false);
                                         #[cfg(not(target_os = "macos"))]
@@ -979,12 +992,10 @@ pub fn run() {
                                             let m_pos = mon.position();
                                             let m_size = mon.size();
                                             let scale = mon.scale_factor();
-                                            let w_size = hud.outer_size().unwrap_or_else(|_| {
-                                                tauri::PhysicalSize::new(
-                                                    (504.0 * scale) as u32,
-                                                    (172.0 * scale) as u32,
-                                                )
-                                            });
+                                            let w_size = tauri::PhysicalSize::new(
+                                                (logical_w * scale) as u32,
+                                                (logical_h * scale) as u32,
+                                            );
                                             let x = m_pos.x
                                                 + ((m_size.width as i32 - w_size.width as i32) / 2);
                                             let y = m_pos.y + m_size.height as i32
@@ -999,10 +1010,10 @@ pub fn run() {
                                         #[cfg(not(target_os = "macos"))]
                                         let _ = hud.show();
                                     }
-                                    // Keep HUD visible while listening or transcribing; hide quickly on cancel or 2.6s after paste
+                                    // Keep HUD visible while listening or transcribing; hide quickly on cancel or 1s after completion
                                     if !active && !status.contains("Transkribiert & bereinigt") {
                                         let delay_ms =
-                                            if status == "Abgebrochen" { 180 } else { 2600 };
+                                            if status == "Abgebrochen" { 180 } else { 1000 };
                                         let handle_hide = app_handle_for_events.clone();
                                         let gen_ref = hud_gen.clone();
                                         tauri::async_runtime::spawn(async move {

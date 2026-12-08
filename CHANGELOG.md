@@ -2,6 +2,14 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.9 — Schlankeres Diktat-Pop-up (1s & Minimal/Detailliert), Cohere-2-Fokus, Modell-Löschen & einheitlicher Hover-Shortcut
+
+- **Kürzeres Diktat-Pop-up (1 Sekunde):** Nach Abschluss des Diktats blendet das schwebende Diktat-Pop-up (natives HUD & Web-Fallback) jetzt bereits nach **1 Sekunde** wieder aus (Abbruch weiterhin nach `180 ms`).
+- **Detailgrad des Diktat-Pop-ups wählbar (`Minimal` als Standard / `Detailliert`):** Unter **Einstellungen → Diktieren & Shortcuts** lässt sich jetzt zwischen dem neuen kompakten **Minimal**-Modus (nur ein dezenter visueller Hinweis mit Wellen-Indikator, dass das Diktat läuft — Standard) und dem bisherigen **Detailliert**-Modus (Live-Vorschau, Ziel-App, Aktions-Buttons & Feinschliff-Auswahl) wechseln; die Fenstergröße des nativen HUD passt sich automatisch an.
+- **Lokale Standard-Modelle auf Cohere Transcribe 2 fokussiert:** Die mitgelieferte lokale Modellliste (`CRISPASR_MODEL_SPECS` & `stt-models.json`) konzentriert sich auf die beiden SHA-256-verifizierten **Cohere Transcribe 2**-Varianten (`Cohere Transcribe 2 (2B Q8_0)` und `Cohere Transcribe 2 Nano (0.45B Q8_0)`). Online-Katalog-Refresh und **Eigenes GGUF hinzufügen** bleiben unverändert verfügbar.
+- **Lokale Modelle wieder löschen:** Jedes heruntergeladene lokale Modell (Standard, Online-Katalog oder eigenes GGUF) lässt sich direkt in den Einstellungen über den Papierkorb-Button wieder von der Festplatte entfernen — inkl. sauberem Stopp des laufenden `crispasr`-Servers und automatischem Fallback des aktiven Modells.
+- **Hover-Assistent-Shortcut identisch zum Diktat-Shortcut konfigurierbar:** Der Hover-Assistent nutzt jetzt denselben schlanken Tasten-Recorder wie das Diktat (ohne Preset-Chips) — inklusive Einzeltasten (`Fn`, `⌥ Option`, `⌘ Command` usw.), Doppel-Taps, `F1`–`F12` und Tastenkombinationen.
+
 ## v1.8.8 — Cohere Transcribe 2 (2B), dynamischer STT-Modellkatalog & eigener GGUF-Importer
 
 - **Cohere Transcribe 2 (2B) & CrispASR `v0.8.57` (Apple Metal):** Neues Flaggschiff-Modell `cohere-transcribe-2-q8_0` (2B Q8_0, 14 Sprachen + Auto-LID, 2,07 % DE-WER, 10ms-Timestamps) auf Basis des aktualisierten gebündelten Apple-Metal-Binaries `crispasr v0.8.57` (`cohere_v2`-Backend).

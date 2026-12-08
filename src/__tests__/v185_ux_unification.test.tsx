@@ -437,7 +437,7 @@ describe('SettingsView Provider-Agnostic LLM Transcript Polish', () => {
       stt_provider: 'local_nemotron',
       stt_model: 'High-Accuracy Metal',
       whisper_model_id: 'ggml-large-v3-turbo-q5_0',
-      nemotron_model_id: 'fluid-speech-pro-q8_0',
+      nemotron_model_id: 'cohere-transcribe-2-q8_0',
       llm_transcript_polish: false,
       stt_max_chunk_secs: 12,
       stt_language: 'profile',

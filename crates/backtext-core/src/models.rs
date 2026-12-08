@@ -806,6 +806,8 @@ pub struct AiProviderSettings {
     pub voice_typing_shortcut: String,
     #[serde(default = "default_voice_typing_trigger_mode")]
     pub voice_typing_trigger_mode: String,
+    #[serde(default = "default_voice_typing_hud_detail")]
+    pub voice_typing_hud_detail: String,
     #[serde(default = "default_voice_typing_polish")]
     pub voice_typing_ai_polish: bool,
     #[serde(default = "default_voice_typing_polish_mode")]
@@ -835,7 +837,7 @@ fn default_whisper_model_id() -> String {
 }
 
 fn default_nemotron_model_id() -> String {
-    "nemotron-3.5-asr-streaming-0.6b-f16".to_string()
+    "cohere-transcribe-2-q8_0".to_string()
 }
 
 fn default_openrouter_stt_model() -> String {
@@ -878,6 +880,10 @@ fn default_voice_typing_trigger_mode() -> String {
     "toggle".to_string()
 }
 
+fn default_voice_typing_hud_detail() -> String {
+    "minimal".to_string()
+}
+
 fn default_voice_typing_polish() -> bool {
     true
 }
@@ -898,7 +904,7 @@ impl Default for AiProviderSettings {
     fn default() -> Self {
         Self {
             stt_provider: "local_nemotron".to_string(),
-            stt_model: "High-Accuracy Metal (Fluid / Parakeet / Nemotron)".to_string(),
+            stt_model: "High-Accuracy Metal (Cohere Transcribe 2)".to_string(),
             whisper_model_id: default_whisper_model_id(),
             nemotron_model_id: default_nemotron_model_id(),
             openrouter_stt_model: default_openrouter_stt_model(),
@@ -916,6 +922,7 @@ impl Default for AiProviderSettings {
             voice_typing_enabled: default_voice_typing_enabled(),
             voice_typing_shortcut: default_voice_typing_shortcut(),
             voice_typing_trigger_mode: default_voice_typing_trigger_mode(),
+            voice_typing_hud_detail: default_voice_typing_hud_detail(),
             voice_typing_ai_polish: default_voice_typing_polish(),
             voice_typing_polish_mode: default_voice_typing_polish_mode(),
             voice_typing_ollama_model: default_voice_typing_ollama_model(),

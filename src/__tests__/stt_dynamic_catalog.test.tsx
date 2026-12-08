@@ -48,9 +48,9 @@ const BASE_TELEMETRY: DaemonTelemetry = {
 
 const BASE_AI_SETTINGS: AiProviderSettings = {
   stt_provider: 'local_nemotron',
-  stt_model: 'High-Accuracy Metal',
+  stt_model: 'High-Accuracy Metal (Cohere Transcribe 2)',
   whisper_model_id: 'ggml-large-v3-turbo-q5_0',
-  nemotron_model_id: 'fluid-speech-pro-q8_0',
+  nemotron_model_id: 'cohere-transcribe-2-q8_0',
   llm_transcript_polish: false,
   stt_max_chunk_secs: 12,
   stt_language: 'profile',
@@ -62,6 +62,7 @@ const BASE_AI_SETTINGS: AiProviderSettings = {
   hover_shortcut: 'Alt+Space',
   voice_typing_enabled: true,
   voice_typing_shortcut: 'Alt+Shift+D',
+  voice_typing_hud_detail: 'minimal',
   voice_typing_ai_polish: true,
   openai_api_key_set: false,
   anthropic_api_key_set: true,
@@ -118,28 +119,30 @@ function setNativeValue(
 }
 
 describe('SettingsView dynamic STT catalog & custom GGUF importer', () => {
-  it('renders source/compatibility pills, refreshes remote catalog, adds custom GGUF & removes custom models', async () => {
+  it('renders Cohere 2 models, deletes installed built-in models, refreshes catalog, adds & removes custom GGUF', async () => {
     const models: WhisperModelInfo[] = [
       {
-        id: 'fluid-speech-pro-q8_0',
-        name: 'Fluid Speech Pro 0.63B Q8_0',
-        size_mb: 720,
-        language_support: 'Multilingual',
-        download_url: 'https://huggingface.co/cstr/fluid-speech-pro-gguf/resolve/main/fluid.gguf',
+        id: 'cohere-transcribe-2-q8_0',
+        name: 'Cohere Transcribe 2 (2B Q8_0 · Höchste Genauigkeit)',
+        size_mb: 2355,
+        language_support: '14 Sprachen + Auto-LID (DE/EN) · Metal',
+        download_url:
+          'https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf',
         installed: true,
-        local_path: '/tmp/fluid-speech-pro-q8_0.gguf',
+        local_path: '/tmp/cohere-transcribe-2-q8_0.gguf',
         downloading: false,
         progress_pct: 100,
-        backend: 'parakeet',
+        backend: 'cohere_v2',
         source: 'builtin',
         backend_supported: true,
       },
       {
         id: 'cohere-transcribe-2-nano-q8_0',
-        name: 'Cohere Transcribe 2 Nano Q8_0',
-        size_mb: 980,
-        language_support: 'DE + 14 Sprachen',
-        download_url: 'https://huggingface.co/cstr/cohere-transcribe-2-gguf/resolve/main/nano.gguf',
+        name: 'Cohere Transcribe 2 Nano (0.45B Q8_0 · Schnell & Kompakt)',
+        size_mb: 504,
+        language_support: '14 Sprachen + Auto-LID (DE/EN) · Metal',
+        download_url:
+          'https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2-nano-q8_0.gguf',
         installed: false,
         local_path: null,
         downloading: false,
@@ -178,6 +181,11 @@ describe('SettingsView dynamic STT catalog & custom GGUF importer', () => {
       },
     ];
 
+    const onDeleteNemotronModel = vi.fn(async () =>
+      models.map((m) =>
+        m.id === 'cohere-transcribe-2-q8_0' ? { ...m, installed: false, local_path: null } : m,
+      ),
+    );
     const onRefreshSttCatalog = vi.fn(async () => models);
     const onAddCustomGgufModel = vi.fn(
       async (opts: {
@@ -253,6 +261,7 @@ describe('SettingsView dynamic STT catalog & custom GGUF importer', () => {
           })}
           onFetchProviderModels={async () => []}
           onDownloadNemotronModel={async () => {}}
+          onDeleteNemotronModel={onDeleteNemotronModel}
           onRefreshSttCatalog={onRefreshSttCatalog}
           onAddCustomGgufModel={onAddCustomGgufModel}
           onRemoveCustomGgufModel={onRemoveCustomGgufModel}
@@ -266,8 +275,8 @@ describe('SettingsView dynamic STT catalog & custom GGUF importer', () => {
           onOpenGranolaImport={vi.fn()}
           onToggleAutostart={async () => {}}
           onCheckUpdates={async () => ({
-            current_version: '1.8.7',
-            latest_version: '1.8.7',
+            current_version: '1.8.8',
+            latest_version: '1.8.8',
             update_available: false,
             release_url: '',
             release_notes: '',
@@ -295,6 +304,22 @@ describe('SettingsView dynamic STT catalog & custom GGUF importer', () => {
     expect(card?.textContent).toContain('Online-Katalog');
     expect(card?.textContent).toContain('Eigenes GGUF');
     expect(card?.textContent).toContain('Engine-Update nötig');
+
+    // Installed built-in model can be deleted; uninstalled model has no delete button
+    const deleteBuiltinBtn = container.querySelector<HTMLButtonElement>(
+      '#delete-crispasr-cohere-transcribe-2-q8_0',
+    );
+    expect(deleteBuiltinBtn).not.toBeNull();
+    expect(
+      container.querySelector('#delete-crispasr-cohere-transcribe-2-nano-q8_0'),
+    ).toBeNull();
+    await act(async () => {
+      deleteBuiltinBtn?.click();
+    });
+    expect(onDeleteNemotronModel).toHaveBeenCalledWith('cohere-transcribe-2-q8_0');
+    expect(container.querySelector('#stt-catalog-feedback')?.textContent).toContain(
+      'Modell gelöscht',
+    );
 
     const unsupportedDownloadBtn = container.querySelector<HTMLButtonElement>(
       '#download-crispasr-future-asr-model-q8_0',

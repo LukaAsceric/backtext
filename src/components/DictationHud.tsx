@@ -4,27 +4,20 @@ import type { VoiceTypingStatePayload } from '../types';
 import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
 
 type PolishChoice = 'off' | 'minimal' | 'clean' | 'bullets' | 'custom';
+type HudDetailMode = 'minimal' | 'detailed';
 
 function formatSttEngineLabel(provider?: string | null, localModelId?: string | null): string {
   switch (provider) {
     case 'local_nemotron':
     case 'local_whisper':
       switch (localModelId) {
-        case 'fluid-speech-pro-q8_0':
-          return 'Fluid Speech Pro';
-        case 'parakeet-ultra-q8_0':
-          return 'Parakeet Ultra';
         case 'cohere-transcribe-2-q8_0':
-          return 'Cohere 2 (2B)';
-        case 'cohere-transcribe-2-nano-q8_0':
-          return 'Cohere 2 Nano';
-        case 'cohere-transcribe-q5_0':
-          return 'Cohere 2B';
-        case 'nemotron-3.5-asr-streaming-0.6b-f16':
         case undefined:
         case null:
         case '':
-          return 'Nemotron 0.6B';
+          return 'Cohere 2 (2B)';
+        case 'cohere-transcribe-2-nano-q8_0':
+          return 'Cohere 2 Nano';
         default: {
           const stripped = localModelId
             .replace(/^custom-/, '')
@@ -42,7 +35,7 @@ function formatSttEngineLabel(provider?: string | null, localModelId?: string | 
     case 'openai_audio':
       return 'OpenAI';
     default:
-      return 'High-Accuracy';
+      return 'Cohere 2';
   }
 }
 
@@ -62,11 +55,19 @@ function syncThemeFromStorage(): void {
   }
 }
 
+function readHudDetailFromStorage(): HudDetailMode {
+  try {
+    return localStorage.getItem('backtext-hud-detail') === 'detailed' ? 'detailed' : 'minimal';
+  } catch {
+    return 'minimal';
+  }
+}
+
 /**
  * Global floating non-activating Dictation HUD window (`index.html?window=dictation`).
- * Design B — "Granola Floating Caption Card": floats cleanly above all macOS apps
- * (Word, Safari, Slack, Cursor) without stealing keyboard focus, displaying a live
- * streaming transcription preview, live Polish Style selector, and clear Cancel/Insert actions.
+ * Supports two detail levels:
+ * - `minimal` (default): ultra-compact visual indicator showing only that dictation is running.
+ * - `detailed`: full floating caption card with live transcript preview, polish selector, and actions.
  */
 export const DictationHud: React.FC = () => {
   const [state, setState] = useState<VoiceTypingStatePayload>({
@@ -80,7 +81,8 @@ export const DictationHud: React.FC = () => {
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [shortcutLabel, setShortcutLabel] = useState<string>('⌥⇧ D');
   const [triggerMode, setTriggerMode] = useState<'toggle' | 'hold'>('toggle');
-  const [engineLabel, setEngineLabel] = useState<string>('High-Accuracy');
+  const [hudDetail, setHudDetail] = useState<HudDetailMode>(readHudDetailFromStorage);
+  const [engineLabel, setEngineLabel] = useState<string>('Cohere 2 (2B)');
   const [polishMode, setPolishMode] = useState<'off' | 'router' | 'local_ollama'>('router');
   const [polishStyle, setPolishStyle] = useState<'minimal' | 'clean' | 'bullets' | 'custom'>(
     'minimal',
@@ -104,6 +106,14 @@ export const DictationHud: React.FC = () => {
       .catch(() => {});
     callRpc('get_ai_settings')
       .then((ai) => {
+        const nextHudDetail: HudDetailMode =
+          ai?.voice_typing_hud_detail === 'detailed' ? 'detailed' : 'minimal';
+        setHudDetail(nextHudDetail);
+        try {
+          localStorage.setItem('backtext-hud-detail', nextHudDetail);
+        } catch {
+          // ignore storage errors in restricted contexts
+        }
         if (ai?.stt_provider) {
           setEngineLabel(formatSttEngineLabel(ai.stt_provider, ai.nemotron_model_id));
         }
@@ -143,6 +153,9 @@ export const DictationHud: React.FC = () => {
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === 'backtext-theme') {
         syncThemeFromStorage();
+      }
+      if (!ev.key || ev.key === 'backtext-hud-detail') {
+        setHudDetail(readHudDetailFromStorage());
       }
     };
     window.addEventListener('storage', onStorage);
@@ -275,6 +288,54 @@ export const DictationHud: React.FC = () => {
           ? 'error'
           : 'done';
 
+  const minimalStatusLabel = state.active
+    ? 'Diktat läuft'
+    : isProcessing
+      ? 'Verarbeite…'
+      : isCancelled
+        ? 'Abgebrochen'
+        : isError
+          ? 'Fehler'
+          : state.status.toLowerCase().includes('eingefügt')
+            ? 'Eingefügt'
+            : 'Fertig';
+
+  if (hudDetail === 'minimal') {
+    return (
+      <div className="dictation-hud-root is-minimal" id="global-dictation-hud">
+        <div
+          id="hud-dictation-minimal"
+          className={`dictation-hud-pill-minimal ${cardStateClass}`}
+          role="status"
+          aria-live="polite"
+        >
+          {state.active ? (
+            <>
+              <span className="dictation-hud-dot" aria-label="Aufnahme aktiv" />
+              <span className="dictation-hud-wave" aria-hidden="true">
+                <span className="dictation-hud-wave-bar" />
+                <span className="dictation-hud-wave-bar" />
+                <span className="dictation-hud-wave-bar" />
+                <span className="dictation-hud-wave-bar" />
+              </span>
+            </>
+          ) : isProcessing ? (
+            <Loader2 size={13} className="dictation-hud-spin" />
+          ) : isCancelled ? (
+            <X size={13} className="dictation-hud-icon-muted" />
+          ) : isError ? (
+            <AlertCircle size={13} className="dictation-hud-icon-error" />
+          ) : (
+            <CheckCircle2 size={13} className="dictation-hud-icon-done" />
+          )}
+          <span className="dictation-hud-minimal-label" id="hud-dictation-status">
+            {minimalStatusLabel}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   const headerTitle = state.active
     ? `Diktat · ${state.target_app || 'Aktive App'}`
     : state.status;
@@ -306,7 +367,7 @@ export const DictationHud: React.FC = () => {
 
   return (
     <div className="dictation-hud-root" id="global-dictation-hud">
-      <div className={`dictation-hud-card ${cardStateClass}`}>
+      <div id="hud-dictation-detailed" className={`dictation-hud-card ${cardStateClass}`}>
         <div className="dictation-hud-header">
           <div className="dictation-hud-meta">
             {state.active ? (

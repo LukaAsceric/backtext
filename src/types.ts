@@ -446,6 +446,7 @@ export interface AiProviderSettings {
   voice_typing_enabled: boolean;
   voice_typing_shortcut: string;
   voice_typing_trigger_mode?: 'toggle' | 'hold' | string;
+  voice_typing_hud_detail?: 'minimal' | 'detailed' | string;
   voice_typing_ai_polish: boolean;
   voice_typing_polish_mode?: 'off' | 'local_ollama' | 'router' | string;
   voice_typing_ollama_model?: string;
