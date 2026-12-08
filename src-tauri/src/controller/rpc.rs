@@ -928,10 +928,29 @@ impl AppController {
                 let model_id = args
                     .get("modelId")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("nemotron-3.5-asr-streaming-0.6b-f16");
+                    .unwrap_or("cohere-transcribe-2-q8_0");
                 let info =
                     download_nemotron_model(self.ai.http_client(), model_id, &self.events).await?;
                 Ok(serde_json::to_value(info)?)
+            }
+            "delete_nemotron_model" => {
+                let model_id = args
+                    .get("modelId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let models = backtext_ai::delete_nemotron_model(model_id).await?;
+                if let Ok(mut ai) = self.storage.get_ai_settings() {
+                    if ai.nemotron_model_id == model_id {
+                        ai.nemotron_model_id = models
+                            .iter()
+                            .find(|m| m.installed)
+                            .map(|m| m.id.clone())
+                            .unwrap_or_else(|| "cohere-transcribe-2-q8_0".to_string());
+                        let _ = self.storage.save_ai_settings(&ai);
+                    }
+                }
+                Ok(serde_json::to_value(models)?)
             }
             "refresh_stt_model_catalog" => Ok(serde_json::to_value(
                 backtext_ai::refresh_remote_stt_catalog(self.ai.http_client()).await?,
@@ -967,10 +986,15 @@ impl AppController {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
+                backtext_ai::stop_crispasr_server().await;
                 let models = backtext_ai::remove_custom_gguf_model(model_id)?;
                 if let Ok(mut ai) = self.storage.get_ai_settings() {
                     if ai.nemotron_model_id == model_id {
-                        ai.nemotron_model_id = "fluid-speech-pro-q8_0".to_string();
+                        ai.nemotron_model_id = models
+                            .iter()
+                            .find(|m| m.installed)
+                            .map(|m| m.id.clone())
+                            .unwrap_or_else(|| "cohere-transcribe-2-q8_0".to_string());
                         let _ = self.storage.save_ai_settings(&ai);
                     }
                 }

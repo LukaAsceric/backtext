@@ -45,7 +45,7 @@ import { McpAndPrivacyView } from './McpAndPrivacyView';
 import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
-import { ShortcutTriggerPicker, type ShortcutPreset } from '../components/ShortcutTriggerPicker';
+import { ShortcutTriggerPicker } from '../components/ShortcutTriggerPicker';
 
 export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'privacy' | 'mcp' | 'system';
 
@@ -76,6 +76,7 @@ interface SettingsViewProps {
   onTestProvider: (provider: string) => Promise<ProviderTestResult>;
   onFetchProviderModels: (provider: string) => Promise<string[]>;
   onDownloadNemotronModel: (modelId: string) => Promise<void>;
+  onDeleteNemotronModel?: (modelId: string) => Promise<WhisperModelInfo[] | void>;
   onRefreshSttCatalog?: () => Promise<WhisperModelInfo[] | void>;
   onAddCustomGgufModel?: (opts: {
     source: string;
@@ -228,14 +229,6 @@ const PROVIDER_PRESET_MODELS: Record<string, string[]> = {
   gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
 };
 
-const HOVER_SHORTCUT_PRESETS: readonly ShortcutPreset[] = [
-  { value: 'Alt+Space', label: '⌥ Space', hint: 'Standard' },
-  { value: 'DoubleTap:Command', label: '2× ⌘ Command', hint: 'Doppelklick auf Command' },
-  { value: 'DoubleTap:Option', label: '2× ⌥ Option', hint: 'Doppelklick auf Option' },
-  { value: 'CommandOrControl+Shift+Space', label: '⌘⇧ Space' },
-  { value: 'Control+Space', label: '⌃ Space' },
-];
-
 function formatSizeMb(sizeMb: number): string {
   return sizeMb >= 1024 ? `${(sizeMb / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
 }
@@ -267,6 +260,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onTestProvider,
   onFetchProviderModels,
   onDownloadNemotronModel,
+  onDeleteNemotronModel,
   onRefreshSttCatalog,
   onAddCustomGgufModel,
   onRemoveCustomGgufModel,
@@ -528,6 +522,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const saveAiPatch = async (patch: Partial<AiProviderSettings>) => {
     const next = { ...aiForm, ...patch };
     setAiForm(next);
+    if (patch.voice_typing_hud_detail !== undefined) {
+      try {
+        localStorage.setItem(
+          'backtext-hud-detail',
+          patch.voice_typing_hud_detail === 'detailed' ? 'detailed' : 'minimal',
+        );
+      } catch {
+        // ignore storage errors in restricted contexts
+      }
+    }
     await onSaveAiSettings(next);
     setAiSaved(true);
     window.setTimeout(() => setAiSaved(false), 1500);
@@ -547,6 +551,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setShortcutFeedback(null);
     try {
       const display = await onSetGlobalShortcut(nextSpec);
+      setAiForm((prev) => ({ ...prev, hover_shortcut: nextSpec }));
       setShortcutFeedback({
         ok: true,
         msg: lang === 'de' ? `Aktiv: ${display}` : `Active: ${display}`,
@@ -563,6 +568,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setVtFeedback(null);
     try {
       const display = await onSetVoiceTypingShortcut(nextSpec);
+      setAiForm((prev) => ({ ...prev, voice_typing_shortcut: nextSpec }));
       setVtFeedback({
         ok: true,
         msg: lang === 'de' ? `Aktiv: ${display}` : `Active: ${display}`,
@@ -617,6 +623,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     (aiForm.voice_typing_trigger_mode || telemetry.voice_typing_trigger_mode) === 'hold'
       ? 'hold'
       : 'toggle';
+
+  const currentHudDetail: 'minimal' | 'detailed' =
+    aiForm.voice_typing_hud_detail === 'detailed' ? 'detailed' : 'minimal';
 
   const currentVtSpec = aiForm.voice_typing_shortcut || 'Alt+Shift+D';
   const currentHoverSpec = aiForm.hover_shortcut || 'Alt+Space';
@@ -1318,7 +1327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onChange={(e) => void saveAiPatch({ stt_provider: e.target.value })}
                     >
                       <option value="local_nemotron">
-                        Lokal: High-Accuracy Metal (Fluid / Parakeet / Cohere / Nemotron)
+                        Lokal: High-Accuracy Metal (Cohere Transcribe 2)
                       </option>
                       <option value="openrouter_nemotron">
                         Cloud: Nemotron 3.5 (30B · OpenRouter)
@@ -1513,8 +1522,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </h2>
                 <p className="settings-section-hint">
                   {lang === 'de'
-                    ? 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2 (2B) & Nemotron 3.5 laufen 100 % offline über die gebündelte Apple-Metal-Engine.'
-                    : 'Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2 (2B) & Nemotron 3.5 run 100% offline via the bundled Apple Metal engine.'}
+                    ? 'Cohere Transcribe 2 (2B) & Cohere Transcribe 2 Nano laufen 100 % offline über die gebündelte Apple-Metal-Engine.'
+                    : 'Cohere Transcribe 2 (2B) & Cohere Transcribe 2 Nano run 100% offline via the bundled Apple Metal engine.'}
                 </p>
 
                 {catalogFeedback && (
@@ -1530,7 +1539,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {nemotronModels.map((m) => {
                   const isSelected =
                     aiForm.stt_provider === 'local_nemotron' &&
-                    (aiForm.nemotron_model_id || 'nemotron-3.5-asr-streaming-0.6b-f16') === m.id;
+                    (aiForm.nemotron_model_id || 'cohere-transcribe-2-q8_0') === m.id;
                   const backendSupported = m.backend_supported !== false;
                   return (
                     <div key={m.id} className="transcript-row">
@@ -1619,12 +1628,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </span>
                             </button>
                           )}
+                          {m.installed && m.source !== 'custom' && onDeleteNemotronModel && (
+                            <button
+                              type="button"
+                              id={`delete-crispasr-${m.id}`}
+                              className="mini-btn"
+                              disabled={removingModelId !== null || downloadingModelId !== null}
+                              title={
+                                lang === 'de'
+                                  ? 'Lokales Modell löschen (Speicher freigeben)'
+                                  : 'Delete local model (free disk space)'
+                              }
+                              aria-label={
+                                lang === 'de'
+                                  ? 'Lokales Modell löschen'
+                                  : 'Delete local model'
+                              }
+                              onClick={async () => {
+                                setRemovingModelId(m.id);
+                                setCatalogFeedback(null);
+                                try {
+                                  await onDeleteNemotronModel(m.id);
+                                  setCatalogFeedback({
+                                    type: 'ok',
+                                    text:
+                                      lang === 'de'
+                                        ? 'Modell gelöscht (Speicher freigegeben).'
+                                        : 'Model deleted (disk space freed).',
+                                  });
+                                } catch (err) {
+                                  setCatalogFeedback({ type: 'err', text: String(err) });
+                                } finally {
+                                  setRemovingModelId(null);
+                                }
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
                           {m.source === 'custom' && onRemoveCustomGgufModel && (
                             <button
                               type="button"
                               id={`delete-custom-gguf-${m.id}`}
                               className="mini-btn"
-                              disabled={removingModelId !== null}
+                              disabled={removingModelId !== null || downloadingModelId !== null}
                               title={
                                 lang === 'de'
                                   ? 'Eigenes Modell entfernen'
@@ -1640,6 +1687,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 setCatalogFeedback(null);
                                 try {
                                   await onRemoveCustomGgufModel(m.id);
+                                  setCatalogFeedback({
+                                    type: 'ok',
+                                    text:
+                                      lang === 'de'
+                                        ? 'Eigenes Modell entfernt.'
+                                        : 'Custom model removed.',
+                                  });
                                 } catch (err) {
                                   setCatalogFeedback({ type: 'err', text: String(err) });
                                 } finally {
@@ -1937,6 +1991,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
 
+                    {/* Dictation HUD Detail Level: Minimal (Default) vs Detailed */}
+                    <div className="settings-row-split">
+                      <div>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de' ? 'Diktat-Pop-up' : 'Dictation Pop-up'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {currentHudDetail === 'detailed'
+                            ? lang === 'de'
+                              ? 'Detailliert: zeigt Live-Vorschau, Ziel-App, Feinschliff-Auswahl und Aktionen.'
+                              : 'Detailed: shows live transcript preview, target app, polish selector, and actions.'
+                            : lang === 'de'
+                              ? 'Minimal (Standard): kompakter visueller Hinweis, dass das Diktat läuft.'
+                              : 'Minimal (default): compact visual indicator showing that dictation is active.'}
+                        </div>
+                      </div>
+                      <div
+                        className="segmented-pill-group"
+                        id="vt-hud-detail-control"
+                        role="radiogroup"
+                        aria-label={lang === 'de' ? 'Detailgrad des Diktat-Pop-ups' : 'Dictation pop-up detail level'}
+                      >
+                        <button
+                          type="button"
+                          id="vt-hud-detail-minimal"
+                          role="radio"
+                          aria-checked={currentHudDetail === 'minimal'}
+                          className={`segmented-pill-btn ${currentHudDetail === 'minimal' ? 'active' : ''}`}
+                          onClick={() => void saveAiPatch({ voice_typing_hud_detail: 'minimal' })}
+                        >
+                          {lang === 'de' ? 'Minimal' : 'Minimal'}
+                        </button>
+                        <button
+                          type="button"
+                          id="vt-hud-detail-detailed"
+                          role="radio"
+                          aria-checked={currentHudDetail === 'detailed'}
+                          className={`segmented-pill-btn ${currentHudDetail === 'detailed' ? 'active' : ''}`}
+                          onClick={() => void saveAiPatch({ voice_typing_hud_detail: 'detailed' })}
+                        >
+                          {lang === 'de' ? 'Detailliert' : 'Detailed'}
+                        </button>
+                      </div>
+                    </div>
+
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <strong style={{ fontSize: 12.6 }}>
                         {lang === 'de' ? 'Auslöse-Taste / Tastenkürzel' : 'Trigger Key / Shortcut'}
@@ -1973,7 +2072,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </section>
 
                   {/* Hover Assistant Shortcut Card */}
-                  <section className="surface-sheet settings-card">
+                  <section className="surface-sheet settings-card" id="hover-shortcut-card">
                     <h2 className="section-heading">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                         <Command size={15} />
@@ -1985,15 +2084,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         ? 'Öffnet den schnellen Kontext-Assistenten über allen Apps (unsichtbar bei Screen-Sharing).'
                         : 'Opens the quick context overlay above any app (hidden from screen sharing).'}
                     </p>
-                    <ShortcutTriggerPicker
-                      id="hover-shortcut-picker"
-                      lang={lang}
-                      value={currentHoverSpec}
-                      displayLabel={telemetry.global_shortcut || '⌥ Space'}
-                      presets={HOVER_SHORTCUT_PRESETS}
-                      feedback={shortcutFeedback}
-                      onApply={handleApplyShortcut}
-                    />
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <strong style={{ fontSize: 12.6 }}>
+                        {lang === 'de' ? 'Auslöse-Taste / Tastenkürzel' : 'Trigger Key / Shortcut'}
+                      </strong>
+                      <ShortcutTriggerPicker
+                        id="hover-shortcut-picker"
+                        lang={lang}
+                        value={currentHoverSpec}
+                        displayLabel={telemetry.global_shortcut || '⌥ Space'}
+                        feedback={shortcutFeedback}
+                        onApply={handleApplyShortcut}
+                      />
+                    </div>
                   </section>
                 </div>
               )}

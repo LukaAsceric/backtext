@@ -2535,6 +2535,131 @@ html.hud-window #root {
   border-color: hsla(154, 48%, 32%, 0.45);
 }
 
+.dictation-hud-root.is-minimal {
+  padding: 6px 10px;
+}
+
+.dictation-hud-pill-minimal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 34px;
+  max-width: 100%;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid hsla(218, 16%, 14%, 0.14);
+  color: var(--text-primary);
+  box-shadow:
+    0 8px 20px hsla(218, 24%, 10%, 0.16),
+    0 1px 4px hsla(218, 20%, 10%, 0.08);
+  font-family: var(--font-sans);
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+[data-theme='dark'] .dictation-hud-pill-minimal {
+  background: rgba(27, 30, 36, 0.95);
+  border-color: hsla(40, 20%, 94%, 0.16);
+  box-shadow:
+    0 10px 24px rgba(0, 0, 0, 0.52),
+    0 2px 6px rgba(0, 0, 0, 0.28);
+}
+
+.dictation-hud-pill-minimal.recording {
+  border-color: hsla(16, 62%, 48%, 0.46);
+  box-shadow:
+    0 8px 22px hsla(16, 56%, 40%, 0.18),
+    0 1px 4px hsla(218, 20%, 10%, 0.08);
+}
+
+[data-theme='dark'] .dictation-hud-pill-minimal.recording {
+  border-color: hsla(16, 70%, 60%, 0.5);
+  box-shadow:
+    0 10px 24px rgba(0, 0, 0, 0.54),
+    0 0 0 1px hsla(16, 70%, 60%, 0.15);
+}
+
+.dictation-hud-pill-minimal.processing {
+  border-color: hsla(36, 72%, 39%, 0.44);
+}
+
+.dictation-hud-pill-minimal.done {
+  border-color: hsla(154, 48%, 32%, 0.46);
+}
+
+.dictation-hud-pill-minimal.error {
+  border-color: hsla(16, 62%, 48%, 0.52);
+}
+
+.dictation-hud-minimal-label {
+  font-size: 12.2px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.dictation-hud-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.dictation-hud-wave-bar {
+  width: 2.5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent-terracotta);
+  animation: hud-wave-pulse 0.95s ease-in-out infinite;
+}
+
+.dictation-hud-wave-bar:nth-child(2) {
+  animation-delay: 0.14s;
+}
+
+.dictation-hud-wave-bar:nth-child(3) {
+  animation-delay: 0.28s;
+}
+
+.dictation-hud-wave-bar:nth-child(4) {
+  animation-delay: 0.42s;
+}
+
+@keyframes hud-wave-pulse {
+  0%, 100% {
+    height: 4px;
+    opacity: 0.55;
+  }
+  50% {
+    height: 12px;
+    opacity: 1;
+  }
+}
+
+.voice-typing-pill.voice-typing-pill-minimal {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 240px;
+  padding: 7px 14px;
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dictation-hud-wave-bar {
+    animation: none;
+    height: 8px;
+    opacity: 0.9;
+  }
+}
+
 .dictation-hud-header {
   display: flex;
   align-items: center;

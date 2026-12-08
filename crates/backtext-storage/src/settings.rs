@@ -645,6 +645,9 @@ impl StorageEngine {
         if settings.stt_provider == "local_whisper" {
             settings.stt_provider = "local_nemotron".to_string();
         }
+        if settings.voice_typing_hud_detail != "detailed" {
+            settings.voice_typing_hud_detail = "minimal".to_string();
+        }
         settings.openai_api_key_set = self.secrets.has_secret(secrets::KEY_OPENAI);
         settings.anthropic_api_key_set = self.secrets.has_secret(secrets::KEY_ANTHROPIC);
         settings.gemini_api_key_set = self.secrets.has_secret(secrets::KEY_GEMINI);

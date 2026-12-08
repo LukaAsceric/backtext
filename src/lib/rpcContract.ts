@@ -273,6 +273,7 @@ export interface RpcContract {
   download_whisper_model: { args: { modelId?: string }; result: WhisperModelInfo };
   list_nemotron_models: { args: EmptyRpcArgs; result: WhisperModelInfo[] };
   download_nemotron_model: { args: { modelId?: string }; result: WhisperModelInfo };
+  delete_nemotron_model: { args: { modelId: string }; result: WhisperModelInfo[] };
   refresh_stt_model_catalog: { args: EmptyRpcArgs; result: WhisperModelInfo[] };
   list_crispasr_backends: { args: EmptyRpcArgs; result: string[] };
   add_custom_gguf_model: {

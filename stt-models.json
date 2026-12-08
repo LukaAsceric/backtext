@@ -2,28 +2,6 @@
   "schema_version": 1,
   "models": [
     {
-      "id": "fluid-speech-pro-q8_0",
-      "name": "Fluid Speech Pro 0.63B Q8_0 (Empfohlen · Allround)",
-      "short_label": "Fluid Speech Pro 0.63B",
-      "backend": "parakeet",
-      "size_mb": 645,
-      "language_support": "25 EU-Sprachen (DE/EN) · Best-in-Class · ~200× Echtzeit · Metal",
-      "download_url": "https://huggingface.co/cstr/fluid-speech-pro-GGUF/resolve/main/fluid-speech-pro-q8_0.gguf",
-      "supports_hotwords": true,
-      "disable_lid": true
-    },
-    {
-      "id": "parakeet-ultra-q8_0",
-      "name": "Parakeet Ultra 0.6B Q8_0 (Top Deutsch-WER)",
-      "short_label": "Parakeet Ultra 0.6B",
-      "backend": "parakeet",
-      "size_mb": 643,
-      "language_support": "25 EU-Sprachen · 3,6 % DE-WER · Rauschfest · Metal",
-      "download_url": "https://huggingface.co/cstr/parakeet-ultra-GGUF/resolve/main/parakeet-ultra-q8_0.gguf",
-      "supports_hotwords": true,
-      "disable_lid": true
-    },
-    {
       "id": "cohere-transcribe-2-q8_0",
       "name": "Cohere Transcribe 2 (2B Q8_0 · Höchste Genauigkeit)",
       "short_label": "Cohere Transcribe 2 (2B)",
@@ -46,28 +24,6 @@
       "sha256": "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
       "supports_hotwords": false,
       "disable_lid": true
-    },
-    {
-      "id": "cohere-transcribe-q5_0",
-      "name": "Cohere Transcribe v1 (03-2026) 2B Q5_0 (Kompakt · Legacy)",
-      "short_label": "Cohere Transcribe 2B",
-      "backend": "cohere",
-      "size_mb": 1658,
-      "language_support": "14 Sprachen (DE/EN) · #1 Open-ASR · ≥ 16 GB RAM · Metal",
-      "download_url": "https://huggingface.co/cstr/cohere-transcribe-03-2026-GGUF/resolve/main/cohere-transcribe-q5_0.gguf",
-      "supports_hotwords": false,
-      "disable_lid": true
-    },
-    {
-      "id": "nemotron-3.5-asr-streaming-0.6b-f16",
-      "name": "Nemotron 3.5 ASR 0.6B F16 (Ultra-Low-Latency)",
-      "short_label": "Nemotron 3.5 0.6B",
-      "backend": "nemotron",
-      "size_mb": 1227,
-      "language_support": "40 Sprachen (DE/EN) · Sub-100ms Streaming · Metal",
-      "download_url": "https://huggingface.co/cstr/nemotron-3.5-asr-streaming-GGUF/resolve/bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2/nemotron-3.5-asr-streaming-0.6b-f16.gguf",
-      "supports_hotwords": true,
-      "disable_lid": false
     }
   ]
 }

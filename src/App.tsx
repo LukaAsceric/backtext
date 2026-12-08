@@ -1242,6 +1242,24 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                   : prev,
               );
             }}
+            onDeleteNemotronModel={async (modelId) => {
+              const models = await callRpc('delete_nemotron_model', { modelId });
+              const fallbackId =
+                models.find((m) => m.installed)?.id ?? 'cohere-transcribe-2-q8_0';
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      nemotron_models: models,
+                      ai_settings:
+                        prev.ai_settings.nemotron_model_id === modelId
+                          ? { ...prev.ai_settings, nemotron_model_id: fallbackId }
+                          : prev.ai_settings,
+                    }
+                  : prev,
+              );
+              return models;
+            }}
             onRefreshSttCatalog={async () => {
               const models = await callRpc('refresh_stt_model_catalog', {});
               setData((prev) => (prev ? { ...prev, nemotron_models: models } : prev));
@@ -1254,6 +1272,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onRemoveCustomGgufModel={async (modelId) => {
               const models = await callRpc('remove_custom_gguf_model', { modelId });
+              const fallbackId =
+                models.find((m) => m.installed)?.id ?? 'cohere-transcribe-2-q8_0';
               setData((prev) =>
                 prev
                   ? {
@@ -1261,11 +1281,12 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                       nemotron_models: models,
                       ai_settings:
                         prev.ai_settings.nemotron_model_id === modelId
-                          ? { ...prev.ai_settings, nemotron_model_id: 'fluid-speech-pro-q8_0' }
+                          ? { ...prev.ai_settings, nemotron_model_id: fallbackId }
                           : prev.ai_settings,
                     }
                   : prev,
               );
+              return models;
             }}
             onSetGlobalShortcut={async (shortcut) => {
               const display = await setNativeGlobalShortcut(shortcut);

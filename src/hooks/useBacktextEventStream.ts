@@ -185,11 +185,12 @@ export function useBacktextEventStream({
           window.clearTimeout(vtClearTimerRef.current);
           vtClearTimerRef.current = null;
         }
-        if (!p.active) {
+        if (!p.active && !p.status.includes('Transkribiert & bereinigt')) {
+          const delayMs = p.status === 'Abgebrochen' ? 180 : 1000;
           vtClearTimerRef.current = window.setTimeout(() => {
             vtClearTimerRef.current = null;
             setVoiceTypingState((cur) => (cur && !cur.active ? null : cur));
-          }, 3400);
+          }, delayMs);
         }
       } else if (ev.event === 'daemon_telemetry_updated') {
         setData((prev) =>
