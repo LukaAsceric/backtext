@@ -275,8 +275,8 @@ fn scalar_size_for_gguf_type(ty: u32) -> Option<u64> {
     match ty {
         0 | 1 | 7 => Some(1), // UINT8, INT8, BOOL
         2 | 3 => Some(2),     // UINT16, INT16
-        4 | 5 | 6 => Some(4), // UINT32, INT32, FLOAT32
-        10 | 11 | 12 => Some(8), // UINT64, INT64, FLOAT64
+        4..=6 => Some(4),     // UINT32, INT32, FLOAT32
+        10..=12 => Some(8),   // UINT64, INT64, FLOAT64
         _ => None,
     }
 }
@@ -317,8 +317,12 @@ fn skip_gguf_value<R: Read + Seek>(r: &mut R, value_type: u32, depth: u8) -> Res
 /// Parses binary GGUF v2/v3 metadata headers to extract `general.architecture` and `general.name`
 /// and maps known speech architectures onto CrispASR's runtime backends.
 pub fn inspect_gguf_metadata(path: &Path) -> Result<GgufInspection> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("GGUF-Datei konnte nicht geöffnet werden: {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "GGUF-Datei konnte nicht geöffnet werden: {}",
+            path.display()
+        )
+    })?;
     let mut r = BufReader::new(file);
 
     let mut magic = [0u8; 4];
@@ -388,10 +392,9 @@ pub fn map_gguf_arch_to_crispasr_backend(arch: &str) -> Option<&'static str> {
         "canary" => Some("canary"),
         "canary-qwen" | "canary_qwen" => Some("canary-qwen"),
         "index_echo" => Some("index-echo"),
-        "canary-ctc"
-        | "fastconformer-ctc"
-        | "stt-fastconformer-ctc"
-        | "stt_fastconformer_ctc" => Some("fastconformer-ctc"),
+        "canary-ctc" | "fastconformer-ctc" | "stt-fastconformer-ctc" | "stt_fastconformer_ctc" => {
+            Some("fastconformer-ctc")
+        }
         "lfm2-audio" => Some("lfm2-audio"),
         "mini-omni2" => Some("mini-omni2"),
         "cohere" | "cohere-transcribe" => Some("cohere"),
@@ -402,8 +405,8 @@ pub fn map_gguf_arch_to_crispasr_backend(arch: &str) -> Option<&'static str> {
         "higgs-stt" | "higgs_stt" | "higgs-audio-v3-stt" => Some("higgs-stt"),
         "granite-speech" | "granite_speech" | "granitespeech" => Some("granite"),
         "granite-nle" | "granite_nle" | "granitenle" => Some("granite-4.1-nar"),
-        "wav2vec2" | "wav2vec2-ctc" | "hubert" | "hubert-ctc" | "data2vec"
-        | "data2vec-audio" | "data2vec_audio" => Some("wav2vec2"),
+        "wav2vec2" | "wav2vec2-ctc" | "hubert" | "hubert-ctc" | "data2vec" | "data2vec-audio"
+        | "data2vec_audio" => Some("wav2vec2"),
         "glm-asr" | "glm_asr" | "glmasr" => Some("glm-asr"),
         "kyutai-stt" | "kyutai_stt" | "kyutaistt" => Some("kyutai-stt"),
         "firered-asr" | "firered_asr" | "firered" | "firereadasr" | "firered-lid"
@@ -419,20 +422,26 @@ pub fn map_gguf_arch_to_crispasr_backend(arch: &str) -> Option<&'static str> {
         "hojo-asr" | "hojo_asr" => Some("hojo-asr"),
         "jais-asr" | "jais_asr" => Some("jais-asr"),
         "moss-transcribe" | "moss_transcribe" => Some("moss-transcribe"),
-        "moss-diarize" | "moss_diarize" | "moss-transcribe-diarize"
-        | "moss_transcribe_diarize" => Some("moss-diarize"),
+        "moss-diarize" | "moss_diarize" | "moss-transcribe-diarize" | "moss_transcribe_diarize" => {
+            Some("moss-diarize")
+        }
         "funasr" | "fun_asr" | "fun-asr" => Some("funasr"),
         "paraformer" => Some("paraformer"),
         "sensevoice" | "sense_voice" | "sense-voice" | "sensevoicesmall" => Some("sensevoice"),
-        "vibevoice" | "vibevoice-asr" | "vibevoice_asr" | "vibevoice-bitnet"
-        | "vibevoice-asr-bitnet" | "vibevoice_bitnet" => Some("vibevoice"),
+        "vibevoice"
+        | "vibevoice-asr"
+        | "vibevoice_asr"
+        | "vibevoice-bitnet"
+        | "vibevoice-asr-bitnet"
+        | "vibevoice_bitnet" => Some("vibevoice"),
         _ => None,
     }
 }
 
 pub fn infer_backend_from_filename(filename: &str) -> Option<&'static str> {
     let low = filename.trim().to_ascii_lowercase();
-    if low.contains("cohere-transcribe-2") || low.contains("cohere_v2") || low.contains("cohere-v2") {
+    if low.contains("cohere-transcribe-2") || low.contains("cohere_v2") || low.contains("cohere-v2")
+    {
         return Some("cohere_v2");
     }
     if low.contains("cohere-transcribe") || low.contains("cohere") {
@@ -814,8 +823,8 @@ pub async fn refresh_remote_stt_catalog(http: &reqwest::Client) -> Result<Vec<Wh
         bail!("Remote-Modellkatalog überschreitet das Limit von 512 KiB");
     }
 
-    let text = std::str::from_utf8(&bytes)
-        .context("Remote-Modellkatalog ist kein gültiges UTF-8")?;
+    let text =
+        std::str::from_utf8(&bytes).context("Remote-Modellkatalog ist kein gültiges UTF-8")?;
     let models = parse_and_validate_remote_catalog(text)?;
 
     let cache = CachedRemoteCatalog {
@@ -901,7 +910,9 @@ pub async fn add_custom_gguf_model_in_dir(
 ) -> Result<WhisperModelInfo> {
     let trimmed_source = source_input.trim();
     if trimmed_source.is_empty() {
-        bail!("Bitte eine lokale '.gguf'-Datei oder eine HTTPS-URL (Hugging Face / GitHub) angeben");
+        bail!(
+            "Bitte eine lokale '.gguf'-Datei oder eine HTTPS-URL (Hugging Face / GitHub) angeben"
+        );
     }
 
     let explicit_backend = match backend_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -921,8 +932,7 @@ pub async fn add_custom_gguf_model_in_dir(
 
     tokio::fs::create_dir_all(dir).await?;
 
-    let is_remote =
-        trimmed_source.starts_with("https://") || trimmed_source.starts_with("http://");
+    let is_remote = trimmed_source.starts_with("https://") || trimmed_source.starts_with("http://");
 
     let (staging_path, filename_hint, canonical_source, is_existing_inside_dir, file_bytes) =
         if is_remote {
@@ -938,9 +948,7 @@ pub async fn add_custom_gguf_model_in_dir(
                 "custom-import.{}.gguf.part",
                 uuid::Uuid::new_v4().simple()
             ));
-            let tmp_label = sanitize_custom_model_id(
-                fname.strip_suffix(".gguf").unwrap_or(&fname),
-            );
+            let tmp_label = sanitize_custom_model_id(fname.strip_suffix(".gguf").unwrap_or(&fname));
 
             let dl_res: Result<u64> = async {
                 let resp = http
@@ -1011,7 +1019,13 @@ pub async fn add_custom_gguf_model_in_dir(
             let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
             let already_here = src.parent() == Some(dir_canon.as_path());
             if already_here {
-                (src.clone(), fname, src.display().to_string(), true, meta.len())
+                (
+                    src.clone(),
+                    fname,
+                    src.display().to_string(),
+                    true,
+                    meta.len(),
+                )
             } else {
                 let tmp = dir.join(format!(
                     "custom-import.{}.gguf.part",
@@ -1045,10 +1059,7 @@ pub async fn add_custom_gguf_model_in_dir(
         if !is_existing_inside_dir {
             let _ = tokio::fs::remove_file(&staging_path).await;
         }
-        let arch_hint = inspection
-            .architecture
-            .as_deref()
-            .unwrap_or("unbekannt");
+        let arch_hint = inspection.architecture.as_deref().unwrap_or("unbekannt");
         bail!(
             "GGUF-Architektur ('{arch_hint}') konnte keinem CrispASR-Backend zugeordnet werden. Bitte das passende Backend manuell auswählen."
         );
@@ -1204,7 +1215,11 @@ mod tests {
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
         buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
-        let extra_cnt = if extra_scalar_and_str_array { 2u64 } else { 0u64 };
+        let extra_cnt = if extra_scalar_and_str_array {
+            2u64
+        } else {
+            0u64
+        };
         buf.extend_from_slice(&((kvs.len() as u64) + extra_cnt).to_le_bytes());
 
         if extra_scalar_and_str_array {
@@ -1282,7 +1297,9 @@ mod tests {
         let raw_manifest = include_str!("../../../stt-models.json");
         let parsed = parse_and_validate_remote_catalog(raw_manifest).unwrap();
         assert!(parsed.iter().any(|m| m.id == "cohere-transcribe-2-q8_0"));
-        assert!(parsed.iter().any(|m| m.id == "cohere-transcribe-2-nano-q8_0"));
+        assert!(parsed
+            .iter()
+            .any(|m| m.id == "cohere-transcribe-2-nano-q8_0"));
         let nano = parsed
             .iter()
             .find(|m| m.id == "cohere-transcribe-2-nano-q8_0")
@@ -1316,10 +1333,7 @@ mod tests {
             "http://huggingface.co/a/b/resolve/main/m.gguf"
         )
         .is_err());
-        assert!(normalize_and_validate_gguf_download_url(
-            "https://127.0.0.1/m.gguf"
-        )
-        .is_err());
+        assert!(normalize_and_validate_gguf_download_url("https://127.0.0.1/m.gguf").is_err());
         assert!(normalize_and_validate_gguf_download_url(
             "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/README.md"
         )

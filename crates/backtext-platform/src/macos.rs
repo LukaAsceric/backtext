@@ -133,8 +133,7 @@ fn in_process_restore_app_focus_on_main(target_pid: i32) -> bool {
         if ws.is_null() {
             return false;
         }
-        let front_app: *mut objc2::runtime::AnyObject =
-            objc2::msg_send![ws, frontmostApplication];
+        let front_app: *mut objc2::runtime::AnyObject = objc2::msg_send![ws, frontmostApplication];
         let front_pid: i32 = if !front_app.is_null() {
             objc2::msg_send![front_app, processIdentifier]
         } else {
@@ -411,8 +410,14 @@ fn macos_product_version() -> (u32, u32) {
         }
         let raw = String::from_utf8_lossy(&out.stdout);
         let mut parts = raw.trim().split('.');
-        let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let major = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let minor = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
         (major, minor)
     })
 }
@@ -550,7 +555,8 @@ fn read_frontmost_ax_in_process(pid: i32) -> (String, String, bool) {
         let win_key = cfstring_new("AXFocusedWindow");
         if !win_key.is_null() {
             let mut win_ref: *const c_void = std::ptr::null();
-            if AXUIElementCopyAttributeValue(app_el, win_key, &mut win_ref) == 0 && !win_ref.is_null()
+            if AXUIElementCopyAttributeValue(app_el, win_key, &mut win_ref) == 0
+                && !win_ref.is_null()
             {
                 title = ax_copy_string_attr(win_ref, "AXTitle").unwrap_or_default();
                 collect_ax_text_in_process(
@@ -569,7 +575,8 @@ fn read_frontmost_ax_in_process(pid: i32) -> (String, String, bool) {
         let foc_key = cfstring_new("AXFocusedUIElement");
         if !foc_key.is_null() {
             let mut foc_ref: *const c_void = std::ptr::null();
-            if AXUIElementCopyAttributeValue(app_el, foc_key, &mut foc_ref) == 0 && !foc_ref.is_null()
+            if AXUIElementCopyAttributeValue(app_el, foc_key, &mut foc_ref) == 0
+                && !foc_ref.is_null()
             {
                 if ax_copy_string_attr(foc_ref, "AXRole").as_deref() == Some("AXSecureTextField") {
                     secure_focused = true;
@@ -813,8 +820,12 @@ impl PlatformSensors for MacOsPlatformSensors {
 
     async fn open_permission_settings(&self, kind: &str) -> Result<()> {
         let pane = match kind {
-            "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-            "microphone" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+            "screen" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            "microphone" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
             "accessibility" => {
                 if macos_product_version() >= (27, 3) {
                     "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
@@ -822,7 +833,9 @@ impl PlatformSensors for MacOsPlatformSensors {
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
                 }
             }
-            "calendar" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+            "calendar" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+            }
             _ => "x-apple.systempreferences:com.apple.preference.security?Privacy",
         };
         if !pane.starts_with("x-apple.systempreferences:") {
@@ -892,7 +905,8 @@ impl PlatformSensors for MacOsPlatformSensors {
                         for chunk in ax_text.split(" · ") {
                             let low_c = chunk.to_lowercase();
                             if detected_screen_share_presenter.is_none()
-                                && (low_c.contains("is presenting") || low_c.contains("präsentiert"))
+                                && (low_c.contains("is presenting")
+                                    || low_c.contains("präsentiert"))
                             {
                                 detected_screen_share_presenter = Some(chunk.trim().to_string());
                             } else if detected_active_speaker_tile.is_none()
@@ -960,7 +974,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         .map_err(|_| anyhow::anyhow!("JXA frontmost app query timed out"))??;
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         let app_bundle_id = parsed["bundleId"].as_str().unwrap_or("unknown").to_string();
-        let app_name = parsed["appName"].as_str().unwrap_or("macOS App").to_string();
+        let app_name = parsed["appName"]
+            .as_str()
+            .unwrap_or("macOS App")
+            .to_string();
         let pid = parsed["pid"].as_i64().unwrap_or(0) as i32;
         let (ax_title, ax_text, ax_secure) =
             tokio::task::spawn_blocking(move || read_frontmost_ax_in_process(pid))
@@ -1121,7 +1138,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                 w.app_bundle_id, w.app_name, w.window_title, w.browser_url
             )
             .to_lowercase();
-            if low.contains("zoom.us") || low.contains("us.zoom.xos") || low.contains("zoom workplace") {
+            if low.contains("zoom.us")
+                || low.contains("us.zoom.xos")
+                || low.contains("zoom workplace")
+            {
                 meeting_app = Some("Zoom".into());
                 meeting_title = Some(w.window_title.clone());
             } else if low.contains("meet.google.com") || low.contains("google meet") {
@@ -1268,10 +1288,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         }
     }
 
-    async fn start_dictation_capture(
-        &self,
-        out_wav_path: &str,
-    ) -> Result<DictationCaptureSession> {
+    async fn start_dictation_capture(&self, out_wav_path: &str) -> Result<DictationCaptureSession> {
         let Some(bin) = self.sensor_bin.clone() else {
             anyhow::bail!("backtext-macos-sensor binary not found inside app bundle");
         };
@@ -1298,9 +1315,8 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             {
                 let mut target_app: Option<String> = None;
                 let mut target_pid: Option<i32> = None;
-                let started_ok = tokio::time::timeout(
-                    std::time::Duration::from_millis(600),
-                    async {
+                let started_ok =
+                    tokio::time::timeout(std::time::Duration::from_millis(600), async {
                         while let Ok(Some(line)) = worker.lines.next_line().await {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
                                 if v["type"].as_str() == Some("started") {
@@ -1317,10 +1333,9 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                             }
                         }
                         false
-                    },
-                )
-                .await
-                .unwrap_or(false);
+                    })
+                    .await
+                    .unwrap_or(false);
 
                 if started_ok {
                     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1410,35 +1425,43 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                         };
                         if worker_healthy {
                             if let Some(worker) = worker_guard.as_mut() {
-                                let got_done = tokio::time::timeout(
-                                    std::time::Duration::from_millis(3200),
-                                    async {
-                                        while let Ok(Some(line)) = worker.lines.next_line().await {
-                                            if let Ok(v) =
-                                                serde_json::from_str::<serde_json::Value>(line.trim())
+                                let got_done =
+                                    tokio::time::timeout(
+                                        std::time::Duration::from_millis(3200),
+                                        async {
+                                            while let Ok(Some(line)) =
+                                                worker.lines.next_line().await
                                             {
-                                                if v["type"].as_str() == Some("done") {
-                                                    let ok = !was_cancelled
-                                                        && v["ok"].as_bool().unwrap_or(false);
-                                                    final_res.wav_path = if ok {
-                                                        v["wav_path"].as_str().map(|s| s.to_string())
-                                                    } else {
-                                                        None
-                                                    };
-                                                    final_res.duration_ms = v["duration_ms"]
-                                                        .as_u64()
-                                                        .unwrap_or(final_res.duration_ms);
-                                                    final_res.error =
-                                                        v["error"].as_str().map(|s| s.to_string());
-                                                    return true;
+                                                if let Ok(v) =
+                                                    serde_json::from_str::<serde_json::Value>(
+                                                        line.trim(),
+                                                    )
+                                                {
+                                                    if v["type"].as_str() == Some("done") {
+                                                        let ok = !was_cancelled
+                                                            && v["ok"].as_bool().unwrap_or(false);
+                                                        final_res.wav_path = if ok {
+                                                            v["wav_path"]
+                                                                .as_str()
+                                                                .map(|s| s.to_string())
+                                                        } else {
+                                                            None
+                                                        };
+                                                        final_res.duration_ms = v["duration_ms"]
+                                                            .as_u64()
+                                                            .unwrap_or(final_res.duration_ms);
+                                                        final_res.error = v["error"]
+                                                            .as_str()
+                                                            .map(|s| s.to_string());
+                                                        return true;
+                                                    }
                                                 }
                                             }
-                                        }
-                                        false
-                                    },
-                                )
-                                .await
-                                .unwrap_or(false);
+                                            false
+                                        },
+                                    )
+                                    .await
+                                    .unwrap_or(false);
                                 if !got_done {
                                     worker_healthy = false;
                                 }
@@ -1558,9 +1581,8 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                             } else {
                                 None
                             };
-                            final_res.duration_ms = v["duration_ms"]
-                                .as_u64()
-                                .unwrap_or(final_res.duration_ms);
+                            final_res.duration_ms =
+                                v["duration_ms"].as_u64().unwrap_or(final_res.duration_ms);
                             final_res.error = v["error"].as_str().map(|s| s.to_string());
                             break;
                         }
@@ -1613,24 +1635,23 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                     .stderr(Stdio::null())
                     .kill_on_drop(true)
                     .spawn()?;
-                if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take())
-                {
+                if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
                     let _ = stdin.write_all(text.as_bytes()).await;
                     let _ = stdin.flush().await;
                     let _ = stdin.shutdown().await;
                     drop(stdin);
                     let mut lines = BufReader::new(stdout).lines();
-                    let ok = tokio::time::timeout(
-                        std::time::Duration::from_secs(4),
-                        lines.next_line(),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                    .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
-                    .and_then(|v| v["ok"].as_bool())
-                    .unwrap_or(false);
+                    let ok =
+                        tokio::time::timeout(std::time::Duration::from_secs(4), lines.next_line())
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten()
+                            .and_then(|line| {
+                                serde_json::from_str::<serde_json::Value>(line.trim()).ok()
+                            })
+                            .and_then(|v| v["ok"].as_bool())
+                            .unwrap_or(false);
                     let _ = child.wait().await;
                     return Ok(ok);
                 }
@@ -1657,12 +1678,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             {
                 let mut lines = BufReader::new(stdout).lines();
                 let payload = format!("{}\n", serde_json::json!({ "text": text }));
-                if stdin.write_all(payload.as_bytes()).await.is_ok()
-                    && stdin.flush().await.is_ok()
+                if stdin.write_all(payload.as_bytes()).await.is_ok() && stdin.flush().await.is_ok()
                 {
-                    let ready = tokio::time::timeout(
-                        std::time::Duration::from_millis(1200),
-                        async {
+                    let ready =
+                        tokio::time::timeout(std::time::Duration::from_millis(1200), async {
                             while let Ok(Some(line)) = lines.next_line().await {
                                 if let Ok(v) =
                                     serde_json::from_str::<serde_json::Value>(line.trim())
@@ -1673,10 +1692,9 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                 }
                             }
                             false
-                        },
-                    )
-                    .await
-                    .unwrap_or(false);
+                        })
+                        .await
+                        .unwrap_or(false);
 
                     if ready {
                         // Brief settle for clipboard propagation and any released global-hotkey modifiers

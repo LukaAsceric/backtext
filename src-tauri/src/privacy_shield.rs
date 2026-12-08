@@ -9,7 +9,11 @@ use std::path::PathBuf;
 const CURATED_MAC_APPS: &[(&str, &str, &str)] = &[
     ("1Password", "com.1password.1password", "security"),
     ("Bitwarden", "com.bitwarden.desktop", "security"),
-    ("Schlüsselbundverwaltung", "com.apple.keychainaccess", "security"),
+    (
+        "Schlüsselbundverwaltung",
+        "com.apple.keychainaccess",
+        "security",
+    ),
     ("Safari", "com.apple.Safari", "browser"),
     ("Google Chrome", "com.google.Chrome", "browser"),
     ("Arc", "company.thebrowser.Browser", "browser"),
@@ -48,7 +52,7 @@ const CURATED_WEBSITES: &[(&str, &str)] = &[
 fn app_pattern_matches(pattern_list: &str, name: &str, bundle_id: &str) -> bool {
     let name_low = name.trim().to_lowercase();
     let bundle_low = bundle_id.trim().to_lowercase();
-    for raw in pattern_list.split(|c| c == ',' || c == '|') {
+    for raw in pattern_list.split([',', '|']) {
         let cleaned = raw.trim().trim_matches('*').to_lowercase();
         if cleaned.is_empty() {
             continue;
@@ -64,7 +68,7 @@ fn app_pattern_matches(pattern_list: &str, name: &str, bundle_id: &str) -> bool 
 
 fn domain_pattern_matches(pattern_list: &str, domain: &str) -> bool {
     let dom_low = domain.trim().to_lowercase();
-    for raw in pattern_list.split(|c| c == ',' || c == '|') {
+    for raw in pattern_list.split([',', '|']) {
         let cleaned = raw.trim().trim_matches('*').to_lowercase();
         if cleaned.is_empty() {
             continue;
@@ -157,13 +161,44 @@ fn discover_installed_apps() -> Vec<(String, String, String)> {
 
 fn infer_app_category(name: &str, bundle_id: &str) -> &'static str {
     let low = format!("{name} {bundle_id}").to_lowercase();
-    if low.contains("1password") || low.contains("bitwarden") || low.contains("keychain") || low.contains("schlüsselbund") || low.contains("keepass") {
+    if low.contains("1password")
+        || low.contains("bitwarden")
+        || low.contains("keychain")
+        || low.contains("schlüsselbund")
+        || low.contains("keepass")
+    {
         "security"
-    } else if low.contains("safari") || low.contains("chrome") || low.contains("arc") || low.contains("firefox") || low.contains("brave") || low.contains("edge") || low.contains("dia") {
+    } else if low.contains("safari")
+        || low.contains("chrome")
+        || low.contains("arc")
+        || low.contains("firefox")
+        || low.contains("brave")
+        || low.contains("edge")
+        || low.contains("dia")
+    {
         "browser"
-    } else if low.contains("whatsapp") || low.contains("slack") || low.contains("mail") || low.contains("messages") || low.contains("nachrichten") || low.contains("teams") || low.contains("zoom") || low.contains("signal") || low.contains("telegram") || low.contains("discord") {
+    } else if low.contains("whatsapp")
+        || low.contains("slack")
+        || low.contains("mail")
+        || low.contains("messages")
+        || low.contains("nachrichten")
+        || low.contains("teams")
+        || low.contains("zoom")
+        || low.contains("signal")
+        || low.contains("telegram")
+        || low.contains("discord")
+    {
         "communication"
-    } else if low.contains("cursor") || low.contains("vscode") || low.contains("code") || low.contains("xcode") || low.contains("terminal") || low.contains("iterm") || low.contains("warp") || low.contains("ghostty") || low.contains("zed") {
+    } else if low.contains("cursor")
+        || low.contains("vscode")
+        || low.contains("code")
+        || low.contains("xcode")
+        || low.contains("terminal")
+        || low.contains("iterm")
+        || low.contains("warp")
+        || low.contains("ghostty")
+        || low.contains("zed")
+    {
         "dev"
     } else if low.contains("finder") || low.contains("system") {
         "system"
@@ -178,8 +213,10 @@ pub fn build_privacy_shield_state(storage: &StorageEngine) -> Result<PrivacyShie
     let (seen_apps, seen_domains) = storage.list_seen_context_apps_and_domains()?;
 
     let app_rules: Vec<&PrivacyRule> = rules.iter().filter(|r| r.kind == "app_bundle").collect();
-    let domain_rules: Vec<&PrivacyRule> =
-        rules.iter().filter(|r| r.kind == "domain_pattern").collect();
+    let domain_rules: Vec<&PrivacyRule> = rules
+        .iter()
+        .filter(|r| r.kind == "domain_pattern")
+        .collect();
     let window_rules: Vec<PrivacyRule> = rules
         .iter()
         .filter(|r| r.kind == "window_title")
@@ -192,6 +229,7 @@ pub fn build_privacy_shield_state(storage: &StorageEngine) -> Result<PrivacyShie
     let mut app_map: HashMap<String, PrivacyAppEntry> = HashMap::new();
     let mut app_order: Vec<String> = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_or_merge_app(
         app_map: &mut HashMap<String, PrivacyAppEntry>,
         app_order: &mut Vec<String>,
@@ -266,7 +304,16 @@ pub fn build_privacy_shield_state(storage: &StorageEngine) -> Result<PrivacyShie
     // 2. Installed macOS apps
     for (name, bid, _) in discover_installed_apps() {
         let cat = infer_app_category(&name, &bid).to_string();
-        insert_or_merge_app(&mut app_map, &mut app_order, name, bid, cat, false, false, None);
+        insert_or_merge_app(
+            &mut app_map,
+            &mut app_order,
+            name,
+            bid,
+            cat,
+            false,
+            false,
+            None,
+        );
     }
 
     // 3. Curated macOS baseline apps
@@ -290,7 +337,10 @@ pub fn build_privacy_shield_state(storage: &StorageEngine) -> Result<PrivacyShie
             .any(|a| app_pattern_matches(&rule.pattern, &a.name, &a.bundle_id));
         if !already {
             let label = if !rule.description.trim().is_empty()
-                && !rule.description.to_lowercase().contains("benutzerdefinierte")
+                && !rule
+                    .description
+                    .to_lowercase()
+                    .contains("benutzerdefinierte")
                 && !rule.description.to_lowercase().contains("ausgeschlossen")
             {
                 rule.description.trim().to_string()
@@ -358,9 +408,9 @@ pub fn build_privacy_shield_state(storage: &StorageEngine) -> Result<PrivacyShie
                 .iter()
                 .any(|inc| app_pattern_matches(inc, &app.name, &app.bundle_id));
         } else {
-            let blocked = app_rules
-                .iter()
-                .any(|r| r.is_enabled && app_pattern_matches(&r.pattern, &app.name, &app.bundle_id));
+            let blocked = app_rules.iter().any(|r| {
+                r.is_enabled && app_pattern_matches(&r.pattern, &app.name, &app.bundle_id)
+            });
             app.included = !blocked;
         }
     }
@@ -418,13 +468,19 @@ pub fn build_privacy_shield_state(storage: &StorageEngine) -> Result<PrivacyShie
     };
 
     for dom in &seen_domains {
-        register_site(dom.clone(), "Im Browser besucht".to_string(), true, false, None);
+        register_site(
+            dom.clone(),
+            "Im Browser besucht".to_string(),
+            true,
+            false,
+            None,
+        );
     }
     for &(dom, desc) in CURATED_WEBSITES {
         register_site(dom.to_string(), desc.to_string(), false, false, None);
     }
     for rule in &domain_rules {
-        for raw_part in rule.pattern.split(|c| c == ',' || c == '|') {
+        for raw_part in rule.pattern.split([',', '|']) {
             let cleaned = raw_part
                 .trim()
                 .trim_matches('*')
@@ -449,7 +505,13 @@ pub fn build_privacy_shield_state(storage: &StorageEngine) -> Result<PrivacyShie
     }
     for dom in &settings.included_domains {
         let normalized = normalize_domain_from_url(dom).unwrap_or_else(|| dom.to_lowercase());
-        register_site(normalized, "Benutzerdefinierte Website".to_string(), false, true, None);
+        register_site(
+            normalized,
+            "Benutzerdefinierte Website".to_string(),
+            false,
+            true,
+            None,
+        );
     }
 
     let mut websites: Vec<PrivacyWebsiteEntry> = site_order
@@ -517,10 +579,11 @@ pub fn set_privacy_app_included(
                 settings.included_apps.push(identifier.to_string());
             }
             // Also ensure no conflicting exclusion rule stays enabled
-            for rule in rules
-                .iter()
-                .filter(|r| r.kind == "app_bundle" && r.is_enabled && app_pattern_matches(&r.pattern, name, bundle_id))
-            {
+            for rule in rules.iter().filter(|r| {
+                r.kind == "app_bundle"
+                    && r.is_enabled
+                    && app_pattern_matches(&r.pattern, name, bundle_id)
+            }) {
                 storage.toggle_privacy_rule(&rule.id, false)?;
             }
         } else {
@@ -561,7 +624,8 @@ pub fn set_privacy_website_included(
     domain: &str,
     included: bool,
 ) -> Result<PrivacyShieldState> {
-    let clean_dom = normalize_domain_from_url(domain).unwrap_or_else(|| domain.trim().to_lowercase());
+    let clean_dom =
+        normalize_domain_from_url(domain).unwrap_or_else(|| domain.trim().to_lowercase());
     if clean_dom.is_empty() {
         return build_privacy_shield_state(storage);
     }
@@ -641,13 +705,12 @@ fn disable_domain_in_rules(
     rules: &[PrivacyRule],
     clean_dom: &str,
 ) -> Result<()> {
-    for rule in rules
-        .iter()
-        .filter(|r| r.kind == "domain_pattern" && r.is_enabled && domain_pattern_matches(&r.pattern, clean_dom))
-    {
+    for rule in rules.iter().filter(|r| {
+        r.kind == "domain_pattern" && r.is_enabled && domain_pattern_matches(&r.pattern, clean_dom)
+    }) {
         let parts: Vec<&str> = rule
             .pattern
-            .split(|c| c == ',' || c == '|')
+            .split([',', '|'])
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect();

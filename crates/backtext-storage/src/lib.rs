@@ -96,7 +96,8 @@ fn migrate_plaintext_to_sqlcipher(db_path: &Path, key_hex: &str) -> Result<()> {
         // Verify the newly encrypted export opens cleanly with the master key before replacing db_path
         let verify_conn = Connection::open(&migrating_path)?;
         verify_conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
-        let _: i64 = verify_conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        let _: i64 =
+            verify_conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         Ok(())
     })();
 
@@ -128,8 +129,12 @@ impl StorageEngine {
 
         // Auto-migrate legacy unencrypted v0.1.0 SQLite DB in place to AES-256 SQLCipher
         if db_path.exists() && file_is_plaintext_sqlite(&db_path) {
-            migrate_plaintext_to_sqlcipher(&db_path, &key_hex)
-                .with_context(|| format!("Failed to migrate plaintext database {:?} to SQLCipher", db_path))?;
+            migrate_plaintext_to_sqlcipher(&db_path, &key_hex).with_context(|| {
+                format!(
+                    "Failed to migrate plaintext database {:?} to SQLCipher",
+                    db_path
+                )
+            })?;
         }
 
         let conn = Connection::open(&db_path)
@@ -140,9 +145,13 @@ impl StorageEngine {
 
         let cipher_version: String = conn
             .query_row("PRAGMA cipher_version;", [], |r| r.get::<_, String>(0))
-            .with_context(|| "SQLCipher cipher_version check failed (refusing unencrypted fallback)")?;
+            .with_context(|| {
+                "SQLCipher cipher_version check failed (refusing unencrypted fallback)"
+            })?;
         if cipher_version.is_empty() {
-            anyhow::bail!("SQLCipher is not active on opened connection (refusing unencrypted fallback)");
+            anyhow::bail!(
+                "SQLCipher is not active on opened connection (refusing unencrypted fallback)"
+            );
         }
         // Fail closed if the database cannot be decrypted with the resolved master key
         let _: i64 = conn
@@ -251,7 +260,9 @@ impl StorageEngine {
 
         let has_profile: bool = {
             let conn = self.conn.lock();
-            conn.query_row("SELECT COUNT(*) FROM user_profile", [], |r| r.get::<_, i64>(0))? > 0
+            conn.query_row("SELECT COUNT(*) FROM user_profile", [], |r| {
+                r.get::<_, i64>(0)
+            })? > 0
         };
         if has_profile {
             return Ok(());
@@ -278,7 +289,12 @@ impl StorageEngine {
         let demo = seed::initial_demo_dataset();
         for (person, vp) in demo.persons {
             self.upsert_person(&person)?;
-            self.save_person_voiceprint(&person.id, &vp, person.voiceprint_samples, person.voiceprint_confidence)?;
+            self.save_person_voiceprint(
+                &person.id,
+                &vp,
+                person.voiceprint_samples,
+                person.voiceprint_confidence,
+            )?;
         }
         for (meeting, segments, frames) in demo.meetings {
             self.save_meeting(&meeting)?;

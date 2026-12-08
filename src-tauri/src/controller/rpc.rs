@@ -20,13 +20,23 @@ impl AppController {
         match cmd {
             "get_bootstrap" => Ok(serde_json::to_value(self.bootstrap().await?)?),
             "get_daemon_telemetry" => Ok(serde_json::to_value(self.get_telemetry())?),
-            "check_permissions" => Ok(serde_json::to_value(self.sensors.check_permissions().await)?),
+            "check_permissions" => Ok(serde_json::to_value(
+                self.sensors.check_permissions().await,
+            )?),
             "request_permission" => {
-                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("screen");
-                Ok(serde_json::to_value(self.sensors.request_permission(kind).await?)?)
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("screen");
+                Ok(serde_json::to_value(
+                    self.sensors.request_permission(kind).await?,
+                )?)
             }
             "open_permission_settings" => {
-                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("screen");
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("screen");
                 self.sensors.open_permission_settings(kind).await?;
                 Ok(serde_json::json!({ "ok": true }))
             }
@@ -37,8 +47,13 @@ impl AppController {
             }
             "set_capture_pause" => {
                 let minutes = args.get("minutes").and_then(|v| v.as_i64());
-                let reason = args.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
-                Ok(serde_json::to_value(self.set_capture_pause(minutes, reason))?)
+                let reason = args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                Ok(serde_json::to_value(
+                    self.set_capture_pause(minutes, reason),
+                )?)
             }
             "get_meeting_detail" => {
                 let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
@@ -49,7 +64,10 @@ impl AppController {
                     .get("existingMeetingId")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                let title = args.get("title").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 let app = args
                     .get("detectedApp")
                     .and_then(|v| v.as_str())
@@ -60,18 +78,25 @@ impl AppController {
             }
             "simulate_live_meeting_activity" => {
                 let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
-                Ok(serde_json::to_value(self.simulate_live_meeting_activity(id)?)?)
+                Ok(serde_json::to_value(
+                    self.simulate_live_meeting_activity(id)?,
+                )?)
             }
             "capture_real_dual_audio_turn" => {
                 let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
-                let secs = args.get("durationSecs").and_then(|v| v.as_u64()).unwrap_or(6);
+                let secs = args
+                    .get("durationSecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(6);
                 Ok(serde_json::to_value(
                     self.capture_real_dual_audio_turn(id, secs).await?,
                 )?)
             }
             "stop_and_summarize_meeting" => {
                 let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
-                Ok(serde_json::to_value(self.stop_and_summarize_meeting(id).await?)?)
+                Ok(serde_json::to_value(
+                    self.stop_and_summarize_meeting(id).await?,
+                )?)
             }
             "update_meeting_notes" => {
                 let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
@@ -202,17 +227,23 @@ impl AppController {
                     created_at: existing.map(|t| t.created_at).unwrap_or_else(Utc::now),
                 };
                 self.storage.upsert_meeting_template(&tpl)?;
-                Ok(serde_json::to_value(self.storage.list_meeting_templates()?)?)
+                Ok(serde_json::to_value(
+                    self.storage.list_meeting_templates()?,
+                )?)
             }
             "delete_meeting_template" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 self.storage.delete_meeting_template(id)?;
-                Ok(serde_json::to_value(self.storage.list_meeting_templates()?)?)
+                Ok(serde_json::to_value(
+                    self.storage.list_meeting_templates()?,
+                )?)
             }
             "reset_meeting_template" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 self.storage.reset_meeting_template(id)?;
-                Ok(serde_json::to_value(self.storage.list_meeting_templates()?)?)
+                Ok(serde_json::to_value(
+                    self.storage.list_meeting_templates()?,
+                )?)
             }
             "save_meeting_folder" => {
                 let fld_val = args.get("folder").cloned().unwrap_or_default();
@@ -291,7 +322,8 @@ impl AppController {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
                 let folder_id = args.get("folderId").and_then(|v| v.as_str()).unwrap_or("");
-                self.storage.add_meetings_to_folder(&meeting_ids, folder_id)?;
+                self.storage
+                    .add_meetings_to_folder(&meeting_ids, folder_id)?;
                 Ok(serde_json::json!({
                     "folders": self.storage.list_meeting_folders()?,
                     "meetings": self.storage.list_meetings()?
@@ -343,8 +375,14 @@ impl AppController {
             }
             "assign_speaker" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
-                let label = args.get("speakerLabel").and_then(|v| v.as_str()).unwrap_or("");
-                let name = args.get("personName").and_then(|v| v.as_str()).unwrap_or("");
+                let label = args
+                    .get("speakerLabel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let name = args
+                    .get("personName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let email = args
                     .get("email")
                     .and_then(|v| v.as_str())
@@ -399,9 +437,9 @@ impl AppController {
                     .get("targetSpeakerLabel")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let detail = self
-                    .storage
-                    .merge_meeting_speakers(mid, source_label, target_label)?;
+                let detail =
+                    self.storage
+                        .merge_meeting_speakers(mid, source_label, target_label)?;
                 {
                     let mut sessions = self.live_sessions.lock();
                     if let Some(rt) = sessions.get_mut(mid) {
@@ -564,7 +602,10 @@ impl AppController {
                     email,
                     company,
                     role_notes,
-                    voiceprint_samples: existing.as_ref().map(|p| p.voiceprint_samples).unwrap_or(0),
+                    voiceprint_samples: existing
+                        .as_ref()
+                        .map(|p| p.voiceprint_samples)
+                        .unwrap_or(0),
                     voiceprint_confidence: existing
                         .as_ref()
                         .map(|p| p.voiceprint_confidence)
@@ -597,10 +638,19 @@ impl AppController {
                 Ok(serde_json::to_value(self.storage.list_persons()?)?)
             }
             "run_chat_or_recipe" => {
-                let mid = args.get("meetingId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                let mid = args
+                    .get("meetingId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
                 let input = args.get("input").and_then(|v| v.as_str()).unwrap_or("");
-                let slug = args.get("recipeSlug").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-                let thread_id = args.get("threadId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                let slug = args
+                    .get("recipeSlug")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let thread_id = args
+                    .get("threadId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
                 let scope: Option<ChatScope> = args
                     .get("scope")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -619,7 +669,10 @@ impl AppController {
                 Ok(serde_json::to_value(reply)?)
             }
             "toggle_voice_typing" => {
-                let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("system");
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("system");
                 self.toggle_voice_typing(mode).await
             }
             "cancel_dictation" => Ok(serde_json::json!({
@@ -636,28 +689,21 @@ impl AppController {
                 )?)
             }
             "list_chat_threads" => {
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(24) as usize;
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
                 Ok(serde_json::to_value(
                     self.storage.list_chat_threads(limit)?,
                 )?)
             }
             "delete_chat_thread" => {
-                let thread_id = args
-                    .get("threadId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let thread_id = args.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
                 if !thread_id.is_empty() {
                     self.storage.delete_chat_thread(thread_id)?;
                 }
-                Ok(serde_json::to_value(
-                    self.storage.list_chat_threads(24)?,
-                )?)
+                Ok(serde_json::to_value(self.storage.list_chat_threads(24)?)?)
             }
             "save_recipe" => {
-                let rec: Recipe = serde_json::from_value(args.get("recipe").cloned().unwrap_or_default())?;
+                let rec: Recipe =
+                    serde_json::from_value(args.get("recipe").cloned().unwrap_or_default())?;
                 self.storage.upsert_recipe(&rec)?;
                 Ok(serde_json::to_value(self.storage.list_recipes()?)?)
             }
@@ -675,17 +721,45 @@ impl AppController {
                 )?)
             }
             "capture_ambient_sample" => {
-                let app = args.get("appName").and_then(|v| v.as_str()).unwrap_or("Arc Browser").to_string();
-                let title = args.get("windowTitle").and_then(|v| v.as_str()).unwrap_or("Dokumentation").to_string();
-                let url = args.get("browserUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
-                let text = args.get("visibleText").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let clip = args.get("clipboardText").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let app = args
+                    .get("appName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Arc Browser")
+                    .to_string();
+                let title = args
+                    .get("windowTitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Dokumentation")
+                    .to_string();
+                let url = args
+                    .get("browserUrl")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let text = args
+                    .get("visibleText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let clip = args
+                    .get("clipboardText")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 self.capture_ambient_sample(app, title, url, text, clip)
             }
             "preview_privacy_filter" => {
-                let app = args.get("appName").and_then(|v| v.as_str()).unwrap_or("Cursor");
-                let title = args.get("windowTitle").and_then(|v| v.as_str()).unwrap_or("Workspace");
-                let url = args.get("browserUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                let app = args
+                    .get("appName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Cursor");
+                let title = args
+                    .get("windowTitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Workspace");
+                let url = args
+                    .get("browserUrl")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
                 let raw = args.get("rawText").and_then(|v| v.as_str()).unwrap_or("");
                 Ok(serde_json::to_value(
                     self.preview_privacy_filter(app, title, url, raw)?,
@@ -703,7 +777,10 @@ impl AppController {
                 Ok(serde_json::to_value(self.storage.get_user_profile()?)?)
             }
             "enroll_self_voiceprint" => {
-                let secs = args.get("durationSecs").and_then(|v| v.as_u64()).unwrap_or(5);
+                let secs = args
+                    .get("durationSecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5);
                 Ok(serde_json::to_value(
                     self.calibrate_real_voiceprint(secs).await?,
                 )?)
@@ -756,7 +833,10 @@ impl AppController {
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
             }
             "test_provider_connection" => {
-                let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("ollama");
+                let provider = args
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ollama");
                 let settings = self.storage.get_ai_settings()?;
                 let res = test_provider_connection(
                     self.ai.http_client(),
@@ -905,8 +985,15 @@ impl AppController {
                 }))
             }
             "add_calendar_feed" => {
-                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Mein Kalender");
-                let ics_url = args.get("icsUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Mein Kalender");
+                let ics_url = args
+                    .get("icsUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 if !ics_url.is_empty() {
                     let validated = backtext_platform::ics::validate_ics_url(ics_url)?;
                     let mut feeds = self.storage.list_calendar_feeds()?;
@@ -957,10 +1044,25 @@ impl AppController {
                 }))
             }
             "upsert_vocabulary" => {
-                let term = args.get("term").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let hint = args.get("phoneticHint").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
-                let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("Fachbegriff");
-                let proj = args.get("projectTag").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+                let term = args
+                    .get("term")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let hint = args
+                    .get("phoneticHint")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let cat = args
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Fachbegriff");
+                let proj = args
+                    .get("projectTag")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
                 if !term.is_empty() {
                     self.storage.upsert_vocabulary(&VocabularyEntry {
                         id: format!("voc_{}", uuid::Uuid::new_v4().simple()),
@@ -980,7 +1082,10 @@ impl AppController {
             }
             "toggle_learned_preference" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let active = args.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true);
+                let active = args
+                    .get("isActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 self.storage.toggle_learned_preference(id, active)?;
                 Ok(serde_json::to_value(
                     self.storage.list_learned_preferences()?,
@@ -1024,8 +1129,13 @@ impl AppController {
                 )?)
             }
             "prune_expired_calendar_meetings" => {
-                let grace = args.get("graceMinutes").and_then(|v| v.as_i64()).unwrap_or(15);
-                let pruned = self.storage.prune_expired_unrecorded_calendar_meetings(grace)?;
+                let grace = args
+                    .get("graceMinutes")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(15);
+                let pruned = self
+                    .storage
+                    .prune_expired_unrecorded_calendar_meetings(grace)?;
                 Ok(serde_json::json!({
                     "pruned": pruned,
                     "meetings": self.storage.list_meetings()?
@@ -1033,14 +1143,23 @@ impl AppController {
             }
             "toggle_privacy_rule" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let enabled = args.get("isEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let enabled = args
+                    .get("isEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 self.storage.toggle_privacy_rule(id, enabled)?;
                 Ok(serde_json::to_value(self.storage.list_privacy_rules()?)?)
             }
             "upsert_privacy_rule" => {
-                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("app_bundle");
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("app_bundle");
                 let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-                let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("Benutzerdefinierte Regel");
+                let desc = args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Benutzerdefinierte Regel");
                 if !pattern.trim().is_empty() {
                     self.storage.upsert_privacy_rule(&PrivacyRule {
                         id: format!("priv_{}", uuid::Uuid::new_v4().simple()),
@@ -1083,7 +1202,10 @@ impl AppController {
             "set_privacy_app_included" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let bundle_id = args.get("bundleId").and_then(|v| v.as_str()).unwrap_or("");
-                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(true);
+                let included = args
+                    .get("included")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let shield = crate::privacy_shield::set_privacy_app_included(
                     &self.storage,
                     name,
@@ -1097,7 +1219,10 @@ impl AppController {
             }
             "set_privacy_website_included" => {
                 let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(true);
+                let included = args
+                    .get("included")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let shield = crate::privacy_shield::set_privacy_website_included(
                     &self.storage,
                     domain,
@@ -1111,7 +1236,10 @@ impl AppController {
             "add_privacy_app" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let bundle_id = args.get("bundleId").and_then(|v| v.as_str());
-                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
+                let included = args
+                    .get("included")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let shield = crate::privacy_shield::add_privacy_app(
                     &self.storage,
                     name,
@@ -1125,12 +1253,12 @@ impl AppController {
             }
             "add_privacy_website" => {
                 let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-                let included = args.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
-                let shield = crate::privacy_shield::add_privacy_website(
-                    &self.storage,
-                    domain,
-                    included,
-                )?;
+                let included = args
+                    .get("included")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let shield =
+                    crate::privacy_shield::add_privacy_website(&self.storage, domain, included)?;
                 Ok(serde_json::json!({
                     "privacy_shield": shield,
                     "privacy_rules": self.storage.list_privacy_rules()?
@@ -1139,7 +1267,10 @@ impl AppController {
             "remove_privacy_custom_item" => {
                 let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("app");
                 let rule_id = args.get("ruleId").and_then(|v| v.as_str());
-                let identifier = args.get("identifier").and_then(|v| v.as_str()).unwrap_or("");
+                let identifier = args
+                    .get("identifier")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let shield = crate::privacy_shield::remove_privacy_custom_item(
                     &self.storage,
                     kind,
@@ -1152,8 +1283,9 @@ impl AppController {
                 }))
             }
             "import_granola_files" => {
-                let files: Vec<GranolaImportFile> =
-                    serde_json::from_value(args.get("files").cloned().unwrap_or(serde_json::json!([])))?;
+                let files: Vec<GranolaImportFile> = serde_json::from_value(
+                    args.get("files").cloned().unwrap_or(serde_json::json!([])),
+                )?;
                 let target_folder_id = args
                     .get("targetFolderId")
                     .and_then(|v| v.as_str())
@@ -1360,9 +1492,9 @@ impl AppController {
                     .get("clientName")
                     .and_then(|v| v.as_str())
                     .unwrap_or("backtext-inspector");
-                let result = self
-                    .mcp
-                    .execute_tool(tool_name, &tool_args, client, "inspector-http")?;
+                let result =
+                    self.mcp
+                        .execute_tool(tool_name, &tool_args, client, "inspector-http")?;
                 let audits = self.storage.list_mcp_audit_logs(30)?;
                 Ok(serde_json::json!({
                     "result": result,

@@ -138,7 +138,8 @@ impl StorageEngine {
 
             // Auto-link any folder whose auto_series_keys contains this meeting's recurring series_key
             if let Some(skey) = series_key {
-                let mut f_stmt = tx.prepare("SELECT id, auto_series_keys_json FROM meeting_folders")?;
+                let mut f_stmt =
+                    tx.prepare("SELECT id, auto_series_keys_json FROM meeting_folders")?;
                 let folder_rules: Vec<(String, Vec<String>)> = f_stmt
                     .query_map([], |r| {
                         let id: String = r.get(0)?;
@@ -175,7 +176,16 @@ impl StorageEngine {
     }
 
     fn reindex_meeting_summary_by_id(&self, meeting_id: &str) -> Result<()> {
-        let row: Option<(String, String, Option<String>, DateTime<Utc>, String, String, String)> = {
+        type MeetingSummaryRow = (
+            String,
+            String,
+            Option<String>,
+            DateTime<Utc>,
+            String,
+            String,
+            String,
+        );
+        let row: Option<MeetingSummaryRow> = {
             let conn = self.conn.lock();
             conn.query_row(
                 "SELECT title, detected_app, project_tag, started_at,
@@ -196,8 +206,15 @@ impl StorageEngine {
             )
             .optional()?
         };
-        let Some((title, detected_app, project_tag, started_at, raw_notes, exec_summary, enhanced_md)) =
-            row
+        let Some((
+            title,
+            detected_app,
+            project_tag,
+            started_at,
+            raw_notes,
+            exec_summary,
+            enhanced_md,
+        )) = row
         else {
             return Ok(());
         };
@@ -341,7 +358,9 @@ impl StorageEngine {
             )
             .optional()?;
 
-        if let Some((latest_id, latest_ver, latest_md, latest_prov, latest_kind, latest_ts)) = latest {
+        if let Some((latest_id, latest_ver, latest_md, latest_prov, latest_kind, latest_ts)) =
+            latest
+        {
             // Skip exact no-op saves
             if latest_md.trim() == enhanced_markdown.trim()
                 && (trigger_kind == "manual_edit"
@@ -445,7 +464,10 @@ impl StorageEngine {
         Ok(Some(rev))
     }
 
-    pub fn list_meeting_note_revisions(&self, meeting_id: &str) -> Result<Vec<MeetingNoteRevision>> {
+    pub fn list_meeting_note_revisions(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<MeetingNoteRevision>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, meeting_id, version_number, enhanced_markdown, executive_summary,
@@ -640,14 +662,38 @@ impl StorageEngine {
 
         delete_memory_docs_in_conn(&tx, &doc_ids)?;
 
-        let _ = tx.execute("DELETE FROM chat_messages WHERE thread_id = ?1", params![thread_id]);
-        let _ = tx.execute("DELETE FROM chat_messages WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = tx.execute("DELETE FROM transcript_segments WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = tx.execute("DELETE FROM screenshare_frames WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = tx.execute("DELETE FROM meeting_participants WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = tx.execute("DELETE FROM meeting_folder_links WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = tx.execute("DELETE FROM meeting_note_revisions WHERE meeting_id = ?1", params![meeting_id]);
-        let _ = tx.execute("DELETE FROM speaker_merge_history WHERE meeting_id = ?1", params![meeting_id]);
+        let _ = tx.execute(
+            "DELETE FROM chat_messages WHERE thread_id = ?1",
+            params![thread_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM chat_messages WHERE meeting_id = ?1",
+            params![meeting_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+            params![meeting_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM screenshare_frames WHERE meeting_id = ?1",
+            params![meeting_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM meeting_participants WHERE meeting_id = ?1",
+            params![meeting_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM meeting_folder_links WHERE meeting_id = ?1",
+            params![meeting_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM meeting_note_revisions WHERE meeting_id = ?1",
+            params![meeting_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM speaker_merge_history WHERE meeting_id = ?1",
+            params![meeting_id],
+        );
         let affected = tx.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])?;
         tx.commit()?;
         Ok(affected > 0)
@@ -1211,9 +1257,8 @@ impl StorageEngine {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
-            let mut fl_stmt = conn.prepare(
-                "SELECT folder_id FROM meeting_folder_links WHERE meeting_id = ?1",
-            )?;
+            let mut fl_stmt =
+                conn.prepare("SELECT folder_id FROM meeting_folder_links WHERE meeting_id = ?1")?;
             meeting.folder_ids = fl_stmt
                 .query_map(params![meeting_id], |row| row.get::<_, String>(0))?
                 .filter_map(|r| r.ok())
@@ -1343,9 +1388,8 @@ impl StorageEngine {
             talk_time_ms: 0,
         }];
 
-        let mut brief_lines = vec![format!(
-            "**Vorbereitungs-Briefing (aus Kalender & Gedächtnis):**"
-        )];
+        let mut brief_lines =
+            vec!["**Vorbereitungs-Briefing (aus Kalender & Gedächtnis):**".to_string()];
 
         for (idx, (name, email)) in attendees.iter().enumerate() {
             let matched = known_persons.iter().find(|p| {
@@ -1364,7 +1408,10 @@ impl StorageEngine {
                         p.open_commitments.join(" · ")
                     ));
                 } else {
-                    brief_lines.push(format!("- **Teilnehmer {}:** {}", p.full_name, p.role_notes));
+                    brief_lines.push(format!(
+                        "- **Teilnehmer {}:** {}",
+                        p.full_name, p.role_notes
+                    ));
                 }
             }
 
@@ -1376,7 +1423,11 @@ impl StorageEngine {
                     name.clone()
                 },
                 person_id: matched.map(|p| p.id.clone()),
-                email: if email.is_empty() { None } else { Some(email.clone()) },
+                email: if email.is_empty() {
+                    None
+                } else {
+                    Some(email.clone())
+                },
                 is_self: false,
                 identification_source: IdentificationSource::CalendarPrior,
                 confidence: 0.95,
@@ -1421,7 +1472,10 @@ impl StorageEngine {
     /// Automatically removes past calendar-synced `Scheduled` meetings where no recording,
     /// screenshare, manual user notes, or AI summary were ever created.
     /// Meetings with any user notes or transcript are always preserved.
-    pub fn prune_expired_unrecorded_calendar_meetings(&self, grace_minutes: i64) -> Result<Vec<String>> {
+    pub fn prune_expired_unrecorded_calendar_meetings(
+        &self,
+        grace_minutes: i64,
+    ) -> Result<Vec<String>> {
         let cutoff = Utc::now() - chrono::Duration::minutes(grace_minutes.max(0));
         let candidate_ids: Vec<String> = {
             let conn = self.conn.lock();
@@ -1444,20 +1498,22 @@ impl StorageEngine {
                 ))
             })?;
             rows.filter_map(|r| r.ok())
-                .filter_map(|(id, started_at, ended_at, raw_notes, enhanced_md, tr_cnt, ss_cnt)| {
-                    let effective_end =
-                        ended_at.unwrap_or_else(|| started_at + chrono::Duration::minutes(60));
-                    if effective_end <= cutoff
-                        && tr_cnt == 0
-                        && ss_cnt == 0
-                        && raw_notes.trim().is_empty()
-                        && enhanced_md.trim().is_empty()
-                    {
-                        Some(id)
-                    } else {
-                        None
-                    }
-                })
+                .filter_map(
+                    |(id, started_at, ended_at, raw_notes, enhanced_md, tr_cnt, ss_cnt)| {
+                        let effective_end =
+                            ended_at.unwrap_or_else(|| started_at + chrono::Duration::minutes(60));
+                        if effective_end <= cutoff
+                            && tr_cnt == 0
+                            && ss_cnt == 0
+                            && raw_notes.trim().is_empty()
+                            && enhanced_md.trim().is_empty()
+                        {
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    },
+                )
                 .collect()
         };
         let mut removed = Vec::new();
@@ -1612,7 +1668,10 @@ impl StorageEngine {
             "DELETE FROM meeting_folder_links WHERE folder_id = ?1",
             params![folder_id],
         );
-        let affected = conn.execute("DELETE FROM meeting_folders WHERE id = ?1", params![folder_id])?;
+        let affected = conn.execute(
+            "DELETE FROM meeting_folders WHERE id = ?1",
+            params![folder_id],
+        )?;
         Ok(affected > 0)
     }
 
@@ -1643,7 +1702,11 @@ impl StorageEngine {
     }
 
     /// Registers a recurring series key on `folder_id` and retro-links all existing matching meetings.
-    pub fn add_series_auto_folder(&self, folder_id: &str, series_key: &str) -> Result<Vec<MeetingFolder>> {
+    pub fn add_series_auto_folder(
+        &self,
+        folder_id: &str,
+        series_key: &str,
+    ) -> Result<Vec<MeetingFolder>> {
         let clean_key = series_key.trim().to_lowercase();
         if !clean_key.is_empty() {
             if let Some(mut fld) = self
@@ -1651,7 +1714,11 @@ impl StorageEngine {
                 .into_iter()
                 .find(|f| f.id == folder_id)
             {
-                if !fld.auto_series_keys.iter().any(|k| k.eq_ignore_ascii_case(&clean_key)) {
+                if !fld
+                    .auto_series_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(&clean_key))
+                {
                     fld.auto_series_keys.push(clean_key.clone());
                     self.upsert_meeting_folder(&fld)?;
                 }
@@ -1659,9 +1726,7 @@ impl StorageEngine {
                     let conn = self.conn.lock();
                     let mut stmt = conn.prepare("SELECT id, title FROM meetings")?;
                     let rows = stmt
-                        .query_map([], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })?
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                         .filter_map(|r| r.ok())
                         .filter(|(_, title)| {
                             compute_series_key(title)

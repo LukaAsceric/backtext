@@ -77,19 +77,22 @@ pub fn spawn_background_daemon(controller: AppController) {
             tick_count += 1;
 
             // Periodic calendar sync (on startup tick 2 and every ~5 minutes)
-            if tick_count == 2 || tick_count % 75 == 0 {
+            if tick_count == 2 || tick_count.is_multiple_of(75) {
                 if let Ok(imported) = controller.sync_calendars().await {
                     if imported > 0 {
-                        controller
-                            .events
-                            .publish(BacktextEvent::CalendarSynced { imported_count: imported });
+                        controller.events.publish(BacktextEvent::CalendarSynced {
+                            imported_count: imported,
+                        });
                     }
                 }
             }
 
             // Automatically delete expired unrecorded calendar meetings (~15 min grace after end)
-            if tick_count == 3 || tick_count % 15 == 0 {
-                if let Ok(pruned) = controller.storage.prune_expired_unrecorded_calendar_meetings(15) {
+            if tick_count == 3 || tick_count.is_multiple_of(15) {
+                if let Ok(pruned) = controller
+                    .storage
+                    .prune_expired_unrecorded_calendar_meetings(15)
+                {
                     if !pruned.is_empty() {
                         controller
                             .events
@@ -99,7 +102,7 @@ pub fn spawn_background_daemon(controller: AppController) {
             }
 
             // Opt-in background update notification (once ~32s after launch, then every ~6 hours)
-            if tick_count == 8 || tick_count % 5_400 == 0 {
+            if tick_count == 8 || tick_count.is_multiple_of(5_400) {
                 let wants_notify = controller
                     .storage
                     .get_ai_settings()
@@ -126,16 +129,19 @@ pub fn spawn_background_daemon(controller: AppController) {
             }
 
             // Enforce configured retention_days policy (startup tick 5, then every ~6 hours)
-            if tick_count == 5 || tick_count % 5_400 == 0 {
+            if tick_count == 5 || tick_count.is_multiple_of(5_400) {
                 if let Ok(profile) = controller.storage.get_user_profile() {
-                    if let Err(err) = controller.storage.purge_older_than_days(profile.retention_days) {
+                    if let Err(err) = controller
+                        .storage
+                        .purge_older_than_days(profile.retention_days)
+                    {
                         tracing::warn!("Retention cleanup failed: {err}");
                     }
                 }
             }
 
             // Pre-meeting 5-minute notification check
-            if tick_count % 15 == 0 {
+            if tick_count.is_multiple_of(15) {
                 if let Ok(meetings) = controller.storage.list_meetings() {
                     let now = Utc::now();
                     let scheduled: Vec<_> = meetings
@@ -151,14 +157,14 @@ pub fn spawn_background_daemon(controller: AppController) {
                         let mins = (m.started_at - now).num_minutes();
                         if (0..=5).contains(&mins) && !notified_meeting_ids.contains(&m.id) {
                             notified_meeting_ids.insert(m.id.clone());
-                            controller.events.publish(
-                                BacktextEvent::NativeNotificationRequested {
+                            controller
+                                .events
+                                .publish(BacktextEvent::NativeNotificationRequested {
                                     title: format!("Gleich startet: {}", m.title),
                                     body: "Dein Vorbereitungs-Briefing in backtext ist bereit."
                                         .to_string(),
                                     meeting_id: Some(m.id.clone()),
-                                },
-                            );
+                                });
                         }
                     }
                 }
@@ -184,46 +190,185 @@ pub fn spawn_background_daemon(controller: AppController) {
 
             // 1. Active Window Observation & 3-Stage Ambient Context Filter
             if allow_ambient_capture {
-            if let Ok(obs) = controller.sensors.observe_active_window().await {
-                let is_self_app = obs.app_bundle_id.eq_ignore_ascii_case("ai.backtext.desktop")
-                    || obs.app_name.eq_ignore_ascii_case("backtext");
+                if let Ok(obs) = controller.sensors.observe_active_window().await {
+                    let is_self_app = obs
+                        .app_bundle_id
+                        .eq_ignore_ascii_case("ai.backtext.desktop")
+                        || obs.app_name.eq_ignore_ascii_case("backtext");
 
-                if !is_self_app && !obs.app_name.is_empty() {
-                    let focus_key = format!(
-                        "{}::{}::{:?}",
-                        obs.app_bundle_id, obs.window_title, obs.browser_url
-                    );
-                    if focus_key == last_focus_key {
-                        focus_dwell_ms = focus_dwell_ms.saturating_add(4_000);
-                    } else {
-                        last_focus_key = focus_key;
-                        focus_dwell_ms = 4_000;
-                    }
+                    if !is_self_app && !obs.app_name.is_empty() {
+                        let focus_key = format!(
+                            "{}::{}::{:?}",
+                            obs.app_bundle_id, obs.window_title, obs.browser_url
+                        );
+                        if focus_key == last_focus_key {
+                            focus_dwell_ms = focus_dwell_ms.saturating_add(4_000);
+                        } else {
+                            last_focus_key = focus_key;
+                            focus_dwell_ms = 4_000;
+                        }
 
-                    // Trigger Vision OCR fallback on sparse AX windows (e.g. Electron/Browser/PDF canvases)
-                    // after 8s dwell and every 60s on sustained focus, never competing with live meeting capture.
-                    let mut visible_text = obs.visible_text.clone();
-                    let mut extraction_method = obs.extraction_method;
-                    let mut dhash_u64 = obs.dhash_u64;
+                        // Trigger Vision OCR fallback on sparse AX windows (e.g. Electron/Browser/PDF canvases)
+                        // after 8s dwell and every 60s on sustained focus, never competing with live meeting capture.
+                        let mut visible_text = obs.visible_text.clone();
+                        let mut extraction_method = obs.extraction_method;
+                        let mut dhash_u64 = obs.dhash_u64;
 
-                    let should_run_ocr = !is_recording_meeting
-                        && visible_text.chars().count() < 120
-                        && perms.screen_capture_granted
-                        && !obs.is_private_browsing
-                        && !obs.is_secure_field_focused
-                        && (focus_dwell_ms == 8_000
-                            || (focus_dwell_ms >= 60_000 && focus_dwell_ms % 60_000 == 0));
+                        let should_run_ocr = !is_recording_meeting
+                            && visible_text.chars().count() < 120
+                            && perms.screen_capture_granted
+                            && !obs.is_private_browsing
+                            && !obs.is_secure_field_focused
+                            && (focus_dwell_ms == 8_000
+                                || (focus_dwell_ms >= 60_000
+                                    && focus_dwell_ms.is_multiple_of(60_000)));
 
-                    if should_run_ocr {
-                        if let Ok(shot) = controller.sensors.capture_window_screenshot_ocr(false).await {
-                            if shot.ok && !shot.ocr_text.trim().is_empty() {
-                                visible_text = shot.ocr_text;
-                                dhash_u64 = shot.dhash_u64;
-                                extraction_method = ExtractionMethod::VisionOcr;
+                        if should_run_ocr {
+                            if let Ok(shot) = controller
+                                .sensors
+                                .capture_window_screenshot_ocr(false)
+                                .await
+                            {
+                                if shot.ok && !shot.ocr_text.trim().is_empty() {
+                                    visible_text = shot.ocr_text;
+                                    dhash_u64 = shot.dhash_u64;
+                                    extraction_method = ExtractionMethod::VisionOcr;
+                                }
+                            }
+                        }
+
+                        let rules = controller.storage.list_privacy_rules().unwrap_or_default();
+                        let shield = controller
+                            .storage
+                            .get_privacy_shield_settings()
+                            .unwrap_or_default();
+                        let profile = controller.storage.get_user_profile().unwrap_or_default();
+                        let vocab = controller.storage.list_vocabulary().unwrap_or_default();
+                        let prev_snap = controller
+                            .storage
+                            .list_recent_snapshots(1)
+                            .ok()
+                            .and_then(|v| v.into_iter().next());
+
+                        let candidate = RawContextCandidate {
+                            app_bundle_id: obs.app_bundle_id.clone(),
+                            app_name: obs.app_name.clone(),
+                            window_title: obs.window_title.clone(),
+                            browser_url: obs.browser_url.clone(),
+                            dwell_ms: focus_dwell_ms,
+                            dhash_u64,
+                            visible_text,
+                            extraction_method,
+                            is_private_browsing: obs.is_private_browsing,
+                            is_secure_field_focused: obs.is_secure_field_focused,
+                        };
+
+                        let decision = evaluate_context_candidate_with_shield(
+                            candidate,
+                            prev_snap.as_ref(),
+                            &rules,
+                            &shield,
+                            &profile,
+                            &vocab,
+                        );
+
+                        match decision {
+                            FilterDecision::Accepted { snapshot } => {
+                                if controller
+                                    .storage
+                                    .insert_context_snapshot(&snapshot)
+                                    .is_ok()
+                                {
+                                    accepted_since_compact += 1;
+                                    controller.update_telemetry(|t| {
+                                        t.snapshots_accepted += 1;
+                                        t.last_window_app = Some(snapshot.app_name.clone());
+                                        t.last_window_title = Some(snapshot.window_title.clone());
+                                    });
+                                    controller.events.publish(
+                                        BacktextEvent::ContextSnapshotCaptured {
+                                            app_name: snapshot.app_name.clone(),
+                                            window_title: snapshot.window_title.clone(),
+                                        },
+                                    );
+
+                                    // Upgrade vector embedding asynchronously if Ollama/OpenAI neural embeddings are enabled
+                                    if let Ok(ai_cfg) = controller.storage.get_ai_settings() {
+                                        if ai_cfg.embedding_provider != "local_hybrid" {
+                                            let emb = backtext_ai::compute_embedding_256(
+                                                controller.ai.http_client(),
+                                                &format!(
+                                                    "{} {}",
+                                                    snapshot.window_title, snapshot.extracted_text
+                                                ),
+                                                &ai_cfg,
+                                                controller.storage.secrets(),
+                                            )
+                                            .await;
+                                            let _ =
+                                                controller.storage.update_memory_vector_embedding(
+                                                    &format!("snapshot:{}", snapshot.id),
+                                                    &emb,
+                                                );
+                                        }
+                                    }
+
+                                    let has_no_episodes = controller
+                                        .storage
+                                        .list_context_episodes(1)
+                                        .map(|e| e.is_empty())
+                                        .unwrap_or(false);
+
+                                    if has_no_episodes || accepted_since_compact >= 2 {
+                                        accepted_since_compact = 0;
+                                        if let Ok(recent) =
+                                            controller.storage.list_recent_snapshots(5)
+                                        {
+                                            if let Some(ep) = compact_snapshots_to_episode(&recent)
+                                            {
+                                                if controller
+                                                    .storage
+                                                    .upsert_context_episode(&ep)
+                                                    .is_ok()
+                                                {
+                                                    controller.events.publish(
+                                                        BacktextEvent::ContextEpisodeUpdated(ep),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            FilterDecision::MergedDuplicate {
+                                previous_snapshot_id,
+                                added_dwell_ms,
+                            } => {
+                                let _ = controller.storage.update_snapshot_dwell(
+                                    &previous_snapshot_id,
+                                    added_dwell_ms.min(4_000),
+                                );
+                                controller.update_telemetry(|t| {
+                                    t.last_window_app = Some(obs.app_name.clone());
+                                    t.last_window_title = Some(obs.window_title.clone());
+                                });
+                            }
+                            FilterDecision::BlockedByPrivacy { .. }
+                            | FilterDecision::DroppedAsNoise { .. } => {
+                                controller.update_telemetry(|t| {
+                                    t.snapshots_filtered += 1;
+                                    t.last_window_app = Some(obs.app_name.clone());
+                                    if !obs.is_private_browsing && !obs.is_secure_field_focused {
+                                        t.last_window_title = Some(obs.window_title.clone());
+                                    }
+                                });
                             }
                         }
                     }
+                }
 
+                // 2. Safe Clipboard Monitor (skips ConcealedType / 1Password)
+                if let Ok(Some(clip)) = controller.sensors.read_safe_clipboard().await {
                     let rules = controller.storage.list_privacy_rules().unwrap_or_default();
                     let shield = controller
                         .storage
@@ -231,141 +376,27 @@ pub fn spawn_background_daemon(controller: AppController) {
                         .unwrap_or_default();
                     let profile = controller.storage.get_user_profile().unwrap_or_default();
                     let vocab = controller.storage.list_vocabulary().unwrap_or_default();
-                    let prev_snap = controller
-                        .storage
-                        .list_recent_snapshots(1)
-                        .ok()
-                        .and_then(|v| v.into_iter().next());
-
-                    let candidate = RawContextCandidate {
-                        app_bundle_id: obs.app_bundle_id.clone(),
-                        app_name: obs.app_name.clone(),
-                        window_title: obs.window_title.clone(),
-                        browser_url: obs.browser_url.clone(),
-                        dwell_ms: focus_dwell_ms,
-                        dhash_u64,
-                        visible_text,
-                        extraction_method,
-                        is_private_browsing: obs.is_private_browsing,
-                        is_secure_field_focused: obs.is_secure_field_focused,
-                    };
-
-                    let decision = evaluate_context_candidate_with_shield(
-                        candidate,
-                        prev_snap.as_ref(),
+                    if let Some(item) = evaluate_clipboard_capture_with_shield(
+                        &clip.source_app,
+                        &clip.text,
+                        clip.is_concealed,
+                        last_clip_hash.as_deref(),
                         &rules,
                         &shield,
                         &profile,
                         &vocab,
-                    );
-
-                    match decision {
-                        FilterDecision::Accepted { snapshot } => {
-                            if controller.storage.insert_context_snapshot(&snapshot).is_ok() {
-                                accepted_since_compact += 1;
-                                controller.update_telemetry(|t| {
-                                    t.snapshots_accepted += 1;
-                                    t.last_window_app = Some(snapshot.app_name.clone());
-                                    t.last_window_title = Some(snapshot.window_title.clone());
+                    ) {
+                        last_clip_hash = Some(item.content_hash.clone());
+                        if controller.storage.insert_clipboard_item(&item).is_ok() {
+                            controller
+                                .events
+                                .publish(BacktextEvent::ContextSnapshotCaptured {
+                                    app_name: item.source_app.clone(),
+                                    window_title: "Zwischenablage".to_string(),
                                 });
-                                controller.events.publish(
-                                    BacktextEvent::ContextSnapshotCaptured {
-                                        app_name: snapshot.app_name.clone(),
-                                        window_title: snapshot.window_title.clone(),
-                                    },
-                                );
-
-                                // Upgrade vector embedding asynchronously if Ollama/OpenAI neural embeddings are enabled
-                                if let Ok(ai_cfg) = controller.storage.get_ai_settings() {
-                                    if ai_cfg.embedding_provider != "local_hybrid" {
-                                        let emb = backtext_ai::compute_embedding_256(
-                                            controller.ai.http_client(),
-                                            &format!("{} {}", snapshot.window_title, snapshot.extracted_text),
-                                            &ai_cfg,
-                                            controller.storage.secrets(),
-                                        )
-                                        .await;
-                                        let _ = controller.storage.update_memory_vector_embedding(
-                                            &format!("snapshot:{}", snapshot.id),
-                                            &emb,
-                                        );
-                                    }
-                                }
-
-                                let has_no_episodes = controller
-                                    .storage
-                                    .list_context_episodes(1)
-                                    .map(|e| e.is_empty())
-                                    .unwrap_or(false);
-
-                                if has_no_episodes || accepted_since_compact >= 2 {
-                                    accepted_since_compact = 0;
-                                    if let Ok(recent) = controller.storage.list_recent_snapshots(5) {
-                                        if let Some(ep) = compact_snapshots_to_episode(&recent) {
-                                            if controller.storage.upsert_context_episode(&ep).is_ok() {
-                                                controller.events.publish(
-                                                    BacktextEvent::ContextEpisodeUpdated(ep),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        FilterDecision::MergedDuplicate {
-                            previous_snapshot_id,
-                            added_dwell_ms,
-                        } => {
-                            let _ = controller
-                                .storage
-                                .update_snapshot_dwell(&previous_snapshot_id, added_dwell_ms.min(4_000));
-                            controller.update_telemetry(|t| {
-                                t.last_window_app = Some(obs.app_name.clone());
-                                t.last_window_title = Some(obs.window_title.clone());
-                            });
-                        }
-                        FilterDecision::BlockedByPrivacy { .. }
-                        | FilterDecision::DroppedAsNoise { .. } => {
-                            controller.update_telemetry(|t| {
-                                t.snapshots_filtered += 1;
-                                t.last_window_app = Some(obs.app_name.clone());
-                                if !obs.is_private_browsing && !obs.is_secure_field_focused {
-                                    t.last_window_title = Some(obs.window_title.clone());
-                                }
-                            });
                         }
                     }
                 }
-            }
-
-            // 2. Safe Clipboard Monitor (skips ConcealedType / 1Password)
-            if let Ok(Some(clip)) = controller.sensors.read_safe_clipboard().await {
-                let rules = controller.storage.list_privacy_rules().unwrap_or_default();
-                let shield = controller
-                    .storage
-                    .get_privacy_shield_settings()
-                    .unwrap_or_default();
-                let profile = controller.storage.get_user_profile().unwrap_or_default();
-                let vocab = controller.storage.list_vocabulary().unwrap_or_default();
-                if let Some(item) = evaluate_clipboard_capture_with_shield(
-                    &clip.source_app,
-                    &clip.text,
-                    clip.is_concealed,
-                    last_clip_hash.as_deref(),
-                    &rules,
-                    &shield,
-                    &profile,
-                    &vocab,
-                ) {
-                    last_clip_hash = Some(item.content_hash.clone());
-                    if controller.storage.insert_clipboard_item(&item).is_ok() {
-                        controller.events.publish(BacktextEvent::ContextSnapshotCaptured {
-                            app_name: item.source_app.clone(),
-                            window_title: "Zwischenablage".to_string(),
-                        });
-                    }
-                }
-            }
             } // end if allow_ambient_capture
 
             // 3. Autonomous Bot-Free Meeting Start / End Detection & Screen-Share Capture
@@ -375,7 +406,7 @@ pub fn spawn_background_daemon(controller: AppController) {
 
             // During active meetings, poll audio-env & screen-share every 8s (2 ticks)
             // so meeting-end transitions and Teams screen-share slides respond promptly.
-            let should_poll_audio_env = !is_recording_meeting || tick_count % 2 == 0;
+            let should_poll_audio_env = !is_recording_meeting || tick_count.is_multiple_of(2);
             if should_poll_audio_env {
                 if let Ok(audio_sig) = controller.sensors.observe_audio_environment().await {
                     let profile = controller.storage.get_user_profile().unwrap_or_default();
@@ -459,7 +490,10 @@ pub fn spawn_background_daemon(controller: AppController) {
                                 Some(app.clone()),
                             ) {
                                 let announced_title = detail.meeting.title.clone();
-                                detector.mark_active(detail.meeting.id.clone(), detail.meeting.started_at);
+                                detector.mark_active(
+                                    detail.meeting.id.clone(),
+                                    detail.meeting.started_at,
+                                );
                                 controller.events.publish(BacktextEvent::MeetingDetected {
                                     meeting_id: detail.meeting.id.clone(),
                                     title: announced_title.clone(),
@@ -486,8 +520,9 @@ pub fn spawn_background_daemon(controller: AppController) {
                                 controller.events.publish(
                                     BacktextEvent::NativeNotificationRequested {
                                         title: format!("Meeting beendet: {}", detail.meeting.title),
-                                        body: "Aufzeichnung gestoppt — deine KI-Notizen sind fertig."
-                                            .to_string(),
+                                        body:
+                                            "Aufzeichnung gestoppt — deine KI-Notizen sind fertig."
+                                                .to_string(),
                                         meeting_id: Some(meeting_id),
                                     },
                                 );
@@ -511,7 +546,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                 t.last_tick_at = Some(Utc::now());
                 t.meeting_detector_phase = phase_label;
             });
-            if tick_count == 1 || tick_count % 2 == 0 {
+            if tick_count == 1 || tick_count.is_multiple_of(2) {
                 controller
                     .events
                     .publish(BacktextEvent::DaemonTelemetryUpdated(updated_tel));

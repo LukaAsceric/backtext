@@ -2,9 +2,7 @@ use crate::controller::AppController;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{
-        header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode,
-    },
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -54,18 +52,16 @@ fn is_allowed_loopback_host(host: &str) -> bool {
         }
         return false;
     }
-    let bare = trimmed
-        .split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(&trimmed);
+    let bare = trimmed.split_once(':').map(|(h, _)| h).unwrap_or(&trimmed);
     matches!(bare, "127.0.0.1" | "localhost")
 }
 
-async fn require_loopback_host_middleware(
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    if let Some(host_val) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+async fn require_loopback_host_middleware(req: Request<Body>, next: Next) -> Response {
+    if let Some(host_val) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
         if !is_allowed_loopback_host(host_val) {
             return (
                 StatusCode::FORBIDDEN,
@@ -151,7 +147,10 @@ pub fn build_http_router(controller: AppController) -> Router {
         .with_state(controller)
 }
 
-pub async fn spawn_local_http_and_mcp_server(controller: AppController, port: u16) -> anyhow::Result<()> {
+pub async fn spawn_local_http_and_mcp_server(
+    controller: AppController,
+    port: u16,
+) -> anyhow::Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let app = build_http_router(controller);
     let listener = tokio::net::TcpListener::bind(addr).await?;

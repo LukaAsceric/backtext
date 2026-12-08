@@ -19,7 +19,13 @@ async fn main() -> Result<()> {
     let port = std::env::var("BACKTEXT_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
-        .or_else(|| controller.storage.get_mcp_policy().ok().map(|p| p.http_port))
+        .or_else(|| {
+            controller
+                .storage
+                .get_mcp_policy()
+                .ok()
+                .map(|p| p.http_port)
+        })
         .unwrap_or(39421);
 
     println!(

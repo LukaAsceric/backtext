@@ -3,15 +3,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum Language {
+    #[default]
     De,
     En,
-}
-
-impl Default for Language {
-    fn default() -> Self {
-        Self::De
-    }
 }
 
 impl Language {
@@ -32,7 +28,9 @@ impl Language {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum CaptureStatus {
+    #[default]
     Active,
     RecordingMeeting {
         meeting_id: String,
@@ -43,12 +41,6 @@ pub enum CaptureStatus {
         until: Option<DateTime<Utc>>,
         reason: Option<String>,
     },
-}
-
-impl Default for CaptureStatus {
-    fn default() -> Self {
-        Self::Active
-    }
 }
 
 /// Legacy pure-Rust MFCC + pitch acoustic voiceprint embedding space (256-dim).
@@ -211,6 +203,7 @@ impl MeetingStatus {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "scheduled" => Self::Scheduled,
@@ -244,6 +237,7 @@ impl IdentificationSource {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "mic_self" => Self::MicSelf,
@@ -271,6 +265,7 @@ impl AudioChannel {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "mic" | "microphone" => Self::Microphone,
@@ -499,6 +494,7 @@ impl ExtractionMethod {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "vision_ocr" => Self::VisionOcr,
@@ -568,6 +564,7 @@ impl RecipeScope {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "multi_meeting" => Self::MultiMeeting,
@@ -1051,7 +1048,10 @@ mod tests {
             compute_series_key("Wöchentlich KW48"),
             Some("wöchentlich".to_string())
         );
-        assert_eq!(compute_series_key("Wö W2 Äpfel"), Some("wö äpfel".to_string()));
+        assert_eq!(
+            compute_series_key("Wö W2 Äpfel"),
+            Some("wö äpfel".to_string())
+        );
         assert_eq!(
             compute_series_key("Weekly Sync (14:30)"),
             Some("weekly sync".to_string())
@@ -1061,9 +1061,11 @@ mod tests {
 
     #[test]
     fn user_profile_never_serializes_self_voiceprint() {
-        let mut prof = UserProfile::default();
-        prof.has_self_voiceprint = true;
-        prof.self_voiceprint = Some(vec![0.1, 0.2, 0.3]);
+        let prof = UserProfile {
+            has_self_voiceprint: true,
+            self_voiceprint: Some(vec![0.1, 0.2, 0.3]),
+            ..Default::default()
+        };
         let json = serde_json::to_value(&prof).unwrap();
         assert!(json.get("self_voiceprint").is_none());
         assert_eq!(json["has_self_voiceprint"], true);

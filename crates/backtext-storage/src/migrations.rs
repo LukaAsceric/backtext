@@ -87,7 +87,8 @@ fn backfill_memory_fts_rowids(conn: &Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .filter_map(|r| r.ok())
         .collect();
-    let mut upd = conn.prepare_cached("UPDATE memory_vectors SET fts_rowid = ?1 WHERE doc_id = ?2")?;
+    let mut upd =
+        conn.prepare_cached("UPDATE memory_vectors SET fts_rowid = ?1 WHERE doc_id = ?2")?;
     for (rowid, doc_id) in pairs {
         let _ = upd.execute(params![rowid, doc_id]);
     }
@@ -96,7 +97,8 @@ fn backfill_memory_fts_rowids(conn: &Connection) -> Result<()> {
 
 pub(crate) fn read_schema_version(conn: &Connection) -> Result<u32> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    u32::try_from(version).with_context(|| format!("Invalid negative PRAGMA user_version: {version}"))
+    u32::try_from(version)
+        .with_context(|| format!("Invalid negative PRAGMA user_version: {version}"))
 }
 
 pub(crate) fn apply_schema_migrations(conn: &Connection) -> Result<u32> {
@@ -264,7 +266,13 @@ mod tests {
     #[test]
     fn reapplying_migrations_on_current_db_is_idempotent() {
         let conn = Connection::open_in_memory().unwrap();
-        assert_eq!(apply_schema_migrations(&conn).unwrap(), LATEST_SCHEMA_VERSION);
-        assert_eq!(apply_schema_migrations(&conn).unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            apply_schema_migrations(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
+        assert_eq!(
+            apply_schema_migrations(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
     }
 }

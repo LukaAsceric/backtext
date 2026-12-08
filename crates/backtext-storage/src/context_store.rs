@@ -5,6 +5,8 @@ use backtext_core::*;
 use chrono::{Duration, Utc};
 use rusqlite::params;
 
+pub type SeenContextAppsAndDomains = (Vec<(String, String)>, Vec<String>);
+
 impl StorageEngine {
     // -------------------------------------------------------------------------
     // Ambient Context Snapshots, Episodes & Clipboard
@@ -123,7 +125,12 @@ impl StorageEngine {
             &format!("episode:{}", ep.id),
             "episode",
             &ep.title,
-            &format!("{}\nApps: {}\nURLs: {}", ep.summary, ep.primary_apps.join(", "), ep.urls.join(" ")),
+            &format!(
+                "{}\nApps: {}\nURLs: {}",
+                ep.summary,
+                ep.primary_apps.join(", "),
+                ep.urls.join(" ")
+            ),
             &ep.summary,
             ep.ended_at,
             ep.project_tag.as_deref(),
@@ -224,20 +231,46 @@ impl StorageEngine {
 
         let mut del_ids: Vec<String> = Vec::new();
         {
-            let mut s1 = tx.prepare("SELECT 'snapshot:' || id FROM context_snapshots WHERE captured_at >= ?1")?;
-            del_ids.extend(s1.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            let mut s1 = tx.prepare(
+                "SELECT 'snapshot:' || id FROM context_snapshots WHERE captured_at >= ?1",
+            )?;
+            del_ids.extend(
+                s1.query_map(params![cutoff], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
 
-            let mut s2 = tx.prepare("SELECT 'episode:' || id FROM context_episodes WHERE ended_at >= ?1")?;
-            del_ids.extend(s2.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            let mut s2 =
+                tx.prepare("SELECT 'episode:' || id FROM context_episodes WHERE ended_at >= ?1")?;
+            del_ids.extend(
+                s2.query_map(params![cutoff], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
 
-            let mut s3 = tx.prepare("SELECT 'clipboard:' || id FROM clipboard_items WHERE captured_at >= ?1")?;
-            del_ids.extend(s3.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            let mut s3 = tx.prepare(
+                "SELECT 'clipboard:' || id FROM clipboard_items WHERE captured_at >= ?1",
+            )?;
+            del_ids.extend(
+                s3.query_map(params![cutoff], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
         }
 
-        let c1 = tx.execute("DELETE FROM context_snapshots WHERE captured_at >= ?1", params![cutoff])?;
-        let c2 = tx.execute("DELETE FROM context_episodes WHERE ended_at >= ?1", params![cutoff])?;
-        let c3 = tx.execute("DELETE FROM clipboard_items WHERE captured_at >= ?1", params![cutoff])?;
-        let c4 = tx.execute("DELETE FROM dictation_history WHERE created_at >= ?1", params![cutoff])?;
+        let c1 = tx.execute(
+            "DELETE FROM context_snapshots WHERE captured_at >= ?1",
+            params![cutoff],
+        )?;
+        let c2 = tx.execute(
+            "DELETE FROM context_episodes WHERE ended_at >= ?1",
+            params![cutoff],
+        )?;
+        let c3 = tx.execute(
+            "DELETE FROM clipboard_items WHERE captured_at >= ?1",
+            params![cutoff],
+        )?;
+        let c4 = tx.execute(
+            "DELETE FROM dictation_history WHERE created_at >= ?1",
+            params![cutoff],
+        )?;
 
         delete_memory_docs_in_conn(&tx, &del_ids)?;
         tx.commit()?;
@@ -255,21 +288,49 @@ impl StorageEngine {
 
         let mut del_ids: Vec<String> = Vec::new();
         {
-            let mut s1 = tx.prepare("SELECT 'snapshot:' || id FROM context_snapshots WHERE captured_at < ?1")?;
-            del_ids.extend(s1.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            let mut s1 = tx.prepare(
+                "SELECT 'snapshot:' || id FROM context_snapshots WHERE captured_at < ?1",
+            )?;
+            del_ids.extend(
+                s1.query_map(params![cutoff], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
 
-            let mut s2 = tx.prepare("SELECT 'episode:' || id FROM context_episodes WHERE ended_at < ?1")?;
-            del_ids.extend(s2.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            let mut s2 =
+                tx.prepare("SELECT 'episode:' || id FROM context_episodes WHERE ended_at < ?1")?;
+            del_ids.extend(
+                s2.query_map(params![cutoff], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
 
-            let mut s3 = tx.prepare("SELECT 'clipboard:' || id FROM clipboard_items WHERE captured_at < ?1")?;
-            del_ids.extend(s3.query_map(params![cutoff], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+            let mut s3 = tx
+                .prepare("SELECT 'clipboard:' || id FROM clipboard_items WHERE captured_at < ?1")?;
+            del_ids.extend(
+                s3.query_map(params![cutoff], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok()),
+            );
         }
 
-        let c1 = tx.execute("DELETE FROM context_snapshots WHERE captured_at < ?1", params![cutoff])?;
-        let c2 = tx.execute("DELETE FROM context_episodes WHERE ended_at < ?1", params![cutoff])?;
-        let c3 = tx.execute("DELETE FROM clipboard_items WHERE captured_at < ?1", params![cutoff])?;
-        let c4 = tx.execute("DELETE FROM dictation_history WHERE created_at < ?1", params![cutoff])?;
-        let c5 = tx.execute("DELETE FROM mcp_audit_logs WHERE created_at < ?1", params![cutoff])?;
+        let c1 = tx.execute(
+            "DELETE FROM context_snapshots WHERE captured_at < ?1",
+            params![cutoff],
+        )?;
+        let c2 = tx.execute(
+            "DELETE FROM context_episodes WHERE ended_at < ?1",
+            params![cutoff],
+        )?;
+        let c3 = tx.execute(
+            "DELETE FROM clipboard_items WHERE captured_at < ?1",
+            params![cutoff],
+        )?;
+        let c4 = tx.execute(
+            "DELETE FROM dictation_history WHERE created_at < ?1",
+            params![cutoff],
+        )?;
+        let c5 = tx.execute(
+            "DELETE FROM mcp_audit_logs WHERE created_at < ?1",
+            params![cutoff],
+        )?;
 
         delete_memory_docs_in_conn(&tx, &del_ids)?;
         tx.commit()?;
@@ -278,7 +339,7 @@ impl StorageEngine {
 
     /// Returns distinct `(app_name, app_bundle_id)` pairs and distinct normalized website domains
     /// previously observed in ambient context snapshots.
-    pub fn list_seen_context_apps_and_domains(&self) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    pub fn list_seen_context_apps_and_domains(&self) -> Result<SeenContextAppsAndDomains> {
         let conn = self.conn.lock();
         let mut apps: Vec<(String, String)> = Vec::new();
         {

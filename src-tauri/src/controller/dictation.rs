@@ -30,7 +30,9 @@ impl AppController {
             .filter(|s| !s.is_empty());
         let target_pid = if mode_clean == "system" {
             let own_pid = std::process::id() as i32;
-            session.target_pid().filter(|&pid| pid > 0 && pid != own_pid)
+            session
+                .target_pid()
+                .filter(|&pid| pid > 0 && pid != own_pid)
         } else {
             None
         };

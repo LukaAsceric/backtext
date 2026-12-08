@@ -51,13 +51,12 @@ pub fn should_auto_generate_meeting_title(meeting: &Meeting) -> bool {
         .next()
         .unwrap_or(&low)
         .trim()
-        .trim_end_matches(|c: char| c == '-' || c == '—' || c == ':')
+        .trim_end_matches(['-', '—', ':'])
         .trim();
 
     matches!(
         base,
-        ""
-            | "neues meeting"
+        "" | "neues meeting"
             | "new meeting"
             | "unbenanntes meeting"
             | "untitled meeting"
@@ -99,9 +98,7 @@ pub fn extract_generated_title(llm_md: &str) -> (Option<String>, String) {
             .trim_start_matches("**")
             .trim();
         let lower = cleaned_prefix.to_lowercase();
-        let after_label = if lower.starts_with("title:") {
-            Some(&cleaned_prefix[6..])
-        } else if lower.starts_with("titel:") {
+        let after_label = if lower.starts_with("title:") || lower.starts_with("titel:") {
             Some(&cleaned_prefix[6..])
         } else {
             None
@@ -148,7 +145,10 @@ fn derive_offline_meeting_title(detail: &MeetingDetail) -> Option<String> {
             .trim();
         if c.chars().count() >= 6 && !c.starts_with("[Bild:") {
             let words: Vec<&str> = c.split_whitespace().take(6).collect();
-            let candidate = words.join(" ").trim_end_matches(&['.', ',', ';', ':'][..]).to_string();
+            let candidate = words
+                .join(" ")
+                .trim_end_matches(&['.', ',', ';', ':'][..])
+                .to_string();
             if candidate.chars().count() >= 4 {
                 return Some(candidate);
             }
@@ -224,8 +224,18 @@ impl HybridAiEngine {
             .or_else(|| storage.get_meeting_template("general").ok().flatten());
         let template_name = active_template
             .as_ref()
-            .map(|t| if is_de { t.name_de.as_str() } else { t.name_en.as_str() })
-            .unwrap_or(if is_de { "Allgemeines Meeting" } else { "General Meeting" });
+            .map(|t| {
+                if is_de {
+                    t.name_de.as_str()
+                } else {
+                    t.name_en.as_str()
+                }
+            })
+            .unwrap_or(if is_de {
+                "Allgemeines Meeting"
+            } else {
+                "General Meeting"
+            });
         let template_directive = active_template
             .as_ref()
             .map(|t| {
@@ -294,11 +304,8 @@ impl HybridAiEngine {
             detail.meeting.title, template_name, clean_raw_notes, transcript_text, slides_text
         );
 
-        let fallback_actions = extract_structured_actions(
-            &detail.transcript,
-            &clean_raw_notes,
-            &profile.display_name,
-        );
+        let fallback_actions =
+            extract_structured_actions(&detail.transcript, &clean_raw_notes, &profile.display_name);
 
         let outcome = providers::stream_completion(
             &self.http,
@@ -354,9 +361,9 @@ impl HybridAiEngine {
         }
 
         let extracted_actions = fallback_actions;
-        let provider_error_banner = outcome.last_error.map(|err| {
-            format!("*Hinweis ({err}) — lokale Offline-Synthese verwendet.*\n\n")
-        });
+        let provider_error_banner = outcome
+            .last_error
+            .map(|err| format!("*Hinweis ({err}) — lokale Offline-Synthese verwendet.*\n\n"));
 
         let resolved_title = if needs_auto_title {
             derive_offline_meeting_title(&detail).unwrap_or_else(|| detail.meeting.title.clone())
@@ -374,7 +381,12 @@ impl HybridAiEngine {
 
         let user_bullets: Vec<&str> = clean_raw_notes
             .lines()
-            .map(|l| l.trim().trim_start_matches('-').trim_start_matches('*').trim())
+            .map(|l| {
+                l.trim()
+                    .trim_start_matches('-')
+                    .trim_start_matches('*')
+                    .trim()
+            })
             .filter(|l| !l.is_empty())
             .collect();
 
@@ -580,11 +592,12 @@ impl HybridAiEngine {
         {
             let (cleaned, parsed_actions) =
                 parse_and_strip_llm_action_items(&llm_md, &profile.display_name);
-            let final_actions = if parsed_actions.is_empty() && !detail.meeting.action_items.is_empty() {
-                detail.meeting.action_items.clone()
-            } else {
-                parsed_actions
-            };
+            let final_actions =
+                if parsed_actions.is_empty() && !detail.meeting.action_items.is_empty() {
+                    detail.meeting.action_items.clone()
+                } else {
+                    parsed_actions
+                };
             (cleaned, final_actions, prov)
         } else {
             let low = instruction.to_lowercase();
@@ -607,7 +620,10 @@ impl HybridAiEngine {
                 if compact_lines.is_empty() {
                     base
                 } else {
-                    format!("*Überarbeitet ({instruction}):*\n\n{}", compact_lines.join("\n"))
+                    format!(
+                        "*Überarbeitet ({instruction}):*\n\n{}",
+                        compact_lines.join("\n")
+                    )
                 }
             } else {
                 format!("{base}\n\n### Überarbeitungshinweis\n- {instruction}")
@@ -621,7 +637,9 @@ impl HybridAiEngine {
 
         let exec_summary = cleaned_md
             .lines()
-            .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#') && !l.trim().starts_with('*'))
+            .filter(|l| {
+                !l.trim().is_empty() && !l.trim().starts_with('#') && !l.trim().starts_with('*')
+            })
             .take(2)
             .collect::<Vec<_>>()
             .join(" ");
@@ -807,7 +825,12 @@ impl HybridAiEngine {
             }
             if let Some(pid) = p.person_id.as_deref() {
                 if let Some(person) = persons.iter().find(|x| x.id == pid) {
-                    if let Some(comp) = person.company.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                    if let Some(comp) = person
+                        .company
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                    {
                         if !glossary_items.iter().any(|g| g.eq_ignore_ascii_case(comp)) {
                             glossary_items.push(comp.to_string());
                         }
@@ -937,6 +960,7 @@ impl HybridAiEngine {
 
     /// Executes a contextual chat prompt or `/` Recipe with optional explicit `thread_id_override`
     /// so the Unified Command & Chat Dock can maintain clean multi-thread conversations.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_chat_or_recipe_with_thread_streaming(
         &self,
         storage: &StorageEngine,
@@ -971,26 +995,29 @@ impl HybridAiEngine {
             let _ = storage.increment_recipe_usage(&rec.slug);
         }
 
-        let scope_is_multi = scope.as_ref().map(|s| {
-            s.folder_id.is_some() || s.person_id.is_some() || !s.meeting_ids.is_empty()
-        }).unwrap_or(false);
+        let scope_is_multi = scope
+            .as_ref()
+            .map(|s| s.folder_id.is_some() || s.person_id.is_some() || !s.meeting_ids.is_empty())
+            .unwrap_or(false);
 
-        let thread_id = if let Some(explicit) = thread_id_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            explicit.to_string()
-        } else {
-            match meeting_id {
-                Some(mid) if !scope_is_multi => format!("meeting:{mid}"),
-                _ => "global:workspace".to_string(),
-            }
-        };
+        let thread_id =
+            if let Some(explicit) = thread_id_override.map(str::trim).filter(|s| !s.is_empty()) {
+                explicit.to_string()
+            } else {
+                match meeting_id {
+                    Some(mid) if !scope_is_multi => format!("meeting:{mid}"),
+                    _ => "global:workspace".to_string(),
+                }
+            };
 
         let user_msg = ChatMessage {
             id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             thread_id: thread_id.clone(),
-            meeting_id: if scope_is_multi { None } else { meeting_id.map(|s| s.to_string()) },
+            meeting_id: if scope_is_multi {
+                None
+            } else {
+                meeting_id.map(|s| s.to_string())
+            },
             role: "user".into(),
             content: trimmed.to_string(),
             recipe_slug: matched_recipe.as_ref().map(|r| r.slug.clone()),
@@ -1011,16 +1038,16 @@ impl HybridAiEngine {
                     || low.contains("rewrite the notes")
                     || low.contains("rewrite notes");
                 if is_rewrite_intent {
-                    let clean_instruction = trimmed
-                        .strip_prefix("/rewrite")
-                        .unwrap_or(trimmed)
-                        .trim();
+                    let clean_instruction =
+                        trimmed.strip_prefix("/rewrite").unwrap_or(trimmed).trim();
                     let instr = if clean_instruction.is_empty() {
                         "Strukturiere die Notizen prägnanter."
                     } else {
                         clean_instruction
                     };
-                    let res = self.rewrite_meeting_notes(storage, events, mid, instr).await?;
+                    let res = self
+                        .rewrite_meeting_notes(storage, events, mid, instr)
+                        .await?;
                     let confirm_text = format!(
                         "**KI-Notizen wurden direkt aktualisiert** *(via `{}`)*:\n\n{}",
                         res.provider_used, res.enhanced_markdown
@@ -1237,7 +1264,9 @@ impl HybridAiEngine {
                     scoped_meetings.len()
                 );
                 if scoped_meetings.is_empty() {
-                    out.push_str("In diesem Bereich wurden noch keine passenden Meetings gefunden.");
+                    out.push_str(
+                        "In diesem Bereich wurden noch keine passenden Meetings gefunden.",
+                    );
                 } else {
                     for det in &scoped_meetings {
                         let date_s = det.meeting.started_at.format("%d.%m.%Y").to_string();
@@ -1252,11 +1281,14 @@ impl HybridAiEngine {
                             "- **{}** (`{}`): {}\n",
                             det.meeting.title, date_s, summary
                         ));
-                        for act in det.meeting.action_items.iter().filter(|a| !a.completed).take(2) {
-                            out.push_str(&format!(
-                                "  - *Offen ({}):* {}\n",
-                                act.owner, act.task
-                            ));
+                        for act in det
+                            .meeting
+                            .action_items
+                            .iter()
+                            .filter(|a| !a.completed)
+                            .take(2)
+                        {
+                            out.push_str(&format!("  - *Offen ({}):* {}\n", act.owner, act.task));
                         }
                     }
                 }
@@ -1291,7 +1323,11 @@ impl HybridAiEngine {
         let assistant_msg = ChatMessage {
             id: assistant_msg_id,
             thread_id,
-            meeting_id: if scope_is_multi { None } else { meeting_id.map(|s| s.to_string()) },
+            meeting_id: if scope_is_multi {
+                None
+            } else {
+                meeting_id.map(|s| s.to_string())
+            },
             role: "assistant".into(),
             content: reply_markdown,
             recipe_slug: matched_recipe.map(|r| r.slug),
@@ -1309,8 +1345,14 @@ impl HybridAiEngine {
         user_input: &str,
         explicit_recipe_slug: Option<&str>,
     ) -> Result<ChatMessage> {
-        self.run_chat_or_recipe_streaming(storage, None, meeting_id, user_input, explicit_recipe_slug)
-            .await
+        self.run_chat_or_recipe_streaming(
+            storage,
+            None,
+            meeting_id,
+            user_input,
+            explicit_recipe_slug,
+        )
+        .await
     }
 }
 
@@ -1557,7 +1599,11 @@ pub fn parse_and_strip_llm_action_items(
             cleaned_lines.push(line);
         }
     }
-    while cleaned_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+    while cleaned_lines
+        .last()
+        .map(|l| l.trim().is_empty())
+        .unwrap_or(false)
+    {
         cleaned_lines.pop();
     }
 
@@ -1841,7 +1887,12 @@ fn synthesize_local_assistant_reply(
             _ => {
                 let rec_title = if is_de { &rec.name_de } else { &rec.name_en };
                 let mtg_ctx = meeting
-                    .map(|m| format!("**Meeting:** {}\n\n{}", m.meeting.title, m.meeting.enhanced_markdown))
+                    .map(|m| {
+                        format!(
+                            "**Meeting:** {}\n\n{}",
+                            m.meeting.title, m.meeting.enhanced_markdown
+                        )
+                    })
                     .unwrap_or_default();
                 return format!(
                     "### Recipe ausgeführt: `{}` ({})\n\n{}\n\n**Berücksichtigte Hintergrund-Episoden:** {}",
@@ -1874,7 +1925,7 @@ fn synthesize_local_assistant_reply(
         ));
     }
 
-    if !user_input.is_empty() && episodes.first().is_some() {
+    if !user_input.is_empty() && !episodes.is_empty() {
         let ep = &episodes[0];
         response.push_str(&format!(
             "\n**Aktueller Arbeitskontext:** Zuletzt aktiv in *{}* ({}).",
@@ -1963,7 +2014,10 @@ mod tests {
         assert!(!msg.sources.is_empty());
 
         let ev = rx.try_recv().unwrap();
-        assert!(matches!(ev, BacktextEvent::ChatStreamDelta { done: true, .. }));
+        assert!(matches!(
+            ev,
+            BacktextEvent::ChatStreamDelta { done: true, .. }
+        ));
     }
 
     #[test]
@@ -2058,7 +2112,11 @@ mod tests {
 
         // 3. Offline dictation polishing removes fillers & preserves custom dictionary terms
         let cleaned = engine
-            .polish_dictation_text(&store, "ähm wir testen heute screencapturekit im meeting", "Slack")
+            .polish_dictation_text(
+                &store,
+                "ähm wir testen heute screencapturekit im meeting",
+                "Slack",
+            )
             .await
             .unwrap();
         assert!(!cleaned.to_lowercase().contains("ähm"));
@@ -2090,20 +2148,40 @@ mod tests {
             duration_ms: None,
         };
 
-        assert!(should_auto_generate_meeting_title(&base_meeting("Neues Meeting (12:36)", None)));
-        assert!(should_auto_generate_meeting_title(&base_meeting("New Meeting (09:15)", None)));
-        assert!(should_auto_generate_meeting_title(&base_meeting("Microsoft Teams Meeting", None)));
-        assert!(should_auto_generate_meeting_title(&base_meeting("   ", None)));
+        assert!(should_auto_generate_meeting_title(&base_meeting(
+            "Neues Meeting (12:36)",
+            None
+        )));
+        assert!(should_auto_generate_meeting_title(&base_meeting(
+            "New Meeting (09:15)",
+            None
+        )));
+        assert!(should_auto_generate_meeting_title(&base_meeting(
+            "Microsoft Teams Meeting",
+            None
+        )));
+        assert!(should_auto_generate_meeting_title(&base_meeting(
+            "   ", None
+        )));
 
         // Manual user title must NOT be overwritten
-        assert!(!should_auto_generate_meeting_title(&base_meeting("NVIDIA & Anthropic Research", None)));
+        assert!(!should_auto_generate_meeting_title(&base_meeting(
+            "NVIDIA & Anthropic Research",
+            None
+        )));
         // Calendar event title must NOT be overwritten even if short
-        assert!(!should_auto_generate_meeting_title(&base_meeting("Neues Meeting (12:36)", Some("ev_cal_1"))));
+        assert!(!should_auto_generate_meeting_title(&base_meeting(
+            "Neues Meeting (12:36)",
+            Some("ev_cal_1")
+        )));
 
         let (title, body) = extract_generated_title(
             "TITLE: NVIDIA & Anthropic Research-Einordnung\n\n### Kurzüberblick\n- Zwei Reports besprochen [00:48].",
         );
-        assert_eq!(title.as_deref(), Some("NVIDIA & Anthropic Research-Einordnung"));
+        assert_eq!(
+            title.as_deref(),
+            Some("NVIDIA & Anthropic Research-Einordnung")
+        );
         assert!(body.starts_with("### Kurzüberblick"));
 
         let stripped = strip_inline_data_images(
@@ -2138,7 +2216,10 @@ mod tests {
         let changed = store
             .update_transcript_segment_texts(
                 "mtg_arch_sync",
-                &[(first_seg.id.clone(), "Korrigierter Fachbegriff: ScreenCaptureKit.".into())],
+                &[(
+                    first_seg.id.clone(),
+                    "Korrigierter Fachbegriff: ScreenCaptureKit.".into(),
+                )],
             )
             .unwrap();
         assert_eq!(changed, 1);
@@ -2166,8 +2247,13 @@ mod tests {
             .unwrap();
         assert_eq!(reply.thread_id, "chat:test_thread_1");
         let threads = store.list_chat_threads(20).unwrap();
-        assert!(threads.iter().any(|t| t.thread_id == "chat:test_thread_1" && t.message_count >= 2));
+        assert!(threads
+            .iter()
+            .any(|t| t.thread_id == "chat:test_thread_1" && t.message_count >= 2));
         store.delete_chat_thread("chat:test_thread_1").unwrap();
-        assert!(store.list_chat_messages("chat:test_thread_1").unwrap().is_empty());
+        assert!(store
+            .list_chat_messages("chat:test_thread_1")
+            .unwrap()
+            .is_empty());
     }
 }

@@ -103,8 +103,6 @@ impl LiveMeetingRuntime {
     }
 }
 
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapPayload {
     pub capture_status: CaptureStatus,
@@ -143,6 +141,8 @@ pub(super) struct ActiveDictationState {
     pub(super) preview_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+pub(super) type ActiveRecorderHandle = (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>);
+
 #[derive(Clone)]
 pub struct AppController {
     pub storage: StorageEngine,
@@ -153,7 +153,7 @@ pub struct AppController {
     http_auth_token: String,
     pub(super) capture_status: Arc<Mutex<CaptureStatus>>,
     pub(super) live_sessions: Arc<Mutex<HashMap<String, LiveMeetingRuntime>>>,
-    pub(super) active_recorders: Arc<Mutex<HashMap<String, (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>)>>>,
+    pub(super) active_recorders: Arc<Mutex<HashMap<String, ActiveRecorderHandle>>>,
     pub(super) active_dictation: Arc<Mutex<Option<ActiveDictationState>>>,
     pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
@@ -242,7 +242,9 @@ impl AppController {
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
                 let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                PathBuf::from(home).join(".backtext-data").join("backtext.db")
+                PathBuf::from(home)
+                    .join(".backtext-data")
+                    .join("backtext.db")
             });
         Self::open_at(db_path)
     }
@@ -357,9 +359,10 @@ impl AppController {
         let ai_settings = self.storage.get_ai_settings()?;
         let ollama_models =
             list_ollama_models(self.ai.http_client(), &ai_settings.ollama_url).await;
-        let bin_hint = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join("backtext-mcp").display().to_string()));
+        let bin_hint = std::env::current_exe().ok().and_then(|p| {
+            p.parent()
+                .map(|dir| dir.join("backtext-mcp").display().to_string())
+        });
         Ok(BootstrapPayload {
             capture_status: status,
             permissions,
@@ -416,11 +419,10 @@ impl AppController {
             },
         };
         *self.capture_status.lock() = next.clone();
-        self.events.publish(BacktextEvent::CaptureStatusChanged(next.clone()));
+        self.events
+            .publish(BacktextEvent::CaptureStatusChanged(next.clone()));
         next
     }
-
-
 
     /// Synchronizes macOS EventKit calendars + configured external `.ics` feeds into scheduled meetings.
     pub async fn sync_calendars(&self) -> Result<usize> {
@@ -431,7 +433,10 @@ impl AppController {
             .unwrap_or_default();
 
         let mut feeds = self.storage.list_calendar_feeds()?;
-        for feed in feeds.iter_mut().filter(|f| f.enabled && !f.ics_url.is_empty()) {
+        for feed in feeds
+            .iter_mut()
+            .filter(|f| f.enabled && !f.ics_url.is_empty())
+        {
             if let Ok(ics_events) = fetch_and_parse_ics_url(&feed.ics_url).await {
                 all_events.extend(ics_events);
                 feed.last_synced_at = Some(Utc::now());

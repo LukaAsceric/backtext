@@ -251,10 +251,17 @@ pub fn build_speech_mask_589(window_16k: &[f32]) -> (Vec<f32>, f32) {
     let clipped_len = window_16k.len().min(WINDOW_SAMPLES);
     let active_end_frame = ((clipped_len * MASK_FRAMES) / WINDOW_SAMPLES).clamp(1, MASK_FRAMES);
 
-    let spans = detect_speech_spans(&window_16k[..clipped_len], TARGET_SAMPLE_RATE as u32, 0.008, 120, 180);
+    let spans = detect_speech_spans(
+        &window_16k[..clipped_len],
+        TARGET_SAMPLE_RATE as u32,
+        0.008,
+        120,
+        180,
+    );
     let mut speech_weight = 0.0f32;
     for span in &spans {
-        let f_start = ((span.start_sample * MASK_FRAMES) / WINDOW_SAMPLES).min(active_end_frame - 1);
+        let f_start =
+            ((span.start_sample * MASK_FRAMES) / WINDOW_SAMPLES).min(active_end_frame - 1);
         let f_end = ((span.end_sample * MASK_FRAMES).div_ceil(WINDOW_SAMPLES))
             .clamp(f_start + 1, active_end_frame);
         for slot in &mut mask[f_start..f_end] {
@@ -277,7 +284,10 @@ pub fn build_speech_mask_589(window_16k: &[f32]) -> (Vec<f32>, f32) {
     (mask, speech_weight)
 }
 
-fn load_embedding_model_for_dir(mode: ExecutionMode, dir: &Path) -> Result<(ExecutionMode, EmbeddingModel)> {
+fn load_embedding_model_for_dir(
+    mode: ExecutionMode,
+    dir: &Path,
+) -> Result<(ExecutionMode, EmbeddingModel)> {
     let bundle = ModelBundle::from_dir(dir).context("Invalid speakrs model bundle directory")?;
     let runtime = build_runtime_config();
     match EmbeddingModel::with_mode_and_config(bundle.embedding_path(), mode, &runtime) {
@@ -345,8 +355,7 @@ pub fn try_extract_neural_voiceprint_256(
     }
 
     // Skip near-silent clips so we never enroll background hiss as a voiceprint
-    let energy: f32 =
-        samples_16k.iter().map(|&x| x * x).sum::<f32>() / (samples_16k.len() as f32);
+    let energy: f32 = samples_16k.iter().map(|&x| x * x).sum::<f32>() / (samples_16k.len() as f32);
     if energy.sqrt() < 0.002 {
         return None;
     }
@@ -588,7 +597,10 @@ mod tests {
             .collect();
         let (mask, weight) = build_speech_mask_589(&clip);
         assert_eq!(mask.len(), MASK_FRAMES);
-        assert!(weight > 100.0 && weight <= 185.0, "unexpected active weight {weight}");
+        assert!(
+            weight > 100.0 && weight <= 185.0,
+            "unexpected active weight {weight}"
+        );
         // Every frame beyond 3.0s (frame >= 180) must be strictly zero so zero-padding is ignored
         assert!(
             mask[185..].iter().all(|&w| w == 0.0),

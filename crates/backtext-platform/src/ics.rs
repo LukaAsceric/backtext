@@ -342,9 +342,12 @@ mod tests {
         assert!(validate_ics_url("https://calendar.internal/cal.ics").is_err());
         assert!(validate_ics_url("https://[::1]/cal.ics").is_err());
 
-        let webcal = validate_ics_url("webcal://calendar.google.com/calendar/ical/test/basic.ics").unwrap();
+        let webcal =
+            validate_ics_url("webcal://calendar.google.com/calendar/ical/test/basic.ics").unwrap();
         assert_eq!(webcal.scheme(), "https");
-        assert!(validate_ics_url("https://calendar.google.com/calendar/ical/test/basic.ics").is_ok());
+        assert!(
+            validate_ics_url("https://calendar.google.com/calendar/ical/test/basic.ics").is_ok()
+        );
     }
 
     #[test]

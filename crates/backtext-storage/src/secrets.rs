@@ -88,11 +88,11 @@ pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("vault");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
 
     let write_res = (|| -> Result<()> {
         let mut opts = OpenOptions::new();
@@ -134,11 +134,11 @@ fn write_new_atomic_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("vault");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
 
     let write_res = (|| -> Result<()> {
         let mut opts = OpenOptions::new();
@@ -195,10 +195,8 @@ fn write_new_atomic_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
+                        let _ =
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
                     }
                     Ok(true)
                 }
@@ -307,7 +305,11 @@ impl SecretVault {
         Sha256::digest(seed.as_bytes()).into()
     }
 
-    fn decrypt_raw_payload(raw: &[u8], key: &[u8; 32], aad: &[u8]) -> Option<HashMap<String, String>> {
+    fn decrypt_raw_payload(
+        raw: &[u8],
+        key: &[u8; 32],
+        aad: &[u8],
+    ) -> Option<HashMap<String, String>> {
         if raw.len() <= VAULT_NONCE_LEN {
             return None;
         }
@@ -351,9 +353,9 @@ impl SecretVault {
         if self.use_macos_keychain() {
             let entry = keyring::Entry::new("ai.backtext.desktop", KEY_DB_MASTER)
                 .map_err(|e| anyhow::anyhow!("Failed to open macOS Keychain entry: {e}"))?;
-            entry
-                .set_password(key_hex)
-                .map_err(|e| anyhow::anyhow!("Failed to store master key in macOS Keychain: {e}"))?;
+            entry.set_password(key_hex).map_err(|e| {
+                anyhow::anyhow!("Failed to store master key in macOS Keychain: {e}")
+            })?;
             return Ok(());
         }
         write_atomic_0600(&self.master_key_file_path(), key_hex.as_bytes())
@@ -373,9 +375,9 @@ impl SecretVault {
                     return Ok(trimmed.to_string());
                 }
             }
-            entry
-                .set_password(key_hex)
-                .map_err(|e| anyhow::anyhow!("Failed to store master key in macOS Keychain: {e}"))?;
+            entry.set_password(key_hex).map_err(|e| {
+                anyhow::anyhow!("Failed to store master key in macOS Keychain: {e}")
+            })?;
             return Ok(key_hex.to_string());
         }
         let mk_path = self.master_key_file_path();
@@ -402,7 +404,9 @@ impl SecretVault {
                 .map_err(|e| anyhow::anyhow!("Failed to open macOS Keychain entry: {e}"))?;
             if let Err(err) = entry.delete_credential() {
                 if !matches!(err, keyring::Error::NoEntry) {
-                    return Err(anyhow::anyhow!("Failed to delete master key from Keychain: {err}"));
+                    return Err(anyhow::anyhow!(
+                        "Failed to delete master key from Keychain: {err}"
+                    ));
                 }
             }
             return Ok(());
@@ -431,12 +435,15 @@ impl SecretVault {
                     Ok(pwd) => {
                         let trimmed = pwd.trim();
                         if !trimmed.is_empty() {
-                            st.cache.insert(KEY_DB_MASTER.to_string(), trimmed.to_string());
+                            st.cache
+                                .insert(KEY_DB_MASTER.to_string(), trimmed.to_string());
                         }
                     }
                     Err(keyring::Error::NoEntry) => {}
                     Err(err) => {
-                        eprintln!("SecretVault: failed to read master key from macOS Keychain: {err}");
+                        eprintln!(
+                            "SecretVault: failed to read master key from macOS Keychain: {err}"
+                        );
                     }
                 },
                 Err(err) => {
@@ -446,7 +453,12 @@ impl SecretVault {
             return;
         }
 
-        if st.cache.get(KEY_DB_MASTER).map(|s| !s.is_empty()).unwrap_or(false) {
+        if st
+            .cache
+            .get(KEY_DB_MASTER)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        {
             st.master_key_resolved = true;
             return;
         }
@@ -454,7 +466,8 @@ impl SecretVault {
         if let Ok(raw) = std::fs::read_to_string(&mk_path) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                st.cache.insert(KEY_DB_MASTER.to_string(), trimmed.to_string());
+                st.cache
+                    .insert(KEY_DB_MASTER.to_string(), trimmed.to_string());
                 st.master_key_resolved = true;
             }
         }
@@ -491,7 +504,8 @@ impl SecretVault {
                 if let Some(ref mh) = master_hex {
                     if !mh.is_empty() {
                         let key = hkdf_sha256_32(mh.as_bytes(), salt, VAULT_V3_INFO);
-                        if let Some(map) = Self::decrypt_raw_payload(&raw[nonce_start..], &key, &aad)
+                        if let Some(map) =
+                            Self::decrypt_raw_payload(&raw[nonce_start..], &key, &aad)
                         {
                             return Ok((map, false));
                         }
@@ -500,7 +514,10 @@ impl SecretVault {
             }
             self.backup_corrupted_vault_file(&path);
             st.file_corrupted = true;
-            bail!("Failed to decrypt v3 secrets vault at {:?}; backup preserved", path);
+            bail!(
+                "Failed to decrypt v3 secrets vault at {:?}; backup preserved",
+                path
+            );
         }
 
         // 2. Legacy pre-HKDF v3 envelope
@@ -540,17 +557,29 @@ impl SecretVault {
         );
     }
 
-    fn save_file_map_locked(&self, st: &mut VaultState, map: &HashMap<String, String>) -> Result<()> {
+    fn save_file_map_locked(
+        &self,
+        st: &mut VaultState,
+        map: &HashMap<String, String>,
+    ) -> Result<()> {
         if self.vault_dir == Path::new(":memory:") {
             return Ok(());
         }
         if st.file_corrupted {
-            bail!("Refusing to overwrite corrupted secrets vault; inspect backup in {:?}", self.vault_dir);
+            bail!(
+                "Refusing to overwrite corrupted secrets vault; inspect backup in {:?}",
+                self.vault_dir
+            );
         }
 
         // Ensure master key exists outside the encrypted vault file
         self.resolve_master_once_locked(st);
-        let master_hex = match st.cache.get(KEY_DB_MASTER).cloned().filter(|s| !s.is_empty()) {
+        let master_hex = match st
+            .cache
+            .get(KEY_DB_MASTER)
+            .cloned()
+            .filter(|s| !s.is_empty())
+        {
             Some(mh) => mh,
             None => {
                 let mut raw = [0u8; 32];
@@ -558,7 +587,8 @@ impl SecretVault {
                 let generated = hex::encode(raw);
                 let persisted = self.persist_master_key_if_absent(&generated)?;
                 st.master_key_resolved = true;
-                st.cache.insert(KEY_DB_MASTER.to_string(), persisted.clone());
+                st.cache
+                    .insert(KEY_DB_MASTER.to_string(), persisted.clone());
                 persisted
             }
         };
@@ -596,8 +626,9 @@ impl SecretVault {
             )
             .map_err(|e| anyhow::anyhow!("Vault encrypt error: {e}"))?;
 
-        let mut payload =
-            Vec::with_capacity(VAULT_V3_MAGIC.len() + VAULT_V3_SALT_LEN + VAULT_NONCE_LEN + encrypted.len());
+        let mut payload = Vec::with_capacity(
+            VAULT_V3_MAGIC.len() + VAULT_V3_SALT_LEN + VAULT_NONCE_LEN + encrypted.len(),
+        );
         payload.extend_from_slice(VAULT_V3_MAGIC);
         payload.extend_from_slice(&salt);
         payload.extend_from_slice(&nonce_bytes);
@@ -623,7 +654,13 @@ impl SecretVault {
                 st.cache.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
-        if migrated_legacy && !st.cache.get(KEY_DB_MASTER).map(|s| s.is_empty()).unwrap_or(true) {
+        if migrated_legacy
+            && !st
+                .cache
+                .get(KEY_DB_MASTER)
+                .map(|s| s.is_empty())
+                .unwrap_or(true)
+        {
             if let Err(err) = self.save_file_map_locked(st, &map) {
                 eprintln!("SecretVault: failed to upgrade legacy vault to v3: {err}");
             }
@@ -643,7 +680,8 @@ impl SecretVault {
         if name == KEY_DB_MASTER {
             self.persist_master_key(trimmed)?;
             st.master_key_resolved = true;
-            st.cache.insert(KEY_DB_MASTER.to_string(), trimmed.to_string());
+            st.cache
+                .insert(KEY_DB_MASTER.to_string(), trimmed.to_string());
             return Ok(());
         }
 
@@ -781,7 +819,8 @@ impl SecretVault {
         let hex_key = hex::encode(raw);
         let persisted = self.persist_master_key_if_absent(&hex_key)?;
         st.master_key_resolved = true;
-        st.cache.insert(KEY_DB_MASTER.to_string(), persisted.clone());
+        st.cache
+            .insert(KEY_DB_MASTER.to_string(), persisted.clone());
         Ok(persisted)
     }
 
@@ -863,10 +902,8 @@ mod tests {
 
     #[test]
     fn aes_gcm_secret_vault_roundtrips_and_deletes_keys() {
-        let tmp = std::env::temp_dir().join(format!(
-            "backtext_vault_{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("backtext_vault_{}", uuid::Uuid::new_v4().simple()));
         let vault = SecretVault::open(&tmp);
         let master = vault.get_or_create_db_master_key_hex().unwrap();
         assert_eq!(master.len(), 64);
@@ -927,7 +964,11 @@ mod tests {
 
         // Corrupt the vault file
         let vpath = tmp.join("secrets.vault.enc");
-        std::fs::write(&vpath, b"BTKV3-tampered-or-corrupt-payload-bytes-12345678901234567890").unwrap();
+        std::fs::write(
+            &vpath,
+            b"BTKV3-tampered-or-corrupt-payload-bytes-12345678901234567890",
+        )
+        .unwrap();
 
         let vault2 = SecretVault::open(&tmp);
         assert!(vault2.get_secret(KEY_OPENAI).is_none());
@@ -942,7 +983,10 @@ mod tests {
                     .to_string_lossy()
                     .starts_with("secrets.vault.enc.corrupt.")
             });
-        assert!(has_backup, "Corrupted vault should be backed up before failing");
+        assert!(
+            has_backup,
+            "Corrupted vault should be backed up before failing"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -964,21 +1008,32 @@ mod tests {
         let cipher = Aes256Gcm::new_from_slice(&legacy_key).unwrap();
         let nonce_bytes = [7u8; 12];
         let encrypted = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), serde_json::to_vec(&map).unwrap().as_slice())
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                serde_json::to_vec(&map).unwrap().as_slice(),
+            )
             .unwrap();
         let mut legacy_payload = Vec::new();
         legacy_payload.extend_from_slice(&nonce_bytes);
         legacy_payload.extend_from_slice(&encrypted);
         std::fs::write(tmp.join("secrets.vault.enc"), legacy_payload).unwrap();
 
-        assert_eq!(vault.get_secret(KEY_DB_MASTER).as_deref(), Some(master_hex.as_str()));
-        assert_eq!(vault.get_secret(KEY_ANTHROPIC).as_deref(), Some("sk-ant-legacy"));
+        assert_eq!(
+            vault.get_secret(KEY_DB_MASTER).as_deref(),
+            Some(master_hex.as_str())
+        );
+        assert_eq!(
+            vault.get_secret(KEY_ANTHROPIC).as_deref(),
+            Some("sk-ant-legacy")
+        );
 
         // Migrated on load to BTKV3 and master key persisted outside file
         let upgraded = std::fs::read(tmp.join("secrets.vault.enc")).unwrap();
         assert!(upgraded.starts_with(VAULT_V3_MAGIC));
         assert_eq!(
-            std::fs::read_to_string(tmp.join("master.key")).unwrap().trim(),
+            std::fs::read_to_string(tmp.join("master.key"))
+                .unwrap()
+                .trim(),
             master_hex
         );
 
