@@ -11,6 +11,10 @@ on:
         description: "Bestehendes GitHub Release für diese Version überschreiben"
         type: boolean
         default: false
+      allow_unsigned_release:
+        description: "Unsigniertes/Ad-hoc Release ohne Apple Developer ID + Notarisierung ausdrücklich erlauben (Notfall)"
+        type: boolean
+        default: false
       macos_runner:
         description: "GitHub Actions macOS Apple-Silicon Runner-Pool"
         type: choice
@@ -30,6 +34,10 @@ jobs:
   prepare:
     name: Validate Version & Release Plan
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -67,11 +75,25 @@ jobs:
             fi
           fi
 
-          # Always build macOS on PRs, manual dispatches, and new-version merges to main;
-          # skip redundant macOS repackaging when merging non-release commits (e.g. CI/docs) to main.
+          # Always build macOS on code PRs, manual dispatches, and new-version merges to main;
+          # skip redundant macOS builds on docs-only PRs and non-release commits pushed to main.
           SHOULD_BUILD_MACOS="true"
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ] && [ "$SHOULD_RELEASE" = "false" ]; then
             SHOULD_BUILD_MACOS="false"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+            CHANGED_FILES="$(gh api --paginate "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --jq '.[].filename' 2>/dev/null || true)"
+            if [ -n "$CHANGED_FILES" ]; then
+              NON_DOC_FILES="$(printf '%s\n' "$CHANGED_FILES" | grep -Ev '^docs/|\.md$|^LICENSE$' || true)"
+              if [ -z "$NON_DOC_FILES" ]; then
+                SHOULD_BUILD_MACOS="false"
+                echo "Docs-only PR #${PR_NUMBER} detected — skipping macOS Apple Silicon bundle build."
+              else
+                echo "Non-doc changes detected in PR #${PR_NUMBER}; macOS build required."
+              fi
+            else
+              echo "::warning::Could not fetch changed files for PR #${PR_NUMBER}; defaulting should_build_macos=true."
+            fi
           fi
 
           echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
@@ -82,8 +104,8 @@ jobs:
 
   verify-rust-and-ui:
     name: Rust Workspace & Frontend Tests
-    needs: [prepare]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -101,6 +123,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "linux-workspace-tests"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux Tauri WebKitGTK build dependencies
         run: |
@@ -125,8 +148,9 @@ jobs:
     needs: [prepare]
     if: needs.prepare.outputs.should_build_macos == 'true'
     runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    timeout-minutes: 60
     env:
-      # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift, whisper.cpp & CrispASR
+      # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift & CrispASR
       # so Cargo never recompiles vendored OpenSSL / SQLCipher twice.
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       APP_VERSION: ${{ needs.prepare.outputs.version }}
@@ -149,6 +173,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "macos-arm64-deploy13"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -158,68 +183,35 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: macos-sensor/build/backtext-macos-sensor
-          key: macos-sensor-arm64-dep13-${{ hashFiles('macos-sensor/Sources/**') }}
+          key: macos-sensor-arm64-${{ hashFiles('scripts/build-sensor.sh', 'macos-sensor/Sources/**') }}
 
       - name: Compile Native Swift macOS Sensor (Non-Ducking Dual-Audio Stream, Hotkey Watcher, Vision OCR, AX, EventKit)
         if: steps.cache-swift-sensor.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p macos-sensor/build
-          swiftc -O \
-            -target arm64-apple-macos13.0 \
-            macos-sensor/Sources/main.swift \
-            -framework AppKit \
-            -framework ApplicationServices \
-            -framework CoreGraphics \
-            -framework CoreAudio \
-            -framework CoreMedia \
-            -framework AVFoundation \
-            -framework Vision \
-            -framework EventKit \
-            -framework ScreenCaptureKit \
-            -o macos-sensor/build/backtext-macos-sensor
-          chmod 755 macos-sensor/build/backtext-macos-sensor
+        timeout-minutes: 10
+        run: ./scripts/build-sensor.sh
 
       - name: Verify Native Swift macOS Sensor
+        timeout-minutes: 5
         run: |
           chmod 755 macos-sensor/build/backtext-macos-sensor
           file macos-sensor/build/backtext-macos-sensor
           ./macos-sensor/build/backtext-macos-sensor permissions
           ./macos-sensor/build/backtext-macos-sensor watch-hotkey --hover none --voice none | grep -q '"event":"idle"'
 
-      - name: Cache Self-Contained Apple Silicon Metal crispasr (NVIDIA Nemotron 3.5 ASR 0.6B)
+      - name: Cache Self-Contained Apple Silicon Metal crispasr
         id: cache-crispasr
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: macos-sensor/build/crispasr
-          key: crispasr-arm64-metal-dep13-v0.8.57-noc2pa-noopus
+          key: crispasr-arm64-metal-${{ hashFiles('scripts/build-crispasr.sh') }}
 
-      - name: Build Self-Contained Apple Silicon Metal crispasr (Static, Embedded Metal, Zero Extra Dylibs)
+      - name: Build Self-Contained Apple Silicon Metal crispasr (Pinned Commit, Static, Embedded Metal)
         if: steps.cache-crispasr.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v0.8.57 \
-            https://github.com/CrispStrobe/CrispASR.git /tmp/crispasr
-          cmake -S /tmp/crispasr -B /tmp/crispasr/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_METAL=ON \
-            -DGGML_NATIVE=OFF \
-            -DGGML_METAL_EMBED_LIBRARY=ON \
-            -DGGML_BLAS=ON \
-            -DGGML_BLAS_VENDOR=Apple \
-            -DCRISPASR_C2PA_FETCH=OFF \
-            -DCRISPASR_OPUS=OFF \
-            -DCRISPASR_OPUS_FETCH=OFF \
-            -DCRISPASR_BUILD_TESTS=OFF \
-            -DCRISPASR_BUILD_SERVER=OFF
-          cmake --build /tmp/crispasr/build --target crispasr-cli -j $(sysctl -n hw.logicalcpu)
-          mkdir -p macos-sensor/build
-          cp /tmp/crispasr/build/bin/crispasr macos-sensor/build/crispasr
-          strip -x macos-sensor/build/crispasr || true
-          chmod 755 macos-sensor/build/crispasr
+        timeout-minutes: 20
+        run: ./scripts/build-crispasr.sh
 
       - name: Verify Bundled Metal crispasr binary (arm64, zero non-system dylibs)
+        timeout-minutes: 5
         run: |
           chmod 755 macos-sensor/build/crispasr
           ls -lh macos-sensor/build/crispasr
@@ -238,6 +230,7 @@ jobs:
           echo "Verified bundled Metal crispasr supports parakeet, cohere, cohere_v2, and nemotron!"
 
       - name: Build Apple Silicon (arm64) Tauri .app bundle & backtext-mcp (unified Cargo features, incl. CoreML WeSpeaker ResNet34)
+        timeout-minutes: 30
         run: |
           pnpm tauri build --target aarch64-apple-darwin --bundles app
           # Include -p backtext-desktop so Cargo unifies libc/dependency features identically to the
@@ -247,6 +240,7 @@ jobs:
       - name: Configure Apple Developer ID Keychain & Notary API Key
         id: signing
         if: needs.prepare.outputs.should_release == 'true'
+        timeout-minutes: 5
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -275,12 +269,16 @@ jobs:
               -k "$KEYCHAIN_PATH"
 
             # Import Apple's Developer ID G2 Sub-CA intermediate certificate (required for all
-            # modern G2-issued Developer ID Application certificates on fresh macOS CI runners!)
+            # modern G2-issued Developer ID Application certificates on fresh macOS CI runners)
+            # and verify its exact SHA-256 fingerprint before trusting it in the keychain.
+            EXPECTED_G2_SHA256="f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a"
             curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
-            G2_META=$(openssl x509 -inform DER -in "$RUNNER_TEMP/DeveloperIDG2CA.cer" -noout -subject -issuer)
-            echo "$G2_META"
-            echo "$G2_META" | grep -q "Developer ID Certification Authority"
-            echo "$G2_META" | grep -q "Apple Root CA"
+            ACTUAL_G2_SHA256="$(shasum -a 256 "$RUNNER_TEMP/DeveloperIDG2CA.cer" | awk '{print tolower($1)}')"
+            if [ "$ACTUAL_G2_SHA256" != "$EXPECTED_G2_SHA256" ]; then
+              echo "::error::Apple Developer ID G2 CA SHA-256 mismatch! Expected $EXPECTED_G2_SHA256, got $ACTUAL_G2_SHA256"
+              exit 1
+            fi
+            echo "Verified Apple Developer ID G2 CA SHA-256: $ACTUAL_G2_SHA256"
             security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN_PATH" -A || true
 
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -328,14 +326,23 @@ jobs:
               echo "api_key_path=$API_KEY_PATH" >> "$GITHUB_OUTPUT"
               echo "Apple Notary API key ready."
             fi
-          else
-            echo "Developer ID secrets not configured; falling back to ad-hoc codesigning."
+          fi
+
+          # Fail closed for releases: never silently ship an ad-hoc / unnotarized release unless
+          # explicitly opted into via workflow_dispatch input allow_unsigned_release=true.
+          if [ "$SIGNING_MODE" != "developer_id" ] || [ "$NOTARIZE_ENABLED" != "true" ]; then
+            if [ "${{ inputs.allow_unsigned_release || 'false' }}" != "true" ]; then
+              echo "::error::Release ohne Apple Developer ID Signierung ($SIGNING_MODE) und Notarisierung ($NOTARIZE_ENABLED) abgebrochen. Falls ausdrücklich gewünscht, workflow_dispatch mit allow_unsigned_release=true starten."
+              exit 1
+            fi
+            echo "::warning::allow_unsigned_release=true aktiv — Release wird ohne vollständige Developer-ID-Signierung/Notarisierung fortgesetzt."
           fi
 
           echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
           echo "notarize_enabled=$NOTARIZE_ENABLED" >> "$GITHUB_OUTPUT"
 
-      - name: Bundle macOS Helpers + Metal crispasr, Sign & Smoke-Test on Apple Silicon
+      - name: Bundle macOS Helpers + Metal crispasr & Sign on Apple Silicon
+        timeout-minutes: 10
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
           KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
@@ -344,7 +351,8 @@ jobs:
           MCP_BIN="target/aarch64-apple-darwin/release/backtext-mcp"
           SENSOR_BIN="macos-sensor/build/backtext-macos-sensor"
           CRISPASR_BIN="macos-sensor/build/crispasr"
-          ENTITLEMENTS="src-tauri/entitlements.plist"
+          APP_ENTITLEMENTS="src-tauri/entitlements.plist"
+          SENSOR_ENTITLEMENTS="src-tauri/entitlements-sensor.plist"
 
           cp "$MCP_BIN" "$APP_DIR/Contents/MacOS/backtext-mcp"
           cp "$SENSOR_BIN" "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
@@ -365,7 +373,7 @@ jobs:
 
           if [ "$SIGNING_MODE" = "developer_id" ]; then
             SIGN_ID="$(cat "$RUNNER_TEMP/signing_identity.txt")"
-            echo "=== Signing inside-out with Apple Developer ID + Hardened Runtime ==="
+            echo "=== Signing inside-out with Apple Developer ID + Least-Privilege Entitlements ==="
 
             # Sign any embedded shared libraries first (inside-out)
             find "$APP_DIR/Contents" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 | while IFS= read -r -d '' lib; do
@@ -374,18 +382,30 @@ jobs:
                 --sign "$SIGN_ID" "$lib"
             done
 
-            # Sign all bundled helper binaries + main executable with Hardened Runtime & entitlements
-            for bin_name in backtext-mcp backtext-macos-sensor crispasr backtext-desktop; do
+            # Helper binaries without device/JIT requirements: Hardened Runtime only (zero entitlements)
+            for bin_name in backtext-mcp crispasr; do
               codesign --force --options runtime --timestamp \
-                --entitlements "$ENTITLEMENTS" \
                 --keychain "$KEYCHAIN_PATH" \
                 --sign "$SIGN_ID" \
                 "$APP_DIR/Contents/MacOS/$bin_name"
             done
 
-            # Sign outer .app bundle
+            # Swift sensor: only the device/TCC entitlements it actually uses (no JIT, no library-validation bypass)
             codesign --force --options runtime --timestamp \
-              --entitlements "$ENTITLEMENTS" \
+              --entitlements "$SENSOR_ENTITLEMENTS" \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$SIGN_ID" \
+              "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
+
+            # Main Tauri executable & outer .app bundle
+            codesign --force --options runtime --timestamp \
+              --entitlements "$APP_ENTITLEMENTS" \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$SIGN_ID" \
+              "$APP_DIR/Contents/MacOS/backtext-desktop"
+
+            codesign --force --options runtime --timestamp \
+              --entitlements "$APP_ENTITLEMENTS" \
               --keychain "$KEYCHAIN_PATH" \
               --sign "$SIGN_ID" \
               "$APP_DIR"
@@ -394,51 +414,116 @@ jobs:
             codesign -dvv "$APP_DIR" 2>&1 | grep -q "Authority=Developer ID Application:"
             echo "Apple Developer ID signature verified strictly!"
           else
-            echo "=== Applying deep ad-hoc code signature for Apple Silicon AMFI ==="
+            echo "=== Applying inside-out ad-hoc code signature for Apple Silicon PR verification ==="
             codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-mcp"
-            codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
             codesign --force --sign - "$APP_DIR/Contents/MacOS/crispasr"
-            codesign --force --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
-            codesign --force --deep --sign - "$APP_DIR"
+            codesign --force --entitlements "$SENSOR_ENTITLEMENTS" --sign - "$APP_DIR/Contents/MacOS/backtext-macos-sensor"
+            codesign --force --entitlements "$APP_ENTITLEMENTS" --sign - "$APP_DIR/Contents/MacOS/backtext-desktop"
+            codesign --force --entitlements "$APP_ENTITLEMENTS" --sign - "$APP_DIR"
             codesign --verify --deep --strict --verbose=2 "$APP_DIR"
           fi
 
+      - name: Smoke-Test Signed App & Helpers on Apple Silicon
+        timeout-minutes: 5
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+        run: |
+          APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
+          SMOKE_LOG="$RUNNER_TEMP/smoke-app.log"
+          MCP_SMOKE_DB="$RUNNER_TEMP/smoke-mcp.db"
+          rm -f "$SMOKE_LOG" "$MCP_SMOKE_DB"
+
+          echo "=== Verifying signed helper binaries execute cleanly ==="
+          "$APP_DIR/Contents/MacOS/crispasr" --list-backends | grep -q "cohere_v2"
+          "$APP_DIR/Contents/MacOS/backtext-macos-sensor" permissions >/dev/null
+          MCP_INIT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}' \
+            | CI=true "$APP_DIR/Contents/MacOS/backtext-mcp" --db "$MCP_SMOKE_DB")"
+          if ! printf '%s' "$MCP_INIT" | grep -q '"serverInfo"'; then
+            echo "::error::Signed backtext-mcp failed JSON-RPC initialize smoke check. Output: $MCP_INIT"
+            exit 1
+          fi
+          rm -f "$MCP_SMOKE_DB"
+
           echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal crispasr & CoreML WeSpeaker on arm64 ==="
-          CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" &
+          CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" >"$SMOKE_LOG" 2>&1 &
           APP_PID=$!
+          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+
+          dump_smoke_diagnostics() {
+            local reason="$1"
+            echo "::error::macOS smoke test failed: $reason"
+            if [ -n "${HEALTH:-}" ]; then
+              echo "=== /health payload ==="
+              echo "$HEALTH"
+            fi
+            if [ -n "${TEL:-}" ]; then
+              echo "=== /api/invoke/get_daemon_telemetry payload ==="
+              echo "$TEL"
+            fi
+            echo "=== backtext-desktop log (last 100 lines) ==="
+            tail -n 100 "$SMOKE_LOG" || true
+          }
+
+          assert_contains() {
+            local label="$1"
+            local haystack="$2"
+            local needle="$3"
+            if ! printf '%s' "$haystack" | grep -Fq "$needle"; then
+              dump_smoke_diagnostics "Missing expected '$needle' in $label"
+              exit 1
+            fi
+          }
+
+          HEALTH=""
+          TEL=""
           HEALTH_OK=0
-          for i in $(seq 1 18); do
-            if HEALTH=$(curl -fsS http://127.0.0.1:39421/health); then
-              echo "Health response: $HEALTH"
-              echo "$HEALTH" | grep -q '"db_encrypted":true'
-              UNAUTH_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
+          for i in $(seq 1 45); do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              wait "$APP_PID" || EXIT_CODE=$?
+              dump_smoke_diagnostics "backtext-desktop exited prematurely after ${i}s (exit=${EXIT_CODE:-0})"
+              exit 1
+            fi
+            if HEALTH=$(curl -fsS --max-time 2 http://127.0.0.1:39421/health 2>/dev/null); then
+              echo "Health response (after ${i}s): $HEALTH"
+              assert_contains "/health" "$HEALTH" '"db_encrypted":true'
+
+              UNAUTH_CODE=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
               if [ "$UNAUTH_CODE" != "401" ]; then
-                echo "Expected unauthenticated /api/invoke/get_daemon_telemetry to return 401, got $UNAUTH_CODE"
+                dump_smoke_diagnostics "Expected unauthenticated /api/invoke/get_daemon_telemetry to return 401, got $UNAUTH_CODE"
+                exit 1
+              fi
+
+              if [ ! -f "$HOME/.backtext-data/http.token" ]; then
+                dump_smoke_diagnostics "Missing $HOME/.backtext-data/http.token"
                 exit 1
               fi
               HTTP_TOKEN="$(tr -d '\r\n' < "$HOME/.backtext-data/http.token")"
-              TEL=$(curl -fsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $HTTP_TOKEN" -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
-              echo "Telemetry: $TEL"
-              echo "$TEL" | grep -q '"crispasr_detected":true'
-              echo "$TEL" | grep -q '"speakrs_detected":true'
-              echo "$TEL" | grep -q '"neural_voiceprint_backend":"Apple CoreML (WeSpeaker ResNet34)"'
-              if [ "$SIGNING_MODE" = "developer_id" ]; then
-                echo "$TEL" | grep -q '"persistent_signing_ready":true'
+              if ! TEL=$(curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $HTTP_TOKEN" -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry); then
+                dump_smoke_diagnostics "Authenticated /api/invoke/get_daemon_telemetry request failed"
+                exit 1
               fi
-              echo "macOS arm64 startup + SQLCipher + Metal crispasr + CoreML WeSpeaker smoke-test PASSED!"
+              echo "Telemetry: $TEL"
+              assert_contains "telemetry" "$TEL" '"crispasr_detected":true'
+              assert_contains "telemetry" "$TEL" '"speakrs_detected":true'
+              assert_contains "telemetry" "$TEL" '"neural_voiceprint_backend":"Apple CoreML (WeSpeaker ResNet34)"'
+              if [ "$SIGNING_MODE" = "developer_id" ]; then
+                assert_contains "telemetry" "$TEL" '"persistent_signing_ready":true'
+              fi
+              echo "macOS arm64 startup + SQLCipher + Metal crispasr + CoreML WeSpeaker + MCP smoke-test PASSED!"
               HEALTH_OK=1
               break
             fi
             sleep 1
           done
-          kill "$APP_PID" 2>/dev/null || true
+
           if [ "$HEALTH_OK" -ne 1 ]; then
-            echo "ERROR: backtext-desktop failed to pass arm64 smoke test"
+            dump_smoke_diagnostics "Timed out after 45s waiting for http://127.0.0.1:39421/health"
             exit 1
           fi
 
-      - name: Notarize, Staple & Package Signed .dmg & .app.zip
+      - name: Notarize, Staple & Package Signed .dmg, .app.zip & backtext-mcp
         if: needs.prepare.outputs.should_release == 'true'
+        timeout-minutes: 40
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
           NOTARIZE_ENABLED: ${{ steps.signing.outputs.notarize_enabled }}
@@ -466,6 +551,7 @@ jobs:
               --key-id "$key_id" \
               --issuer "$issuer_id" \
               --wait \
+              --timeout 30m \
               --output-format json > "$out_json" || true
             cat "$out_json"
 
@@ -503,25 +589,6 @@ jobs:
           ditto "$APP_DIR" dist-macos/dmg-staging/backtext.app
           ln -s /Applications dist-macos/dmg-staging/Applications
 
-          if [ "$NOTARIZE_ENABLED" != "true" ]; then
-            HELPER="dist-macos/dmg-staging/Erster Start (Gatekeeper freischalten).command"
-            printf '%s\n' \
-              '#!/bin/bash' \
-              'set -e' \
-              'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"' \
-              'if [ -d "$SCRIPT_DIR/backtext.app" ]; then' \
-              '  echo "Installiere backtext.app nach /Applications..."' \
-              '  rm -rf /Applications/backtext.app' \
-              '  ditto "$SCRIPT_DIR/backtext.app" /Applications/backtext.app' \
-              'fi' \
-              'echo "Entferne macOS Quarantäne-Attribut für backtext.app..."' \
-              'xattr -cr /Applications/backtext.app' \
-              'open /Applications/backtext.app' \
-              "echo \"backtext v${APP_VERSION} wurde erfolgreich gestartet!\"" \
-              > "$HELPER"
-            chmod 755 "$HELPER"
-          fi
-
           hdiutil create -volname "backtext" \
             -srcfolder dist-macos/dmg-staging \
             -ov -format UDZO \
@@ -543,6 +610,7 @@ jobs:
             spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
           fi
 
+          # Sign & notarize standalone backtext-mcp-macos-arm64 binary (online Gatekeeper check)
           cp target/aarch64-apple-darwin/release/backtext-mcp "$MCP_OUT"
           chmod 755 "$MCP_OUT"
           if [ "$SIGNING_MODE" = "developer_id" ]; then
@@ -551,6 +619,12 @@ jobs:
               --keychain "$KEYCHAIN_PATH" \
               --sign "$SIGN_ID" \
               "$MCP_OUT"
+            codesign --verify --strict --verbose=2 "$MCP_OUT"
+          fi
+          if [ "$NOTARIZE_ENABLED" = "true" ]; then
+            MCP_NOTARY_ZIP="$RUNNER_TEMP/backtext-mcp-notarize.zip"
+            ditto -c -k --keepParent "$MCP_OUT" "$MCP_NOTARY_ZIP"
+            notarize_file "$MCP_NOTARY_ZIP"
           fi
 
       - name: Clean up temporary Apple signing credentials
@@ -565,7 +639,9 @@ jobs:
             "$RUNNER_TEMP/AuthKey.p8" \
             "$RUNNER_TEMP/signing_identity.txt" \
             "$RUNNER_TEMP/backtext-app-notarize.zip" \
-            "$RUNNER_TEMP/notary-result.json"
+            "$RUNNER_TEMP/backtext-mcp-notarize.zip" \
+            "$RUNNER_TEMP/notary-result.json" \
+            "$RUNNER_TEMP/smoke-app.log"
 
       - name: Upload macOS Apple Silicon Artifacts
         if: needs.prepare.outputs.should_release == 'true'
@@ -580,10 +656,13 @@ jobs:
   publish-release:
     name: Publish GitHub Release ${{ needs.prepare.outputs.tag }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: [prepare, verify-rust-and-ui, build-macos-bundle]
     if: success() && needs.prepare.outputs.should_release == 'true'
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -592,6 +671,14 @@ jobs:
         with:
           name: backtext-macos-apple-silicon-arm64-${{ needs.prepare.outputs.tag }}
           path: dist-macos
+
+      - name: Attest Build Provenance for macOS Release Artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist-macos/backtext_${{ needs.prepare.outputs.version }}_macos_arm64.dmg
+            dist-macos/backtext_${{ needs.prepare.outputs.version }}_macos_arm64.app.zip
+            dist-macos/backtext-mcp-macos-arm64
 
       - name: Extract Release Notes from CHANGELOG.md & Publish GitHub Release
         env:
@@ -645,6 +732,15 @@ jobs:
           MCP="dist-macos/backtext-mcp-macos-arm64"
 
           if gh release view "$APP_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            EXISTING_OBJ_TYPE="$(gh api "repos/${{ github.repository }}/git/ref/tags/${APP_TAG}" --jq '.object.type' 2>/dev/null || true)"
+            EXISTING_TAG_SHA="$(gh api "repos/${{ github.repository }}/git/ref/tags/${APP_TAG}" --jq '.object.sha' 2>/dev/null || true)"
+            if [ "$EXISTING_OBJ_TYPE" = "tag" ] && [ -n "$EXISTING_TAG_SHA" ]; then
+              EXISTING_TAG_SHA="$(gh api "repos/${{ github.repository }}/git/tags/${EXISTING_TAG_SHA}" --jq '.object.sha' 2>/dev/null || echo "$EXISTING_TAG_SHA")"
+            fi
+            if [ -n "$EXISTING_TAG_SHA" ] && [ "$EXISTING_TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::warning::Tag $APP_TAG zeigte auf $EXISTING_TAG_SHA und wird für force_republish jetzt auf $GITHUB_SHA neu gesetzt."
+              gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/${APP_TAG}" -f sha="$GITHUB_SHA" -F force=true
+            fi
             gh release upload "$APP_TAG" -R "${{ github.repository }}" "$DMG" "$ZIP" "$MCP" --clobber
             if [ "$HAS_CHANGELOG_NOTES" = "true" ]; then
               gh release edit "$APP_TAG" -R "${{ github.repository }}" --title "$RELEASE_TITLE" --notes-file /tmp/release_notes.md
@@ -652,10 +748,12 @@ jobs:
           else
             if [ "$HAS_CHANGELOG_NOTES" = "true" ]; then
               gh release create "$APP_TAG" -R "${{ github.repository }}" "$DMG" "$ZIP" "$MCP" \
+                --target "$GITHUB_SHA" \
                 --title "$RELEASE_TITLE" \
                 --notes-file /tmp/release_notes.md
             else
               gh release create "$APP_TAG" -R "${{ github.repository }}" "$DMG" "$ZIP" "$MCP" \
+                --target "$GITHUB_SHA" \
                 --title "$RELEASE_TITLE" \
                 --generate-notes
             fi
