@@ -89,7 +89,7 @@ flowchart LR
 
 ## Installation auf macOS (Apple Silicon M1–M5)
 
-1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_<Version>_macos_arm64.dmg`** herunter (z. B. `backtext_1.8.8_macos_arm64.dmg`). Alternativ gibt es dort die `.app.zip` sowie die eigenständige `backtext-mcp-macos-arm64`-Binary.
+1. Lade unter [**GitHub Releases**](https://github.com/LukaAsceric/backtext/releases/latest) die aktuelle **`backtext_<Version>_macos_arm64.dmg`** herunter (z. B. `backtext_1.8.9_macos_arm64.dmg`). Alternativ gibt es dort die `.app.zip` sowie die eigenständige `backtext-mcp-macos-arm64`-Binary.
 2. Ziehe **`backtext.app`** in deinen `/Applications`-Ordner (`backtext-mcp`, `backtext-macos-sensor`, die Metal-STT-Engine `crispasr` sowie die CoreML-Sprechertrennung `speakrs` sind bereits vollständig integriert).
 3. Starte `backtext` direkt per Doppelklick. Die App und die `.dmg` sind seit v1.8.1 offiziell mit **Apple Developer ID** signiert und notarisiert, ein Gatekeeper-Hilfsskript oder `xattr -cr` ist nicht mehr nötig (auch auf MDM-verwalteten Firmengeräten).
 4. Beim ersten Start führt dich der **Setup-Guide** durch macOS-Berechtigungen, KI-Anbieter, Spracherkennung und Voice Typing (jederzeit erneut startbar unter **Einstellungen → System**).
