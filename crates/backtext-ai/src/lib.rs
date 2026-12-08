@@ -1,5 +1,6 @@
 pub mod providers;
 pub mod stt;
+pub mod stt_catalog;
 
 pub use providers::{
     compute_embedding_256, detect_subscription_cli_path, list_ollama_models, list_provider_models,
@@ -10,6 +11,10 @@ pub use stt::{
     download_nemotron_model, download_whisper_model, list_nemotron_models, list_whisper_models,
     stop_crispasr_server, stop_whisper_server, stt_readiness_status,
     transcribe_pcm_slices_via_openrouter, transcribe_wav_file, TranscribedUtterance,
+};
+pub use stt_catalog::{
+    add_custom_gguf_model, list_crispasr_backends, refresh_remote_stt_catalog,
+    remove_custom_gguf_model,
 };
 
 use anyhow::Result;

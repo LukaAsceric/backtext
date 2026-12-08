@@ -71,6 +71,9 @@ export interface WhisperModelInfo {
   local_path: string | null;
   downloading: boolean;
   progress_pct: number;
+  backend?: string | null;
+  source?: 'builtin' | 'remote' | 'custom' | string | null;
+  backend_supported?: boolean;
 }
 
 export interface ProviderTestResult {

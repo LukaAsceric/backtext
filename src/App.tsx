@@ -1242,6 +1242,31 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                   : prev,
               );
             }}
+            onRefreshSttCatalog={async () => {
+              const models = await callRpc('refresh_stt_model_catalog', {});
+              setData((prev) => (prev ? { ...prev, nemotron_models: models } : prev));
+              return models;
+            }}
+            onAddCustomGgufModel={async (payload) => {
+              const res = await callRpc('add_custom_gguf_model', payload);
+              setData((prev) => (prev ? { ...prev, nemotron_models: res.models } : prev));
+              return res.model;
+            }}
+            onRemoveCustomGgufModel={async (modelId) => {
+              const models = await callRpc('remove_custom_gguf_model', { modelId });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      nemotron_models: models,
+                      ai_settings:
+                        prev.ai_settings.nemotron_model_id === modelId
+                          ? { ...prev.ai_settings, nemotron_model_id: 'fluid-speech-pro-q8_0' }
+                          : prev.ai_settings,
+                    }
+                  : prev,
+              );
+            }}
             onSetGlobalShortcut={async (shortcut) => {
               const display = await setNativeGlobalShortcut(shortcut);
               setData((prev) =>

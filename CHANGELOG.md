@@ -2,6 +2,12 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.8.8 — Cohere Transcribe 2 (2B), dynamischer STT-Modellkatalog & eigener GGUF-Importer
+
+- **Cohere Transcribe 2 (2B) & CrispASR `v0.8.57` (Apple Metal):** Neues Flaggschiff-Modell `cohere-transcribe-2-q8_0` (2B Q8_0, 14 Sprachen + Auto-LID, 2,07 % DE-WER, 10ms-Timestamps) auf Basis des aktualisierten gebündelten Apple-Metal-Binaries `crispasr v0.8.57` (`cohere_v2`-Backend).
+- **Dynamischer Remote-STT-Katalog (`stt-models.json`) inkl. Offline-Cache & Backend-Prüfung:** Neue Modelle (z. B. *Cohere Transcribe 2 Nano 0.45B Q8_0*) lassen sich per **„Katalog aktualisieren“** direkt aus dem kuratierten Repo-Manifest nachladen, offline cachen (`0600`) und gegen die Live-Fähigkeiten der gebündelten Engine (`crispasr --list-backends-json`) prüfen (inkl. SHA-256-Prüfsumme beim Download).
+- **„Eigenes GGUF hinzufügen“ mit binärer Header-Auto-Erkennung:** Lokale `.gguf`-Dateien oder vertrauenswürdige Hugging-Face-/GitHub-HTTPS-URLs (mit automatischer `/blob/` → `/resolve/`-Umschreibung) lassen sich direkt unter **Einstellungen → Lokale Modelle** importieren und wieder entfernen; der native GGUF-v2/v3-Header-Parser liest `general.architecture` und ordnet das CrispASR-Backend automatisch zu.
+
 ## v1.8.7 — macOS-Beta-Bedienungshilfen, nativer Fn-/Modifier-Recorder & Security-Hardening
 
 - **Zuverlässige Bedienungshilfen-Erkennung unter macOS Beta (inkl. 27.3):** Multi-Probe-Prüfung (`AXIsProcessTrusted`, `AXIsProcessTrustedWithOptions`, `CGPreflightPostEventAccess` und Live-`AXUIElementCreateSystemWide`-Abfrage) in App & macOS-Sensor, Fallback-Paste über frischen Sensor-Subprozess bei veraltetem Prozess-Cache, automatisches Neu-Binden globaler Hotkeys direkt nach Freigabe, 2-Sekunden-Live-Polling in Einstellungen & Setup-Guide sowie aktualisierter macOS-27.3-Settings-Deeplink (`PrivacySecurity.extension`) samt Beta-Hinweis.

@@ -968,6 +968,12 @@ pub struct WhisperModelInfo {
     pub local_path: Option<String>,
     pub downloading: bool,
     pub progress_pct: u8,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub backend_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

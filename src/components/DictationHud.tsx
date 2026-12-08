@@ -14,10 +14,24 @@ function formatSttEngineLabel(provider?: string | null, localModelId?: string | 
           return 'Fluid Speech Pro';
         case 'parakeet-ultra-q8_0':
           return 'Parakeet Ultra';
+        case 'cohere-transcribe-2-q8_0':
+          return 'Cohere 2 (2B)';
+        case 'cohere-transcribe-2-nano-q8_0':
+          return 'Cohere 2 Nano';
         case 'cohere-transcribe-q5_0':
           return 'Cohere 2B';
-        default:
+        case 'nemotron-3.5-asr-streaming-0.6b-f16':
+        case undefined:
+        case null:
+        case '':
           return 'Nemotron 0.6B';
+        default: {
+          const stripped = localModelId
+            .replace(/^custom-/, '')
+            .replace(/-(q[0-9]_[a-z0-9_]+|f16|f32)$/i, '');
+          const clean = stripped || localModelId;
+          return clean.length > 22 ? `${clean.slice(0, 21)}…` : clean;
+        }
       }
     case 'openrouter_nemotron':
       return 'Nemotron 3.5';

@@ -191,12 +191,12 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: macos-sensor/build/crispasr
-          key: crispasr-arm64-metal-dep13-v0.8.55-noc2pa-noopus
+          key: crispasr-arm64-metal-dep13-v0.8.57-noc2pa-noopus
 
       - name: Build Self-Contained Apple Silicon Metal crispasr (Static, Embedded Metal, Zero Extra Dylibs)
         if: steps.cache-crispasr.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v0.8.55 \
+          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v0.8.57 \
             https://github.com/CrispStrobe/CrispASR.git /tmp/crispasr
           cmake -S /tmp/crispasr -B /tmp/crispasr/build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -233,8 +233,9 @@ jobs:
           BACKENDS=$(./macos-sensor/build/crispasr --list-backends)
           echo "$BACKENDS" | grep -q "parakeet"
           echo "$BACKENDS" | grep -q "cohere"
+          echo "$BACKENDS" | grep -q "cohere_v2"
           echo "$BACKENDS" | grep -q "nemotron"
-          echo "Verified bundled Metal crispasr supports parakeet, cohere, and nemotron!"
+          echo "Verified bundled Metal crispasr supports parakeet, cohere, cohere_v2, and nemotron!"
 
       - name: Build Apple Silicon (arm64) Tauri .app bundle & backtext-mcp (unified Cargo features, incl. CoreML WeSpeaker ResNet34)
         run: |
