@@ -30,6 +30,7 @@ struct OpaqueCallbacks {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFBooleanTrue: *const c_void;
+    static kCFBooleanFalse: *const c_void;
     static kCFTypeDictionaryKeyCallBacks: OpaqueCallbacks;
     static kCFTypeDictionaryValueCallBacks: OpaqueCallbacks;
 
@@ -69,6 +70,7 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+    fn AXUIElementCreateSystemWide() -> *const c_void;
     fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     fn AXUIElementCopyAttributeValue(
         element: *const c_void,
@@ -81,6 +83,8 @@ extern "C" {
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> u8;
     fn CGRequestScreenCaptureAccess() -> u8;
+    fn CGPreflightPostEventAccess() -> u8;
+    fn CGRequestPostEventAccess() -> u8;
     fn CGEventSourceCreate(state_id: i32) -> *const c_void;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
@@ -292,12 +296,65 @@ fn in_process_type_unicode(text: &str) -> bool {
     }
 }
 
-fn in_process_ax_trusted() -> bool {
-    unsafe { AXIsProcessTrusted() != 0 }
+fn in_process_ax_trusted_no_prompt_options() -> bool {
+    unsafe {
+        let key = kAXTrustedCheckOptionPrompt;
+        let val = kCFBooleanFalse;
+        if key.is_null() || val.is_null() {
+            return false;
+        }
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            &key as *const *const c_void,
+            &val as *const *const c_void,
+            1,
+            std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks) as *const c_void,
+            std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks) as *const c_void,
+        );
+        if dict.is_null() {
+            return false;
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
+        CFRelease(dict);
+        trusted
+    }
 }
 
-fn in_process_request_ax_prompt() -> bool {
+fn in_process_ax_live_probe() -> bool {
     unsafe {
+        let system_wide = AXUIElementCreateSystemWide();
+        if system_wide.is_null() {
+            return false;
+        }
+        let attr = cfstring_new("AXFocusedApplication");
+        if attr.is_null() {
+            CFRelease(system_wide);
+            return false;
+        }
+        let mut out: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(system_wide, attr, &mut out);
+        CFRelease(attr);
+        CFRelease(system_wide);
+        let ok = err == 0 && !out.is_null();
+        if !out.is_null() {
+            CFRelease(out);
+        }
+        ok
+    }
+}
+
+fn in_process_ax_trusted() -> bool {
+    unsafe {
+        AXIsProcessTrusted() != 0
+            || in_process_ax_trusted_no_prompt_options()
+            || CGPreflightPostEventAccess() != 0
+            || in_process_ax_live_probe()
+    }
+}
+
+fn in_process_request_ax_prompt_on_main() -> bool {
+    unsafe {
+        let _ = CGRequestPostEventAccess();
         let key = kAXTrustedCheckOptionPrompt;
         let val = kCFBooleanTrue;
         let dict = CFDictionaryCreate(
@@ -313,8 +370,51 @@ fn in_process_request_ax_prompt() -> bool {
         }
         let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
         CFRelease(dict);
-        trusted
+        trusted || in_process_ax_trusted()
     }
+}
+
+extern "C" fn request_ax_prompt_main_trampoline(ctx: *mut c_void) {
+    let tx = unsafe { *Box::from_raw(ctx.cast::<std::sync::mpsc::SyncSender<bool>>()) };
+    let ok = in_process_request_ax_prompt_on_main();
+    let _ = tx.send(ok);
+}
+
+fn in_process_request_ax_prompt() -> bool {
+    if unsafe { pthread_main_np() } != 0 {
+        return in_process_request_ax_prompt_on_main();
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let ctx = Box::into_raw(Box::new(tx));
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of_mut!(_dispatch_main_q),
+            ctx.cast(),
+            request_ax_prompt_main_trampoline,
+        );
+    }
+    rx.recv_timeout(std::time::Duration::from_millis(250))
+        .unwrap_or_else(|_| in_process_ax_trusted())
+}
+
+fn macos_product_version() -> (u32, u32) {
+    static VERSION: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let Ok(out) = std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+        else {
+            return (0, 0);
+        };
+        if !out.status.success() {
+            return (0, 0);
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let mut parts = raw.trim().split('.');
+        let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        (major, minor)
+    })
 }
 
 fn in_process_screen_capture_granted() -> bool {
@@ -715,18 +815,34 @@ impl PlatformSensors for MacOsPlatformSensors {
         let pane = match kind {
             "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
             "microphone" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-            "accessibility" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "accessibility" => {
+                if macos_product_version() >= (27, 3) {
+                    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+                } else {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                }
+            }
             "calendar" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
             _ => "x-apple.systempreferences:com.apple.preference.security?Privacy",
         };
         if !pane.starts_with("x-apple.systempreferences:") {
             anyhow::bail!("Refusing to open non-System-Settings URI");
         }
-        let _ = Command::new("/usr/bin/open")
+        let status = Command::new("/usr/bin/open")
             .arg(pane)
             .kill_on_drop(true)
             .status()
             .await;
+        if kind == "accessibility"
+            && !status.map(|s| s.success()).unwrap_or(false)
+            && pane != "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        {
+            let _ = Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension")
+                .kill_on_drop(true)
+                .status()
+                .await;
+        }
         Ok(())
     }
 
@@ -1477,7 +1593,49 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         // macOS TCC only allows CGEventPost(kCGHIDEventTap) into external apps (Word, Safari, etc.)
         // when the posting process itself holds Accessibility trust (`AXIsProcessTrusted()`).
         // CRITICAL: Never touch or overwrite the user's clipboard if Accessibility isn't granted!
-        if !in_process_ax_trusted() {
+        let ax_in_proc = in_process_ax_trusted();
+        if !ax_in_proc {
+            let ax_via_sensor = self
+                .run_sensor_json(&["permissions"])
+                .await
+                .and_then(|v| v["accessibility_granted"].as_bool())
+                .unwrap_or(false);
+            if !ax_via_sensor {
+                return Ok(false);
+            }
+            // Per-process TCC cache in backtext-desktop can remain stale on macOS 26/27 beta
+            // after a mid-session grant; delegate paste to a freshly spawned sensor process.
+            if let Some(bin) = self.sensor_bin.clone() {
+                let mut child = Command::new(bin)
+                    .args(["paste-text"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()?;
+                if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take())
+                {
+                    let _ = stdin.write_all(text.as_bytes()).await;
+                    let _ = stdin.flush().await;
+                    let _ = stdin.shutdown().await;
+                    drop(stdin);
+                    let mut lines = BufReader::new(stdout).lines();
+                    let ok = tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        lines.next_line(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten()
+                    .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+                    .and_then(|v| v["ok"].as_bool())
+                    .unwrap_or(false);
+                    let _ = child.wait().await;
+                    return Ok(ok);
+                }
+                let _ = child.kill().await;
+            }
             return Ok(false);
         }
 

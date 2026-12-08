@@ -237,3 +237,32 @@ export function subscribeBacktextEvents(
 
   return () => {};
 }
+
+export interface ShortcutRecorderModifierState {
+  fn_key: boolean;
+  option: boolean;
+  command: boolean;
+  control: boolean;
+  shift: boolean;
+}
+
+export async function startNativeShortcutRecording(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('start_shortcut_recording');
+}
+
+export async function stopNativeShortcutRecording(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('stop_shortcut_recording');
+}
+
+export async function subscribeShortcutRecorderModifiers(
+  handler: (state: ShortcutRecorderModifierState) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return await listen<ShortcutRecorderModifierState>(
+    'shortcut-recorder-modifiers',
+    (event) => handler(event.payload),
+  );
+}
+
