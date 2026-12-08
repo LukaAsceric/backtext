@@ -357,16 +357,19 @@
     #[test]
     fn modifier_only_and_combo_shortcut_helpers_format_and_validate_cleanly() {
         assert!(is_modifier_only_shortcut("DoubleTap:Option"));
+        assert!(is_modifier_only_shortcut("DoubleTap:Fn"));
         assert!(is_modifier_only_shortcut("Modifier:Fn"));
         assert!(!is_modifier_only_shortcut("Alt+Shift+D"));
 
         assert!(is_valid_modifier_only_shortcut("DoubleTap:Option"));
         assert!(is_valid_modifier_only_shortcut("DoubleTap:Command"));
+        assert!(is_valid_modifier_only_shortcut("DoubleTap:Fn"));
         assert!(is_valid_modifier_only_shortcut("Modifier:Option"));
         assert!(is_valid_modifier_only_shortcut("Modifier:Fn"));
         assert!(!is_valid_modifier_only_shortcut("DoubleTap:Bogus"));
 
         assert_eq!(format_shortcut_display("DoubleTap:Option"), "2× ⌥ Option");
+        assert_eq!(format_shortcut_display("DoubleTap:Fn"), "2× Fn");
         assert_eq!(format_shortcut_display("Modifier:Option"), "⌥ Option");
         assert_eq!(format_shortcut_display("Modifier:Fn"), "Fn");
         assert_eq!(format_shortcut_display("Alt+Space"), "⌥ Space");

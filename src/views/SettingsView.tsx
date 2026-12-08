@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   Bell,
@@ -221,16 +221,6 @@ const PROVIDER_PRESET_MODELS: Record<string, string[]> = {
   gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
 };
 
-const VOICE_TYPING_PRESETS: readonly ShortcutPreset[] = [
-  { value: 'DoubleTap:Option', label: '2× ⌥ Option', hint: 'Doppelklick auf Option' },
-  { value: 'Modifier:Option', label: '⌥ Option', hint: 'Ideal für Gedrückt halten (Push-to-Talk)' },
-  { value: 'DoubleTap:Command', label: '2× ⌘ Command', hint: 'Doppelklick auf Command' },
-  { value: 'DoubleTap:Control', label: '2× ⌃ Control', hint: 'Doppelklick auf Control' },
-  { value: 'Modifier:Fn', label: 'Fn', hint: 'Fn / Globe-Taste' },
-  { value: 'Alt+Shift+D', label: '⌥⇧ D', hint: 'Standard-Kombination' },
-  { value: 'CommandOrControl+Shift+D', label: '⌘⇧ D', hint: 'Command + Shift + D' },
-];
-
 const HOVER_SHORTCUT_PRESETS: readonly ShortcutPreset[] = [
   { value: 'Alt+Space', label: '⌥ Space', hint: 'Standard' },
   { value: 'DoubleTap:Command', label: '2× ⌘ Command', hint: 'Doppelklick auf Command' },
@@ -376,6 +366,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     setAiForm(normalizeAiSettings(aiSettings));
   }, [aiSettings]);
+
+  const onRefreshPermissionsRef = useRef(onRefreshPermissions);
+  useEffect(() => {
+    onRefreshPermissionsRef.current = onRefreshPermissions;
+  }, [onRefreshPermissions]);
+
+  useEffect(() => {
+    if (
+      activeTab !== 'system' ||
+      systemSubTab !== 'permissions' ||
+      permissions.accessibility_granted
+    ) {
+      return;
+    }
+    const platform = permissions.platform.toLowerCase();
+    if (!platform.includes('mac') && !platform.includes('darwin')) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void onRefreshPermissionsRef.current();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, systemSubTab, permissions.accessibility_granted, permissions.platform]);
 
   const configuredProviders = useMemo(
     () => KEY_PROVIDERS.filter((p) => Boolean(aiForm[p.field])),
@@ -1629,7 +1642,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         lang={lang}
                         value={currentVtSpec}
                         displayLabel={telemetry.voice_typing_shortcut || '⌥⇧ D'}
-                        presets={VOICE_TYPING_PRESETS}
                         feedback={vtFeedback}
                         onApply={handleApplyVtShortcut}
                       />
@@ -2445,6 +2457,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
                   ))}
+                  {!permissions.accessibility_granted &&
+                    (permissions.platform.toLowerCase().includes('mac') ||
+                      permissions.platform.toLowerCase().includes('darwin')) && (
+                      <div
+                        className="setup-guide-note"
+                        style={{
+                          marginTop: 10,
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border-subtle)',
+                          background: 'var(--bg-surface-subtle)',
+                          fontSize: 12,
+                          lineHeight: 1.45,
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <strong style={{ color: 'var(--text-primary)' }}>
+                          {lang === 'de'
+                            ? 'Hinweis für macOS Beta / 27.3:'
+                            : 'macOS Beta / 27.3 note:'}
+                        </strong>{' '}
+                        {lang === 'de'
+                          ? 'In neueren macOS-Betas trennt Apple „Gerätesteuerung & Datenzugriff“ in „System- & App-Schutz aufheben“ und „Bedienungshilfen“. Aktiviere Backtext dort explizit. Falls macOS Beta den Status verzögert aktualisiert, hilft einmaliges Aus- & Wiedereinschalten oder ein App-Neustart.'
+                          : 'Recent macOS betas split Device Control & Data Access into System & App Protection Override and Accessibility. Enable Backtext there explicitly; if macOS Beta caches the old state, toggle it off & on or restart Backtext once.'}
+                      </div>
+                    )}
                 </section>
               )}
             </div>

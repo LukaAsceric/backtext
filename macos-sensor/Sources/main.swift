@@ -489,8 +489,28 @@ func computeUserIdleSeconds() -> Int {
     return Int(minIdle)
 }
 
+func isAccessibilityGranted() -> Bool {
+    if AXIsProcessTrusted() {
+        return true
+    }
+    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false] as CFDictionary
+    if AXIsProcessTrustedWithOptions(options) {
+        return true
+    }
+    if CGPreflightPostEventAccess() {
+        return true
+    }
+    let systemWide = AXUIElementCreateSystemWide()
+    var focusedRef: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &focusedRef)
+    if err == .success && focusedRef != nil {
+        return true
+    }
+    return false
+}
+
 func handlePermissions() {
-    let ax = AXIsProcessTrusted()
+    let ax = isAccessibilityGranted()
     let sck = CGPreflightScreenCaptureAccess()
     let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     let calStatus = EKEventStore.authorizationStatus(for: .event)
@@ -524,7 +544,13 @@ func handleOpenSettings(_ kind: String) {
     case "microphone":
         urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
     case "accessibility":
-        urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        if ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        ) {
+            urlStr = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        } else {
+            urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
     case "calendar":
         urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
     default:
@@ -577,7 +603,7 @@ func handleActiveWindow() {
     var textChunks: [String] = []
     var seenChars = 0
 
-    if AXIsProcessTrusted() {
+    if isAccessibilityGranted() {
         let appEl = AXUIElementCreateApplication(pid)
         var focusedWinRef: AnyObject?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,

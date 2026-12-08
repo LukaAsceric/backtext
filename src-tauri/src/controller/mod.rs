@@ -176,6 +176,7 @@ pub fn is_valid_modifier_only_shortcut(shortcut: &str) -> bool {
             | "DoubleTap:Command"
             | "DoubleTap:Control"
             | "DoubleTap:Shift"
+            | "DoubleTap:Fn"
             | "Modifier:Option"
             | "Modifier:Command"
             | "Modifier:Control"
@@ -198,6 +199,7 @@ pub fn format_shortcut_display(shortcut: &str) -> String {
         "DoubleTap:Command" => "2× ⌘ Command".to_string(),
         "DoubleTap:Control" => "2× ⌃ Control".to_string(),
         "DoubleTap:Shift" => "2× ⇧ Shift".to_string(),
+        "DoubleTap:Fn" => "2× Fn".to_string(),
         "Modifier:Option" => "⌥ Option".to_string(),
         "Modifier:Command" => "⌘ Command".to_string(),
         "Modifier:Control" => "⌃ Control".to_string(),

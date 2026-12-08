@@ -367,6 +367,25 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
     };
   }, [open, minimized, stepIndex, step]);
 
+  const onRefreshPermissionsRef = useRef(onRefreshPermissions);
+  useEffect(() => {
+    onRefreshPermissionsRef.current = onRefreshPermissions;
+  }, [onRefreshPermissions]);
+
+  useEffect(() => {
+    if (!open || step.id !== 'permissions' || data.permissions.accessibility_granted) {
+      return;
+    }
+    const platform = data.permissions.platform.toLowerCase();
+    if (!platform.includes('mac') && !platform.includes('darwin')) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void onRefreshPermissionsRef.current();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [open, step.id, data.permissions.accessibility_granted, data.permissions.platform]);
+
   if (!open) return null;
 
   const firstOpenStepIdx = SETUP_STEPS.findIndex(
@@ -632,6 +651,29 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
                 )}
               </div>
             ))}
+            {!data.permissions.accessibility_granted &&
+              (data.permissions.platform.toLowerCase().includes('mac') ||
+                data.permissions.platform.toLowerCase().includes('darwin')) && (
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: '8px 10px',
+                    borderRadius: 7,
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--bg-surface-subtle)',
+                    fontSize: 11.5,
+                    lineHeight: 1.4,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    {lang === 'de' ? 'macOS Beta / 27.3:' : 'macOS Beta / 27.3:'}
+                  </strong>{' '}
+                  {lang === 'de'
+                    ? 'Unter „Gerätesteuerung & Datenzugriff“ / „System- & App-Schutz aufheben“ bzw. „Bedienungshilfen“ Backtext aktivieren. Falls macOS Beta den Schalter cached, kurz aus-/einschalten oder App neu starten.'
+                    : 'Enable Backtext under Device Control & Data Access / System & App Protection Override or Accessibility. If cached by macOS Beta, toggle it off & on or restart.'}
+                </div>
+              )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
               <button
                 type="button"

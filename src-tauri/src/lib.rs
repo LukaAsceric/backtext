@@ -32,14 +32,55 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tauri::command]
 async fn backtext_rpc(
+    app: tauri::AppHandle,
     controller: State<'_, AppController>,
+    bindings: State<'_, ShortcutBindings>,
     cmd: String,
     args: Value,
 ) -> Result<Value, String> {
-    controller
+    let result = controller
         .dispatch_rpc(&cmd, args)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if cmd == "bootstrap" {
+        if let Some(ax_granted) = result
+            .pointer("/permissions/accessibility_granted")
+            .and_then(|v| v.as_bool())
+        {
+            let mut guard = bindings.last_ax_granted.lock();
+            if guard.is_none() {
+                *guard = Some(ax_granted);
+            }
+        }
+    } else if cmd == "check_permissions" || cmd == "request_permission" {
+        if let Some(ax_granted) = result
+            .get("accessibility_granted")
+            .and_then(|v| v.as_bool())
+        {
+            let prev = {
+                let mut guard = bindings.last_ax_granted.lock();
+                std::mem::replace(&mut *guard, Some(ax_granted))
+            };
+            let is_recording = bindings.recorder_task.lock().is_some();
+            let transitioned_to_granted = ax_granted
+                && !is_recording
+                && (prev == Some(false) || (prev.is_none() && cmd == "request_permission"));
+            if transitioned_to_granted {
+                let ai = controller.storage.get_ai_settings().unwrap_or_default();
+                let _ = rebind_global_shortcuts(
+                    &app,
+                    &bindings,
+                    &ai.hover_shortcut,
+                    &ai.voice_typing_shortcut,
+                    ai.voice_typing_enabled,
+                    &ai.voice_typing_trigger_mode,
+                );
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
@@ -166,6 +207,8 @@ struct ShortcutBindings {
     dictation_enter: parking_lot::Mutex<Option<Shortcut>>,
     dictation_escape: parking_lot::Mutex<Option<Shortcut>>,
     modifier_watcher_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    recorder_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    last_ax_granted: parking_lot::Mutex<Option<bool>>,
 }
 
 fn detect_macos_sensor_binary_for_hotkeys() -> Option<PathBuf> {
@@ -416,6 +459,9 @@ fn set_global_shortcut(
     if trimmed.is_empty() {
         return Err("Shortcut darf nicht leer sein.".into());
     }
+    if let Some(handle) = bindings.recorder_task.lock().take() {
+        handle.abort();
+    }
     let ai = controller.storage.get_ai_settings().unwrap_or_default();
     rebind_global_shortcuts(
         &app,
@@ -449,6 +495,9 @@ fn set_voice_typing_shortcut(
     if trimmed.is_empty() {
         return Err("Shortcut darf nicht leer sein.".into());
     }
+    if let Some(handle) = bindings.recorder_task.lock().take() {
+        handle.abort();
+    }
     let ai = controller.storage.get_ai_settings().unwrap_or_default();
     rebind_global_shortcuts(
         &app,
@@ -470,6 +519,108 @@ fn set_voice_typing_shortcut(
         .events
         .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
     Ok(display)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_modifier_poll {
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    const MASK_SHIFT: u64 = 0x0002_0000;
+    const MASK_CONTROL: u64 = 0x0004_0000;
+    const MASK_OPTION: u64 = 0x0008_0000;
+    const MASK_COMMAND: u64 = 0x0010_0000;
+    const MASK_FN: u64 = 0x0080_0000;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+    pub struct ModifierSnapshot {
+        pub fn_key: bool,
+        pub option: bool,
+        pub command: bool,
+        pub control: bool,
+        pub shift: bool,
+    }
+
+    pub fn poll_flags() -> ModifierSnapshot {
+        // SAFETY: `CGEventSourceFlagsState` reads the combined Quartz session modifier
+        // bitmask as a pure value query without pointers or mutable shared state.
+        let flags =
+            unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+        ModifierSnapshot {
+            fn_key: (flags & MASK_FN) != 0,
+            option: (flags & MASK_OPTION) != 0,
+            command: (flags & MASK_COMMAND) != 0,
+            control: (flags & MASK_CONTROL) != 0,
+            shift: (flags & MASK_SHIFT) != 0,
+        }
+    }
+}
+
+#[tauri::command]
+fn start_shortcut_recording(
+    app: tauri::AppHandle,
+    bindings: State<'_, ShortcutBindings>,
+) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    if let Some(handle) = bindings.recorder_task.lock().take() {
+        handle.abort();
+    }
+    if let Some(handle) = bindings.modifier_watcher_task.lock().take() {
+        handle.abort();
+    }
+    if let Some(prev) = bindings.hover.lock().take() {
+        let _ = app.global_shortcut().unregister(prev);
+    }
+    if let Some(prev) = bindings.voice_typing.lock().take() {
+        let _ = app.global_shortcut().unregister(prev);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_clone = app.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let mut prev = macos_modifier_poll::poll_flags();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                let next = macos_modifier_poll::poll_flags();
+                if next != prev {
+                    prev = next;
+                    let _ = tauri::Emitter::emit(
+                        &app_clone,
+                        "shortcut-recorder-modifiers",
+                        next,
+                    );
+                }
+            }
+        });
+        *bindings.recorder_task.lock() = Some(task);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_shortcut_recording(
+    app: tauri::AppHandle,
+    controller: State<'_, AppController>,
+    bindings: State<'_, ShortcutBindings>,
+) -> Result<(), String> {
+    if let Some(handle) = bindings.recorder_task.lock().take() {
+        handle.abort();
+    }
+    let ai = controller.storage.get_ai_settings().unwrap_or_default();
+    rebind_global_shortcuts(
+        &app,
+        &bindings,
+        &ai.hover_shortcut,
+        &ai.voice_typing_shortcut,
+        ai.voice_typing_enabled,
+        &ai.voice_typing_trigger_mode,
+    )
 }
 
 #[tauri::command]
@@ -937,7 +1088,9 @@ pub fn run() {
             set_autostart_enabled,
             set_global_shortcut,
             set_voice_typing_shortcut,
-            set_voice_typing_trigger_mode
+            set_voice_typing_trigger_mode,
+            start_shortcut_recording,
+            stop_shortcut_recording
         ])
         .build(tauri::generate_context!())
         .expect("error while building backtext Tauri application")
