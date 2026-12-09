@@ -137,6 +137,10 @@ pub(super) struct ActiveDictationState {
     pub(super) mode: String,
     pub(super) target_app: String,
     pub(super) target_pid: Option<i32>,
+    pub(super) with_screen_context: bool,
+    pub(super) session_polish_override: Option<backtext_ai::DictationPolishOverride>,
+    pub(super) screen_context_handle:
+        Option<tokio::task::JoinHandle<Option<backtext_ai::DictationScreenContext>>>,
     pub(super) session: DictationCaptureSession,
     pub(super) preview_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -195,6 +199,7 @@ pub fn normalize_voice_typing_trigger_mode(mode: &str) -> &'static str {
 
 pub fn format_shortcut_display(shortcut: &str) -> String {
     match shortcut.trim() {
+        "" => String::new(),
         "DoubleTap:Option" => "2× ⌥ Option".to_string(),
         "DoubleTap:Command" => "2× ⌘ Command".to_string(),
         "DoubleTap:Control" => "2× ⌃ Control".to_string(),
@@ -212,6 +217,7 @@ pub fn format_shortcut_display(shortcut: &str) -> String {
         "CommandOrControl+Shift+K" => "⌘⇧ K".to_string(),
         "Control+Space" => "⌃ Space".to_string(),
         "Alt+Shift+D" => "⌥⇧ D".to_string(),
+        "Alt+Shift+C" => "⌥⇧ C".to_string(),
         "CommandOrControl+Shift+D" => "⌘⇧ D".to_string(),
         "Alt+V" => "⌥ V".to_string(),
         other => {
@@ -266,6 +272,10 @@ impl AppController {
             .as_ref()
             .map(|s| s.voice_typing_shortcut.clone())
             .unwrap_or_else(|| "Alt+Shift+D".into());
+        let saved_vt_ctx_shortcut = saved_ai
+            .as_ref()
+            .map(|s| s.voice_typing_context_shortcut.clone())
+            .unwrap_or_else(|| "Alt+Shift+C".into());
         let saved_vt_mode = saved_ai
             .as_ref()
             .map(|s| normalize_voice_typing_trigger_mode(&s.voice_typing_trigger_mode).to_string())
@@ -286,6 +296,7 @@ impl AppController {
             autostart_enabled: false,
             global_shortcut: format_shortcut_display(&saved_shortcut),
             voice_typing_shortcut: format_shortcut_display(&saved_vt_shortcut),
+            voice_typing_context_shortcut: format_shortcut_display(&saved_vt_ctx_shortcut),
             voice_typing_trigger_mode: saved_vt_mode,
             demo_data_present: demo_present,
             whisper_cli_detected: detect_whisper_cli_path().is_some(),

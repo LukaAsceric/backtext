@@ -717,6 +717,24 @@ fn select_model_for_provider<'a>(provider: &str, settings: &'a AiProviderSetting
     }
 }
 
+/// Parses a validated raster image data URL (`data:image/(jpeg|jpg|png|webp);base64,<b64>`)
+/// into `(normalized_mime_type, raw_base64)`.
+pub(crate) fn parse_image_data_url(data_url: &str) -> Option<(&'static str, &str)> {
+    let rest = data_url.trim().strip_prefix("data:")?;
+    let (meta, b64) = rest.split_once(";base64,")?;
+    let b64_trimmed = b64.trim();
+    if b64_trimmed.is_empty() {
+        return None;
+    }
+    let mime = match meta.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        _ => return None,
+    };
+    Some((mime, b64_trimmed))
+}
+
 /// Streams a completion across Anthropic Claude, OpenRouter, PrimaLabs, OpenAI, Google Gemini,
 /// Subscription CLIs (`claude`, `codex`, `agy`), or Local Ollama, emitting real-time
 /// `ChatStreamDelta` events over the `EventBus`.
@@ -728,6 +746,34 @@ pub async fn stream_completion(
     user_prompt: &str,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> StreamCompletionOutcome {
+    stream_completion_with_image(
+        http,
+        settings,
+        vault,
+        system_prompt,
+        user_prompt,
+        None,
+        stream_ctx,
+    )
+    .await
+}
+
+/// Streams a completion with an optional screenshot `image_data_url` (`data:image/jpeg;base64,...`)
+/// for Vision-capable LLM providers. If a provider/model rejects the multimodal payload (for example
+/// a text-only model on OpenRouter, PrimaLabs, or Ollama), automatically retries the same provider
+/// once as text-only so the accompanying Apple Vision OCR context still succeeds cleanly.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_completion_with_image(
+    http: &reqwest::Client,
+    settings: &AiProviderSettings,
+    vault: &SecretVault,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_data_url: Option<&str>,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> StreamCompletionOutcome {
+    let valid_image = image_data_url.filter(|url| parse_image_data_url(url).is_some());
+
     let provider_order: Vec<&str> = match settings.llm_provider.as_str() {
         "anthropic" => vec!["anthropic"],
         "openrouter" => vec!["openrouter"],
@@ -759,16 +805,29 @@ pub async fn stream_completion(
             "anthropic" => match vault.get_secret(KEY_ANTHROPIC) {
                 Some(key) => {
                     let model = select_model_for_provider("anthropic", settings);
-                    match stream_anthropic(
+                    let mut attempt = stream_anthropic(
                         http,
                         &key,
                         model,
                         system_prompt,
                         user_prompt,
+                        valid_image,
                         stream_ctx,
                     )
-                    .await
-                    {
+                    .await;
+                    if attempt.is_err() && valid_image.is_some() {
+                        attempt = stream_anthropic(
+                            http,
+                            &key,
+                            model,
+                            system_prompt,
+                            user_prompt,
+                            None,
+                            stream_ctx,
+                        )
+                        .await;
+                    }
+                    match attempt {
                         Ok(text) if !text.trim().is_empty() => {
                             return StreamCompletionOutcome {
                                 result: Some((text, format!("anthropic:{model}"))),
@@ -788,22 +847,41 @@ pub async fn stream_completion(
             "openrouter" => match vault.get_secret(KEY_OPENROUTER) {
                 Some(key) => {
                     let model = select_model_for_provider("openrouter", settings);
-                    match stream_openai_compatible(
+                    let headers = [
+                        ("HTTP-Referer", "https://backtext.ai"),
+                        ("X-Title", "backtext"),
+                    ];
+                    let omit_temp = should_omit_temperature("openrouter", model);
+                    let endpoint = format!("{OPENROUTER_BASE_URL}/chat/completions");
+                    let mut attempt = stream_openai_compatible(
                         http,
-                        &format!("{OPENROUTER_BASE_URL}/chat/completions"),
+                        &endpoint,
                         &key,
                         model,
-                        &[
-                            ("HTTP-Referer", "https://backtext.ai"),
-                            ("X-Title", "backtext"),
-                        ],
-                        should_omit_temperature("openrouter", model),
+                        &headers,
+                        omit_temp,
                         system_prompt,
                         user_prompt,
+                        valid_image,
                         stream_ctx,
                     )
-                    .await
-                    {
+                    .await;
+                    if attempt.is_err() && valid_image.is_some() {
+                        attempt = stream_openai_compatible(
+                            http,
+                            &endpoint,
+                            &key,
+                            model,
+                            &headers,
+                            omit_temp,
+                            system_prompt,
+                            user_prompt,
+                            None,
+                            stream_ctx,
+                        )
+                        .await;
+                    }
+                    match attempt {
                         Ok(text) if !text.trim().is_empty() => {
                             return StreamCompletionOutcome {
                                 result: Some((text, format!("openrouter:{model}"))),
@@ -825,19 +903,37 @@ pub async fn stream_completion(
             "primalabs" => match vault.get_secret(KEY_PRIMALABS) {
                 Some(key) => {
                     let model = select_model_for_provider("primalabs", settings);
-                    match stream_openai_compatible(
+                    let omit_temp = should_omit_temperature("primalabs", model);
+                    let endpoint = format!("{PRIMALABS_BASE_URL}/chat/completions");
+                    let mut attempt = stream_openai_compatible(
                         http,
-                        &format!("{PRIMALABS_BASE_URL}/chat/completions"),
+                        &endpoint,
                         &key,
                         model,
                         &[],
-                        should_omit_temperature("primalabs", model),
+                        omit_temp,
                         system_prompt,
                         user_prompt,
+                        valid_image,
                         stream_ctx,
                     )
-                    .await
-                    {
+                    .await;
+                    if attempt.is_err() && valid_image.is_some() {
+                        attempt = stream_openai_compatible(
+                            http,
+                            &endpoint,
+                            &key,
+                            model,
+                            &[],
+                            omit_temp,
+                            system_prompt,
+                            user_prompt,
+                            None,
+                            stream_ctx,
+                        )
+                        .await;
+                    }
+                    match attempt {
                         Ok(text) if !text.trim().is_empty() => {
                             return StreamCompletionOutcome {
                                 result: Some((text, format!("primalabs:{model}"))),
@@ -857,19 +953,36 @@ pub async fn stream_completion(
             "openai" => match vault.get_secret(KEY_OPENAI) {
                 Some(key) => {
                     let model = select_model_for_provider("openai", settings);
-                    match stream_openai_compatible(
+                    let omit_temp = should_omit_temperature("openai", model);
+                    let mut attempt = stream_openai_compatible(
                         http,
                         "https://api.openai.com/v1/chat/completions",
                         &key,
                         model,
                         &[],
-                        should_omit_temperature("openai", model),
+                        omit_temp,
                         system_prompt,
                         user_prompt,
+                        valid_image,
                         stream_ctx,
                     )
-                    .await
-                    {
+                    .await;
+                    if attempt.is_err() && valid_image.is_some() {
+                        attempt = stream_openai_compatible(
+                            http,
+                            "https://api.openai.com/v1/chat/completions",
+                            &key,
+                            model,
+                            &[],
+                            omit_temp,
+                            system_prompt,
+                            user_prompt,
+                            None,
+                            stream_ctx,
+                        )
+                        .await;
+                    }
+                    match attempt {
                         Ok(text) if !text.trim().is_empty() => {
                             return StreamCompletionOutcome {
                                 result: Some((text, format!("openai:{model}"))),
@@ -889,9 +1002,29 @@ pub async fn stream_completion(
             "gemini" => match vault.get_secret(KEY_GEMINI) {
                 Some(key) => {
                     let model = select_model_for_provider("gemini", settings);
-                    match stream_gemini(http, &key, model, system_prompt, user_prompt, stream_ctx)
-                        .await
-                    {
+                    let mut attempt = stream_gemini(
+                        http,
+                        &key,
+                        model,
+                        system_prompt,
+                        user_prompt,
+                        valid_image,
+                        stream_ctx,
+                    )
+                    .await;
+                    if attempt.is_err() && valid_image.is_some() {
+                        attempt = stream_gemini(
+                            http,
+                            &key,
+                            model,
+                            system_prompt,
+                            user_prompt,
+                            None,
+                            stream_ctx,
+                        )
+                        .await;
+                    }
+                    match attempt {
                         Ok(text) if !text.trim().is_empty() => {
                             return StreamCompletionOutcome {
                                 result: Some((text, format!("gemini:{model}"))),
@@ -958,16 +1091,29 @@ pub async fn stream_completion(
             }
             "ollama" => {
                 let model = select_model_for_provider("ollama", settings);
-                match stream_ollama(
+                let mut attempt = stream_ollama(
                     http,
                     &settings.ollama_url,
                     model,
                     system_prompt,
                     user_prompt,
+                    valid_image,
                     stream_ctx,
                 )
-                .await
-                {
+                .await;
+                if attempt.is_err() && valid_image.is_some() {
+                    attempt = stream_ollama(
+                        http,
+                        &settings.ollama_url,
+                        model,
+                        system_prompt,
+                        user_prompt,
+                        None,
+                        stream_ctx,
+                    )
+                    .await;
+                }
+                match attempt {
                     Ok(text) if !text.trim().is_empty() => {
                         return StreamCompletionOutcome {
                             result: Some((text, format!("ollama:{model}"))),
@@ -1026,8 +1172,24 @@ async fn stream_anthropic(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
+    image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> Result<String> {
+    let user_content = if let Some((mime, b64)) = image_data_url.and_then(parse_image_data_url) {
+        serde_json::json!([
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": b64
+                }
+            },
+            { "type": "text", "text": user_prompt }
+        ])
+    } else {
+        serde_json::json!(user_prompt)
+    };
     let resp = http
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", api_key)
@@ -1039,7 +1201,7 @@ async fn stream_anthropic(
             "max_tokens": 2048,
             "stream": true,
             "system": system_prompt,
-            "messages": [{ "role": "user", "content": user_prompt }]
+            "messages": [{ "role": "user", "content": user_content }]
         }))
         .send()
         .await?;
@@ -1080,14 +1242,24 @@ async fn stream_openai_compatible(
     omit_temperature: bool,
     system_prompt: &str,
     user_prompt: &str,
+    image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> Result<String> {
+    let user_content =
+        if let Some(url) = image_data_url.filter(|u| parse_image_data_url(u).is_some()) {
+            serde_json::json!([
+                { "type": "text", "text": user_prompt },
+                { "type": "image_url", "image_url": { "url": url, "detail": "auto" } }
+            ])
+        } else {
+            serde_json::json!(user_prompt)
+        };
     let mut body = serde_json::json!({
         "model": model,
         "stream": true,
         "messages": [
             { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
+            { "role": "user", "content": user_content }
         ]
     });
     if !omit_temperature {
@@ -1142,18 +1314,27 @@ async fn stream_gemini(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
+    image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> Result<String> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
     );
+    let user_parts = if let Some((mime, b64)) = image_data_url.and_then(parse_image_data_url) {
+        serde_json::json!([
+            { "inline_data": { "mime_type": mime, "data": b64 } },
+            { "text": user_prompt }
+        ])
+    } else {
+        serde_json::json!([{ "text": user_prompt }])
+    };
     let resp = http
         .post(&url)
         .header("x-goog-api-key", api_key)
         .timeout(Duration::from_secs(60))
         .json(&serde_json::json!({
             "system_instruction": { "parts": [{ "text": system_prompt }] },
-            "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }]
+            "contents": [{ "role": "user", "parts": user_parts }]
         }))
         .send()
         .await?;
@@ -1189,10 +1370,16 @@ async fn stream_ollama(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
+    image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> Result<String> {
     let base = validate_http_url(ollama_url)?;
     let url = format!("{base}/api/chat");
+    let user_msg = if let Some((_, b64)) = image_data_url.and_then(parse_image_data_url) {
+        serde_json::json!({ "role": "user", "content": user_prompt, "images": [b64] })
+    } else {
+        serde_json::json!({ "role": "user", "content": user_prompt })
+    };
     let resp = http
         .post(&url)
         .timeout(Duration::from_secs(45))
@@ -1201,7 +1388,7 @@ async fn stream_ollama(
             "stream": true,
             "messages": [
                 { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
+                user_msg
             ]
         }))
         .send()

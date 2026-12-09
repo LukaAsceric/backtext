@@ -645,8 +645,26 @@ impl StorageEngine {
         if settings.stt_provider == "local_whisper" {
             settings.stt_provider = "local_nemotron".to_string();
         }
-        if settings.voice_typing_hud_detail != "detailed" {
+        if !matches!(
+            settings.voice_typing_hud_detail.as_str(),
+            "minimal" | "radial" | "detailed"
+        ) {
             settings.voice_typing_hud_detail = "minimal".to_string();
+        }
+        let legacy_prompt = settings.voice_typing_custom_prompt.trim().to_string();
+        if !legacy_prompt.is_empty()
+            && !settings
+                .voice_typing_templates
+                .iter()
+                .any(|t| t.id == "custom" || t.prompt.trim() == legacy_prompt)
+        {
+            settings
+                .voice_typing_templates
+                .push(DictationPolishTemplate {
+                    id: "custom".to_string(),
+                    name: "Eigener".to_string(),
+                    prompt: legacy_prompt,
+                });
         }
         settings.openai_api_key_set = self.secrets.has_secret(secrets::KEY_OPENAI);
         settings.anthropic_api_key_set = self.secrets.has_secret(secrets::KEY_ANTHROPIC);

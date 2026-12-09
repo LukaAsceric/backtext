@@ -14,6 +14,8 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
+  ScanEye,
   Settings,
   Shield,
   ShieldCheck,
@@ -29,6 +31,7 @@ import type {
   CalendarFeedConfig,
   DaemonTelemetry,
   DictationEntry,
+  DictationPolishTemplate,
   Language,
   McpAuditEntry,
   McpClientConfigSnippets,
@@ -46,6 +49,7 @@ import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { ShortcutTriggerPicker } from '../components/ShortcutTriggerPicker';
+import { DEFAULT_DICTATION_POLISH_TEMPLATES } from '../components/RadialDictationHud';
 
 export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'privacy' | 'mcp' | 'system';
 
@@ -86,8 +90,10 @@ interface SettingsViewProps {
   onRemoveCustomGgufModel?: (modelId: string) => Promise<WhisperModelInfo[] | void>;
   onSetGlobalShortcut: (shortcut: string) => Promise<string>;
   onSetVoiceTypingShortcut: (shortcut: string) => Promise<string>;
+  onSetVoiceTypingContextShortcut?: (shortcut: string) => Promise<string>;
   onSetVoiceTypingTriggerMode: (mode: 'toggle' | 'hold') => Promise<'toggle' | 'hold'>;
   onToggleVoiceTyping: () => Promise<void>;
+  onToggleContextVoiceTyping?: () => Promise<void>;
   onAddCalendarFeed: (name: string, icsUrl: string) => Promise<void>;
   onDeleteCalendarFeed: (id: string) => Promise<void>;
   onSyncCalendars: () => Promise<void>;
@@ -266,8 +272,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onRemoveCustomGgufModel,
   onSetGlobalShortcut,
   onSetVoiceTypingShortcut,
+  onSetVoiceTypingContextShortcut,
   onSetVoiceTypingTriggerMode,
   onToggleVoiceTyping,
+  onToggleContextVoiceTyping,
   onAddCalendarFeed,
   onDeleteCalendarFeed,
   onSyncCalendars,
@@ -346,7 +354,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     null,
   );
   const [vtFeedback, setVtFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
-  const [vtCustomSaved, setVtCustomSaved] = useState(false);
+  const [vtContextFeedback, setVtContextFeedback] = useState<{ ok: boolean; msg: string } | null>(
+    null,
+  );
+  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
+  const [templateDraftName, setTemplateDraftName] = useState('');
+  const [templateDraftPrompt, setTemplateDraftPrompt] = useState('');
+  const [showNewTemplateForm, setShowNewTemplateForm] = useState(false);
+  const [newTemplateName, setNewTemplateName] = useState('');
+  const [newTemplatePrompt, setNewTemplatePrompt] = useState('');
+  const [templateFeedback, setTemplateFeedback] = useState<string | null>(null);
 
   const [feedName, setFeedName] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
@@ -524,10 +541,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setAiForm(next);
     if (patch.voice_typing_hud_detail !== undefined) {
       try {
-        localStorage.setItem(
-          'backtext-hud-detail',
-          patch.voice_typing_hud_detail === 'detailed' ? 'detailed' : 'minimal',
-        );
+        const normalized =
+          patch.voice_typing_hud_detail === 'detailed'
+            ? 'detailed'
+            : patch.voice_typing_hud_detail === 'radial'
+              ? 'radial'
+              : 'minimal';
+        localStorage.setItem('backtext-hud-detail', normalized);
       } catch {
         // ignore storage errors in restricted contexts
       }
@@ -581,6 +601,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleApplyVtContextShortcut = async (nextSpec: string) => {
+    setVtContextFeedback(null);
+    if (!onSetVoiceTypingContextShortcut) return;
+    try {
+      const display = await onSetVoiceTypingContextShortcut(nextSpec);
+      setAiForm((prev) => ({ ...prev, voice_typing_context_shortcut: nextSpec }));
+      setVtContextFeedback({
+        ok: true,
+        msg: nextSpec.trim()
+          ? lang === 'de'
+            ? `Aktiv: ${display}`
+            : `Active: ${display}`
+          : lang === 'de'
+            ? 'Kontext-Auslöser deaktiviert.'
+            : 'Context trigger disabled.',
+      });
+    } catch (err) {
+      setVtContextFeedback({
+        ok: false,
+        msg: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleApplyVtTriggerMode = async (mode: 'toggle' | 'hold') => {
     setVtFeedback(null);
     try {
@@ -624,10 +668,88 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       ? 'hold'
       : 'toggle';
 
-  const currentHudDetail: 'minimal' | 'detailed' =
-    aiForm.voice_typing_hud_detail === 'detailed' ? 'detailed' : 'minimal';
+  const currentHudDetail: 'minimal' | 'radial' | 'detailed' =
+    aiForm.voice_typing_hud_detail === 'detailed'
+      ? 'detailed'
+      : aiForm.voice_typing_hud_detail === 'radial'
+        ? 'radial'
+        : 'minimal';
+
+  const polishTemplates: DictationPolishTemplate[] = Array.isArray(aiForm.voice_typing_templates)
+    ? aiForm.voice_typing_templates
+    : [...DEFAULT_DICTATION_POLISH_TEMPLATES];
+
+  const showTempTemplateFeedback = (msg: string) => {
+    setTemplateFeedback(msg);
+    window.setTimeout(() => setTemplateFeedback(null), 1800);
+  };
+
+  const handleAddPolishTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newTemplateName.trim();
+    const prompt = newTemplatePrompt.trim();
+    if (!name || !prompt) return;
+    const slugBase = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    let candidateId = `tpl-${slugBase || 'custom'}`;
+    let suffix = 2;
+    while (polishTemplates.some((t) => t.id === candidateId)) {
+      candidateId = `tpl-${slugBase || 'custom'}-${suffix++}`;
+    }
+    const nextTemplates = [...polishTemplates, { id: candidateId, name, prompt }];
+    await saveAiPatch({ voice_typing_templates: nextTemplates });
+    setNewTemplateName('');
+    setNewTemplatePrompt('');
+    setShowNewTemplateForm(false);
+    showTempTemplateFeedback(lang === 'de' ? 'Template angelegt' : 'Template created');
+  };
+
+  const handleSaveEditedTemplate = async (tplId: string) => {
+    const name = templateDraftName.trim();
+    const prompt = templateDraftPrompt.trim();
+    if (!name || !prompt) return;
+    const nextTemplates = polishTemplates.map((t) =>
+      t.id === tplId ? { ...t, name, prompt } : t,
+    );
+    await saveAiPatch({ voice_typing_templates: nextTemplates });
+    setEditingTemplateId(null);
+    showTempTemplateFeedback(lang === 'de' ? 'Template gespeichert' : 'Template saved');
+  };
+
+  const handleDeletePolishTemplate = async (tplId: string) => {
+    const nextTemplates = polishTemplates.filter((t) => t.id !== tplId);
+    const patch: Partial<AiProviderSettings> = { voice_typing_templates: nextTemplates };
+    if (aiForm.voice_typing_polish_style === tplId) {
+      patch.voice_typing_polish_style = nextTemplates[0]?.id ?? 'minimal';
+    }
+    if (tplId === 'custom') {
+      patch.voice_typing_custom_prompt = '';
+    }
+    await saveAiPatch(patch);
+    if (editingTemplateId === tplId) {
+      setEditingTemplateId(null);
+    }
+    showTempTemplateFeedback(lang === 'de' ? 'Template gelöscht' : 'Template deleted');
+  };
+
+  const handleResetPolishTemplates = async () => {
+    const defaults = [...DEFAULT_DICTATION_POLISH_TEMPLATES];
+    await saveAiPatch({
+      voice_typing_templates: defaults,
+      voice_typing_polish_style: defaults[0].id,
+      voice_typing_custom_prompt: '',
+    });
+    setEditingTemplateId(null);
+    showTempTemplateFeedback(
+      lang === 'de' ? 'Standard-Templates wiederhergestellt' : 'Default templates restored',
+    );
+  };
 
   const currentVtSpec = aiForm.voice_typing_shortcut || 'Alt+Shift+D';
+  const currentVtContextSpec = aiForm.voice_typing_context_shortcut ?? 'Alt+Shift+C';
   const currentHoverSpec = aiForm.hover_shortcut || 'Alt+Space';
   const isVtDoubleTap = currentVtSpec.startsWith('DoubleTap:');
   const isVtSingleModifier = currentVtSpec.startsWith('Modifier:');
@@ -1991,27 +2113,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
 
-                    {/* Dictation HUD Detail Level: Minimal (Default) vs Detailed */}
+                    {/* Dictation HUD Display Mode: Minimal (Default) vs Radial vs Detailed */}
                     <div className="settings-row-split">
                       <div>
                         <strong style={{ fontSize: 12.6 }}>
                           {lang === 'de' ? 'Diktat-Pop-up' : 'Dictation Pop-up'}
                         </strong>
                         <div className="mono-ts" style={{ marginTop: 2 }}>
-                          {currentHudDetail === 'detailed'
+                          {currentHudDetail === 'radial'
                             ? lang === 'de'
-                              ? 'Detailliert: zeigt Live-Vorschau, Ziel-App, Feinschliff-Auswahl und Aktionen.'
-                              : 'Detailed: shows live transcript preview, target app, polish selector, and actions.'
-                            : lang === 'de'
-                              ? 'Minimal (Standard): kompakter visueller Hinweis, dass das Diktat läuft.'
-                              : 'Minimal (default): compact visual indicator showing that dictation is active.'}
+                              ? 'Radial (am Mauscursor): Zentrum = Nur Transkribieren, Ring = deine Feinschliff-Templates (Halten: Maus ziehen & loslassen · Antippen: klicken).'
+                              : 'Radial (at cursor): Center = transcribe only, ring slices = your polish templates (Hold: hover & release · Tap: click).'
+                            : currentHudDetail === 'detailed'
+                              ? lang === 'de'
+                                ? 'Detailliert: zeigt Live-Vorschau, Ziel-App, Feinschliff-Auswahl und Aktionen.'
+                                : 'Detailed: shows live transcript preview, target app, polish selector, and actions.'
+                              : lang === 'de'
+                                ? 'Minimal (Standard): kompakter visueller Hinweis, dass das Diktat läuft.'
+                                : 'Minimal (default): compact visual indicator showing that dictation is active.'}
                         </div>
                       </div>
                       <div
                         className="segmented-pill-group"
                         id="vt-hud-detail-control"
                         role="radiogroup"
-                        aria-label={lang === 'de' ? 'Detailgrad des Diktat-Pop-ups' : 'Dictation pop-up detail level'}
+                        aria-label={lang === 'de' ? 'Darstellung des Diktat-Pop-ups' : 'Dictation pop-up style'}
                       >
                         <button
                           type="button"
@@ -2021,7 +2147,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className={`segmented-pill-btn ${currentHudDetail === 'minimal' ? 'active' : ''}`}
                           onClick={() => void saveAiPatch({ voice_typing_hud_detail: 'minimal' })}
                         >
-                          {lang === 'de' ? 'Minimal' : 'Minimal'}
+                          Minimal
+                        </button>
+                        <button
+                          type="button"
+                          id="vt-hud-detail-radial"
+                          role="radio"
+                          aria-checked={currentHudDetail === 'radial'}
+                          className={`segmented-pill-btn ${currentHudDetail === 'radial' ? 'active' : ''}`}
+                          onClick={() => void saveAiPatch({ voice_typing_hud_detail: 'radial' })}
+                        >
+                          Radial
                         </button>
                         <button
                           type="button"
@@ -2038,7 +2174,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <strong style={{ fontSize: 12.6 }}>
-                        {lang === 'de' ? 'Auslöse-Taste / Tastenkürzel' : 'Trigger Key / Shortcut'}
+                        {lang === 'de' ? 'Auslöse-Taste / Tastenkürzel (Standard-Diktat)' : 'Trigger Key / Shortcut (Standard Dictation)'}
                       </strong>
                       <ShortcutTriggerPicker
                         id="vt-shortcut-picker"
@@ -2047,6 +2183,92 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         displayLabel={telemetry.voice_typing_shortcut || '⌥⇧ D'}
                         feedback={vtFeedback}
                         onApply={handleApplyVtShortcut}
+                      />
+                    </div>
+
+                    {/* Second Dictation Trigger: Screen-Context Dictation (OCR + Vision) */}
+                    <div
+                      id="vt-context-shortcut-section"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        paddingTop: 10,
+                        borderTop: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <strong
+                          style={{
+                            fontSize: 12.6,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                          }}
+                        >
+                          <ScanEye size={14} style={{ color: 'var(--accent-terracotta)' }} />
+                          {lang === 'de'
+                            ? 'Kontext-Diktat (mit Screenerfassung)'
+                            : 'Context Dictation (with Screen Capture)'}
+                        </strong>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {currentVtContextSpec && onSetVoiceTypingContextShortcut && (
+                            <button
+                              type="button"
+                              id="clear-vt-context-shortcut-btn"
+                              className="mini-btn"
+                              onClick={() => void handleApplyVtContextShortcut('')}
+                            >
+                              {lang === 'de' ? 'Deaktivieren' : 'Disable'}
+                            </button>
+                          )}
+                          {onToggleContextVoiceTyping && (
+                            <button
+                              type="button"
+                              id="test-context-voice-typing-btn"
+                              className={voiceTypingActive ? 'btn btn-recording' : 'mini-btn'}
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                              onClick={onToggleContextVoiceTyping}
+                            >
+                              {voiceTypingActive ? <Square size={11} /> : <ScanEye size={11} />}
+                              {voiceTypingActive
+                                ? lang === 'de'
+                                  ? 'Stoppen & einfügen'
+                                  : 'Stop & insert'
+                                : lang === 'de'
+                                  ? 'Testen'
+                                  : 'Test'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mono-ts">
+                        {lang === 'de'
+                          ? 'Erfasst beim Diktatstart das aktive Fenster (Apple Vision OCR + Screenshot für Vision-LLMs, geschützt durch Privacy Shield) für exakte Namen, Begriffe und kontextbezogene Antworten.'
+                          : 'Captures the foreground window on dictation start (Apple Vision OCR + screenshot for Vision LLMs, guarded by Privacy Shield) for accurate names, terms, and contextual replies.'}
+                      </div>
+                      <ShortcutTriggerPicker
+                        id="vt-context-shortcut-picker"
+                        lang={lang}
+                        value={currentVtContextSpec}
+                        displayLabel={
+                          telemetry.voice_typing_context_shortcut ||
+                          (currentVtContextSpec
+                            ? currentVtContextSpec
+                            : lang === 'de'
+                              ? 'Nicht belegt'
+                              : 'Not set')
+                        }
+                        feedback={vtContextFeedback}
+                        onApply={handleApplyVtContextShortcut}
                       />
                     </div>
 
@@ -2064,6 +2286,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           type="button"
                           className="mini-btn active-choice"
                           onClick={() => onRequestPermission('accessibility')}
+                        >
+                          {lang === 'de' ? 'Freigeben' : 'Grant'}
+                        </button>
+                      </div>
+                    )}
+
+                    {!permissions.screen_capture_granted && (
+                      <div
+                        className="settings-inline-callout"
+                        style={{ background: 'var(--accent-ochre-soft)' }}
+                      >
+                        <span style={{ fontSize: 12.2 }}>
+                          {lang === 'de'
+                            ? 'Für das Kontext-Diktat mit Screenerfassung wird „Bildschirmaufnahme“ benötigt.'
+                            : 'Screen Recording permission is required for Screen-Context Dictation.'}
+                        </span>
+                        <button
+                          type="button"
+                          className="mini-btn active-choice"
+                          onClick={() => onRequestPermission('screen_capture')}
                         >
                           {lang === 'de' ? 'Freigeben' : 'Grant'}
                         </button>
@@ -2125,8 +2367,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </strong>
                         <div className="mono-ts" style={{ marginTop: 2 }}>
                           {lang === 'de'
-                            ? 'Glättet Füllwörter, Grammatik & Fachbegriffe vor dem Einfügen.'
-                            : 'Cleans filler words, grammar, and glossary terms before pasting.'}
+                            ? 'Glättet Füllwörter, Grammatik & Fachbegriffe vor dem Einfügen (im Radial-HUD pro Diktat über die Segmente steuerbar).'
+                            : 'Cleans filler words, grammar, and glossary terms before pasting (selectable per dictation via Radial HUD slices).'}
                         </div>
                       </div>
                       <div className="segmented-pill-group">
@@ -2197,69 +2439,303 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     )}
 
-                    {currentPolishMode !== 'off' && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                        <strong style={{ fontSize: 12.6 }}>
-                          {lang === 'de' ? 'Feinschliff-Stil' : 'Polish Style'}
-                        </strong>
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          {(
-                            [
-                              ['minimal', lang === 'de' ? 'Minimal' : 'Minimal'],
-                              ['clean', lang === 'de' ? 'Klar & Professionell' : 'Clean & Pro'],
-                              ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullets'],
-                              ['custom', lang === 'de' ? 'Eigener Prompt' : 'Custom Prompt'],
-                            ] as const
-                          ).map(([styleKey, label]) => {
-                            const curStyle = aiForm.voice_typing_polish_style || 'minimal';
+                    {/* Multi-template Polish Manager (powers Radial HUD slices + Detailed HUD pills) */}
+                    <div
+                      id="vt-polish-templates-section"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        paddingTop: 10,
+                        borderTop: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div>
+                          <strong style={{ fontSize: 12.6 }}>
+                            {lang === 'de'
+                              ? 'Feinschliff-Templates (Radialmenü & Detailliert-HUD)'
+                              : 'Polish Templates (Radial Menu & Detailed HUD)'}
+                          </strong>
+                          <div className="mono-ts" style={{ marginTop: 2 }}>
+                            {lang === 'de'
+                              ? 'Alle Templates erscheinen als Segmente im Radialmenü (bis zu 8 sichtbar; Zentrum = Nur Transkribieren). Beliebig erweiter-, umbenenn- & löschbar.'
+                              : 'All templates appear as segments in the Radial HUD (up to 8 visible; Center = transcribe only). Add, rename, edit, or delete freely.'}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {templateFeedback && (
+                            <span id="vt-template-feedback" className="pill pill-sage">
+                              {templateFeedback}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            id="reset-vt-templates-btn"
+                            className="mini-btn"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                            onClick={() => void handleResetPolishTemplates()}
+                            title={
+                              lang === 'de'
+                                ? 'Standard-Templates (Minimal, Klar, Stichpunkte) wiederherstellen'
+                                : 'Restore default templates (Minimal, Clean, Bullets)'
+                            }
+                          >
+                            <RotateCcw size={11} />
+                            {lang === 'de' ? 'Standard' : 'Reset'}
+                          </button>
+                          <button
+                            type="button"
+                            id="add-vt-template-btn"
+                            className="mini-btn active-choice"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                            onClick={() => {
+                              setShowNewTemplateForm((prev) => !prev);
+                              setEditingTemplateId(null);
+                            }}
+                          >
+                            <Plus size={12} />
+                            {lang === 'de' ? 'Neues Template' : 'New Template'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {showNewTemplateForm && (
+                        <form
+                          id="new-vt-template-form"
+                          onSubmit={handleAddPolishTemplate}
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                            padding: 10,
+                            borderRadius: 10,
+                            background: 'var(--bg-surface-subtle)',
+                            border: '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          <input
+                            id="new-vt-template-name"
+                            className="input-field"
+                            value={newTemplateName}
+                            onChange={(e) => setNewTemplateName(e.target.value)}
+                            placeholder={
+                              lang === 'de'
+                                ? 'Name (z. B. E-Mail, Slack, Englisch, Jira-Ticket)'
+                                : 'Name (e.g. Email, Slack, English, Ticket)'
+                            }
+                            maxLength={32}
+                            required
+                          />
+                          <textarea
+                            id="new-vt-template-prompt"
+                            className="textarea-field"
+                            rows={3}
+                            style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
+                            value={newTemplatePrompt}
+                            onChange={(e) => setNewTemplatePrompt(e.target.value)}
+                            placeholder={
+                              lang === 'de'
+                                ? 'Prompt-Anweisung, z. B.: Formuliere das Diktat als höfliche, prägnante geschäftliche E-Mail mit Betreffzeile.'
+                                : 'Prompt instruction, e.g.: Rewrite dictation as a concise, friendly Slack message.'
+                            }
+                            required
+                          />
+                          <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              onClick={() => {
+                                setShowNewTemplateForm(false);
+                                setNewTemplateName('');
+                                setNewTemplatePrompt('');
+                              }}
+                            >
+                              {lang === 'de' ? 'Abbrechen' : 'Cancel'}
+                            </button>
+                            <button
+                              type="submit"
+                              id="save-new-vt-template-btn"
+                              className="mini-btn active-choice"
+                              disabled={!newTemplateName.trim() || !newTemplatePrompt.trim()}
+                            >
+                              {lang === 'de' ? 'Template speichern' : 'Save template'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {polishTemplates.length === 0 ? (
+                        <div className="mono-ts" style={{ padding: '6px 0' }}>
+                          {lang === 'de'
+                            ? 'Noch keine Feinschliff-Templates vorhanden (im Radialmenü wird nur transkribiert).'
+                            : 'No polish templates configured yet (Radial HUD will transcribe only).'}
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {polishTemplates.map((tpl, idx) => {
+                            const isDefaultStyle =
+                              (aiForm.voice_typing_polish_style || 'minimal') === tpl.id;
+                            const isEditing = editingTemplateId === tpl.id;
                             return (
-                              <button
-                                key={styleKey}
-                                type="button"
-                                id={`vt-polish-style-${styleKey}`}
-                                className={`mini-btn ${curStyle === styleKey ? 'active-choice' : ''}`}
-                                onClick={() =>
-                                  void saveAiPatch({ voice_typing_polish_style: styleKey })
-                                }
+                              <div
+                                key={tpl.id}
+                                id={`vt-template-row-${tpl.id}`}
+                                className="transcript-row"
+                                style={{ padding: '8px 10px' }}
                               >
-                                {label}
-                              </button>
+                                {isEditing ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                    <input
+                                      id="edit-vt-template-name"
+                                      className="input-field"
+                                      value={templateDraftName}
+                                      onChange={(e) => setTemplateDraftName(e.target.value)}
+                                      maxLength={32}
+                                    />
+                                    <textarea
+                                      id="edit-vt-template-prompt"
+                                      className="textarea-field"
+                                      rows={3}
+                                      style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
+                                      value={templateDraftPrompt}
+                                      onChange={(e) => setTemplateDraftPrompt(e.target.value)}
+                                    />
+                                    <div
+                                      style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}
+                                    >
+                                      <button
+                                        type="button"
+                                        className="mini-btn"
+                                        onClick={() => setEditingTemplateId(null)}
+                                      >
+                                        {lang === 'de' ? 'Abbrechen' : 'Cancel'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        id="save-edit-vt-template-btn"
+                                        className="mini-btn active-choice"
+                                        disabled={
+                                          !templateDraftName.trim() || !templateDraftPrompt.trim()
+                                        }
+                                        onClick={() => void handleSaveEditedTemplate(tpl.id)}
+                                      >
+                                        {lang === 'de' ? 'Speichern' : 'Save'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="transcript-meta"
+                                    style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'flex-start' }}
+                                  >
+                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                      <div
+                                        style={{
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          gap: 6,
+                                          flexWrap: 'wrap',
+                                        }}
+                                      >
+                                        <strong style={{ fontSize: 12.8 }}>{tpl.name}</strong>
+                                        {isDefaultStyle && currentPolishMode !== 'off' && (
+                                          <span className="pill pill-sage">
+                                            <CheckCircle2 size={10} />
+                                            {lang === 'de' ? 'Standard' : 'Default'}
+                                          </span>
+                                        )}
+                                        {idx >= 8 && (
+                                          <span className="pill">
+                                            {lang === 'de' ? 'Nur Detailliert-HUD' : 'Detailed HUD only'}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div
+                                        className="mono-ts"
+                                        style={{
+                                          marginTop: 2,
+                                          whiteSpace: 'normal',
+                                          lineHeight: 1.38,
+                                        }}
+                                      >
+                                        {tpl.prompt}
+                                      </div>
+                                    </div>
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        gap: 5,
+                                        alignItems: 'center',
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      {!isDefaultStyle && currentPolishMode !== 'off' && (
+                                        <button
+                                          type="button"
+                                          id={`vt-polish-style-${tpl.id}`}
+                                          className="mini-btn"
+                                          onClick={() =>
+                                            void saveAiPatch({ voice_typing_polish_style: tpl.id })
+                                          }
+                                        >
+                                          {lang === 'de' ? 'Standard' : 'Set default'}
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        id={`edit-vt-template-${tpl.id}`}
+                                        className="mini-btn"
+                                        title={
+                                          lang === 'de'
+                                            ? 'Template bearbeiten'
+                                            : 'Edit template'
+                                        }
+                                        aria-label={
+                                          lang === 'de'
+                                            ? 'Template bearbeiten'
+                                            : 'Edit template'
+                                        }
+                                        onClick={() => {
+                                          setShowNewTemplateForm(false);
+                                          setEditingTemplateId(tpl.id);
+                                          setTemplateDraftName(tpl.name);
+                                          setTemplateDraftPrompt(tpl.prompt);
+                                        }}
+                                      >
+                                        <Pencil size={12} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        id={`delete-vt-template-${tpl.id}`}
+                                        className="mini-btn"
+                                        title={
+                                          lang === 'de' ? 'Template löschen' : 'Delete template'
+                                        }
+                                        aria-label={
+                                          lang === 'de' ? 'Template löschen' : 'Delete template'
+                                        }
+                                        onClick={() => void handleDeletePolishTemplate(tpl.id)}
+                                      >
+                                        <Trash2 size={12} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
                             );
                           })}
                         </div>
-
-                        {aiForm.voice_typing_polish_style === 'custom' && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            <textarea
-                              id="vt-custom-prompt-input"
-                              className="textarea-field"
-                              rows={3}
-                              style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
-                              value={aiForm.voice_typing_custom_prompt ?? ''}
-                              onChange={(e) =>
-                                setAiForm({ ...aiForm, voice_typing_custom_prompt: e.target.value })
-                              }
-                              placeholder="z. B. Formuliere das Diktat als kurze, freundliche Slack-Nachricht ohne Füllwörter."
-                            />
-                            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                              <button
-                                type="button"
-                                id="save-vt-custom-prompt-btn"
-                                className="mini-btn active-choice"
-                                onClick={async () => {
-                                  await onSaveAiSettings(aiForm);
-                                  setVtCustomSaved(true);
-                                  window.setTimeout(() => setVtCustomSaved(false), 1800);
-                                }}
-                              >
-                                Speichern
-                              </button>
-                              {vtCustomSaved && <span className="pill pill-sage">Gespeichert</span>}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </section>
 
                   <section className="surface-sheet settings-card">

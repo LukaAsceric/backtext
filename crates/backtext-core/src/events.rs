@@ -73,6 +73,8 @@ pub enum BacktextEvent {
         status: String,
         text: Option<String>,
         target_app: Option<String>,
+        #[serde(default)]
+        with_screen_context: bool,
     },
     MeetingNotesUpdated {
         meeting_id: String,

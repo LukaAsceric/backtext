@@ -216,8 +216,17 @@ export interface RpcContract {
     result: ChatMessage;
   };
   toggle_voice_typing: {
-    args: { mode?: 'system' | 'chat' | string };
-    result: { active: boolean; entry?: DictationEntry; dictations?: DictationEntry[] };
+    args: { mode?: 'system' | 'chat' | string; withScreenContext?: boolean };
+    result: {
+      active: boolean;
+      with_screen_context?: boolean;
+      entry?: DictationEntry;
+      dictations?: DictationEntry[];
+    };
+  };
+  set_dictation_session_template: {
+    args: { templateId: string | null };
+    result: { ok: boolean };
   };
   cancel_dictation: { args: EmptyRpcArgs; result: { cancelled: boolean } };
   get_ai_settings: { args: EmptyRpcArgs; result: AiProviderSettings };
@@ -261,6 +270,10 @@ export interface RpcContract {
     result: { shortcut: string; display: string };
   };
   set_voice_typing_shortcut: {
+    args: { shortcut: string };
+    result: { shortcut: string; display: string };
+  };
+  set_voice_typing_context_shortcut: {
     args: { shortcut: string };
     result: { shortcut: string; display: string };
   };

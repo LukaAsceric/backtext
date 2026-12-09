@@ -424,6 +424,40 @@ fn app_matches_identifier(entry: &str, app_bundle_id: &str, app_name: &str) -> b
         || (!name_low.is_empty() && name_low.contains(&e))
 }
 
+fn app_bundle_rule_matches(pattern_list: &str, app_bundle_id: &str, app_name: &str) -> bool {
+    if wildcard_or_list_match(pattern_list, app_bundle_id)
+        || wildcard_or_list_match(pattern_list, app_name)
+    {
+        return true;
+    }
+    let name_compact: String = app_name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if name_compact.len() < 4 {
+        return false;
+    }
+    for raw_part in pattern_list.split([',', '|']) {
+        let p = raw_part.trim().trim_matches('*').to_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        for seg in p.split('.') {
+            if seg.len() >= 4
+                && !matches!(
+                    seg,
+                    "apple" | "desktop" | "macos" | "client" | "helper" | "apps"
+                )
+                && seg == name_compact
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn check_privacy_gate(
     candidate: &RawContextCandidate,
     rules: &[PrivacyRule],
@@ -492,9 +526,11 @@ pub fn check_privacy_gate_with_shield(
     for rule in rules.iter().filter(|r| r.is_enabled) {
         match rule.kind.as_str() {
             "app_bundle" => {
-                if wildcard_or_list_match(&rule.pattern, &candidate.app_bundle_id)
-                    || wildcard_or_list_match(&rule.pattern, &candidate.app_name)
-                {
+                if app_bundle_rule_matches(
+                    &rule.pattern,
+                    &candidate.app_bundle_id,
+                    &candidate.app_name,
+                ) {
                     return Some(format!("Blockierte App-Regel: {}", rule.description));
                 }
             }

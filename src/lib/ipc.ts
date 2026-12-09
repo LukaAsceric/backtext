@@ -183,6 +183,16 @@ export async function setNativeVoiceTypingShortcut(shortcut: string): Promise<st
   return res.display;
 }
 
+export async function setNativeVoiceTypingContextShortcut(shortcut: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return await invoke<string>('set_voice_typing_context_shortcut', { shortcut });
+  }
+  const res = await callRpc('set_voice_typing_context_shortcut', {
+    shortcut,
+  });
+  return res.display;
+}
+
 export async function setNativeVoiceTypingTriggerMode(
   mode: 'toggle' | 'hold',
 ): Promise<'toggle' | 'hold'> {

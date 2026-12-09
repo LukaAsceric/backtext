@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use tauri::{
@@ -73,6 +73,7 @@ async fn backtext_rpc(
                     &bindings,
                     &ai.hover_shortcut,
                     &ai.voice_typing_shortcut,
+                    &ai.voice_typing_context_shortcut,
                     ai.voice_typing_enabled,
                     &ai.voice_typing_trigger_mode,
                 );
@@ -168,6 +169,7 @@ fn configure_macos_nonactivating_hud(win: &tauri::WebviewWindow) {
                 // NSStatusWindowLevel = 25 (floats above regular & full-screen windows)
                 let _: () = objc2::msg_send![ns_win, setLevel: 25isize];
                 let _: () = objc2::msg_send![ns_win, setHidesOnDeactivate: false];
+                let _: () = objc2::msg_send![ns_win, setAcceptsMouseMovedEvents: true];
             }
         }
     });
@@ -193,22 +195,53 @@ fn show_macos_hud_without_activating(win: &tauri::WebviewWindow) {
                 }
                 let _: () = objc2::msg_send![ns_win, setLevel: 25isize];
                 let _: () = objc2::msg_send![ns_win, setHidesOnDeactivate: false];
+                let _: () = objc2::msg_send![ns_win, setAcceptsMouseMovedEvents: true];
                 let _: () = objc2::msg_send![ns_win, orderFrontRegardless];
             }
         }
     });
 }
 
+/// Physical screen center `(x, y)` and display scale factor of the currently open Radial HUD.
+#[derive(Clone, Copy)]
+struct RadialHudOrigin {
+    center_phys_x: f64,
+    center_phys_y: f64,
+    scale: f64,
+}
+
 #[derive(Default)]
 struct ShortcutBindings {
     hover: parking_lot::Mutex<Option<Shortcut>>,
     voice_typing: parking_lot::Mutex<Option<Shortcut>>,
+    voice_typing_context: parking_lot::Mutex<Option<Shortcut>>,
     voice_typing_trigger_mode: parking_lot::Mutex<String>,
     dictation_enter: parking_lot::Mutex<Option<Shortcut>>,
     dictation_escape: parking_lot::Mutex<Option<Shortcut>>,
+    radial_origin: parking_lot::Mutex<Option<RadialHudOrigin>>,
     modifier_watcher_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     recorder_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     last_ax_granted: parking_lot::Mutex<Option<bool>>,
+}
+
+/// Applies the live OS cursor position relative to the open Radial HUD origin before finishing a
+/// Push-to-Talk dictation so Hover/Flick-to-Select works reliably across Spaces and past the rim.
+fn resolve_radial_selection_at_cursor(app: &tauri::AppHandle, ctrl: &AppController) {
+    let origin = app
+        .try_state::<ShortcutBindings>()
+        .and_then(|b| *b.radial_origin.lock());
+    let Some(origin) = origin else {
+        return;
+    };
+    let Some(hud) = app.get_webview_window("dictation") else {
+        return;
+    };
+    if let Ok(cursor) = hud.cursor_position() {
+        let dx = cursor.x - origin.center_phys_x;
+        let dy = cursor.y - origin.center_phys_y;
+        let inner_radius_phys = 48.0 * origin.scale.max(1.0);
+        ctrl.apply_radial_cursor_selection_if_active(dx, dy, inner_radius_phys);
+    }
 }
 
 fn detect_macos_sensor_binary_for_hotkeys() -> Option<PathBuf> {
@@ -234,19 +267,20 @@ fn detect_macos_sensor_binary_for_hotkeys() -> Option<PathBuf> {
 }
 
 /// Starts or stops the lightweight native `backtext-macos-sensor watch-hotkey` process whenever
-/// either Hover or Voice Typing uses a modifier-only / double-tap trigger (`DoubleTap:Option`,
-/// `Modifier:Option`, `Modifier:Fn`, etc.). Dropping/aborting the task closes stdin & kills child.
+/// Hover, Voice Typing, or Screen-Context Voice Typing uses a modifier-only / double-tap trigger
+/// (`DoubleTap:Option`, `Modifier:Option`, `Modifier:Fn`, etc.).
 fn sync_modifier_hotkey_watcher(
     app: &tauri::AppHandle,
     bindings: &ShortcutBindings,
     hover_mod_spec: Option<&str>,
     vt_mod_spec: Option<&str>,
+    vt_ctx_mod_spec: Option<&str>,
     vt_trigger_mode: &str,
 ) {
     if let Some(old) = bindings.modifier_watcher_task.lock().take() {
         old.abort();
     }
-    if hover_mod_spec.is_none() && vt_mod_spec.is_none() {
+    if hover_mod_spec.is_none() && vt_mod_spec.is_none() && vt_ctx_mod_spec.is_none() {
         return;
     }
     let Some(sensor_bin) = detect_macos_sensor_binary_for_hotkeys() else {
@@ -256,6 +290,7 @@ fn sync_modifier_hotkey_watcher(
 
     let hover_arg = hover_mod_spec.unwrap_or("none").to_string();
     let voice_arg = vt_mod_spec.unwrap_or("none").to_string();
+    let voice_ctx_arg = vt_ctx_mod_spec.unwrap_or("none").to_string();
     let mode_arg = normalize_voice_typing_trigger_mode(vt_trigger_mode).to_string();
     let app_handle = app.clone();
 
@@ -267,6 +302,8 @@ fn sync_modifier_hotkey_watcher(
                 &hover_arg,
                 "--voice",
                 &voice_arg,
+                "--voice-context",
+                &voice_ctx_arg,
                 "--voice-mode",
                 &mode_arg,
             ])
@@ -310,6 +347,18 @@ fn sync_modifier_hotkey_watcher(
                         });
                     }
                 }
+                "voice_context_toggle" => {
+                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                        let ctrl = ctrl_state.inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) =
+                                ctrl.toggle_voice_typing_with_context("system", true).await
+                            {
+                                tracing::warn!("Modifier context voice toggle failed: {err}");
+                            }
+                        });
+                    }
+                }
                 "voice_down" => {
                     if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
                         let ctrl = ctrl_state.inner().clone();
@@ -320,10 +369,25 @@ fn sync_modifier_hotkey_watcher(
                         });
                     }
                 }
-                "voice_up" => {
+                "voice_context_down" => {
                     if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
                         let ctrl = ctrl_state.inner().clone();
                         tauri::async_runtime::spawn(async move {
+                            if let Err(err) = ctrl
+                                .start_voice_typing_hold_with_context("system", true)
+                                .await
+                            {
+                                tracing::warn!("Modifier context voice hold start failed: {err}");
+                            }
+                        });
+                    }
+                }
+                "voice_up" | "voice_context_up" => {
+                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                        let ctrl = ctrl_state.inner().clone();
+                        let app_for_cursor = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            resolve_radial_selection_at_cursor(&app_for_cursor, &ctrl);
                             if let Err(err) = ctrl.finish_voice_typing_hold().await {
                                 tracing::warn!("Modifier voice hold finish failed: {err}");
                             }
@@ -373,11 +437,13 @@ fn rebind_global_shortcuts(
     bindings: &ShortcutBindings,
     hover_spec: &str,
     vt_spec: &str,
+    vt_ctx_spec: &str,
     vt_enabled: bool,
     vt_trigger_mode: &str,
 ) -> Result<(), String> {
     let hover_trimmed = hover_spec.trim();
     let vt_trimmed = vt_spec.trim();
+    let vt_ctx_trimmed = vt_ctx_spec.trim();
     let mode_norm = normalize_voice_typing_trigger_mode(vt_trigger_mode);
 
     let (hover_sc, hover_mod) = if is_modifier_only_shortcut(hover_trimmed) {
@@ -400,6 +466,24 @@ fn rebind_global_shortcuts(
         } else {
             let sc = Shortcut::from_str(vt_trimmed)
                 .map_err(|e| format!("Ungültiges Voice-Typing-Shortcut-Format '{vt_spec}': {e}"))?;
+            (Some(sc), None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let (vt_ctx_sc, vt_ctx_mod) = if vt_enabled && !vt_ctx_trimmed.is_empty() {
+        if is_modifier_only_shortcut(vt_ctx_trimmed) {
+            if !is_valid_modifier_only_shortcut(vt_ctx_trimmed) {
+                return Err(format!(
+                    "Ungültiger Kontext-Diktat-Modifier '{vt_ctx_trimmed}'"
+                ));
+            }
+            (None, Some(vt_ctx_trimmed))
+        } else {
+            let sc = Shortcut::from_str(vt_ctx_trimmed).map_err(|e| {
+                format!("Ungültiges Kontext-Diktat-Shortcut-Format '{vt_ctx_spec}': {e}")
+            })?;
             (Some(sc), None)
         }
     } else {
@@ -439,8 +523,27 @@ fn rebind_global_shortcuts(
         *bindings.voice_typing.lock() = None;
     }
 
+    if let Some(vtc) = vt_ctx_sc {
+        if Some(vtc) != hover_sc && Some(vtc) != vt_sc {
+            if let Err(err) = gs.register(vtc) {
+                tracing::warn!(
+                    "Could not register screen-context voice typing shortcut '{vt_ctx_spec}': {err}"
+                );
+                *bindings.voice_typing_context.lock() = None;
+                return Err(format!(
+                    "Kontext-Diktat-Shortcut '{vt_ctx_spec}' konnte nicht registriert werden: {err}"
+                ));
+            }
+            *bindings.voice_typing_context.lock() = Some(vtc);
+        } else {
+            *bindings.voice_typing_context.lock() = None;
+        }
+    } else {
+        *bindings.voice_typing_context.lock() = None;
+    }
+
     *bindings.voice_typing_trigger_mode.lock() = mode_norm.to_string();
-    sync_modifier_hotkey_watcher(app, bindings, hover_mod, vt_mod, mode_norm);
+    sync_modifier_hotkey_watcher(app, bindings, hover_mod, vt_mod, vt_ctx_mod, mode_norm);
     Ok(())
 }
 
@@ -464,6 +567,7 @@ fn set_global_shortcut(
         &bindings,
         trimmed,
         &ai.voice_typing_shortcut,
+        &ai.voice_typing_context_shortcut,
         ai.voice_typing_enabled,
         &ai.voice_typing_trigger_mode,
     )?;
@@ -500,6 +604,7 @@ fn set_voice_typing_shortcut(
         &bindings,
         &ai.hover_shortcut,
         trimmed,
+        &ai.voice_typing_context_shortcut,
         true,
         &ai.voice_typing_trigger_mode,
     )?;
@@ -511,6 +616,41 @@ fn set_voice_typing_shortcut(
     }
     let display = format_shortcut_display(trimmed);
     let tel = controller.update_telemetry(|t| t.voice_typing_shortcut = display.clone());
+    controller
+        .events
+        .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+    Ok(display)
+}
+
+#[tauri::command]
+fn set_voice_typing_context_shortcut(
+    app: tauri::AppHandle,
+    controller: State<'_, AppController>,
+    bindings: State<'_, ShortcutBindings>,
+    shortcut: String,
+) -> Result<String, String> {
+    let trimmed = shortcut.trim();
+    if let Some(handle) = bindings.recorder_task.lock().take() {
+        handle.abort();
+    }
+    let ai = controller.storage.get_ai_settings().unwrap_or_default();
+    rebind_global_shortcuts(
+        &app,
+        &bindings,
+        &ai.hover_shortcut,
+        &ai.voice_typing_shortcut,
+        trimmed,
+        true,
+        &ai.voice_typing_trigger_mode,
+    )?;
+
+    if let Ok(mut ai_mut) = controller.storage.get_ai_settings() {
+        ai_mut.voice_typing_context_shortcut = trimmed.to_string();
+        ai_mut.voice_typing_enabled = true;
+        let _ = controller.storage.save_ai_settings(&ai_mut);
+    }
+    let display = format_shortcut_display(trimmed);
+    let tel = controller.update_telemetry(|t| t.voice_typing_context_shortcut = display.clone());
     controller
         .events
         .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
@@ -574,6 +714,9 @@ fn start_shortcut_recording(
     if let Some(prev) = bindings.voice_typing.lock().take() {
         let _ = app.global_shortcut().unregister(prev);
     }
+    if let Some(prev) = bindings.voice_typing_context.lock().take() {
+        let _ = app.global_shortcut().unregister(prev);
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -610,6 +753,7 @@ fn stop_shortcut_recording(
         &bindings,
         &ai.hover_shortcut,
         &ai.voice_typing_shortcut,
+        &ai.voice_typing_context_shortcut,
         ai.voice_typing_enabled,
         &ai.voice_typing_trigger_mode,
     )
@@ -629,6 +773,7 @@ fn set_voice_typing_trigger_mode(
         &bindings,
         &ai.hover_shortcut,
         &ai.voice_typing_shortcut,
+        &ai.voice_typing_context_shortcut,
         ai.voice_typing_enabled,
         &normalized,
     )?;
@@ -768,11 +913,15 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    let (is_vt, is_dict_enter, is_dict_escape, vt_is_hold) = app
+                    let (is_vt, is_vt_ctx, is_dict_enter, is_dict_escape, vt_is_hold) = app
                         .try_state::<ShortcutBindings>()
                         .map(|b| {
                             (
                                 b.voice_typing
+                                    .lock()
+                                    .map(|sc| sc == *shortcut)
+                                    .unwrap_or(false),
+                                b.voice_typing_context
                                     .lock()
                                     .map(|sc| sc == *shortcut)
                                     .unwrap_or(false),
@@ -787,14 +936,16 @@ pub fn run() {
                                 b.voice_typing_trigger_mode.lock().as_str() == "hold",
                             )
                         })
-                        .unwrap_or((false, false, false, false));
+                        .unwrap_or((false, false, false, false, false));
 
-                    // In Push-to-Talk ("hold") mode, releasing the Voice Typing shortcut finishes & pastes
+                    // In Push-to-Talk ("hold") mode, releasing either Voice Typing shortcut finishes & pastes
                     if event.state() == ShortcutState::Released {
-                        if is_vt && vt_is_hold {
+                        if (is_vt || is_vt_ctx) && vt_is_hold {
                             if let Some(ctrl_state) = app.try_state::<AppController>() {
                                 let ctrl = ctrl_state.inner().clone();
+                                let app_for_cursor = app.clone();
                                 tauri::async_runtime::spawn(async move {
+                                    resolve_radial_selection_at_cursor(&app_for_cursor, &ctrl);
                                     if let Err(err) = ctrl.finish_voice_typing_hold().await {
                                         tracing::warn!("Voice typing hold release failed: {err}");
                                     }
@@ -827,15 +978,25 @@ pub fn run() {
                                 }
                             });
                         }
-                    } else if is_vt {
+                    } else if is_vt || is_vt_ctx {
                         if let Some(ctrl_state) = app.try_state::<AppController>() {
                             let ctrl = ctrl_state.inner().clone();
+                            let with_screen_context = is_vt_ctx;
                             tauri::async_runtime::spawn(async move {
                                 if vt_is_hold {
-                                    if let Err(err) = ctrl.start_voice_typing_hold("system").await {
+                                    if let Err(err) = ctrl
+                                        .start_voice_typing_hold_with_context(
+                                            "system",
+                                            with_screen_context,
+                                        )
+                                        .await
+                                    {
                                         tracing::warn!("Voice typing hold start failed: {err}");
                                     }
-                                } else if let Err(err) = ctrl.toggle_voice_typing("system").await {
+                                } else if let Err(err) = ctrl
+                                    .toggle_voice_typing_with_context("system", with_screen_context)
+                                    .await
+                                {
                                     tracing::warn!("Voice typing shortcut failed: {err}");
                                 }
                             });
@@ -893,13 +1054,14 @@ pub fn run() {
             let autostart_active = app.autolaunch().is_enabled().unwrap_or(false);
             setup_controller.update_telemetry(|t| t.autostart_enabled = autostart_active);
 
-            // Register user-configured global hotkeys (Hover Overlay + System-Wide Voice Typing)
+            // Register user-configured global hotkeys (Hover Overlay + Standard & Screen-Context Voice Typing)
             let saved_ai = setup_controller
                 .storage
                 .get_ai_settings()
                 .unwrap_or_default();
             let hover_spec = saved_ai.hover_shortcut.clone();
             let vt_spec = saved_ai.voice_typing_shortcut.clone();
+            let vt_ctx_spec = saved_ai.voice_typing_context_shortcut.clone();
             let vt_enabled = saved_ai.voice_typing_enabled;
             let vt_mode = normalize_voice_typing_trigger_mode(&saved_ai.voice_typing_trigger_mode)
                 .to_string();
@@ -909,6 +1071,7 @@ pub fn run() {
                 &bindings,
                 &hover_spec,
                 &vt_spec,
+                &vt_ctx_spec,
                 vt_enabled,
                 &vt_mode,
             ) {
@@ -921,9 +1084,11 @@ pub fn run() {
             }
             let display_shortcut = format_shortcut_display(&hover_spec);
             let display_vt = format_shortcut_display(&vt_spec);
+            let display_vt_ctx = format_shortcut_display(&vt_ctx_spec);
             setup_controller.update_telemetry(|t| {
                 t.global_shortcut = display_shortcut.clone();
                 t.voice_typing_shortcut = display_vt.clone();
+                t.voice_typing_context_shortcut = display_vt_ctx.clone();
                 t.voice_typing_trigger_mode = vt_mode.clone();
             });
 
@@ -933,6 +1098,7 @@ pub fn run() {
             let mut rx = setup_controller.events.subscribe();
             let app_handle_for_events = app.handle().clone();
             let hud_gen = Arc::new(AtomicU64::new(0));
+            let hud_session_open = Arc::new(AtomicBool::new(false));
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
@@ -968,43 +1134,136 @@ pub fn run() {
                                 if mode == "system" {
                                     set_dictation_action_shortcuts(&app_handle_for_events, active);
                                     let next_gen = hud_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let is_fresh_open =
+                                        active && !hud_session_open.swap(true, Ordering::SeqCst);
+
                                     if let Some(hud) =
                                         app_handle_for_events.get_webview_window("dictation")
                                     {
-                                        let is_detailed = app_handle_for_events
+                                        let hud_detail = app_handle_for_events
                                             .try_state::<AppController>()
                                             .and_then(|c| c.storage.get_ai_settings().ok())
-                                            .map(|s| s.voice_typing_hud_detail == "detailed")
-                                            .unwrap_or(false);
-                                        let (logical_w, logical_h) = if is_detailed {
-                                            (504.0_f64, 172.0_f64)
-                                        } else {
-                                            (236.0_f64, 56.0_f64)
+                                            .map(|s| s.voice_typing_hud_detail)
+                                            .unwrap_or_else(|| "minimal".to_string());
+                                        let is_radial = hud_detail == "radial";
+                                        let (logical_w, logical_h) = match hud_detail.as_str() {
+                                            "detailed" => (504.0_f64, 172.0_f64),
+                                            "radial" => (310.0_f64, 310.0_f64),
+                                            _ => (236.0_f64, 56.0_f64),
                                         };
-                                        let _ = hud.set_size(tauri::Size::Logical(
-                                            tauri::LogicalSize::new(logical_w, logical_h),
-                                        ));
                                         let _ = hud.set_content_protected(true);
                                         let _ = hud.set_focusable(false);
                                         #[cfg(not(target_os = "macos"))]
                                         let _ = hud.set_always_on_top(true);
-                                        if let Ok(Some(mon)) = hud.primary_monitor() {
-                                            let m_pos = mon.position();
-                                            let m_size = mon.size();
-                                            let scale = mon.scale_factor();
-                                            let w_size = tauri::PhysicalSize::new(
-                                                (logical_w * scale) as u32,
-                                                (logical_h * scale) as u32,
-                                            );
-                                            let x = m_pos.x
-                                                + ((m_size.width as i32 - w_size.width as i32) / 2);
-                                            let y = m_pos.y + m_size.height as i32
-                                                - w_size.height as i32
-                                                - (84.0 * scale) as i32;
-                                            let _ = hud.set_position(tauri::Position::Physical(
-                                                tauri::PhysicalPosition::new(x, y),
+
+                                        if is_radial {
+                                            if is_fresh_open {
+                                                let _ = hud.set_size(tauri::Size::Logical(
+                                                    tauri::LogicalSize::new(logical_w, logical_h),
+                                                ));
+                                                let cursor_opt = hud.cursor_position().ok();
+                                                let target_mon = cursor_opt
+                                                    .and_then(|cp| {
+                                                        hud.available_monitors().ok().and_then(
+                                                            |mons| {
+                                                                mons.into_iter().find(|m| {
+                                                                    let p = m.position();
+                                                                    let s = m.size();
+                                                                    let cx = cp.x as i32;
+                                                                    let cy = cp.y as i32;
+                                                                    cx >= p.x
+                                                                        && cx < p.x + s.width as i32
+                                                                        && cy >= p.y
+                                                                        && cy
+                                                                            < p.y + s.height as i32
+                                                                })
+                                                            },
+                                                        )
+                                                    })
+                                                    .or_else(|| {
+                                                        hud.primary_monitor().ok().flatten()
+                                                    });
+
+                                                if let Some(mon) = target_mon {
+                                                    let m_pos = mon.position();
+                                                    let m_size = mon.size();
+                                                    let scale = mon.scale_factor().max(1.0);
+                                                    let w_phys = (logical_w * scale).round() as i32;
+                                                    let h_phys = (logical_h * scale).round() as i32;
+                                                    let margin = (12.0 * scale).round() as i32;
+                                                    let (desired_cx, desired_cy) = if let Some(cp) =
+                                                        cursor_opt
+                                                    {
+                                                        (cp.x.round() as i32, cp.y.round() as i32)
+                                                    } else {
+                                                        (
+                                                            m_pos.x + m_size.width as i32 / 2,
+                                                            m_pos.y + m_size.height as i32 / 2,
+                                                        )
+                                                    };
+                                                    let min_x = m_pos.x + margin;
+                                                    let max_x = (m_pos.x + m_size.width as i32
+                                                        - w_phys
+                                                        - margin)
+                                                        .max(min_x);
+                                                    let min_y = m_pos.y + margin;
+                                                    let max_y = (m_pos.y + m_size.height as i32
+                                                        - h_phys
+                                                        - margin)
+                                                        .max(min_y);
+                                                    let x = (desired_cx - w_phys / 2)
+                                                        .clamp(min_x, max_x);
+                                                    let y = (desired_cy - h_phys / 2)
+                                                        .clamp(min_y, max_y);
+                                                    let _ = hud.set_position(
+                                                        tauri::Position::Physical(
+                                                            tauri::PhysicalPosition::new(x, y),
+                                                        ),
+                                                    );
+                                                    if let Some(b) = app_handle_for_events
+                                                        .try_state::<ShortcutBindings>(
+                                                    ) {
+                                                        *b.radial_origin.lock() =
+                                                            Some(RadialHudOrigin {
+                                                                center_phys_x: x as f64
+                                                                    + (w_phys as f64 / 2.0),
+                                                                center_phys_y: y as f64
+                                                                    + (h_phys as f64 / 2.0),
+                                                                scale,
+                                                            });
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            if let Some(b) = app_handle_for_events
+                                                .try_state::<ShortcutBindings>()
+                                            {
+                                                *b.radial_origin.lock() = None;
+                                            }
+                                            let _ = hud.set_size(tauri::Size::Logical(
+                                                tauri::LogicalSize::new(logical_w, logical_h),
                                             ));
+                                            if let Ok(Some(mon)) = hud.primary_monitor() {
+                                                let m_pos = mon.position();
+                                                let m_size = mon.size();
+                                                let scale = mon.scale_factor();
+                                                let w_size = tauri::PhysicalSize::new(
+                                                    (logical_w * scale) as u32,
+                                                    (logical_h * scale) as u32,
+                                                );
+                                                let x = m_pos.x
+                                                    + ((m_size.width as i32 - w_size.width as i32)
+                                                        / 2);
+                                                let y = m_pos.y + m_size.height as i32
+                                                    - w_size.height as i32
+                                                    - (84.0 * scale) as i32;
+                                                let _ =
+                                                    hud.set_position(tauri::Position::Physical(
+                                                        tauri::PhysicalPosition::new(x, y),
+                                                    ));
+                                            }
                                         }
+
                                         #[cfg(target_os = "macos")]
                                         show_macos_hud_without_activating(&hud);
                                         #[cfg(not(target_os = "macos"))]
@@ -1012,6 +1271,12 @@ pub fn run() {
                                     }
                                     // Keep HUD visible while listening or transcribing; hide quickly on cancel or 1s after completion
                                     if !active && !status.contains("Transkribiert & bereinigt") {
+                                        hud_session_open.store(false, Ordering::SeqCst);
+                                        if let Some(b) =
+                                            app_handle_for_events.try_state::<ShortcutBindings>()
+                                        {
+                                            *b.radial_origin.lock() = None;
+                                        }
                                         let delay_ms =
                                             if status == "Abgebrochen" { 180 } else { 1000 };
                                         let handle_hide = app_handle_for_events.clone();
@@ -1100,6 +1365,7 @@ pub fn run() {
             set_autostart_enabled,
             set_global_shortcut,
             set_voice_typing_shortcut,
+            set_voice_typing_context_shortcut,
             set_voice_typing_trigger_mode,
             start_shortcut_recording,
             stop_shortcut_recording

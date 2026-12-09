@@ -1149,3 +1149,44 @@ fn sanitize_fts_query_handles_operators_and_punctuation_safely() {
         .search_hybrid("-- foo \"bar\" OR baz ) ( * :", 10, None, None, None)
         .unwrap();
 }
+
+#[test]
+fn radial_hud_detail_context_shortcut_and_legacy_prompt_migration_persist() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let defaults = store.get_ai_settings().unwrap();
+    assert_eq!(defaults.voice_typing_hud_detail, "minimal");
+    assert_eq!(defaults.voice_typing_context_shortcut, "Alt+Shift+C");
+    assert_eq!(defaults.voice_typing_templates.len(), 3);
+
+    // Persisting "radial" and custom context shortcut + legacy custom prompt
+    let mut updated = defaults.clone();
+    updated.voice_typing_hud_detail = "radial".into();
+    updated.voice_typing_context_shortcut = "DoubleTap:Command".into();
+    updated.voice_typing_custom_prompt = "Formuliere als prägnante Jira-Beschreibung.".into();
+    store.save_ai_settings(&updated).unwrap();
+
+    let loaded = store.get_ai_settings().unwrap();
+    assert_eq!(loaded.voice_typing_hud_detail, "radial");
+    assert_eq!(loaded.voice_typing_context_shortcut, "DoubleTap:Command");
+    assert!(
+        loaded.voice_typing_templates.iter().any(|t| {
+            t.id == "custom" && t.prompt == "Formuliere als prägnante Jira-Beschreibung."
+        }),
+        "Legacy voice_typing_custom_prompt must auto-migrate into voice_typing_templates"
+    );
+
+    // Re-saving loaded settings must not duplicate the migrated template
+    let count_after_first = loaded.voice_typing_templates.len();
+    store.save_ai_settings(&loaded).unwrap();
+    let reloaded = store.get_ai_settings().unwrap();
+    assert_eq!(reloaded.voice_typing_templates.len(), count_after_first);
+
+    // Unknown HUD detail values safely normalize back to "minimal"
+    let mut invalid = reloaded;
+    invalid.voice_typing_hud_detail = "unknown_mode".into();
+    store.save_ai_settings(&invalid).unwrap();
+    assert_eq!(
+        store.get_ai_settings().unwrap().voice_typing_hud_detail,
+        "minimal"
+    );
+}

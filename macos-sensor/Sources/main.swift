@@ -2765,7 +2765,7 @@ func nsModifiersToCGMask(_ flags: NSEvent.ModifierFlags) -> UInt64 {
     return mask
 }
 
-func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceMode: String) {
+func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: String, voiceMode: String) {
     var slots: [ModifierTriggerSlot] = []
     if let h = ModifierTriggerSlot(spec: hoverSpec, actionPrefix: "hover", isHoldMode: false) {
         slots.append(h)
@@ -2773,6 +2773,9 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceMode: String) 
     let isHold = voiceMode.lowercased() == "hold"
     if let v = ModifierTriggerSlot(spec: voiceSpec, actionPrefix: "voice", isHoldMode: isHold) {
         slots.append(v)
+    }
+    if let vc = ModifierTriggerSlot(spec: voiceContextSpec, actionPrefix: "voice_context", isHoldMode: isHold) {
+        slots.append(vc)
     }
     if slots.isEmpty {
         JSONOut.emit(["event": "idle", "reason": "no_modifier_slots"])
@@ -2903,6 +2906,7 @@ case "watch-hotkey":
     handleWatchHotkey(
         hoverSpec: argValue("--hover", defaultVal: "none"),
         voiceSpec: argValue("--voice", defaultVal: "none"),
+        voiceContextSpec: argValue("--voice-context", defaultVal: "none"),
         voiceMode: argValue("--voice-mode", defaultVal: "toggle")
     )
 default:

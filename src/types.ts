@@ -30,6 +30,7 @@ export interface DaemonTelemetry {
   autostart_enabled: boolean;
   global_shortcut: string;
   voice_typing_shortcut: string;
+  voice_typing_context_shortcut?: string;
   voice_typing_trigger_mode?: 'toggle' | 'hold' | string;
   demo_data_present: boolean;
   whisper_cli_detected: boolean;
@@ -269,6 +270,7 @@ export interface VoiceTypingStatePayload {
   status: string;
   text: string | null;
   target_app: string | null;
+  with_screen_context?: boolean;
 }
 
 export interface ChatSourceRef {
@@ -427,6 +429,12 @@ export interface McpAuditEntry {
   created_at: string;
 }
 
+export interface DictationPolishTemplate {
+  id: string;
+  name: string;
+  prompt: string;
+}
+
 export interface AiProviderSettings {
   stt_provider: string;
   stt_model: string;
@@ -445,13 +453,15 @@ export interface AiProviderSettings {
   hover_shortcut: string;
   voice_typing_enabled: boolean;
   voice_typing_shortcut: string;
+  voice_typing_context_shortcut?: string;
   voice_typing_trigger_mode?: 'toggle' | 'hold' | string;
-  voice_typing_hud_detail?: 'minimal' | 'detailed' | string;
+  voice_typing_hud_detail?: 'minimal' | 'radial' | 'detailed' | string;
   voice_typing_ai_polish: boolean;
   voice_typing_polish_mode?: 'off' | 'local_ollama' | 'router' | string;
   voice_typing_ollama_model?: string;
-  voice_typing_polish_style?: 'minimal' | 'clean' | 'bullets' | 'custom' | string;
+  voice_typing_polish_style?: string;
   voice_typing_custom_prompt?: string;
+  voice_typing_templates?: DictationPolishTemplate[];
   default_meeting_template_id?: string;
   openai_api_key_set: boolean;
   anthropic_api_key_set: boolean;

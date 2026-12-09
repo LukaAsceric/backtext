@@ -653,3 +653,346 @@ async fn voice_typing_restores_target_app_focus_on_polish_change_and_before_past
         ]
     );
 }
+
+#[test]
+fn radial_slice_geometry_matches_clockwise_top_anchored_donut() {
+    use super::dictation::radial_slice_index_for_delta;
+
+    // Inside or on the inner hub radius always resolves to Center (None = raw transcription)
+    assert_eq!(radial_slice_index_for_delta(0.0, 0.0, 48.0, 4), None);
+    assert_eq!(radial_slice_index_for_delta(48.0, 0.0, 48.0, 4), None);
+    assert_eq!(radial_slice_index_for_delta(0.0, -100.0, 48.0, 0), None);
+
+    // Single template covers entire outer ring
+    assert_eq!(radial_slice_index_for_delta(0.0, -80.0, 48.0, 1), Some(0));
+    assert_eq!(radial_slice_index_for_delta(0.0, 80.0, 48.0, 1), Some(0));
+
+    // 4 slices: 0 = 12 o'clock (top), 1 = 3 o'clock (right), 2 = 6 o'clock (bottom), 3 = 9 o'clock (left)
+    assert_eq!(radial_slice_index_for_delta(0.0, -90.0, 48.0, 4), Some(0));
+    assert_eq!(radial_slice_index_for_delta(90.0, 0.0, 48.0, 4), Some(1));
+    assert_eq!(radial_slice_index_for_delta(0.0, 90.0, 48.0, 4), Some(2));
+    assert_eq!(radial_slice_index_for_delta(-90.0, 0.0, 48.0, 4), Some(3));
+
+    // 3 slices: 0 = top (0°), 1 = bottom-right (120°), 2 = bottom-left (240°)
+    assert_eq!(radial_slice_index_for_delta(0.0, -90.0, 48.0, 3), Some(0));
+    assert_eq!(radial_slice_index_for_delta(78.0, 45.0, 48.0, 3), Some(1));
+    assert_eq!(radial_slice_index_for_delta(-78.0, 45.0, 48.0, 3), Some(2));
+}
+
+#[tokio::test]
+async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dictation_work() {
+    use backtext_ai::DictationPolishOverride;
+    use backtext_platform::{
+        ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent,
+        DictationCaptureResult, DualAudioCaptureChunk, DualAudioStreamSession,
+        SafeClipboardObservation, WindowScreenshotOcr,
+    };
+
+    struct ScreenContextMockSensors {
+        inner: Arc<dyn PlatformSensors>,
+        shot: Mutex<WindowScreenshotOcr>,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformSensors for ScreenContextMockSensors {
+        async fn check_permissions(&self) -> PermissionStatus {
+            self.inner.check_permissions().await
+        }
+        async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+            self.inner.request_permission(kind).await
+        }
+        async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+            self.inner.open_permission_settings(kind).await
+        }
+        async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+            self.inner.observe_active_window().await
+        }
+        async fn capture_window_screenshot_ocr(
+            &self,
+            include_image: bool,
+        ) -> Result<WindowScreenshotOcr> {
+            let mut s = self.shot.lock().clone();
+            if !include_image {
+                s.image_data_url = None;
+            }
+            Ok(s)
+        }
+        async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+            self.inner.observe_audio_environment().await
+        }
+        async fn record_dual_audio_chunk(
+            &self,
+            out_dir: &str,
+            duration_secs: u64,
+        ) -> Result<DualAudioCaptureChunk> {
+            self.inner
+                .record_dual_audio_chunk(out_dir, duration_secs)
+                .await
+        }
+        async fn start_dual_audio_stream(
+            &self,
+            out_dir: &str,
+            chunk_secs: u64,
+        ) -> Result<DualAudioStreamSession> {
+            self.inner
+                .start_dual_audio_stream(out_dir, chunk_secs)
+                .await
+        }
+        async fn start_dictation_capture(
+            &self,
+            _out_wav_path: &str,
+        ) -> Result<DictationCaptureSession> {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _ = stop_rx.await;
+                let _ = done_tx.send(DictationCaptureResult {
+                    wav_path: None,
+                    duration_ms: 300,
+                    simulated_text: Some("Bitte antworte kurz auf das Ticket".into()),
+                    error: None,
+                });
+            });
+            Ok(
+                DictationCaptureSession::new(stop_tx, done_rx)
+                    .with_target_app(Some("Slack".into())),
+            )
+        }
+        async fn restore_app_focus(&self, _pid: i32) -> Result<bool> {
+            Ok(false)
+        }
+        async fn paste_text_at_cursor(&self, _text: &str) -> Result<bool> {
+            Ok(true)
+        }
+        async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+            self.inner.record_mic_wav(out_path, duration_secs).await
+        }
+        async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+            self.inner.upcoming_calendar_events().await
+        }
+        async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+            self.inner.read_safe_clipboard().await
+        }
+        async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+            self.inner.run_vision_ocr_on_image_path(image_path).await
+        }
+        async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+            self.inner.send_native_notification(title, body).await
+        }
+    }
+
+    let tmp_dir = TempDirGuard::new("backtext_radial_ctx_test");
+    let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let mock_sensors = Arc::new(ScreenContextMockSensors {
+        inner: ctrl.sensors.clone(),
+        shot: Mutex::new(WindowScreenshotOcr {
+            ok: true,
+            app_name: Some("Linear".into()),
+            window_title: Some("ENG-412 Radial HUD".into()),
+            ocr_text: "Ticket ENG-412 assigned to Clara Novak".into(),
+            dhash_hex: "0123456789abcdef".into(),
+            dhash_u64: 0x0123456789abcdef,
+            image_data_url: Some("data:image/jpeg;base64,ZmFrZQ==".into()),
+        }),
+    });
+    ctrl.sensors = mock_sensors.clone();
+
+    // 1. Configure Radial HUD + custom polish template & verify set_voice_typing_polish accepts it
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.voice_typing_hud_detail = "radial".into();
+    ai.voice_typing_templates.push(DictationPolishTemplate {
+        id: "tpl_slack".into(),
+        name: "Slack".into(),
+        prompt: "Formuliere als lockere, kurze Slack-Nachricht.".into(),
+    });
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    let polish_res = ctrl
+        .dispatch_rpc(
+            "set_voice_typing_polish",
+            serde_json::json!({ "style": "tpl_slack" }),
+        )
+        .await
+        .unwrap();
+    let updated_ai: AiProviderSettings = serde_json::from_value(polish_res).unwrap();
+    assert_eq!(updated_ai.voice_typing_polish_style, "tpl_slack");
+
+    // 2. Context-dictation shortcut RPC persists & formats cleanly (including disabling with "")
+    let sc_res = ctrl
+        .dispatch_rpc(
+            "set_voice_typing_context_shortcut",
+            serde_json::json!({ "shortcut": "DoubleTap:Command" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sc_res["shortcut"], "DoubleTap:Command");
+    assert_eq!(sc_res["display"], "2× ⌘ Command");
+    assert_eq!(
+        ctrl.get_telemetry().voice_typing_context_shortcut,
+        "2× ⌘ Command"
+    );
+
+    let sc_clear = ctrl
+        .dispatch_rpc(
+            "set_voice_typing_context_shortcut",
+            serde_json::json!({ "shortcut": "" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sc_clear["shortcut"], "");
+    assert_eq!(sc_clear["display"], "");
+
+    // 3. Starting Radial dictation defaults to RawOnly, supports session override & cursor math, and captures safe screen context
+    let mut rx = ctrl.events.subscribe();
+    let started = ctrl
+        .dispatch_rpc(
+            "toggle_voice_typing",
+            serde_json::json!({ "mode": "system", "withScreenContext": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["active"], true);
+    assert_eq!(started["with_screen_context"], true);
+
+    let ev = rx.recv().await.unwrap();
+    match ev {
+        BacktextEvent::VoiceTypingStateChanged {
+            active,
+            with_screen_context,
+            ..
+        } => {
+            assert!(active);
+            assert!(with_screen_context);
+        }
+        other => panic!("Expected VoiceTypingStateChanged, got {other:?}"),
+    }
+
+    // Default radial session starts at Center (RawOnly)
+    assert_eq!(
+        ctrl.active_dictation
+            .lock()
+            .as_ref()
+            .unwrap()
+            .session_polish_override,
+        Some(DictationPolishOverride::RawOnly)
+    );
+
+    // Session template override RPC selects tpl_slack without mutating saved settings
+    let set_tpl = ctrl
+        .dispatch_rpc(
+            "set_dictation_session_template",
+            serde_json::json!({ "templateId": "tpl_slack" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_tpl["ok"], true);
+    assert_eq!(
+        ctrl.active_dictation
+            .lock()
+            .as_ref()
+            .unwrap()
+            .session_polish_override,
+        Some(DictationPolishOverride::TemplateId("tpl_slack".into()))
+    );
+
+    // Native Hold-release cursor resolution: top slice (0) = "minimal", center = RawOnly
+    ctrl.apply_radial_cursor_selection_if_active(0.0, -90.0, 48.0);
+    assert_eq!(
+        ctrl.active_dictation
+            .lock()
+            .as_ref()
+            .unwrap()
+            .session_polish_override,
+        Some(DictationPolishOverride::TemplateId("minimal".into()))
+    );
+    ctrl.apply_radial_cursor_selection_if_active(5.0, 5.0, 48.0);
+    assert_eq!(
+        ctrl.active_dictation
+            .lock()
+            .as_ref()
+            .unwrap()
+            .session_polish_override,
+        Some(DictationPolishOverride::RawOnly)
+    );
+
+    // Inspect captured screen context handle before cancelling: clean app keeps OCR + image
+    let clean_handle = ctrl
+        .active_dictation
+        .lock()
+        .as_mut()
+        .unwrap()
+        .screen_context_handle
+        .take()
+        .unwrap();
+    let clean_ctx = clean_handle
+        .await
+        .unwrap()
+        .expect("Expected safe screen context");
+    assert_eq!(clean_ctx.app_name, "Linear");
+    assert!(clean_ctx.ocr_text.contains("ENG-412"));
+    assert_eq!(
+        clean_ctx.image_data_url.as_deref(),
+        Some("data:image/jpeg;base64,ZmFrZQ==")
+    );
+    ctrl.cancel_dictation().await.unwrap();
+
+    // 4. Privacy Shield secret detection drops raw screenshot image while preserving scrubbed OCR
+    *mock_sensors.shot.lock() = WindowScreenshotOcr {
+        ok: true,
+        app_name: Some("Cursor".into()),
+        window_title: Some(".env".into()),
+        ocr_text: "ANTHROPIC_API_KEY=sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456".into(),
+        dhash_hex: "fedcba9876543210".into(),
+        dhash_u64: 0xfedcba9876543210,
+        image_data_url: Some("data:image/jpeg;base64,c2VjcmV0".into()),
+    };
+    ctrl.start_dictation_with_options("system", true)
+        .await
+        .unwrap();
+    let secret_handle = ctrl
+        .active_dictation
+        .lock()
+        .as_mut()
+        .unwrap()
+        .screen_context_handle
+        .take()
+        .unwrap();
+    let secret_ctx = secret_handle
+        .await
+        .unwrap()
+        .expect("Expected scrubbed OCR context when secret is redacted");
+    assert!(
+        secret_ctx.image_data_url.is_none(),
+        "Raw screenshot image MUST be dropped when Privacy Shield detects secrets"
+    );
+    assert!(!secret_ctx.ocr_text.contains("sk-ant-api03-"));
+    ctrl.cancel_dictation().await.unwrap();
+
+    // 5. Privacy Shield blocked app (1Password) completely skips screen context capture
+    *mock_sensors.shot.lock() = WindowScreenshotOcr {
+        ok: true,
+        app_name: Some("1Password".into()),
+        window_title: Some("Personal Vault".into()),
+        ocr_text: "Master vault secrets".into(),
+        dhash_hex: "1111222233334444".into(),
+        dhash_u64: 0x1111222233334444,
+        image_data_url: Some("data:image/jpeg;base64,dmF1bHQ=".into()),
+    };
+    ctrl.start_dictation_with_options("system", true)
+        .await
+        .unwrap();
+    let blocked_handle = ctrl
+        .active_dictation
+        .lock()
+        .as_mut()
+        .unwrap()
+        .screen_context_handle
+        .take()
+        .unwrap();
+    let blocked_ctx = blocked_handle.await.unwrap();
+    assert!(
+        blocked_ctx.is_none(),
+        "Blocked Privacy Shield app must return None screen context"
+    );
+    ctrl.cancel_dictation().await.unwrap();
+}

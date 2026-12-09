@@ -13,7 +13,9 @@ import type {
 
 const { callRpcMock, subscribeBacktextEventsMock } = vi.hoisted(() => ({
   callRpcMock: vi.fn(),
-  subscribeBacktextEventsMock: vi.fn(() => () => {}),
+  subscribeBacktextEventsMock: vi.fn<
+    (cb: (ev: { event: string; payload: unknown }) => void) => () => void
+  >(() => () => {}),
 }));
 
 vi.mock('../lib/ipc', () => ({
@@ -25,6 +27,11 @@ vi.mock('../lib/ipc', () => ({
 }));
 
 import { DictationHud } from '../components/DictationHud';
+import {
+  DEFAULT_DICTATION_POLISH_TEMPLATES,
+  getRadialSliceIndex,
+  RADIAL_INNER_RADIUS,
+} from '../components/RadialDictationHud';
 import { VoiceTypingWebPill } from '../components/VoiceTypingWebPill';
 import { SettingsView } from '../views/SettingsView';
 
@@ -51,6 +58,7 @@ const BASE_TELEMETRY: DaemonTelemetry = {
   autostart_enabled: false,
   global_shortcut: '⌥ Space',
   voice_typing_shortcut: '⌥⇧ D',
+  voice_typing_context_shortcut: '⌥⇧ C',
   demo_data_present: false,
   whisper_cli_detected: false,
   whisper_server_detected: false,
@@ -77,9 +85,13 @@ const BASE_AI_SETTINGS: AiProviderSettings = {
   hover_shortcut: 'Alt+Space',
   voice_typing_enabled: true,
   voice_typing_shortcut: 'Alt+Shift+D',
+  voice_typing_context_shortcut: 'Alt+Shift+C',
   voice_typing_trigger_mode: 'toggle',
   voice_typing_hud_detail: 'minimal',
   voice_typing_ai_polish: true,
+  voice_typing_polish_mode: 'router',
+  voice_typing_polish_style: 'minimal',
+  voice_typing_templates: [...DEFAULT_DICTATION_POLISH_TEMPLATES],
   openai_api_key_set: false,
   anthropic_api_key_set: true,
   gemini_api_key_set: false,
@@ -127,17 +139,47 @@ async function flushMicrotasks(): Promise<void> {
   });
 }
 
+function setFieldValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  setter?.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 beforeEach(() => {
   localStorage.clear();
   callRpcMock.mockReset();
   subscribeBacktextEventsMock.mockClear();
+  subscribeBacktextEventsMock.mockImplementation(() => () => {});
 });
 
 afterEach(() => {
   localStorage.clear();
 });
 
-describe('DictationHud detail modes & VoiceTypingWebPill', () => {
+describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
+  it('computes clockwise top-anchored radial slice geometry matching Rust', () => {
+    expect(getRadialSliceIndex(0, 0, RADIAL_INNER_RADIUS, 4)).toBeNull();
+    expect(getRadialSliceIndex(RADIAL_INNER_RADIUS, 0, RADIAL_INNER_RADIUS, 4)).toBeNull();
+    expect(getRadialSliceIndex(0, -100, RADIAL_INNER_RADIUS, 0)).toBeNull();
+
+    // 1 slice covers entire ring
+    expect(getRadialSliceIndex(0, -80, RADIAL_INNER_RADIUS, 1)).toBe(0);
+    expect(getRadialSliceIndex(0, 80, RADIAL_INNER_RADIUS, 1)).toBe(0);
+
+    // 4 slices: 12 o'clock = 0, 3 o'clock = 1, 6 o'clock = 2, 9 o'clock = 3
+    expect(getRadialSliceIndex(0, -90, RADIAL_INNER_RADIUS, 4)).toBe(0);
+    expect(getRadialSliceIndex(90, 0, RADIAL_INNER_RADIUS, 4)).toBe(1);
+    expect(getRadialSliceIndex(0, 90, RADIAL_INNER_RADIUS, 4)).toBe(2);
+    expect(getRadialSliceIndex(-90, 0, RADIAL_INNER_RADIUS, 4)).toBe(3);
+
+    // 3 slices: top = 0, bottom-right = 1, bottom-left = 2
+    expect(getRadialSliceIndex(0, -90, RADIAL_INNER_RADIUS, 3)).toBe(0);
+    expect(getRadialSliceIndex(78, 45, RADIAL_INNER_RADIUS, 3)).toBe(1);
+    expect(getRadialSliceIndex(-78, 45, RADIAL_INNER_RADIUS, 3)).toBe(2);
+  });
+
   it('renders minimal visual indicator by default without caption box or polish bar', async () => {
     callRpcMock.mockImplementation(async (method: string) => {
       if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
@@ -158,6 +200,7 @@ describe('DictationHud detail modes & VoiceTypingWebPill', () => {
 
     expect(container.querySelector('#hud-dictation-minimal')).not.toBeNull();
     expect(container.querySelector('#hud-dictation-detailed')).toBeNull();
+    expect(container.querySelector('#hud-dictation-radial')).toBeNull();
     expect(container.querySelector('#hud-dictation-caption')).toBeNull();
     expect(container.querySelector('#hud-polish-style-bar')).toBeNull();
     expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Diktat läuft');
@@ -189,6 +232,154 @@ describe('DictationHud detail modes & VoiceTypingWebPill', () => {
     expect(container.querySelector('#hud-dictation-caption')).not.toBeNull();
     expect(container.querySelector('#hud-polish-style-bar')).not.toBeNull();
     expect(container.querySelector('#hud-dictation-engine')?.textContent).toBe('Cohere 2 (2B)');
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('renders Radial HUD defaulting to raw center, selects custom templates on click/hover, and shows Screen-Context badge', async () => {
+    let eventHandler: ((ev: { event: string; payload: unknown }) => void) | null = null;
+    subscribeBacktextEventsMock.mockImplementation(
+      (cb: (ev: { event: string; payload: unknown }) => void) => {
+        eventHandler = cb;
+        return () => {};
+      },
+    );
+
+    const customTemplates = [
+      ...DEFAULT_DICTATION_POLISH_TEMPLATES,
+      {
+        id: 'tpl_email',
+        name: 'E-Mail',
+        prompt: 'Formuliere als höfliche, knappe geschäftliche E-Mail.',
+      },
+    ];
+
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return {
+          ...BASE_AI_SETTINGS,
+          voice_typing_hud_detail: 'radial',
+          voice_typing_trigger_mode: 'toggle',
+          voice_typing_templates: customTemplates,
+        };
+      }
+      return { ok: true };
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector('#hud-dictation-radial')).not.toBeNull();
+    const centerBtn = container.querySelector<HTMLButtonElement>('#hud-radial-center');
+    expect(centerBtn?.getAttribute('aria-checked')).toBe('true');
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Transkribieren');
+    expect(container.querySelector('#hud-radial-slice-tpl_email')).not.toBeNull();
+    expect(container.querySelector('#hud-radial-context-badge')).toBeNull();
+
+    // Screen-Context dictation event surfaces Screen badge and switches default Center label to Kontext
+    act(() => {
+      eventHandler?.({
+        event: 'voice_typing_state_changed',
+        payload: {
+          active: true,
+          mode: 'system',
+          status: 'Kontext-Diktat · Linear',
+          text: null,
+          target_app: 'Linear',
+          with_screen_context: true,
+        },
+      });
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('#hud-radial-context-badge')?.textContent).toContain('Screen');
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Kontext');
+
+    // Toggle mode: clicking a template slice selects it via set_dictation_session_template
+    const emailSlice = container.querySelector<SVGGElement>('#hud-radial-slice-tpl_email');
+    await act(async () => {
+      emailSlice?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(callRpcMock).toHaveBeenCalledWith('set_dictation_session_template', {
+      templateId: 'tpl_email',
+    });
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('E-Mail');
+
+    // Clicking the already-selected slice again finishes & inserts
+    await act(async () => {
+      emailSlice?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(callRpcMock).toHaveBeenCalledWith('toggle_voice_typing', { mode: 'system' });
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('selects radial template on hover in Hold mode and resets to raw center on hover-back', async () => {
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') {
+        return { ...BASE_TELEMETRY, voice_typing_trigger_mode: 'hold' };
+      }
+      if (method === 'get_ai_settings') {
+        return {
+          ...BASE_AI_SETTINGS,
+          voice_typing_hud_detail: 'radial',
+          voice_typing_trigger_mode: 'hold',
+        };
+      }
+      return { ok: true };
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    const svg = container.querySelector<SVGSVGElement>('svg.dictation-radial-svg');
+    expect(svg).not.toBeNull();
+    // Mock SVG layout rect so clientX/clientY map 1:1 to 310x310 viewBox (center = 155, 155)
+    vi.spyOn(svg!, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 310,
+      bottom: 310,
+      width: 310,
+      height: 310,
+      toJSON: () => ({}),
+    });
+
+    // Move pointer into top slice (12 o'clock -> index 0 -> 'minimal')
+    await act(async () => {
+      svg!.dispatchEvent(
+        new MouseEvent('pointermove', { bubbles: true, clientX: 155, clientY: 60 }),
+      );
+    });
+    expect(callRpcMock).toHaveBeenCalledWith('set_dictation_session_template', {
+      templateId: 'minimal',
+    });
+
+    // Move pointer back into Center Hub -> resets to null (pure transcription)
+    await act(async () => {
+      svg!.dispatchEvent(
+        new MouseEvent('pointermove', { bubbles: true, clientX: 155, clientY: 155 }),
+      );
+    });
+    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
+      templateId: null,
+    });
 
     act(() => root.unmount());
     container.remove();
@@ -252,10 +443,11 @@ describe('DictationHud detail modes & VoiceTypingWebPill', () => {
   });
 });
 
-describe('SettingsView HUD detail selector & unified Hover Assistant shortcut picker', () => {
-  it('defaults HUD detail to minimal, persists detailed toggle, and configures Hover shortcut identically to Dictation', async () => {
-    const onSaveAiSettings = vi.fn(async () => {});
+describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish Template Manager', () => {
+  it('supports Minimal/Radial/Detailed HUD detail, configures Hover & Context-Dictation shortcuts, and manages custom polish templates', async () => {
+    const onSaveAiSettings = vi.fn<(settings: AiProviderSettings) => Promise<void>>(async () => {});
     const onSetGlobalShortcut = vi.fn(async (spec: string) => spec);
+    const onSetVoiceTypingContextShortcut = vi.fn(async (spec: string) => spec);
 
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -310,16 +502,18 @@ describe('SettingsView HUD detail selector & unified Hover Assistant shortcut pi
           onDownloadNemotronModel={async () => {}}
           onSetGlobalShortcut={onSetGlobalShortcut}
           onSetVoiceTypingShortcut={async (s: string) => s}
+          onSetVoiceTypingContextShortcut={onSetVoiceTypingContextShortcut}
           onSetVoiceTypingTriggerMode={async (m) => m}
           onToggleVoiceTyping={async () => {}}
+          onToggleContextVoiceTyping={async () => {}}
           onAddCalendarFeed={async () => {}}
           onDeleteCalendarFeed={async () => {}}
           onSyncCalendars={async () => {}}
           onOpenGranolaImport={vi.fn()}
           onToggleAutostart={async () => {}}
           onCheckUpdates={async () => ({
-            current_version: '1.8.8',
-            latest_version: '1.8.8',
+            current_version: '1.8.9',
+            latest_version: '1.8.9',
             update_available: false,
             release_url: '',
             release_notes: '',
@@ -342,11 +536,21 @@ describe('SettingsView HUD detail selector & unified Hover Assistant shortcut pi
       );
     });
 
-    // HUD detail segmented control defaults to Minimal and saves Detailed on click
+    // 1. HUD detail segmented control supports Minimal -> Radial -> Detailed
     const minimalBtn = container.querySelector<HTMLButtonElement>('#vt-hud-detail-minimal');
+    const radialBtn = container.querySelector<HTMLButtonElement>('#vt-hud-detail-radial');
     const detailedBtn = container.querySelector<HTMLButtonElement>('#vt-hud-detail-detailed');
     expect(minimalBtn?.getAttribute('aria-checked')).toBe('true');
+    expect(radialBtn?.getAttribute('aria-checked')).toBe('false');
     expect(detailedBtn?.getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => {
+      radialBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ voice_typing_hud_detail: 'radial' }),
+    );
+    expect(localStorage.getItem('backtext-hud-detail')).toBe('radial');
 
     await act(async () => {
       detailedBtn?.click();
@@ -356,23 +560,25 @@ describe('SettingsView HUD detail selector & unified Hover Assistant shortcut pi
     );
     expect(localStorage.getItem('backtext-hud-detail')).toBe('detailed');
 
-    // Hover Assistant shortcut picker matches Voice Typing picker: zero preset chips + live key recorder
+    // 2. Hover Assistant, Standard Dictation & Context-Dictation shortcut pickers all share the clean recorder UX
     const hoverPicker = container.querySelector('#hover-shortcut-picker');
     const vtPicker = container.querySelector('#vt-shortcut-picker');
+    const ctxPicker = container.querySelector('#vt-context-shortcut-picker');
     expect(hoverPicker).not.toBeNull();
     expect(vtPicker).not.toBeNull();
+    expect(ctxPicker).not.toBeNull();
     expect(hoverPicker?.querySelector('.shortcut-preset-row')).toBeNull();
     expect(vtPicker?.querySelector('.shortcut-preset-row')).toBeNull();
+    expect(ctxPicker?.querySelector('.shortcut-preset-row')).toBeNull();
 
+    // Record Hover shortcut
     const hoverRecordBtn = container.querySelector<HTMLButtonElement>(
       '#hover-shortcut-picker-record-btn',
     );
-    expect(hoverRecordBtn).not.toBeNull();
     act(() => {
       hoverRecordBtn?.click();
     });
     await flushMicrotasks();
-
     await act(async () => {
       window.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -385,10 +591,121 @@ describe('SettingsView HUD detail selector & unified Hover Assistant shortcut pi
         }),
       );
     });
-
     expect(onSetGlobalShortcut).toHaveBeenCalledWith('CommandOrControl+Shift+K');
+
+    // Record 2nd trigger (Screen-Context Dictation) shortcut & test Disable button
+    const ctxRecordBtn = container.querySelector<HTMLButtonElement>(
+      '#vt-context-shortcut-picker-record-btn',
+    );
+    act(() => {
+      ctxRecordBtn?.click();
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'c',
+          code: 'KeyC',
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(onSetVoiceTypingContextShortcut).toHaveBeenCalledWith('CommandOrControl+Shift+C');
+
+    const clearCtxBtn = container.querySelector<HTMLButtonElement>('#clear-vt-context-shortcut-btn');
+    await act(async () => {
+      clearCtxBtn?.click();
+    });
+    expect(onSetVoiceTypingContextShortcut).toHaveBeenCalledWith('');
+
+    // 3. Switch to AI Polish sub-tab and verify full multi-template CRUD (Add, Edit, Delete, Reset)
+    const polishTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish');
+    act(() => {
+      polishTabBtn?.click();
+    });
+    expect(container.querySelector('#vt-polish-templates-section')).not.toBeNull();
+
+    // Create a new template
+    const addTplBtn = container.querySelector<HTMLButtonElement>('#add-vt-template-btn');
+    act(() => {
+      addTplBtn?.click();
+    });
+    const newNameInput = container.querySelector<HTMLInputElement>('#new-vt-template-name');
+    const newPromptInput = container.querySelector<HTMLTextAreaElement>('#new-vt-template-prompt');
+    const newForm = container.querySelector<HTMLFormElement>('#new-vt-template-form');
+    expect(newNameInput).not.toBeNull();
+    expect(newPromptInput).not.toBeNull();
+    act(() => {
+      setFieldValue(newNameInput!, 'E-Mail');
+      setFieldValue(newPromptInput!, 'Formuliere eine kurze, höfliche E-Mail.');
+    });
+    await act(async () => {
+      newForm?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice_typing_templates: expect.arrayContaining([
+          expect.objectContaining({
+            name: 'E-Mail',
+            prompt: 'Formuliere eine kurze, höfliche E-Mail.',
+          }),
+        ]),
+      }),
+    );
+
+    // Edit an existing template
+    const editCleanBtn = container.querySelector<HTMLButtonElement>('#edit-vt-template-clean');
+    act(() => {
+      editCleanBtn?.click();
+    });
+    const editNameInput = container.querySelector<HTMLInputElement>('#edit-vt-template-name');
+    const editPromptInput = container.querySelector<HTMLTextAreaElement>('#edit-vt-template-prompt');
+    act(() => {
+      setFieldValue(editNameInput!, 'Präzise');
+      setFieldValue(editPromptInput!, 'Straffe den Text auf das Wesentliche.');
+    });
+    const saveEditBtn = container.querySelector<HTMLButtonElement>('#save-edit-vt-template-btn');
+    await act(async () => {
+      saveEditBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice_typing_templates: expect.arrayContaining([
+          expect.objectContaining({
+            id: 'clean',
+            name: 'Präzise',
+            prompt: 'Straffe den Text auf das Wesentliche.',
+          }),
+        ]),
+      }),
+    );
+
+    // Delete a template
+    const deleteBulletsBtn = container.querySelector<HTMLButtonElement>(
+      '#delete-vt-template-bullets',
+    );
+    await act(async () => {
+      deleteBulletsBtn?.click();
+    });
+    const lastAfterDelete = onSaveAiSettings.mock.calls.at(-1)?.[0] as AiProviderSettings;
+    expect(lastAfterDelete.voice_typing_templates?.some((t) => t.id === 'bullets')).toBe(false);
+
+    // Reset back to default templates (Minimal, Klar, Stichpunkte)
+    const resetBtn = container.querySelector<HTMLButtonElement>('#reset-vt-templates-btn');
+    await act(async () => {
+      resetBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice_typing_templates: DEFAULT_DICTATION_POLISH_TEMPLATES,
+      }),
+    );
 
     act(() => root.unmount());
     container.remove();
   });
 });
+
