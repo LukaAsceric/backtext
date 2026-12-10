@@ -479,12 +479,49 @@ impl AppController {
             .sensors
             .capture_meeting_screenshot_ocr(true, preferred_app)
             .await?;
-        if !shot.ok
-            || shot.dhash_u64 == 0
-            || (shot.image_data_url.is_none() && shot.ocr_text.trim().len() < 6)
-        {
+        if !shot.ok || (shot.image_data_url.is_none() && shot.ocr_text.trim().len() < 6) {
+            tracing::debug!(
+                "Live meeting screen capture skipped (meeting_id={meeting_id}, ok={}, has_img={}, ocr_len={})",
+                shot.ok,
+                shot.image_data_url.is_some(),
+                shot.ocr_text.trim().len()
+            );
             return Ok(false);
         }
+        // Uniform single-color slides can legitimately compute dHash == 0; derive a deterministic
+        // non-zero fallback hash from OCR/title/image length so valid frames are never silently dropped.
+        let effective_dhash = if shot.dhash_u64 != 0 {
+            shot.dhash_u64
+        } else {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in shot
+                .ocr_text
+                .as_bytes()
+                .iter()
+                .chain(shot.window_title.as_deref().unwrap_or("").as_bytes())
+                .chain(
+                    shot.image_data_url
+                        .as_deref()
+                        .unwrap_or("")
+                        .as_bytes()
+                        .iter()
+                        .take(512),
+                )
+            {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            if h == 0 {
+                1
+            } else {
+                h
+            }
+        };
+        let effective_dhash_hex = if shot.dhash_u64 != 0 {
+            shot.dhash_hex
+        } else {
+            format!("{effective_dhash:016x}")
+        };
 
         let elapsed_ms = {
             let mut sessions = self.live_sessions.lock();
@@ -503,7 +540,7 @@ impl AppController {
             let real_elapsed_ms = rt.session_offset_ms.saturating_add(wall_ms);
             if !force
                 && !rt.screenshare_dedup.should_capture_periodic_frame(
-                    shot.dhash_u64,
+                    effective_dhash,
                     real_elapsed_ms,
                     6_000,
                 )
@@ -570,7 +607,7 @@ impl AppController {
             meeting_id: meeting_id.to_string(),
             captured_at_ms: elapsed_ms,
             presenter_name: Some(source_label),
-            dhash_hex: shot.dhash_hex,
+            dhash_hex: effective_dhash_hex,
             image_data_url: shot.image_data_url,
             ocr_text: shot.ocr_text,
             slide_title,

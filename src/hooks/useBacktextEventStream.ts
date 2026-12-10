@@ -116,7 +116,10 @@ export function useBacktextEventStream({
               : [...prev.transcript, seg],
           };
         });
-      } else if (ev.event === 'screenshare_captured') {
+      } else if (
+        ev.event === 'screen_share_captured' ||
+        ev.event === 'screenshare_captured'
+      ) {
         const frame = ev.payload as ScreenShareFrame;
         setSelectedMeeting((prev) => {
           if (!prev || prev.meeting.id !== frame.meeting_id) return prev;
@@ -130,6 +133,18 @@ export function useBacktextEventStream({
             screenshares: [...prev.screenshares, frame],
           };
         });
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                meetings: prev.meetings.map((m) =>
+                  m.id === frame.meeting_id
+                    ? { ...m, screenshare_count: m.screenshare_count + 1 }
+                    : m,
+                ),
+              }
+            : prev,
+        );
       } else if (ev.event === 'participant_updated') {
         const p = ev.payload as { meeting_id: string; participant: MeetingParticipant };
         setSelectedMeeting((prev) => {

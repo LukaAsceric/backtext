@@ -995,4 +995,47 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
         "Blocked Privacy Shield app must return None screen context"
     );
     ctrl.cancel_dictation().await.unwrap();
+
+    // 6. Live meeting screen capture saves frames (even with uniform-background dhash_u64 == 0)
+    // and serializes BacktextEvent::ScreenShareCaptured as `screen_share_captured`.
+    *mock_sensors.shot.lock() = WindowScreenshotOcr {
+        ok: true,
+        app_name: Some("Microsoft Teams".into()),
+        window_title: Some("Q4 Roadmap Review".into()),
+        ocr_text: "Q4 Architecture Milestones\nSlide 1".into(),
+        dhash_hex: "0000000000000000".into(),
+        dhash_u64: 0,
+        image_data_url: Some("data:image/jpeg;base64,c2xpZGUx".into()),
+    };
+    let live = ctrl
+        .start_live_meeting(
+            None,
+            Some("Screen Capture Test".into()),
+            Some("Microsoft Teams".into()),
+        )
+        .unwrap();
+    let mut ev_rx = ctrl.events.subscribe();
+    let captured = ctrl
+        .capture_live_screenshare_if_changed(&live.meeting.id, Some("Microsoft Teams"), false)
+        .await
+        .unwrap();
+    assert!(
+        captured,
+        "Expected live meeting screen capture to persist slide"
+    );
+    let detail = ctrl
+        .storage
+        .get_meeting_detail(&live.meeting.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.screenshares.len(), 1);
+    assert_eq!(
+        detail.screenshares[0].slide_title,
+        "Q4 Architecture Milestones"
+    );
+    assert_ne!(detail.screenshares[0].dhash_hex, "0000000000000000");
+
+    let sc_ev = ev_rx.recv().await.unwrap();
+    let serialized = serde_json::to_value(&sc_ev).unwrap();
+    assert_eq!(serialized["event"], "screen_share_captured");
 }

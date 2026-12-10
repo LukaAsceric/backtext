@@ -446,6 +446,11 @@ jobs:
           echo "=== Verifying signed helper binaries execute cleanly ==="
           "$APP_DIR/Contents/MacOS/crispasr" --list-backends | grep -q "cohere_v2"
           "$APP_DIR/Contents/MacOS/backtext-macos-sensor" permissions >/dev/null
+          CAPTURE_OUT="$("$APP_DIR/Contents/MacOS/backtext-macos-sensor" capture-window-ocr --meeting)"
+          if ! printf '%s' "$CAPTURE_OUT" | grep -q '"ok":'; then
+            echo "::error::Signed backtext-macos-sensor capture-window-ocr failed smoke check. Output: $CAPTURE_OUT"
+            exit 1
+          fi
           MCP_INIT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}' \
             | CI=true "$APP_DIR/Contents/MacOS/backtext-mcp" --db "$MCP_SMOKE_DB")"
           if ! printf '%s' "$MCP_INIT" | grep -q '"serverInfo"'; then

@@ -2305,7 +2305,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           type="button"
                           className="mini-btn active-choice"
-                          onClick={() => onRequestPermission('screen_capture')}
+                          onClick={() => onRequestPermission('screen')}
                         >
                           {lang === 'de' ? 'Freigeben' : 'Grant'}
                         </button>

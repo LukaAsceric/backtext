@@ -13,6 +13,9 @@ swiftc -O \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
+  -framework CoreImage \
+  -framework CoreVideo \
+  -framework ImageIO \
   -framework CoreAudio \
   -framework CoreMedia \
   -framework AVFoundation \

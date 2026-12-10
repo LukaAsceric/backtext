@@ -612,7 +612,7 @@ export type BacktextRealtimeEvent =
   | { event: 'capture_status_changed'; payload: CaptureStatus }
   | { event: 'recording_audio_level'; payload: RecordingAudioLevel }
   | { event: 'transcript_segment_added'; payload: TranscriptSegment }
-  | { event: 'screenshare_captured'; payload: ScreenShareFrame }
+  | { event: 'screen_share_captured'; payload: ScreenShareFrame }
   | {
       event: 'participant_updated';
       payload: { meeting_id: string; participant: MeetingParticipant };
