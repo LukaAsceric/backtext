@@ -1323,12 +1323,17 @@ pub fn run() {
                 daemon_loop::spawn_background_daemon(daemon_ctrl);
             });
 
-            // Spawn embedded Streamable HTTP MCP & SSE server on localhost:39421
-            let mcp_port = setup_controller
-                .storage
-                .get_mcp_policy()
-                .map(|p| p.http_port)
-                .unwrap_or(39421);
+            // Spawn embedded Streamable HTTP MCP & SSE server on localhost:39421 (or BACKTEXT_PORT)
+            let mcp_port = std::env::var("BACKTEXT_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or_else(|| {
+                    setup_controller
+                        .storage
+                        .get_mcp_policy()
+                        .map(|p| p.http_port)
+                        .unwrap_or(39421)
+                });
             let server_ctrl = setup_controller.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(err) =
