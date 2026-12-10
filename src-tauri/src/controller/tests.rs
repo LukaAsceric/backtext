@@ -1039,3 +1039,91 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
     let serialized = serde_json::to_value(&sc_ev).unwrap();
     assert_eq!(serialized["event"], "screen_share_captured");
 }
+
+#[tokio::test]
+async fn radial_hud_pagination_cap_6_and_wheel_selection_preservation() {
+    use super::dictation::{radial_page_slice, MAX_RADIAL_SLICES};
+    use backtext_ai::DictationPolishOverride;
+
+    assert_eq!(MAX_RADIAL_SLICES, 6);
+
+    let tmp_dir = TempDirGuard::new("backtext_radial_page");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let templates: Vec<DictationPolishTemplate> = (1..=8)
+        .map(|i| DictationPolishTemplate {
+            id: format!("tpl_{i}"),
+            name: format!("Template {i}"),
+            prompt: format!("Prompt {i}"),
+        })
+        .collect();
+
+    assert_eq!(radial_page_slice(&templates, 0).len(), 6);
+    assert_eq!(radial_page_slice(&templates, 0)[0].id, "tpl_1");
+    assert_eq!(radial_page_slice(&templates, 1).len(), 2);
+    assert_eq!(radial_page_slice(&templates, 1)[0].id, "tpl_7");
+    assert_eq!(radial_page_slice(&templates, 1)[1].id, "tpl_8");
+    // Wraps safely modulo total pages
+    assert_eq!(radial_page_slice(&templates, 2)[0].id, "tpl_1");
+
+    let mut ai_cfg = ctrl.storage.get_ai_settings().unwrap();
+    ai_cfg.voice_typing_hud_detail = "radial".into();
+    ai_cfg.voice_typing_templates = templates;
+    ctrl.storage.save_ai_settings(&ai_cfg).unwrap();
+
+    ctrl.start_dictation_with_options("system", false)
+        .await
+        .unwrap();
+
+    // Scroll to Page 2 (page = 1) via pageOnly RPC without overwriting selection
+    let page_res = ctrl
+        .dispatch_rpc(
+            "set_dictation_session_template",
+            serde_json::json!({ "templateId": null, "page": 1, "pageOnly": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_res["ok"], true);
+
+    // Hold release at 12 o'clock on Page 2 must select tpl_7 (index 0 of Page 2), not tpl_1!
+    ctrl.apply_radial_cursor_selection_if_active(0.0, -90.0, 52.0);
+    assert_eq!(
+        ctrl.active_dictation
+            .lock()
+            .as_ref()
+            .unwrap()
+            .session_polish_override,
+        Some(DictationPolishOverride::TemplateId("tpl_7".into()))
+    );
+
+    // Single-page wheel selection (source="wheel") must be preserved when Hold releases near Center
+    let wheel_res = ctrl
+        .dispatch_rpc(
+            "set_dictation_session_template",
+            serde_json::json!({ "templateId": "tpl_3", "page": 0, "source": "wheel" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wheel_res["ok"], true);
+    ctrl.apply_radial_cursor_selection_if_active(4.0, 4.0, 52.0);
+    assert_eq!(
+        ctrl.active_dictation
+            .lock()
+            .as_ref()
+            .unwrap()
+            .session_polish_override,
+        Some(DictationPolishOverride::TemplateId("tpl_3".into()))
+    );
+
+    // Moving cursor out onto a slice after wheel selection overrides cleanly
+    ctrl.apply_radial_cursor_selection_if_active(0.0, -95.0, 52.0);
+    assert_eq!(
+        ctrl.active_dictation
+            .lock()
+            .as_ref()
+            .unwrap()
+            .session_polish_override,
+        Some(DictationPolishOverride::TemplateId("tpl_1".into()))
+    );
+
+    ctrl.cancel_dictation().await.unwrap();
+}

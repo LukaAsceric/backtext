@@ -1,13 +1,40 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlignLeft,
+  CheckCircle2,
+  Code2,
+  Feather,
+  Globe,
+  List,
+  Loader2,
+  Mail,
+  MessageSquare,
+  ScanEye,
+  Sparkles,
+  Wand2,
+  X,
+} from 'lucide-react';
 import type { DictationPolishTemplate, VoiceTypingStatePayload } from '../types';
 
-export const MAX_RADIAL_SLICES = 8;
-export const RADIAL_VIEWBOX_SIZE = 310;
+/** Maximum number of user-configured polish templates rendered per Radial HUD ring page. */
+export const MAX_RADIAL_SLICES = 6;
+export const RADIAL_VIEWBOX_SIZE = 340;
 export const RADIAL_CENTER = RADIAL_VIEWBOX_SIZE / 2;
-export const RADIAL_INNER_RADIUS = 48;
-export const RADIAL_OUTER_RADIUS = 120;
-export const RADIAL_OUTER_RADIUS_ACTIVE = 128;
+/** Center Hub deadzone radius for hit testing (mirrors `src-tauri/src/lib.rs`). */
+export const RADIAL_INNER_RADIUS = 52;
+/** Inner arc radius — leaves a crisp translucent gap around the 92px Center Hub. */
+export const RADIAL_ARC_INNER_RADIUS = 57;
+/** Outer arc radius — leaves generous clearance inside 340×340 for +8px GPU hover lift & shadows. */
+export const RADIAL_OUTER_RADIUS = 132;
+export const RADIAL_COMPASS_RADIUS = 51;
+export const RADIAL_CORNER_RADIUS = 12;
+
+const WHEEL_STEP_THRESHOLD = 36;
+const WHEEL_IDLE_RESET_MS = 220;
+const WHEEL_COOLDOWN_PAGED_MS = 200;
+const WHEEL_COOLDOWN_SELECT_MS = 140;
+const POINTER_WAKE_DISTANCE_PX = 6;
 
 export const DEFAULT_DICTATION_POLISH_TEMPLATES: readonly DictationPolishTemplate[] = [
   {
@@ -30,9 +57,14 @@ export const DEFAULT_DICTATION_POLISH_TEMPLATES: readonly DictationPolishTemplat
   },
 ];
 
+export interface RadialSelectMeta {
+  source?: 'pointer' | 'click' | 'wheel';
+  page?: number;
+}
+
 /**
  * Computes the 0-based radial ring slice index for pointer offset `(dx, dy)` relative to the
- * donut center (`+x` right, `+y` down), returning `null` inside `innerRadius` (Center Hub).
+ * ring center (`+x` right, `+y` down), returning `null` inside `innerRadius` (Center Hub).
  * Slice `0` is centered at 12 o'clock (top) and subsequent slices proceed clockwise.
  * Mirrors `radial_slice_index_for_delta` in `src-tauri/src/controller/dictation.rs`.
  */
@@ -52,6 +84,48 @@ export function getRadialSliceIndex(
   return Math.floor(shifted / step) % sliceCount;
 }
 
+/**
+ * Slices `templates` into pages of at most `MAX_RADIAL_SLICES` (6) items.
+ * Mirrors `radial_page_slice` in `src-tauri/src/controller/dictation.rs`.
+ */
+export function getRadialPageTemplates(
+  templates: readonly DictationPolishTemplate[],
+  page: number,
+): {
+  pageTemplates: readonly DictationPolishTemplate[];
+  safePage: number;
+  totalPages: number;
+} {
+  if (templates.length === 0) {
+    return { pageTemplates: [], safePage: 0, totalPages: 1 };
+  }
+  const totalPages = Math.max(1, Math.ceil(templates.length / MAX_RADIAL_SLICES));
+  const safePage = ((page % totalPages) + totalPages) % totalPages;
+  const start = safePage * MAX_RADIAL_SLICES;
+  return {
+    pageTemplates: templates.slice(start, start + MAX_RADIAL_SLICES),
+    safePage,
+    totalPages,
+  };
+}
+
+/**
+ * Cycles the single-page scroll-wheel selection across `[null (Center/Raw), ...templates]`.
+ * Positive `direction` steps clockwise; negative `direction` steps counter-clockwise.
+ */
+export function getNextWheelSelectionId(
+  currentId: string | null,
+  pageTemplates: readonly DictationPolishTemplate[],
+  direction: 1 | -1,
+): string | null {
+  if (pageTemplates.length === 0) return null;
+  const cycle: Array<string | null> = [null, ...pageTemplates.map((t) => t.id)];
+  const currentIdx = cycle.indexOf(currentId);
+  const safeIdx = currentIdx === -1 ? 0 : currentIdx;
+  const nextIdx = (safeIdx + direction + cycle.length) % cycle.length;
+  return cycle[nextIdx];
+}
+
 function polarToCartesian(
   cx: number,
   cy: number,
@@ -64,13 +138,18 @@ function polarToCartesian(
   };
 }
 
-function describeDonutSlicePath(
+/**
+ * Generates a C¹-smooth rounded annular sector path using quadratic Bezier corners through
+ * the true geometric intersections, ensuring silky squircle corners at every slice count.
+ */
+export function describeRoundedArcPath(
   cx: number,
   cy: number,
   rInner: number,
   rOuter: number,
   startFromTopRad: number,
   endFromTopRad: number,
+  cornerRadius: number = RADIAL_CORNER_RADIUS,
 ): string {
   const sweep = endFromTopRad - startFromTopRad;
   if (sweep >= Math.PI * 1.999) {
@@ -86,19 +165,51 @@ function describeDonutSlicePath(
     ].join(' ');
   }
 
-  const p1 = polarToCartesian(cx, cy, rOuter, startFromTopRad);
-  const p2 = polarToCartesian(cx, cy, rOuter, endFromTopRad);
-  const p3 = polarToCartesian(cx, cy, rInner, endFromTopRad);
-  const p4 = polarToCartesian(cx, cy, rInner, startFromTopRad);
-  const largeArc = sweep > Math.PI ? 1 : 0;
+  const cr = Math.min(cornerRadius, (rOuter - rInner) * 0.42);
+  const dOut = Math.min(cr / rOuter, sweep * 0.34);
+  const dIn = Math.min(cr / rInner, sweep * 0.34);
+
+  const oS = polarToCartesian(cx, cy, rOuter, startFromTopRad + dOut);
+  const oE = polarToCartesian(cx, cy, rOuter, endFromTopRad - dOut);
+  const cOE = polarToCartesian(cx, cy, rOuter, endFromTopRad);
+  const rET = polarToCartesian(cx, cy, rOuter - cr, endFromTopRad);
+  const rEB = polarToCartesian(cx, cy, rInner + cr, endFromTopRad);
+  const cIE = polarToCartesian(cx, cy, rInner, endFromTopRad);
+  const iE = polarToCartesian(cx, cy, rInner, endFromTopRad - dIn);
+  const iS = polarToCartesian(cx, cy, rInner, startFromTopRad + dIn);
+  const cIS = polarToCartesian(cx, cy, rInner, startFromTopRad);
+  const rSB = polarToCartesian(cx, cy, rInner + cr, startFromTopRad);
+  const rST = polarToCartesian(cx, cy, rOuter - cr, startFromTopRad);
+  const cOS = polarToCartesian(cx, cy, rOuter, startFromTopRad);
+
+  const largeOut = endFromTopRad - startFromTopRad - 2 * dOut > Math.PI ? 1 : 0;
+  const largeIn = endFromTopRad - startFromTopRad - 2 * dIn > Math.PI ? 1 : 0;
 
   return [
-    `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`,
-    `A ${rOuter} ${rOuter} 0 ${largeArc} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`,
-    `L ${p3.x.toFixed(2)} ${p3.y.toFixed(2)}`,
-    `A ${rInner} ${rInner} 0 ${largeArc} 0 ${p4.x.toFixed(2)} ${p4.y.toFixed(2)}`,
+    `M ${oS.x.toFixed(2)} ${oS.y.toFixed(2)}`,
+    `A ${rOuter} ${rOuter} 0 ${largeOut} 1 ${oE.x.toFixed(2)} ${oE.y.toFixed(2)}`,
+    `Q ${cOE.x.toFixed(2)} ${cOE.y.toFixed(2)} ${rET.x.toFixed(2)} ${rET.y.toFixed(2)}`,
+    `L ${rEB.x.toFixed(2)} ${rEB.y.toFixed(2)}`,
+    `Q ${cIE.x.toFixed(2)} ${cIE.y.toFixed(2)} ${iE.x.toFixed(2)} ${iE.y.toFixed(2)}`,
+    `A ${rInner} ${rInner} 0 ${largeIn} 0 ${iS.x.toFixed(2)} ${iS.y.toFixed(2)}`,
+    `Q ${cIS.x.toFixed(2)} ${cIS.y.toFixed(2)} ${rSB.x.toFixed(2)} ${rSB.y.toFixed(2)}`,
+    `L ${rST.x.toFixed(2)} ${rST.y.toFixed(2)}`,
+    `Q ${cOS.x.toFixed(2)} ${cOS.y.toFixed(2)} ${oS.x.toFixed(2)} ${oS.y.toFixed(2)}`,
     'Z',
   ].join(' ');
+}
+
+function describeArcStroke(
+  cx: number,
+  cy: number,
+  radius: number,
+  startFromTopRad: number,
+  endFromTopRad: number,
+): string {
+  const s = polarToCartesian(cx, cy, radius, startFromTopRad);
+  const e = polarToCartesian(cx, cy, radius, endFromTopRad);
+  const large = endFromTopRad - startFromTopRad > Math.PI ? 1 : 0;
+  return `M ${s.x.toFixed(2)} ${s.y.toFixed(2)} A ${radius} ${radius} 0 ${large} 1 ${e.x.toFixed(2)} ${e.y.toFixed(2)}`;
 }
 
 function truncateSliceLabel(name: string, maxChars: number): string {
@@ -107,23 +218,113 @@ function truncateSliceLabel(name: string, maxChars: number): string {
   return `${trimmed.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
+type TemplateIconKind =
+  | 'feather'
+  | 'sparkle'
+  | 'list'
+  | 'mail'
+  | 'chat'
+  | 'globe'
+  | 'code'
+  | 'summary'
+  | 'wand';
+
+function pickTemplateIconKind(tpl: DictationPolishTemplate): TemplateIconKind {
+  const hay = `${tpl.id} ${tpl.name} ${tpl.prompt}`.toLowerCase();
+  if (tpl.id === 'minimal' || hay.includes('minimal') || hay.includes('rechtschreib')) {
+    return 'feather';
+  }
+  if (
+    tpl.id === 'bullets' ||
+    hay.includes('stichpunkt') ||
+    hay.includes('bullet') ||
+    hay.includes('liste') ||
+    hay.includes('todo') ||
+    hay.includes('aufgabe')
+  ) {
+    return 'list';
+  }
+  if (hay.includes('mail') || hay.includes('brief') || hay.includes('betreff')) {
+    return 'mail';
+  }
+  if (hay.includes('slack') || hay.includes('chat') || hay.includes('teams') || hay.includes('nachricht')) {
+    return 'chat';
+  }
+  if (
+    hay.includes('englisch') ||
+    hay.includes('english') ||
+    hay.includes('übersetz') ||
+    hay.includes('translat') ||
+    hay.includes('sprache')
+  ) {
+    return 'globe';
+  }
+  if (
+    hay.includes('code') ||
+    hay.includes('tech') ||
+    hay.includes('commit') ||
+    hay.includes('bug') ||
+    hay.includes('dev')
+  ) {
+    return 'code';
+  }
+  if (hay.includes('zusammenfass') || hay.includes('summary') || hay.includes('tldr') || hay.includes('kurz')) {
+    return 'summary';
+  }
+  if (tpl.id === 'clean' || hay.includes('klar') || hay.includes('professionell') || hay.includes('glätt')) {
+    return 'sparkle';
+  }
+  return 'wand';
+}
+
+function renderTemplateIcon(kind: TemplateIconKind, size: number, className?: string): React.ReactNode {
+  switch (kind) {
+    case 'feather':
+      return <Feather size={size} className={className} aria-hidden="true" />;
+    case 'list':
+      return <List size={size} className={className} aria-hidden="true" />;
+    case 'mail':
+      return <Mail size={size} className={className} aria-hidden="true" />;
+    case 'chat':
+      return <MessageSquare size={size} className={className} aria-hidden="true" />;
+    case 'globe':
+      return <Globe size={size} className={className} aria-hidden="true" />;
+    case 'code':
+      return <Code2 size={size} className={className} aria-hidden="true" />;
+    case 'summary':
+      return <AlignLeft size={size} className={className} aria-hidden="true" />;
+    case 'sparkle':
+      return <Sparkles size={size} className={className} aria-hidden="true" />;
+    default:
+      return <Wand2 size={size} className={className} aria-hidden="true" />;
+  }
+}
+
 export interface RadialDictationHudProps {
   state: VoiceTypingStatePayload;
   templates: readonly DictationPolishTemplate[];
   selectedTemplateId: string | null;
   triggerMode: 'toggle' | 'hold';
   busyAction?: boolean;
-  onSelectTemplate: (templateId: string | null) => void;
+  /** Optional counter incremented on each fresh dictation session to replay the entrance bloom. */
+  sessionKey?: number;
+  onSelectTemplate: (templateId: string | null, meta?: RadialSelectMeta) => void;
+  onPageChange?: (page: number) => void;
   onInsert: () => void;
   onCancel: () => void;
 }
 
+type VisualPhase = 'entering' | 'active' | 'processing' | 'done' | 'cancelled' | 'error' | 'exiting';
+
 /**
- * Circular Donut / Pie-Menu Dictation HUD spawned centered under the cursor.
+ * Tactile Frosted Ring Dictation HUD (`340 × 340`) spawned centered under the cursor.
  * - Center Hub (default): pure transcription (`selectedTemplateId === null`) or screen-context mode.
- * - Ring Slices: all user-configured polish templates (up to 8 visible slices).
- * - Hold mode: hovering a slice immediately selects it so releasing the trigger key applies it.
- * - Toggle mode: clicking a slice selects it; clicking Center or the already-selected slice finishes & inserts.
+ * - Outer Ring: up to 6 C¹-rounded frosted arc capsules per page with GPU hover lift and a 60fps
+ *   magnetic compass indicator hugging the center hub.
+ * - Scroll wheel:
+ *   - When `templates.length > 6`: flips cleanly between ring pages (with subtle page dots).
+ *   - When `templates.length <= 6`: cycles selection directly across Center & templates.
+ * - Entrance, Hover, Selection (ripple + confirmation), and Exit (retract + blur dissolve) animations.
  */
 export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   state,
@@ -131,13 +332,47 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   selectedTemplateId,
   triggerMode,
   busyAction = false,
+  sessionKey = 0,
   onSelectTemplate,
+  onPageChange,
   onInsert,
   onCancel,
 }) => {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState<number>(0);
+  const [pageBloomKey, setPageBloomKey] = useState<number>(0);
+  const [visualPhase, setVisualPhase] = useState<VisualPhase>('active');
+  const [pulseState, setPulseState] = useState<{ key: number; tone: 'accent' | 'sage' } | null>(null);
+
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const visibleTemplates = useMemo(() => templates.slice(0, MAX_RADIAL_SLICES), [templates]);
+  const compassPathRef = useRef<SVGPathElement | null>(null);
+
+  // Continuous 60fps compass angle refs (avoids React re-renders during pointer sweeps)
+  const compassCurrentRef = useRef<number>(0);
+  const compassTargetRef = useRef<number | null>(null);
+  const compassInitializedRef = useRef<boolean>(false);
+
+  // Scroll-wheel accumulator & anti-jitter pointer refs
+  const wheelAccumRef = useRef<number>(0);
+  const wheelLastEventAtRef = useRef<number>(0);
+  const wheelCooldownUntilRef = useRef<number>(0);
+  const lastClientPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastPointerDeltaRef = useRef<{ dx: number; dy: number } | null>(null);
+  const wheelLockClientPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  const { pageTemplates, safePage, totalPages } = useMemo(
+    () => getRadialPageTemplates(templates, currentPage),
+    [templates, currentPage],
+  );
+  const isPaginated = totalPages > 1;
+
+  // Keep currentPage clamped if templates shrink dynamically
+  useEffect(() => {
+    if (safePage !== currentPage) {
+      setCurrentPage(safePage);
+    }
+  }, [safePage, currentPage]);
 
   const isProcessing = !state.active && state.status.includes('Transkribiert');
   const isCancelled = !state.active && state.status === 'Abgebrochen';
@@ -148,6 +383,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     (state.status.startsWith('STT-Fehler') ||
       state.status.includes('Keine Sprache') ||
       state.status.includes('Fehler'));
+  const isDone = !state.active && !isProcessing && !isCancelled && !isError;
 
   const stateClass = state.active
     ? 'recording'
@@ -162,66 +398,314 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   const withScreenContext = Boolean(state.with_screen_context);
 
   const selectedTemplate = useMemo(
-    () => visibleTemplates.find((t) => t.id === selectedTemplateId) ?? null,
-    [visibleTemplates, selectedTemplateId],
+    () => templates.find((t) => t.id === selectedTemplateId) ?? null,
+    [templates, selectedTemplateId],
   );
 
+  const hoveredTemplate = useMemo(
+    () => pageTemplates.find((t) => t.id === hoveredId) ?? null,
+    [pageTemplates, hoveredId],
+  );
+
+  const activeFocusTemplate = selectedTemplate ?? (state.active ? hoveredTemplate : null);
+
+  // Reset page & replay Entrance bloom on each fresh dictation session
+  const prevActiveRef = useRef<boolean>(state.active);
+  const prevSessionKeyRef = useRef<number>(sessionKey);
+  useEffect(() => {
+    const justStarted =
+      (state.active && !prevActiveRef.current) ||
+      (state.active && sessionKey !== prevSessionKeyRef.current);
+    prevActiveRef.current = state.active;
+    prevSessionKeyRef.current = sessionKey;
+
+    if (justStarted) {
+      setCurrentPage(0);
+      setHoveredId(null);
+      setPulseState(null);
+      wheelLockClientPosRef.current = null;
+      wheelAccumRef.current = 0;
+      compassInitializedRef.current = false;
+      compassTargetRef.current = null;
+      setVisualPhase('entering');
+      const activeTimer = window.setTimeout(() => {
+        setVisualPhase((curr) => (curr === 'entering' ? 'active' : curr));
+      }, 280);
+      return () => window.clearTimeout(activeTimer);
+    }
+    return undefined;
+  }, [state.active, sessionKey]);
+
+  // Orchestrate Selection ripple, Done confirmation, and graceful Exit dissolve before window hides
+  useEffect(() => {
+    if (state.active) {
+      setVisualPhase((curr) => (curr === 'entering' ? curr : 'active'));
+      return undefined;
+    }
+    if (isProcessing) {
+      setVisualPhase('processing');
+      setPulseState((prev) => ({ key: (prev?.key ?? 0) + 1, tone: 'accent' }));
+      return undefined;
+    }
+    if (isCancelled) {
+      setVisualPhase('exiting');
+      return undefined;
+    }
+    if (isError) {
+      setVisualPhase('error');
+      const exitTimer = window.setTimeout(() => setVisualPhase('exiting'), 760);
+      return () => window.clearTimeout(exitTimer);
+    }
+    // Completed ("Eingefügt" / "Fertig")
+    setVisualPhase('done');
+    setPulseState((prev) => ({ key: (prev?.key ?? 0) + 1, tone: 'sage' }));
+    const exitTimer = window.setTimeout(() => setVisualPhase('exiting'), 760);
+    return () => window.clearTimeout(exitTimer);
+  }, [state.active, isProcessing, isCancelled, isError, isDone]);
+
   const sliceGeometry = useMemo(() => {
-    const count = visibleTemplates.length;
+    const count = pageTemplates.length;
     if (count === 0) return [];
     const tau = Math.PI * 2;
     const step = tau / count;
-    const pad = count > 1 ? 0.036 : 0;
-    const labelRadius = count >= 6 ? 86 : 84;
-    const maxChars = count >= 7 ? 10 : count >= 5 ? 12 : 14;
+    const pad = count > 1 ? (count >= 6 ? 0.042 : 0.048) : 0;
+    const maxChars = count >= 6 ? 11 : count >= 5 ? 12 : 14;
+    const centroidRadius = (RADIAL_ARC_INNER_RADIUS + RADIAL_OUTER_RADIUS) / 2;
 
-    return visibleTemplates.map((tpl, idx) => {
+    return pageTemplates.map((tpl, idx) => {
       const centerAngle = idx * step;
       const startAngle = centerAngle - step / 2 + pad;
       const endAngle = centerAngle + step / 2 - pad;
-      const labelPos = polarToCartesian(RADIAL_CENTER, RADIAL_CENTER, labelRadius, centerAngle);
-      return {
-        tpl,
+      const centroid = polarToCartesian(RADIAL_CENTER, RADIAL_CENTER, centroidRadius, centerAngle);
+      const ux = Math.sin(centerAngle);
+      const uy = -Math.cos(centerAngle);
+      const d = describeRoundedArcPath(
+        RADIAL_CENTER,
+        RADIAL_CENTER,
+        RADIAL_ARC_INNER_RADIUS,
+        RADIAL_OUTER_RADIUS,
         startAngle,
         endAngle,
-        labelPos,
+        RADIAL_CORNER_RADIUS,
+      );
+      return {
+        tpl,
+        idx,
+        centerAngle,
+        ux,
+        uy,
+        d,
+        iconX: centroid.x - 7,
+        iconY: centroid.y - 16,
+        labelX: centroid.x,
+        labelY: centroid.y + 9,
+        iconKind: pickTemplateIconKind(tpl),
         shortName: truncateSliceLabel(tpl.name, maxChars),
       };
     });
-  }, [visibleTemplates]);
+  }, [pageTemplates]);
+
+  // Keep magnetic compass target synced with active hovered/selected slice
+  useEffect(() => {
+    const targetId = state.active ? hoveredId ?? selectedTemplateId : selectedTemplateId;
+    if (!targetId) {
+      compassTargetRef.current = null;
+      return;
+    }
+    const found = sliceGeometry.find((s) => s.tpl.id === targetId);
+    if (!found) {
+      compassTargetRef.current = null;
+      return;
+    }
+    if (!compassInitializedRef.current) {
+      compassCurrentRef.current = found.centerAngle;
+      compassInitializedRef.current = true;
+    }
+    compassTargetRef.current = found.centerAngle;
+  }, [hoveredId, selectedTemplateId, state.active, sliceGeometry]);
+
+  // Smooth 60fps shortest-path angular spring for the magnetic compass indicator
+  useEffect(() => {
+    const pathEl = compassPathRef.current;
+    if (!pathEl) return undefined;
+
+    const showLoop = state.active || isProcessing;
+    if (!showLoop) {
+      pathEl.setAttribute('opacity', '0');
+      return undefined;
+    }
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    const count = Math.max(1, pageTemplates.length);
+    const step = (Math.PI * 2) / count;
+    const halfSpan = Math.min(0.46, step * 0.36);
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      const target = compassTargetRef.current;
+      if (target !== null) {
+        const current = compassCurrentRef.current;
+        const diff = Math.atan2(Math.sin(target - current), Math.cos(target - current));
+        const next = current + diff * (1 - Math.exp(-18 * dt));
+        compassCurrentRef.current = next;
+        pathEl.setAttribute(
+          'd',
+          describeArcStroke(
+            RADIAL_CENTER,
+            RADIAL_CENTER,
+            RADIAL_COMPASS_RADIUS,
+            next - halfSpan,
+            next + halfSpan,
+          ),
+        );
+        pathEl.setAttribute('opacity', '1');
+      } else {
+        pathEl.setAttribute('opacity', '0');
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [state.active, isProcessing, pageTemplates.length]);
+
+  const flipToPage = useCallback(
+    (nextPageRaw: number) => {
+      if (totalPages <= 1) return;
+      const nextPage = ((nextPageRaw % totalPages) + totalPages) % totalPages;
+      if (nextPage === safePage) return;
+      setCurrentPage(nextPage);
+      setPageBloomKey((k) => k + 1);
+      onPageChange?.(nextPage);
+
+      // Re-resolve slice under cursor on the newly displayed page
+      const delta = lastPointerDeltaRef.current;
+      const { pageTemplates: nextPageTpls } = getRadialPageTemplates(templates, nextPage);
+      if (delta) {
+        const sliceIdx = getRadialSliceIndex(delta.dx, delta.dy, RADIAL_INNER_RADIUS, nextPageTpls.length);
+        const nextId = sliceIdx === null ? null : nextPageTpls[sliceIdx].id;
+        setHoveredId(nextId);
+        if (triggerMode === 'hold' && state.active) {
+          onSelectTemplate(nextId, { source: 'pointer', page: nextPage });
+        }
+      } else {
+        setHoveredId(null);
+      }
+    },
+    [totalPages, safePage, onPageChange, templates, triggerMode, state.active, onSelectTemplate],
+  );
+
+  // Non-passive wheel handler: paginates when > 6 templates, or cycles selection directly when <= 6
+  useEffect(() => {
+    const el = shellRef.current;
+    if (!el) return undefined;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!state.active || busyAction || templates.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (Math.abs(rawDelta) < 1) return;
+
+      const now = performance.now();
+      if (now < wheelCooldownUntilRef.current) {
+        return;
+      }
+
+      if (
+        now - wheelLastEventAtRef.current > WHEEL_IDLE_RESET_MS ||
+        (wheelAccumRef.current !== 0 && Math.sign(rawDelta) !== Math.sign(wheelAccumRef.current))
+      ) {
+        wheelAccumRef.current = 0;
+      }
+      wheelLastEventAtRef.current = now;
+      wheelAccumRef.current += rawDelta;
+
+      if (Math.abs(wheelAccumRef.current) < WHEEL_STEP_THRESHOLD) {
+        return;
+      }
+
+      const direction: 1 | -1 = wheelAccumRef.current > 0 ? 1 : -1;
+      wheelAccumRef.current = 0;
+
+      if (isPaginated) {
+        wheelCooldownUntilRef.current = now + WHEEL_COOLDOWN_PAGED_MS;
+        flipToPage(safePage + direction);
+      } else {
+        wheelCooldownUntilRef.current = now + WHEEL_COOLDOWN_SELECT_MS;
+        const nextId = getNextWheelSelectionId(selectedTemplateId, pageTemplates, direction);
+        wheelLockClientPosRef.current = lastClientPosRef.current ?? { x: e.clientX, y: e.clientY };
+        setHoveredId(nextId);
+        onSelectTemplate(nextId, { source: 'wheel', page: 0 });
+      }
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [
+    state.active,
+    busyAction,
+    templates.length,
+    isPaginated,
+    safePage,
+    flipToPage,
+    selectedTemplateId,
+    pageTemplates,
+    onSelectTemplate,
+  ]);
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!state.active || visibleTemplates.length === 0) return;
+    if (!state.active || pageTemplates.length === 0) return;
     const svg = svgRef.current;
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
+    lastClientPosRef.current = { x: e.clientX, y: e.clientY };
+
+    // Ignore micro trackpad jitter immediately after a single-page wheel selection
+    if (wheelLockClientPosRef.current) {
+      const moved = Math.hypot(
+        e.clientX - wheelLockClientPosRef.current.x,
+        e.clientY - wheelLockClientPosRef.current.y,
+      );
+      if (moved < POINTER_WAKE_DISTANCE_PX) {
+        return;
+      }
+      wheelLockClientPosRef.current = null;
+    }
+
     const scaleX = RADIAL_VIEWBOX_SIZE / rect.width;
     const scaleY = RADIAL_VIEWBOX_SIZE / rect.height;
     const dx = (e.clientX - (rect.left + rect.width / 2)) * scaleX;
     const dy = (e.clientY - (rect.top + rect.height / 2)) * scaleY;
-    const sliceIdx = getRadialSliceIndex(dx, dy, RADIAL_INNER_RADIUS, visibleTemplates.length);
-    const nextId = sliceIdx === null ? null : visibleTemplates[sliceIdx].id;
+    lastPointerDeltaRef.current = { dx, dy };
+
+    const sliceIdx = getRadialSliceIndex(dx, dy, RADIAL_INNER_RADIUS, pageTemplates.length);
+    const nextId = sliceIdx === null ? null : pageTemplates[sliceIdx].id;
 
     if (nextId !== hoveredId) {
       setHoveredId(nextId);
     }
     if (triggerMode === 'hold' && nextId !== selectedTemplateId) {
-      onSelectTemplate(nextId);
+      onSelectTemplate(nextId, { source: 'pointer', page: safePage });
     }
   };
 
   const handleSliceClick = (tplId: string) => {
     if (!state.active || busyAction) return;
+    wheelLockClientPosRef.current = null;
     if (triggerMode === 'toggle') {
       if (selectedTemplateId === tplId) {
         onInsert();
       } else {
-        onSelectTemplate(tplId);
+        onSelectTemplate(tplId, { source: 'click', page: safePage });
       }
     } else {
-      onSelectTemplate(tplId);
+      onSelectTemplate(tplId, { source: 'click', page: safePage });
     }
   };
 
@@ -231,11 +715,11 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   };
 
   const centerPrimaryLabel = state.active
-    ? selectedTemplate
-      ? truncateSliceLabel(selectedTemplate.name, 12)
+    ? activeFocusTemplate
+      ? truncateSliceLabel(activeFocusTemplate.name, 12)
       : withScreenContext
         ? 'Kontext'
-        : 'Transkribieren'
+        : 'Rohtext'
     : isProcessing
       ? withScreenContext
         ? 'Kontext…'
@@ -253,20 +737,42 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
       ? triggerMode === 'hold'
         ? 'Loslassen'
         : 'Einfügen ↵'
-      : triggerMode === 'hold'
-        ? withScreenContext
-          ? 'Screen aktiv'
-          : 'Rohtext'
-        : 'Einfügen ↵'
-    : null;
+      : hoveredTemplate
+        ? triggerMode === 'hold'
+          ? 'Loslassen'
+          : 'Auswählen'
+        : triggerMode === 'hold'
+          ? withScreenContext
+            ? 'Screen aktiv'
+            : 'Standard'
+          : 'Standard'
+    : isDone && selectedTemplate
+      ? truncateSliceLabel(selectedTemplate.name, 12)
+      : null;
+
+  const hasHoveredSlice = state.active && hoveredId !== null;
+  const centerActiveHighlight = state.active && !activeFocusTemplate;
 
   return (
     <div
+      ref={shellRef}
       id="hud-dictation-radial"
-      className={`dictation-radial-shell ${stateClass} ${withScreenContext ? 'has-context' : ''}`}
+      data-phase={visualPhase}
+      data-page={safePage}
+      data-total-pages={totalPages}
+      className={`dictation-radial-shell ${stateClass} phase-${visualPhase} ${withScreenContext ? 'has-context' : ''} ${hasHoveredSlice ? 'has-hover' : ''}`}
       role="radiogroup"
       aria-label="Diktat-Radialmenü"
     >
+      {/* Expanding tactile confirmation ripple on selection / completion */}
+      {pulseState && (
+        <span
+          key={pulseState.key}
+          className={`dictation-radial-confirm-ring ${pulseState.tone}`}
+          aria-hidden="true"
+        />
+      )}
+
       <svg
         ref={svgRef}
         className="dictation-radial-svg"
@@ -274,63 +780,83 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
         width={RADIAL_VIEWBOX_SIZE}
         height={RADIAL_VIEWBOX_SIZE}
         onPointerMove={handlePointerMove}
-        onPointerLeave={() => setHoveredId(null)}
+        onPointerLeave={() => {
+          lastPointerDeltaRef.current = null;
+          if (!wheelLockClientPosRef.current) {
+            setHoveredId(null);
+          }
+        }}
       >
-        {/* Outer donut slices for user-configured polish templates */}
-        {sliceGeometry.map(({ tpl, startAngle, endAngle, labelPos, shortName }) => {
-          const isSelected = selectedTemplateId === tpl.id;
-          const isHovered = hoveredId === tpl.id;
-          const rOuter =
-            isSelected || (state.active && isHovered)
-              ? RADIAL_OUTER_RADIUS_ACTIVE
-              : RADIAL_OUTER_RADIUS;
-          const d = describeDonutSlicePath(
-            RADIAL_CENTER,
-            RADIAL_CENTER,
-            RADIAL_INNER_RADIUS,
-            rOuter,
-            startAngle,
-            endAngle,
-          );
-          return (
-            <g
-              key={tpl.id}
-              id={`hud-radial-slice-${tpl.id}`}
-              data-template-id={tpl.id}
-              role="radio"
-              aria-checked={isSelected}
-              aria-label={tpl.name}
-              className={`dictation-radial-slice ${isSelected ? 'selected' : ''} ${isHovered ? 'hovered' : ''} ${!state.active ? 'inactive' : ''}`}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => handleSliceClick(tpl.id)}
-            >
-              <path d={d} className="dictation-radial-slice-path" />
-              <text
-                x={labelPos.x}
-                y={labelPos.y}
-                textAnchor="middle"
-                dominantBaseline="central"
-                className="dictation-radial-slice-label"
+        {/* Outer rounded frosted arc capsules for up to 6 polish templates per page */}
+        <g key={pageBloomKey} className={pageBloomKey > 0 ? 'dictation-radial-page-bloom' : undefined}>
+          {sliceGeometry.map(({ tpl, idx, ux, uy, d, iconX, iconY, labelX, labelY, iconKind, shortName }) => {
+            const isSelected = selectedTemplateId === tpl.id;
+            const isHovered = state.active && hoveredId === tpl.id;
+            const sliceStyle = {
+              '--slice-ux': ux.toFixed(4),
+              '--slice-uy': uy.toFixed(4),
+              '--slice-stagger': `${idx * 22}ms`,
+            } as React.CSSProperties;
+
+            return (
+              <g
+                key={tpl.id}
+                id={`hud-radial-slice-${tpl.id}`}
+                data-template-id={tpl.id}
+                role="radio"
+                aria-checked={isSelected}
+                aria-label={tpl.name}
+                style={sliceStyle}
+                className={`dictation-radial-slice ${isSelected ? 'selected' : ''} ${isHovered ? 'hovered' : ''} ${!state.active ? 'inactive' : ''}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleSliceClick(tpl.id)}
               >
-                {shortName}
-              </text>
-            </g>
-          );
-        })}
+                <path d={d} className="dictation-radial-slice-path" />
+                <g
+                  className="dictation-radial-slice-icon"
+                  transform={`translate(${iconX.toFixed(1)}, ${iconY.toFixed(1)})`}
+                >
+                  {renderTemplateIcon(iconKind, 14)}
+                </g>
+                <text
+                  x={labelX.toFixed(1)}
+                  y={labelY.toFixed(1)}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  className="dictation-radial-slice-label"
+                >
+                  {shortName}
+                </text>
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Smooth 60fps magnetic compass indicator hugging the Center Hub */}
+        <path
+          ref={compassPathRef}
+          id="hud-radial-compass"
+          className="dictation-radial-compass"
+          fill="none"
+          opacity="0"
+          aria-hidden="true"
+        />
       </svg>
 
-      {/* Center Hub: Default "Nur Transkribieren" (or Screen-Context indicator) */}
+      {/* Center Hub: Default "Rohtext / Standard" (or Screen-Context indicator) */}
       <button
         type="button"
         id="hud-radial-center"
         role="radio"
         aria-checked={selectedTemplateId === null}
-        className={`dictation-radial-center ${stateClass} ${selectedTemplateId === null ? 'is-raw' : 'is-polished'}`}
+        className={`dictation-radial-center ${stateClass} ${centerActiveHighlight ? 'is-center-active' : ''} ${selectedTemplateId === null ? 'is-raw' : 'is-polished'}`}
         onMouseDown={(e) => e.preventDefault()}
         onMouseEnter={() => {
-          setHoveredId(null);
-          if (state.active && triggerMode === 'hold' && selectedTemplateId !== null) {
-            onSelectTemplate(null);
+          if (!wheelLockClientPosRef.current) {
+            setHoveredId(null);
+            if (state.active && triggerMode === 'hold' && selectedTemplateId !== null) {
+              onSelectTemplate(null, { source: 'pointer', page: safePage });
+            }
           }
         }}
         onClick={handleCenterClick}
@@ -343,10 +869,10 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
       >
         <div className="dictation-radial-center-icon">
           {state.active ? (
-            selectedTemplate ? (
-              <Sparkles size={14} className="dictation-radial-sparkle" />
+            activeFocusTemplate ? (
+              renderTemplateIcon(pickTemplateIconKind(activeFocusTemplate), 15, 'dictation-radial-sparkle')
             ) : withScreenContext ? (
-              <ScanEye size={14} className="dictation-radial-context-icon" />
+              <ScanEye size={15} className="dictation-radial-context-icon" />
             ) : (
               <span className="dictation-hud-wave" aria-hidden="true">
                 <span className="dictation-hud-wave-bar" />
@@ -356,13 +882,13 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
               </span>
             )
           ) : isProcessing ? (
-            <Loader2 size={16} className="dictation-hud-spin" />
+            <Loader2 size={17} className="dictation-hud-spin" />
           ) : isCancelled ? (
-            <X size={16} className="dictation-hud-icon-muted" />
+            <X size={17} className="dictation-hud-icon-muted" />
           ) : isError ? (
-            <AlertCircle size={16} className="dictation-hud-icon-error" />
+            <AlertCircle size={17} className="dictation-hud-icon-error" />
           ) : (
-            <CheckCircle2 size={16} className="dictation-hud-icon-done" />
+            <CheckCircle2 size={17} className="dictation-hud-icon-done" />
           )}
         </div>
 
@@ -373,32 +899,58 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
         {centerSubLabel && <span className="dictation-radial-center-sub">{centerSubLabel}</span>}
       </button>
 
-      {/* Subtle screen-context badge at top-right of hub when 2nd trigger is active */}
+      {/* Subtle screen-context badge at top of ring when 2nd trigger is active */}
       {withScreenContext && state.active && (
         <span
           id="hud-radial-context-badge"
           className="dictation-radial-context-pill"
           title="Screenerfassung aktiv (OCR + Vision)"
         >
-          <ScanEye size={10} />
+          <ScanEye size={11} />
           Screen
         </span>
       )}
 
-      {/* Subtle discard pill at bottom when actively dictating in Toggle mode */}
-      {state.active && triggerMode === 'toggle' && (
-        <button
-          type="button"
-          id="hud-radial-cancel-btn"
-          className="dictation-radial-cancel-btn"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onCancel}
-          disabled={busyAction}
-          title="Diktat abbrechen (Esc)"
-          aria-label="Diktat abbrechen"
-        >
-          <X size={11} />
-        </button>
+      {/* Bottom dock: unified frosted pager (when > 6 templates) + cancel button (Toggle mode) */}
+      {state.active && (isPaginated || triggerMode === 'toggle') && (
+        <div className="dictation-radial-bottom-dock">
+          {isPaginated && (
+            <div
+              id="hud-radial-pager"
+              className="dictation-radial-pager"
+              title="Per Scrollrad zwischen Template-Seiten wechseln"
+            >
+              {Array.from({ length: totalPages }, (_, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className={`dictation-radial-page-dot ${idx === safePage ? 'active' : ''}`}
+                  aria-label={`Seite ${idx + 1} von ${totalPages}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => flipToPage(idx)}
+                />
+              ))}
+              <span className="dictation-radial-page-count">
+                {safePage + 1}/{totalPages}
+              </span>
+            </div>
+          )}
+
+          {triggerMode === 'toggle' && (
+            <button
+              type="button"
+              id="hud-radial-cancel-btn"
+              className="dictation-radial-cancel-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onCancel}
+              disabled={busyAction}
+              title="Diktat abbrechen (Esc)"
+              aria-label="Diktat abbrechen"
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

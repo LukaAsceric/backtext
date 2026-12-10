@@ -139,6 +139,8 @@ pub(super) struct ActiveDictationState {
     pub(super) target_pid: Option<i32>,
     pub(super) with_screen_context: bool,
     pub(super) session_polish_override: Option<backtext_ai::DictationPolishOverride>,
+    pub(super) radial_page: usize,
+    pub(super) radial_wheel_selected: bool,
     pub(super) screen_context_handle:
         Option<tokio::task::JoinHandle<Option<backtext_ai::DictationScreenContext>>>,
     pub(super) session: DictationCaptureSession,

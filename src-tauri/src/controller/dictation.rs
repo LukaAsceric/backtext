@@ -13,8 +13,24 @@ use chrono::Utc;
 use serde_json::Value;
 use std::path::PathBuf;
 
-/// Maximum number of user-configured polish templates rendered as slices around the Radial HUD ring.
-pub const MAX_RADIAL_SLICES: usize = 8;
+/// Maximum number of user-configured polish templates rendered per page around the Radial HUD ring.
+/// When more than 6 templates exist, the user can scroll through pages with the scroll wheel.
+pub const MAX_RADIAL_SLICES: usize = 6;
+
+/// Returns the visible slice of polish templates for the given 0-based Radial HUD page.
+pub fn radial_page_slice(
+    templates: &[DictationPolishTemplate],
+    page: usize,
+) -> &[DictationPolishTemplate] {
+    if templates.is_empty() {
+        return templates;
+    }
+    let total_pages = templates.len().div_ceil(MAX_RADIAL_SLICES).max(1);
+    let safe_page = page % total_pages;
+    let start = (safe_page * MAX_RADIAL_SLICES).min(templates.len());
+    let end = (start + MAX_RADIAL_SLICES).min(templates.len());
+    &templates[start..end]
+}
 
 /// Computes the 0-based radial ring slice index for pointer offset `(dx, dy)` relative to the
 /// donut center (`+x` right, `+y` down), returning `None` inside `inner_radius` (Center Hub = raw).
@@ -231,6 +247,8 @@ impl AppController {
                 target_pid,
                 with_screen_context,
                 session_polish_override: initial_polish_override,
+                radial_page: 0,
+                radial_wheel_selected: false,
                 screen_context_handle,
                 session,
                 preview_handle: None,
@@ -377,12 +395,31 @@ impl AppController {
     }
 
     /// Updates the active dictation session's per-session polish template override (used by the
-    /// Radial HUD when hovering in Hold mode or clicking in Toggle mode) without mutating saved settings.
+    /// Radial HUD when hovering in Hold mode, scrolling, or clicking in Toggle mode) without mutating saved settings.
     pub fn set_dictation_session_template(&self, template_id: Option<String>) -> bool {
+        self.set_dictation_session_template_with_meta(template_id, None, None, false)
+    }
+
+    /// Updates the active dictation session's polish template override along with optional Radial HUD
+    /// pagination (`page`, `page_only`) and input `source` (`"wheel"`, `"pointer"`, `"click"`).
+    pub fn set_dictation_session_template_with_meta(
+        &self,
+        template_id: Option<String>,
+        page: Option<usize>,
+        source: Option<&str>,
+        page_only: bool,
+    ) -> bool {
         let mut guard = self.active_dictation.lock();
         let Some(ref mut st) = *guard else {
             return false;
         };
+        if let Some(p) = page {
+            st.radial_page = p;
+        }
+        if page_only {
+            return true;
+        }
+        st.radial_wheel_selected = matches!(source, Some("wheel"));
         let cleaned = template_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -394,18 +431,35 @@ impl AppController {
     }
 
     /// Resolves the live macOS cursor delta `(dx, dy)` relative to the Radial HUD center when
-    /// releasing a Hold-mode shortcut, ensuring Hover/Flick-to-Select works reliably even when
-    /// the pointer flicks past the outer donut rim or the WebView did not receive a mousemove.
+    /// releasing a Hold-mode shortcut, ensuring Hover/Flick-to-Select works reliably across pages
+    /// even when the pointer flicks past the outer ring, while preserving scroll-wheel selections
+    /// when the cursor stayed inside the center deadzone.
     pub fn apply_radial_cursor_selection_if_active(&self, dx: f64, dy: f64, inner_radius: f64) {
+        let (radial_page, wheel_selected) = {
+            let guard = self.active_dictation.lock();
+            let Some(ref st) = *guard else {
+                return;
+            };
+            (st.radial_page, st.radial_wheel_selected)
+        };
         let templates = self
             .storage
             .get_ai_settings()
             .map(|s| s.voice_typing_templates)
             .unwrap_or_default();
-        let visible_count = templates.len().min(MAX_RADIAL_SLICES);
-        let picked_id = radial_slice_index_for_delta(dx, dy, inner_radius, visible_count)
-            .and_then(|idx| templates.get(idx).map(|t| t.id.clone()));
-        let _ = self.set_dictation_session_template(picked_id);
+        let page_templates = radial_page_slice(&templates, radial_page);
+        let picked_idx = radial_slice_index_for_delta(dx, dy, inner_radius, page_templates.len());
+        if wheel_selected && picked_idx.is_none() {
+            // User selected a template via scroll wheel while keeping cursor near the hub — keep it!
+            return;
+        }
+        let picked_id = picked_idx.and_then(|idx| page_templates.get(idx).map(|t| t.id.clone()));
+        let _ = self.set_dictation_session_template_with_meta(
+            picked_id,
+            Some(radial_page),
+            Some("pointer"),
+            false,
+        );
     }
 
     /// Cancels an active Voice Typing session without transcribing or pasting anything.
@@ -469,6 +523,7 @@ impl AppController {
             screen_context_handle,
             session,
             preview_handle,
+            ..
         }) = taken
         else {
             anyhow::bail!("Keine aktive Diktat-Aufnahme gefunden.");

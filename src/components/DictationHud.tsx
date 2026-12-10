@@ -5,6 +5,7 @@ import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
   RadialDictationHud,
+  type RadialSelectMeta,
 } from './RadialDictationHud';
 
 type HudDetailMode = 'minimal' | 'radial' | 'detailed';
@@ -101,6 +102,7 @@ export const DictationHud: React.FC = () => {
     ...DEFAULT_DICTATION_POLISH_TEMPLATES,
   ]);
   const [radialSelectedId, setRadialSelectedId] = useState<string | null>(null);
+  const [radialSessionKey, setRadialSessionKey] = useState<number>(0);
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const lastActivePolishModeRef = useRef<'router' | 'local_ollama'>('router');
   const captionRef = useRef<HTMLDivElement | null>(null);
@@ -181,6 +183,7 @@ export const DictationHud: React.FC = () => {
             setLiveText('');
             setElapsedSec(0);
             setRadialSelectedId(null);
+            setRadialSessionKey((k) => k + 1);
             refreshMetadata();
           } else if (payload.active && typeof payload.text === 'string') {
             setLiveText(payload.text);
@@ -250,9 +253,27 @@ export const DictationHud: React.FC = () => {
     }).catch(() => {});
   };
 
-  const handleSelectRadialTemplate = useCallback((templateId: string | null) => {
-    setRadialSelectedId(templateId);
-    void callRpc('set_dictation_session_template', { templateId }).catch(() => {});
+  const handleSelectRadialTemplate = useCallback(
+    (templateId: string | null, meta?: RadialSelectMeta) => {
+      setRadialSelectedId(templateId);
+      const payload: {
+        templateId: string | null;
+        page?: number;
+        source?: 'pointer' | 'click' | 'wheel';
+      } = { templateId };
+      if (meta?.source === 'wheel') payload.source = 'wheel';
+      if (typeof meta?.page === 'number' && meta.page > 0) payload.page = meta.page;
+      void callRpc('set_dictation_session_template', payload).catch(() => {});
+    },
+    [],
+  );
+
+  const handleRadialPageChange = useCallback((page: number) => {
+    void callRpc('set_dictation_session_template', {
+      templateId: null,
+      page,
+      pageOnly: true,
+    }).catch(() => {});
   }, []);
 
   const handleInsert = useCallback(async () => {
@@ -322,7 +343,9 @@ export const DictationHud: React.FC = () => {
           selectedTemplateId={radialSelectedId}
           triggerMode={triggerMode}
           busyAction={busyAction}
+          sessionKey={radialSessionKey}
           onSelectTemplate={handleSelectRadialTemplate}
+          onPageChange={handleRadialPageChange}
           onInsert={() => void handleInsert()}
           onCancel={() => void handleCancel()}
         />

@@ -685,7 +685,21 @@ impl AppController {
                     .get("templateId")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                let ok = self.set_dictation_session_template(template_id);
+                let page = args
+                    .get("page")
+                    .and_then(|v| v.as_u64())
+                    .map(|p| p as usize);
+                let source = args.get("source").and_then(|v| v.as_str());
+                let page_only = args
+                    .get("pageOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ok = self.set_dictation_session_template_with_meta(
+                    template_id,
+                    page,
+                    source,
+                    page_only,
+                );
                 Ok(serde_json::json!({ "ok": ok }))
             }
             "cancel_dictation" => Ok(serde_json::json!({

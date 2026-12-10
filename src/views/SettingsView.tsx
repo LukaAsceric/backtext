@@ -2467,8 +2467,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </strong>
                           <div className="mono-ts" style={{ marginTop: 2 }}>
                             {lang === 'de'
-                              ? 'Alle Templates erscheinen als Segmente im Radialmenü (bis zu 8 sichtbar; Zentrum = Nur Transkribieren). Beliebig erweiter-, umbenenn- & löschbar.'
-                              : 'All templates appear as segments in the Radial HUD (up to 8 visible; Center = transcribe only). Add, rename, edit, or delete freely.'}
+                              ? 'Bis zu 6 Templates pro Ring-Seite (Zentrum = Nur Transkribieren). Per Scrollrad wählst du direkt aus — ab 7 Templates blättert das Scrollrad durch die Seiten.'
+                              : 'Up to 6 templates per ring page (Center = transcribe only). Use the scroll wheel to select directly — with 7+ templates, scrolling flips pages.'}
                           </div>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
