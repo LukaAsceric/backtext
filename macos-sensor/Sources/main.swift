@@ -800,10 +800,9 @@ func findActiveBrowserMeetingTabs(onlyBundles: Set<String>? = nil) -> [(bundleID
 /// runs without showing a Dock icon. Prevents macOS `CGS_REQUIRE_INIT` SIGABRT inside
 /// `SCContentFilter(desktopIndependentWindow:)`.
 func ensureWindowServerInitialized() {
-    NSApplicationLoad()
+    _ = CGMainDisplayID()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
-    _ = CGMainDisplayID()
 }
 
 @available(macOS 13.0, *)
