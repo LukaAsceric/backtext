@@ -5,6 +5,7 @@ import { callRpc } from '../lib/ipc';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
   RadialDictationHud,
+  type RadialSelectMeta,
 } from './RadialDictationHud';
 
 interface VoiceTypingWebPillProps {
@@ -25,9 +26,11 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
   onSelectPolish,
 }) => {
   const [radialSelectedId, setRadialSelectedId] = useState<string | null>(null);
+  const [radialSessionKey, setRadialSessionKey] = useState<number>(0);
   useEffect(() => {
     if (voiceTypingState.active && !voiceTypingState.text) {
       setRadialSelectedId(null);
+      setRadialSessionKey((k) => k + 1);
     }
   }, [voiceTypingState.active, voiceTypingState.text]);
   const hudDetail =
@@ -49,9 +52,24 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
           templates={templates}
           selectedTemplateId={radialSelectedId}
           triggerMode={aiSettings.voice_typing_trigger_mode === 'hold' ? 'hold' : 'toggle'}
-          onSelectTemplate={(templateId) => {
+          sessionKey={radialSessionKey}
+          onSelectTemplate={(templateId: string | null, meta?: RadialSelectMeta) => {
             setRadialSelectedId(templateId);
-            void callRpc('set_dictation_session_template', { templateId }).catch(() => {});
+            const payload: {
+              templateId: string | null;
+              page?: number;
+              source?: 'pointer' | 'click' | 'wheel';
+            } = { templateId };
+            if (meta?.source === 'wheel') payload.source = 'wheel';
+            if (typeof meta?.page === 'number' && meta.page > 0) payload.page = meta.page;
+            void callRpc('set_dictation_session_template', payload).catch(() => {});
+          }}
+          onPageChange={(page: number) => {
+            void callRpc('set_dictation_session_template', {
+              templateId: null,
+              page,
+              pageOnly: true,
+            }).catch(() => {});
           }}
           onInsert={onInsert}
           onCancel={onCancel}

@@ -225,7 +225,12 @@ export interface RpcContract {
     };
   };
   set_dictation_session_template: {
-    args: { templateId: string | null };
+    args: {
+      templateId: string | null;
+      page?: number;
+      source?: 'pointer' | 'click' | 'wheel';
+      pageOnly?: boolean;
+    };
     result: { ok: boolean };
   };
   cancel_dictation: { args: EmptyRpcArgs; result: { cancelled: boolean } };

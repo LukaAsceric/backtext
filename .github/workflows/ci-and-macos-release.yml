@@ -16,10 +16,12 @@ on:
         type: boolean
         default: false
       macos_runner:
-        description: "GitHub Actions macOS Apple-Silicon Runner-Pool"
+        description: "macOS Apple-Silicon Runner (auto = MacBook self-hosted wenn online, sonst GitHub Runner)"
         type: choice
-        default: macos-26
+        default: auto
         options:
+          - auto
+          - self-hosted
           - macos-26
           - macos-15
 
@@ -43,6 +45,8 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       should_release: ${{ steps.meta.outputs.should_release }}
       should_build_macos: ${{ steps.meta.outputs.should_build_macos }}
+      macos_runs_on: ${{ steps.meta.outputs.macos_runs_on }}
+      macos_runner_label: ${{ steps.meta.outputs.macos_runner_label }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -50,6 +54,11 @@ jobs:
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUNNER_CHECK_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          VAR_MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          VAR_DEFAULT_GITHUB_MACOS_RUNNER: ${{ vars.DEFAULT_GITHUB_MACOS_RUNNER }}
+          INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           PKG_VER=$(jq -r '.version' package.json)
@@ -96,11 +105,70 @@ jobs:
             fi
           fi
 
+          # Resolve macOS Apple-Silicon runner (self-hosted MacBook vs GitHub-hosted fallback).
+          # Hard security gate: never run untrusted external fork PRs on a personal self-hosted runner!
+          IS_TRUSTED_REF="true"
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "$PR_HEAD_REPO" != "${{ github.repository }}" ]; then
+            IS_TRUSTED_REF="false"
+          fi
+
+          FALLBACK_GH_RUNNER="${VAR_DEFAULT_GITHUB_MACOS_RUNNER:-macos-26}"
+          case "$FALLBACK_GH_RUNNER" in
+            macos-26|macos-15) ;;
+            *) FALLBACK_GH_RUNNER="macos-26" ;;
+          esac
+
+          REQUESTED_RUNNER="${INPUT_MACOS_RUNNER:-${VAR_MACOS_RUNNER:-auto}}"
+          MACOS_RUNS_ON="[\"${FALLBACK_GH_RUNNER}\"]"
+          MACOS_RUNNER_LABEL="${FALLBACK_GH_RUNNER}"
+
+          if [ "$IS_TRUSTED_REF" != "true" ]; then
+            echo "External fork PR ($PR_HEAD_REPO) — forcing GitHub-hosted runner ($FALLBACK_GH_RUNNER) for self-hosted security."
+          else
+            case "$REQUESTED_RUNNER" in
+              macos-26|macos-15)
+                MACOS_RUNS_ON="[\"${REQUESTED_RUNNER}\"]"
+                MACOS_RUNNER_LABEL="${REQUESTED_RUNNER}"
+                ;;
+              self-hosted)
+                MACOS_RUNS_ON='["self-hosted","macOS","ARM64"]'
+                MACOS_RUNNER_LABEL="Self-Hosted MacBook"
+                ;;
+              auto|*)
+                if [ -n "${RUNNER_CHECK_TOKEN:-}" ]; then
+                  RUNNERS_JSON="$(curl -fsSL \
+                    -H "Authorization: Bearer ${RUNNER_CHECK_TOKEN}" \
+                    -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/repos/${{ github.repository }}/actions/runners" 2>/dev/null || true)"
+                  IDLE_SELF_HOSTED="$(printf '%s' "$RUNNERS_JSON" | jq -r '
+                    [.runners[]? | select(
+                      .status == "online"
+                      and (.busy | not)
+                      and ([.labels[].name | ascii_downcase] | index("self-hosted") != null and index("macos") != null and index("arm64") != null)
+                    )] | .[0].name // ""' 2>/dev/null || true)"
+                  if [ -n "$IDLE_SELF_HOSTED" ]; then
+                    MACOS_RUNS_ON='["self-hosted","macOS","ARM64"]'
+                    MACOS_RUNNER_LABEL="Self-Hosted · ${IDLE_SELF_HOSTED}"
+                    echo "Self-hosted Apple-Silicon runner '${IDLE_SELF_HOSTED}' is online & idle — routing macOS build to it."
+                  else
+                    MACOS_RUNS_ON="[\"${FALLBACK_GH_RUNNER}\"]"
+                    MACOS_RUNNER_LABEL="${FALLBACK_GH_RUNNER} · Fallback"
+                    echo "No idle online self-hosted macOS ARM64 runner found — falling back to GitHub runner (${FALLBACK_GH_RUNNER})."
+                  fi
+                else
+                  echo "auto mode without RUNNER_CHECK_TOKEN secret -> using GitHub runner (${FALLBACK_GH_RUNNER}). Tip: set secret RUNNER_CHECK_TOKEN (Administration: Read) for automatic online detection, or set repo variable MACOS_RUNNER=self-hosted."
+                fi
+                ;;
+            esac
+          fi
+
           echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
           echo "should_build_macos=$SHOULD_BUILD_MACOS" >> "$GITHUB_OUTPUT"
-          echo "Release plan: tag=$TAG exists=$RELEASE_EXISTS force=$FORCE_REPUBLISH should_release=$SHOULD_RELEASE should_build_macos=$SHOULD_BUILD_MACOS"
+          echo "macos_runs_on=$MACOS_RUNS_ON" >> "$GITHUB_OUTPUT"
+          echo "macos_runner_label=$MACOS_RUNNER_LABEL" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=$TAG exists=$RELEASE_EXISTS force=$FORCE_REPUBLISH should_release=$SHOULD_RELEASE should_build_macos=$SHOULD_BUILD_MACOS runner=$MACOS_RUNS_ON ($MACOS_RUNNER_LABEL)"
 
   verify-rust-and-ui:
     name: Rust Workspace & Frontend Tests
@@ -154,10 +222,10 @@ jobs:
         run: cargo test --workspace
 
   build-macos-bundle:
-    name: Build Apple Silicon (M1–M5) ${{ needs.prepare.outputs.tag }} · ${{ needs.prepare.outputs.should_release == 'true' && 'Signed Release' || 'PR Verify' }}
+    name: Build Apple Silicon (${{ needs.prepare.outputs.macos_runner_label }}) ${{ needs.prepare.outputs.tag }} · ${{ needs.prepare.outputs.should_release == 'true' && 'Signed Release' || 'PR Verify' }}
     needs: [prepare]
     if: needs.prepare.outputs.should_build_macos == 'true'
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    runs-on: ${{ fromJSON(needs.prepare.outputs.macos_runs_on) }}
     timeout-minutes: 60
     env:
       # Keep MACOSX_DEPLOYMENT_TARGET identical across backtext-mcp, Tauri, Swift & CrispASR
@@ -166,6 +234,31 @@ jobs:
       APP_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure macOS Runner Environment & Preflight (GitHub + Self-Hosted)
+        timeout-minutes: 2
+        run: |
+          for p in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin "$HOME/.cargo/bin"; do
+            if [ -d "$p" ]; then
+              echo "$p" >> "$GITHUB_PATH"
+              export PATH="$p:$PATH"
+            fi
+          done
+          echo "Runner: name=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown} arch=$(uname -m) macOS=$(sw_vers -productVersion)"
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::Expected Apple Silicon (arm64) runner, got $(uname -m)."
+            exit 1
+          fi
+          MISSING_TOOLS=""
+          for tool in swiftc xcrun codesign jq cmake git curl; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              MISSING_TOOLS="$MISSING_TOOLS $tool"
+            fi
+          done
+          if [ -n "$MISSING_TOOLS" ]; then
+            echo "::error::Missing required build tools on macOS runner:${MISSING_TOOLS}. Install via Xcode CLT + 'brew install cmake jq'."
+            exit 1
+          fi
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -183,7 +276,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "macos-arm64-deploy13"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -270,6 +363,10 @@ jobs:
             printf '%s' "$APPLE_CERTIFICATE_BASE64" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
             chmod 600 "$CERT_PATH"
 
+            if [ -f "$KEYCHAIN_PATH" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" || rm -f "$KEYCHAIN_PATH"
+            fi
+
             security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
             security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -292,8 +389,16 @@ jobs:
             security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN_PATH" -A || true
 
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            EXISTING_KEYCHAINS=$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
-            security list-keychain -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
+            # Preserve exact existing user keychain search list so self-hosted MacBook keychains are always restored untouched
+            ORIG_KEYCHAINS=()
+            while IFS= read -r kc; do
+              kc="$(printf '%s' "$kc" | sed 's/^[[:space:]]*"//;s/"[[:space:]]*$//')"
+              if [ -n "$kc" ] && [ "$kc" != "$KEYCHAIN_PATH" ]; then
+                ORIG_KEYCHAINS+=("$kc")
+              fi
+            done < <(security list-keychains -d user)
+            printf '%s\n' "${ORIG_KEYCHAINS[@]}" > "$RUNNER_TEMP/orig_keychains.txt"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" "${ORIG_KEYCHAINS[@]}"
 
             REQ_ID="$(printf '%s' "${APPLE_SIGNING_IDENTITY:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//')"
             IDENTITIES_OUT="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
@@ -440,8 +545,12 @@ jobs:
         run: |
           APP_DIR="target/aarch64-apple-darwin/release/bundle/macos/backtext.app"
           SMOKE_LOG="$RUNNER_TEMP/smoke-app.log"
+          SMOKE_HOME="$RUNNER_TEMP/smoke-home"
+          SMOKE_PORT="39499"
           MCP_SMOKE_DB="$RUNNER_TEMP/smoke-mcp.db"
+          rm -rf "$SMOKE_HOME"
           rm -f "$SMOKE_LOG" "$MCP_SMOKE_DB"
+          mkdir -p "$SMOKE_HOME"
 
           echo "=== Verifying signed helper binaries execute cleanly ==="
           "$APP_DIR/Contents/MacOS/crispasr" --list-backends | grep -q "cohere_v2"
@@ -452,17 +561,17 @@ jobs:
             exit 1
           fi
           MCP_INIT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}' \
-            | CI=true "$APP_DIR/Contents/MacOS/backtext-mcp" --db "$MCP_SMOKE_DB")"
+            | CI=true HOME="$SMOKE_HOME" "$APP_DIR/Contents/MacOS/backtext-mcp" --db "$MCP_SMOKE_DB")"
           if ! printf '%s' "$MCP_INIT" | grep -q '"serverInfo"'; then
             echo "::error::Signed backtext-mcp failed JSON-RPC initialize smoke check. Output: $MCP_INIT"
             exit 1
           fi
           rm -f "$MCP_SMOKE_DB"
 
-          echo "=== Smoke-testing live app startup, SQLCipher encryption, Metal crispasr & CoreML WeSpeaker on arm64 ==="
-          CI=true "$APP_DIR/Contents/MacOS/backtext-desktop" >"$SMOKE_LOG" 2>&1 &
+          echo "=== Smoke-testing live app startup in isolated HOME ($SMOKE_HOME) on port $SMOKE_PORT ==="
+          CI=true HOME="$SMOKE_HOME" BACKTEXT_PORT="$SMOKE_PORT" "$APP_DIR/Contents/MacOS/backtext-desktop" >"$SMOKE_LOG" 2>&1 &
           APP_PID=$!
-          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+          trap 'kill "$APP_PID" 2>/dev/null || true; rm -rf "$SMOKE_HOME"' EXIT
 
           dump_smoke_diagnostics() {
             local reason="$1"
@@ -498,22 +607,22 @@ jobs:
               dump_smoke_diagnostics "backtext-desktop exited prematurely after ${i}s (exit=${EXIT_CODE:-0})"
               exit 1
             fi
-            if HEALTH=$(curl -fsS --max-time 2 http://127.0.0.1:39421/health 2>/dev/null); then
+            if HEALTH=$(curl -fsS --max-time 2 "http://127.0.0.1:${SMOKE_PORT}/health" 2>/dev/null); then
               echo "Health response (after ${i}s): $HEALTH"
               assert_contains "/health" "$HEALTH" '"db_encrypted":true'
 
-              UNAUTH_CODE=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry)
+              UNAUTH_CODE=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:${SMOKE_PORT}/api/invoke/get_daemon_telemetry")
               if [ "$UNAUTH_CODE" != "401" ]; then
                 dump_smoke_diagnostics "Expected unauthenticated /api/invoke/get_daemon_telemetry to return 401, got $UNAUTH_CODE"
                 exit 1
               fi
 
-              if [ ! -f "$HOME/.backtext-data/http.token" ]; then
-                dump_smoke_diagnostics "Missing $HOME/.backtext-data/http.token"
+              if [ ! -f "$SMOKE_HOME/.backtext-data/http.token" ]; then
+                dump_smoke_diagnostics "Missing $SMOKE_HOME/.backtext-data/http.token"
                 exit 1
               fi
-              HTTP_TOKEN="$(tr -d '\r\n' < "$HOME/.backtext-data/http.token")"
-              if ! TEL=$(curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $HTTP_TOKEN" -d '{}' http://127.0.0.1:39421/api/invoke/get_daemon_telemetry); then
+              HTTP_TOKEN="$(tr -d '\r\n' < "$SMOKE_HOME/.backtext-data/http.token")"
+              if ! TEL=$(curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $HTTP_TOKEN" -d '{}' "http://127.0.0.1:${SMOKE_PORT}/api/invoke/get_daemon_telemetry"); then
                 dump_smoke_diagnostics "Authenticated /api/invoke/get_daemon_telemetry request failed"
                 exit 1
               fi
@@ -532,7 +641,7 @@ jobs:
           done
 
           if [ "$HEALTH_OK" -ne 1 ]; then
-            dump_smoke_diagnostics "Timed out after 45s waiting for http://127.0.0.1:39421/health"
+            dump_smoke_diagnostics "Timed out after 45s waiting for http://127.0.0.1:${SMOKE_PORT}/health"
             exit 1
           fi
 
@@ -551,6 +660,8 @@ jobs:
           DMG_PATH="dist-macos/backtext_${APP_VERSION}_macos_arm64.dmg"
           ZIP_PATH="dist-macos/backtext_${APP_VERSION}_macos_arm64.app.zip"
           MCP_OUT="dist-macos/backtext-mcp-macos-arm64"
+          # Clean previous staging output so repeated runs on persistent self-hosted runners stay deterministic
+          rm -rf dist-macos
           mkdir -p dist-macos/dmg-staging
 
           notarize_file() {
@@ -642,21 +753,35 @@ jobs:
             notarize_file "$MCP_NOTARY_ZIP"
           fi
 
-      - name: Clean up temporary Apple signing credentials
-        if: always() && needs.prepare.outputs.should_release == 'true'
+      - name: Clean up temporary Apple signing credentials & smoke artifacts
+        if: always()
         run: |
+          if [ -f "$RUNNER_TEMP/orig_keychains.txt" ]; then
+            RESTORE_KCS=()
+            while IFS= read -r kc; do
+              if [ -n "$kc" ] && [ -f "$kc" ]; then
+                RESTORE_KCS+=("$kc")
+              fi
+            done < "$RUNNER_TEMP/orig_keychains.txt"
+            if [ "${#RESTORE_KCS[@]}" -gt 0 ]; then
+              security list-keychain -d user -s "${RESTORE_KCS[@]}" || true
+            fi
+          fi
           if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
             security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
           fi
+          rm -rf "$RUNNER_TEMP/smoke-home"
           rm -f \
             "$RUNNER_TEMP/cert.p12" \
             "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
             "$RUNNER_TEMP/AuthKey.p8" \
             "$RUNNER_TEMP/signing_identity.txt" \
+            "$RUNNER_TEMP/orig_keychains.txt" \
             "$RUNNER_TEMP/backtext-app-notarize.zip" \
             "$RUNNER_TEMP/backtext-mcp-notarize.zip" \
             "$RUNNER_TEMP/notary-result.json" \
-            "$RUNNER_TEMP/smoke-app.log"
+            "$RUNNER_TEMP/smoke-app.log" \
+            "$RUNNER_TEMP/smoke-mcp.db"
 
       - name: Upload macOS Apple Silicon Artifacts
         if: needs.prepare.outputs.should_release == 'true'

@@ -239,7 +239,7 @@ fn resolve_radial_selection_at_cursor(app: &tauri::AppHandle, ctrl: &AppControll
     if let Ok(cursor) = hud.cursor_position() {
         let dx = cursor.x - origin.center_phys_x;
         let dy = cursor.y - origin.center_phys_y;
-        let inner_radius_phys = 48.0 * origin.scale.max(1.0);
+        let inner_radius_phys = 52.0 * origin.scale.max(1.0);
         ctrl.apply_radial_cursor_selection_if_active(dx, dy, inner_radius_phys);
     }
 }
@@ -1148,7 +1148,7 @@ pub fn run() {
                                         let is_radial = hud_detail == "radial";
                                         let (logical_w, logical_h) = match hud_detail.as_str() {
                                             "detailed" => (504.0_f64, 172.0_f64),
-                                            "radial" => (310.0_f64, 310.0_f64),
+                                            "radial" => (340.0_f64, 340.0_f64),
                                             _ => (236.0_f64, 56.0_f64),
                                         };
                                         let _ = hud.set_content_protected(true);
@@ -1278,7 +1278,7 @@ pub fn run() {
                                             *b.radial_origin.lock() = None;
                                         }
                                         let delay_ms =
-                                            if status == "Abgebrochen" { 180 } else { 1000 };
+                                            if status == "Abgebrochen" { 220 } else { 1000 };
                                         let handle_hide = app_handle_for_events.clone();
                                         let gen_ref = hud_gen.clone();
                                         tauri::async_runtime::spawn(async move {
@@ -1323,12 +1323,17 @@ pub fn run() {
                 daemon_loop::spawn_background_daemon(daemon_ctrl);
             });
 
-            // Spawn embedded Streamable HTTP MCP & SSE server on localhost:39421
-            let mcp_port = setup_controller
-                .storage
-                .get_mcp_policy()
-                .map(|p| p.http_port)
-                .unwrap_or(39421);
+            // Spawn embedded Streamable HTTP MCP & SSE server on localhost:39421 (or BACKTEXT_PORT)
+            let mcp_port = std::env::var("BACKTEXT_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or_else(|| {
+                    setup_controller
+                        .storage
+                        .get_mcp_policy()
+                        .map(|p| p.http_port)
+                        .unwrap_or(39421)
+                });
             let server_ctrl = setup_controller.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(err) =

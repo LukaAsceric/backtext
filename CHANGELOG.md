@@ -2,6 +2,18 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.1 — Tactile Frosted Ring Radial-HUD, 6er-Pagination mit Scrollrad & Self-Hosted macOS CI
+
+- **Redesign des Radialmenüs („Tactile Frosted Ring“):** C¹-abgerundete Frosted-Glass-Bogenkapseln (`340 × 340`) mit passenden Icons über jedem Label, luftigem Abstand zum `92 px`-Center-Hub, gestaffeltem radialem Aufblühen beim Einblenden, GPU-weichem radialem Hover-Lift, 60-fps magnetischem Kompass-Indikator, Bestätigungs-Welle (Terracotta/Sage) sowie sauberem Blur-Dissolve beim Ausblenden.
+- **Maximal 6 Templates pro Seite & duales Scrollrad:** Ab 7 eigenen Feinschliff-Templates begrenzt das Radialmenü den Ring auf 6 Segmente pro Seite und blättert per Scrollrad (inkl. Seiten-Dots `1/N`) durch alle Seiten — inkl. seitenbewusster Hold-Release-Auflösung im Rust-Backend. Bei ≤ 6 Templates schaltet das Scrollrad direkt zyklisch durch Zentrum (`Rohtext`) und alle Templates.
+- **Self-Hosted macOS Runner + GitHub-Fallback in CI:** Die macOS-Release-Pipeline unterstützt neben `macos-26`/`macos-15` jetzt auch den eigenen Apple-Silicon-Runner (`self-hosted`, `macOS`, `ARM64`) per `auto`-Erkennung (`RUNNER_CHECK_TOKEN`), `MACOS_RUNNER`-Variable oder `workflow_dispatch` — inklusive Fork-PR-Sperre, `BACKTEXT_PORT`-Support für isolierte Smoke-Tests ohne Kollision mit der laufenden App und automatischem Keychain-Restore.
+
+## v1.9.0 — Radial-HUD, Multi-Template Polish-Manager, Screen-Context-Diktat & Meeting-Screen-Capture-Fix
+
+- **Radial-HUD & Multi-Template Polish-Manager:** Kreisförmiges Diktat-HUD direkt am Mauszeiger (Zentrum = Nur Transkribieren, Ring-Segmente = beliebig viele eigene Feinschliff-Templates) mit vollwertiger Template-Verwaltung in den Einstellungen.
+- **Zweiter Diktat-Auslöser mit Screen-Kontext (`⌥⇧ C`):** Erfasst beim Diktieren optional das aktive Fenster per Apple Vision OCR + Vision-Screenshot (mit automatischem Text-Only-Fallback) und zweistufigem Privacy-Shield-Gate.
+- **Fix für Meeting-Screen-Capture:** Behebt den `CGS_REQUIRE_INIT`-SIGABRT-Crash in `backtext-macos-sensor`, Main-Thread-Blockaden in `ScreenCaptureKit`, fehlende Fensterauswahl bei aktivem `backtext`-Fenster sowie den Event-Namens-Mismatch (`screen_share_captured`) für Live-Updates im UI.
+
 ## v1.8.9 — Schlankeres Diktat-Pop-up (1s & Minimal/Detailliert), Cohere-2-Fokus, Modell-Löschen & einheitlicher Hover-Shortcut
 
 - **Kürzeres Diktat-Pop-up (1 Sekunde):** Nach Abschluss des Diktats blendet das schwebende Diktat-Pop-up (natives HUD & Web-Fallback) jetzt bereits nach **1 Sekunde** wieder aus (Abbruch weiterhin nach `180 ms`).

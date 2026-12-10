@@ -29,8 +29,13 @@ vi.mock('../lib/ipc', () => ({
 import { DictationHud } from '../components/DictationHud';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
+  describeRoundedArcPath,
+  getNextWheelSelectionId,
+  getRadialPageTemplates,
   getRadialSliceIndex,
+  MAX_RADIAL_SLICES,
   RADIAL_INNER_RADIUS,
+  RADIAL_VIEWBOX_SIZE,
 } from '../components/RadialDictationHud';
 import { VoiceTypingWebPill } from '../components/VoiceTypingWebPill';
 import { SettingsView } from '../views/SettingsView';
@@ -278,11 +283,17 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
     await flushMicrotasks();
 
     expect(container.querySelector('#hud-dictation-radial')).not.toBeNull();
+    expect(container.querySelector('#hud-radial-compass')).not.toBeNull();
     const centerBtn = container.querySelector<HTMLButtonElement>('#hud-radial-center');
     expect(centerBtn?.getAttribute('aria-checked')).toBe('true');
-    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Transkribieren');
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Rohtext');
     expect(container.querySelector('#hud-radial-slice-tpl_email')).not.toBeNull();
     expect(container.querySelector('#hud-radial-context-badge')).toBeNull();
+    // Single page (<= 6 templates) must NOT show pager chrome
+    expect(container.querySelector('#hud-radial-pager')).toBeNull();
+    // Rounded arc path uses quadratic Bezier corners (Q)
+    const slicePath = container.querySelector<SVGPathElement>('#hud-radial-slice-tpl_email path.dictation-radial-slice-path');
+    expect(slicePath?.getAttribute('d')).toContain('Q ');
 
     // Screen-Context dictation event surfaces Screen badge and switches default Center label to Kontext
     act(() => {
@@ -318,6 +329,23 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
     });
     expect(callRpcMock).toHaveBeenCalledWith('toggle_voice_typing', { mode: 'system' });
 
+    // Cancel event immediately triggers the exiting dissolve phase
+    act(() => {
+      eventHandler?.({
+        event: 'voice_typing_state_changed',
+        payload: {
+          active: false,
+          mode: 'system',
+          status: 'Abgebrochen',
+          text: null,
+          target_app: 'Linear',
+          with_screen_context: false,
+        },
+      });
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('#hud-dictation-radial')?.getAttribute('data-phase')).toBe('exiting');
+
     act(() => root.unmount());
     container.remove();
   });
@@ -348,23 +376,23 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
 
     const svg = container.querySelector<SVGSVGElement>('svg.dictation-radial-svg');
     expect(svg).not.toBeNull();
-    // Mock SVG layout rect so clientX/clientY map 1:1 to 310x310 viewBox (center = 155, 155)
+    // Mock SVG layout rect so clientX/clientY map 1:1 to 340x340 viewBox (center = 170, 170)
     vi.spyOn(svg!, 'getBoundingClientRect').mockReturnValue({
       x: 0,
       y: 0,
       left: 0,
       top: 0,
-      right: 310,
-      bottom: 310,
-      width: 310,
-      height: 310,
+      right: RADIAL_VIEWBOX_SIZE,
+      bottom: RADIAL_VIEWBOX_SIZE,
+      width: RADIAL_VIEWBOX_SIZE,
+      height: RADIAL_VIEWBOX_SIZE,
       toJSON: () => ({}),
     });
 
     // Move pointer into top slice (12 o'clock -> index 0 -> 'minimal')
     await act(async () => {
       svg!.dispatchEvent(
-        new MouseEvent('pointermove', { bubbles: true, clientX: 155, clientY: 60 }),
+        new MouseEvent('pointermove', { bubbles: true, clientX: 170, clientY: 60 }),
       );
     });
     expect(callRpcMock).toHaveBeenCalledWith('set_dictation_session_template', {
@@ -374,13 +402,187 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
     // Move pointer back into Center Hub -> resets to null (pure transcription)
     await act(async () => {
       svg!.dispatchEvent(
-        new MouseEvent('pointermove', { bubbles: true, clientX: 155, clientY: 155 }),
+        new MouseEvent('pointermove', { bubbles: true, clientX: 170, clientY: 170 }),
       );
     });
     expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
       templateId: null,
     });
 
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('cycles selection via scroll wheel when all templates fit on a single page (<= 6)', async () => {
+    expect(MAX_RADIAL_SLICES).toBe(6);
+    expect(
+      getNextWheelSelectionId(null, DEFAULT_DICTATION_POLISH_TEMPLATES, 1),
+    ).toBe('minimal');
+    expect(
+      getNextWheelSelectionId('bullets', DEFAULT_DICTATION_POLISH_TEMPLATES, 1),
+    ).toBeNull();
+    expect(
+      getNextWheelSelectionId(null, DEFAULT_DICTATION_POLISH_TEMPLATES, -1),
+    ).toBe('bullets');
+    expect(describeRoundedArcPath(170, 170, 57, 132, -0.5, 0.5, 12)).toContain('Q ');
+
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return {
+          ...BASE_AI_SETTINGS,
+          voice_typing_hud_detail: 'radial',
+          voice_typing_trigger_mode: 'toggle',
+          voice_typing_templates: [...DEFAULT_DICTATION_POLISH_TEMPLATES],
+        };
+      }
+      return { ok: true };
+    });
+
+    let fakeNow = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    const radial = container.querySelector<HTMLDivElement>('#hud-dictation-radial')!;
+    expect(radial.getAttribute('data-total-pages')).toBe('1');
+    expect(container.querySelector('#hud-radial-pager')).toBeNull();
+
+    // Scroll down once -> selects 'minimal' with source='wheel'
+    await act(async () => {
+      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 }));
+    });
+    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
+      templateId: 'minimal',
+      source: 'wheel',
+    });
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Minimal');
+
+    // Advance past wheel cooldown and scroll down again -> selects 'clean'
+    fakeNow += 250;
+    await act(async () => {
+      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 }));
+    });
+    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
+      templateId: 'clean',
+      source: 'wheel',
+    });
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Klar');
+
+    // Scroll back up twice -> returns to 'minimal', then Center (null = 'Rohtext')
+    fakeNow += 250;
+    await act(async () => {
+      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -60 }));
+    });
+    fakeNow += 250;
+    await act(async () => {
+      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -60 }));
+    });
+    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
+      templateId: null,
+      source: 'wheel',
+    });
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Rohtext');
+
+    nowSpy.mockRestore();
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('caps slices at 6 per page and uses scroll wheel to flip pages when > 6 templates exist', async () => {
+    const eightTemplates = Array.from({ length: 8 }, (_, idx) => ({
+      id: `tpl_${idx + 1}`,
+      name: `Vorlage ${idx + 1}`,
+      prompt: `Prompt ${idx + 1}`,
+    }));
+
+    const page0 = getRadialPageTemplates(eightTemplates, 0);
+    expect(page0.totalPages).toBe(2);
+    expect(page0.pageTemplates.map((t) => t.id)).toEqual([
+      'tpl_1',
+      'tpl_2',
+      'tpl_3',
+      'tpl_4',
+      'tpl_5',
+      'tpl_6',
+    ]);
+    const page1 = getRadialPageTemplates(eightTemplates, 1);
+    expect(page1.pageTemplates.map((t) => t.id)).toEqual(['tpl_7', 'tpl_8']);
+
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return {
+          ...BASE_AI_SETTINGS,
+          voice_typing_hud_detail: 'radial',
+          voice_typing_trigger_mode: 'toggle',
+          voice_typing_templates: eightTemplates,
+        };
+      }
+      return { ok: true };
+    });
+
+    let fakeNow = 2000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    const radial = container.querySelector<HTMLDivElement>('#hud-dictation-radial')!;
+    expect(radial.getAttribute('data-total-pages')).toBe('2');
+    expect(radial.getAttribute('data-page')).toBe('0');
+    expect(container.querySelectorAll('.dictation-radial-slice').length).toBe(6);
+    expect(container.querySelector('#hud-radial-slice-tpl_1')).not.toBeNull();
+    expect(container.querySelector('#hud-radial-slice-tpl_7')).toBeNull();
+    expect(container.querySelector('#hud-radial-pager')?.textContent).toContain('1/2');
+
+    // Scroll down flips to Page 2 showing tpl_7 & tpl_8 and syncs pageOnly RPC
+    await act(async () => {
+      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 80 }));
+    });
+    expect(radial.getAttribute('data-page')).toBe('1');
+    expect(container.querySelectorAll('.dictation-radial-slice').length).toBe(2);
+    expect(container.querySelector('#hud-radial-slice-tpl_7')).not.toBeNull();
+    expect(container.querySelector('#hud-radial-slice-tpl_8')).not.toBeNull();
+    expect(container.querySelector('#hud-radial-pager')?.textContent).toContain('2/2');
+    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
+      templateId: null,
+      page: 1,
+      pageOnly: true,
+    });
+
+    // Clicking tpl_7 on Page 2 includes page: 1 in the RPC payload
+    const slice7 = container.querySelector<SVGGElement>('#hud-radial-slice-tpl_7');
+    await act(async () => {
+      slice7?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
+      templateId: 'tpl_7',
+      page: 1,
+    });
+
+    // Scrolling up flips cleanly back to Page 1
+    fakeNow += 300;
+    await act(async () => {
+      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -80 }));
+    });
+    expect(radial.getAttribute('data-page')).toBe('0');
+    expect(container.querySelectorAll('.dictation-radial-slice').length).toBe(6);
+
+    nowSpy.mockRestore();
     act(() => root.unmount());
     container.remove();
   });
