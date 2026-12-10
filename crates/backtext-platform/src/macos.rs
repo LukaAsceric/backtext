@@ -748,21 +748,47 @@ impl MacOsPlatformSensors {
 
     async fn run_sensor_json(&self, args: &[&str]) -> Option<serde_json::Value> {
         let bin = self.sensor_bin.as_ref()?;
-        let timeout_secs = match args.first().copied() {
-            Some("record-dual-audio") | Some("record-mic") => 45,
+        let subcmd = args.first().copied().unwrap_or("unknown");
+        let timeout_secs = match subcmd {
+            "record-dual-audio" | "record-mic" => 45,
+            "capture-window-ocr" => 15,
             _ => 12,
         };
-        let out = tokio::time::timeout(
+        let out = match tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
             Command::new(bin).args(args).kill_on_drop(true).output(),
         )
         .await
-        .ok()?
-        .ok()?;
+        {
+            Ok(Ok(o)) => o,
+            Ok(Err(err)) => {
+                tracing::warn!("backtext-macos-sensor `{subcmd}` spawn failed: {err}");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!("backtext-macos-sensor `{subcmd}` timed out after {timeout_secs}s");
+                return None;
+            }
+        };
         if !out.status.success() {
+            let stderr_snippet: String = String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(240)
+                .collect();
+            tracing::warn!(
+                "backtext-macos-sensor `{subcmd}` exited with {:?}: {stderr_snippet}",
+                out.status.code()
+            );
             return None;
         }
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()
+        match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                tracing::warn!("backtext-macos-sensor `{subcmd}` emitted invalid JSON: {err}");
+                None
+            }
+        }
     }
 }
 
@@ -1024,13 +1050,24 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             vec!["capture-window-ocr"]
         };
         if let Some(v) = self.run_sensor_json(&args).await {
+            let ok = v["ok"].as_bool().unwrap_or(false);
+            if !ok {
+                if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
+                    tracing::warn!("capture-window-ocr failed: {err}");
+                }
+            }
+            let dhash_hex = v["dhash_hex"]
+                .as_str()
+                .unwrap_or("0000000000000000")
+                .to_string();
+            let dhash_u64 = v["dhash_u64"]
+                .as_u64()
+                .or_else(|| u64::from_str_radix(dhash_hex.trim(), 16).ok())
+                .unwrap_or(0);
             return Ok(WindowScreenshotOcr {
-                ok: v["ok"].as_bool().unwrap_or(false),
-                dhash_u64: v["dhash_u64"].as_u64().unwrap_or(0),
-                dhash_hex: v["dhash_hex"]
-                    .as_str()
-                    .unwrap_or("0000000000000000")
-                    .to_string(),
+                ok,
+                dhash_u64,
+                dhash_hex,
                 ocr_text: v["ocr_text"].as_str().unwrap_or("").to_string(),
                 image_data_url: v["image_data_url"].as_str().map(|s| s.to_string()),
                 app_name: v["app_name"]
@@ -1068,13 +1105,24 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             args.push(app);
         }
         if let Some(v) = self.run_sensor_json(&args).await {
+            let ok = v["ok"].as_bool().unwrap_or(false);
+            if !ok {
+                if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
+                    tracing::warn!("capture-window-ocr --meeting failed: {err}");
+                }
+            }
+            let dhash_hex = v["dhash_hex"]
+                .as_str()
+                .unwrap_or("0000000000000000")
+                .to_string();
+            let dhash_u64 = v["dhash_u64"]
+                .as_u64()
+                .or_else(|| u64::from_str_radix(dhash_hex.trim(), 16).ok())
+                .unwrap_or(0);
             return Ok(WindowScreenshotOcr {
-                ok: v["ok"].as_bool().unwrap_or(false),
-                dhash_u64: v["dhash_u64"].as_u64().unwrap_or(0),
-                dhash_hex: v["dhash_hex"]
-                    .as_str()
-                    .unwrap_or("0000000000000000")
-                    .to_string(),
+                ok,
+                dhash_u64,
+                dhash_hex,
                 ocr_text: v["ocr_text"].as_str().unwrap_or("").to_string(),
                 image_data_url: v["image_data_url"].as_str().map(|s| s.to_string()),
                 app_name: v["app_name"]

@@ -2660,6 +2660,256 @@ html.hud-window #root {
   }
 }
 
+/* Circular Radial Donut Dictation HUD (`voice_typing_hud_detail === 'radial'`) */
+.dictation-hud-root.is-radial {
+  padding: 0;
+  -webkit-app-region: no-drag;
+}
+
+.voice-typing-pill-radial-wrap {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 95;
+  pointer-events: auto;
+}
+
+.dictation-radial-shell {
+  position: relative;
+  width: 310px;
+  height: 310px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-sans);
+  user-select: none;
+  animation: radial-hud-pop 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes radial-hud-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.dictation-radial-svg {
+  width: 310px;
+  height: 310px;
+  overflow: visible;
+  filter: drop-shadow(0 10px 24px hsla(218, 24%, 10%, 0.2));
+}
+
+[data-theme='dark'] .dictation-radial-svg {
+  filter: drop-shadow(0 12px 28px rgba(0, 0, 0, 0.55));
+}
+
+.dictation-radial-slice {
+  cursor: pointer;
+  outline: none;
+}
+
+.dictation-radial-slice.inactive {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.dictation-radial-slice.inactive.selected {
+  opacity: 0.95;
+}
+
+.dictation-radial-slice-path {
+  fill: rgba(255, 255, 255, 0.92);
+  stroke: hsla(218, 16%, 14%, 0.14);
+  stroke-width: 1.2;
+  transition: fill 130ms ease, stroke 130ms ease, d 140ms ease;
+}
+
+[data-theme='dark'] .dictation-radial-slice-path {
+  fill: rgba(29, 33, 40, 0.93);
+  stroke: hsla(40, 20%, 94%, 0.14);
+}
+
+.dictation-radial-slice.hovered .dictation-radial-slice-path {
+  fill: hsla(16, 62%, 48%, 0.16);
+  stroke: hsla(16, 62%, 48%, 0.55);
+}
+
+[data-theme='dark'] .dictation-radial-slice.hovered .dictation-radial-slice-path {
+  fill: hsla(16, 70%, 56%, 0.24);
+  stroke: hsla(16, 70%, 62%, 0.65);
+}
+
+.dictation-radial-slice.selected .dictation-radial-slice-path {
+  fill: var(--accent-terracotta);
+  stroke: hsla(16, 72%, 68%, 0.85);
+}
+
+.dictation-radial-slice-label {
+  font-size: 11.4px;
+  font-weight: 600;
+  fill: var(--text-primary);
+  pointer-events: none;
+  letter-spacing: -0.01em;
+}
+
+.dictation-radial-slice.selected .dictation-radial-slice-label {
+  fill: #ffffff;
+}
+
+.dictation-radial-center {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 88px;
+  height: 88px;
+  border-radius: 999px;
+  border: 2px solid hsla(16, 62%, 48%, 0.55);
+  background: rgba(255, 255, 255, 0.97);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  color: var(--text-primary);
+  box-shadow:
+    0 8px 22px hsla(218, 24%, 10%, 0.2),
+    0 0 0 3px hsla(16, 62%, 48%, 0.12);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px;
+  cursor: pointer;
+  transition: transform 130ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+[data-theme='dark'] .dictation-radial-center {
+  background: rgba(24, 27, 33, 0.97);
+  border-color: hsla(16, 70%, 60%, 0.6);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.58),
+    0 0 0 3px hsla(16, 70%, 60%, 0.16);
+}
+
+.dictation-radial-center:hover:not(:disabled) {
+  transform: translate(-50%, -50%) scale(1.04);
+}
+
+.dictation-radial-center.processing {
+  border-color: hsla(36, 72%, 45%, 0.65);
+  box-shadow: 0 8px 22px hsla(36, 72%, 39%, 0.22);
+}
+
+.dictation-radial-center.done {
+  border-color: hsla(154, 48%, 36%, 0.72);
+  box-shadow: 0 8px 22px hsla(154, 48%, 32%, 0.22);
+}
+
+.dictation-radial-center.cancelled {
+  border-color: var(--border-strong);
+  box-shadow: 0 6px 16px hsla(218, 24%, 10%, 0.14);
+}
+
+.dictation-radial-center-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+}
+
+.dictation-radial-sparkle,
+.dictation-radial-context-icon {
+  color: var(--accent-terracotta);
+  flex-shrink: 0;
+}
+
+.dictation-radial-center-label {
+  font-size: 10.6px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-align: center;
+  max-width: 74px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.dictation-radial-center-sub {
+  font-size: 9.2px;
+  font-weight: 500;
+  line-height: 1.1;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.dictation-radial-context-pill {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--accent-terracotta);
+  box-shadow: 0 4px 12px hsla(16, 56%, 40%, 0.3);
+  pointer-events: none;
+}
+
+.dictation-radial-cancel-btn {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.94);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 10px hsla(218, 24%, 10%, 0.16);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+[data-theme='dark'] .dictation-radial-cancel-btn {
+  background: rgba(30, 34, 42, 0.94);
+}
+
+.dictation-radial-cancel-btn:hover:not(:disabled) {
+  background: var(--accent-terracotta);
+  border-color: var(--accent-terracotta);
+  color: #ffffff;
+}
+
+.dictation-hud-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--accent-terracotta);
+  border-color: hsla(16, 62%, 48%, 0.35);
+  background: var(--accent-terracotta-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dictation-radial-shell {
+    animation: none;
+  }
+}
+
 .dictation-hud-header {
   display: flex;
   align-items: center;

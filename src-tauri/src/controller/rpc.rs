@@ -673,7 +673,20 @@ impl AppController {
                     .get("mode")
                     .and_then(|v| v.as_str())
                     .unwrap_or("system");
-                self.toggle_voice_typing(mode).await
+                let with_screen_context = args
+                    .get("withScreenContext")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.toggle_voice_typing_with_context(mode, with_screen_context)
+                    .await
+            }
+            "set_dictation_session_template" => {
+                let template_id = args
+                    .get("templateId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let ok = self.set_dictation_session_template(template_id);
+                Ok(serde_json::json!({ "ok": ok }))
             }
             "cancel_dictation" => Ok(serde_json::json!({
                 "cancelled": self.cancel_dictation().await?
@@ -890,6 +903,23 @@ impl AppController {
                 self.storage.save_ai_settings(&settings)?;
                 let display = format_shortcut_display(&shortcut);
                 let tel = self.update_telemetry(|t| t.voice_typing_shortcut = display.clone());
+                self.events
+                    .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+                Ok(serde_json::json!({ "shortcut": shortcut, "display": display }))
+            }
+            "set_voice_typing_context_shortcut" => {
+                let shortcut = args
+                    .get("shortcut")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut settings = self.storage.get_ai_settings()?;
+                settings.voice_typing_context_shortcut = shortcut.clone();
+                self.storage.save_ai_settings(&settings)?;
+                let display = format_shortcut_display(&shortcut);
+                let tel =
+                    self.update_telemetry(|t| t.voice_typing_context_shortcut = display.clone());
                 self.events
                     .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
                 Ok(serde_json::json!({ "shortcut": shortcut, "display": display }))
@@ -1471,11 +1501,17 @@ impl AppController {
                     settings.voice_typing_ai_polish = norm_mode != "off";
                 }
                 if let Some(style) = args.get("style").and_then(|v| v.as_str()) {
-                    let norm_style = match style.trim() {
-                        "clean" => "clean",
-                        "bullets" => "bullets",
-                        "custom" => "custom",
-                        _ => "minimal",
+                    let trimmed_style = style.trim();
+                    let is_known_template = settings
+                        .voice_typing_templates
+                        .iter()
+                        .any(|t| t.id == trimmed_style);
+                    let norm_style = if is_known_template
+                        || matches!(trimmed_style, "minimal" | "clean" | "bullets" | "custom")
+                    {
+                        trimmed_style
+                    } else {
+                        "minimal"
                     };
                     settings.voice_typing_polish_style = norm_style.to_string();
                     // Selecting an active style while polish was turned off automatically re-enables polish

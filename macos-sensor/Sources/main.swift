@@ -2,6 +2,9 @@ import Foundation
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreImage
+import CoreVideo
+import ImageIO
 import CoreAudio
 import CoreMedia
 import AVFoundation
@@ -338,33 +341,51 @@ func runVisionOCR(on cgImage: CGImage) -> String {
 func jpegBase64(from cgImage: CGImage, maxWidth: CGFloat = 1120) -> String? {
     let origW = CGFloat(cgImage.width)
     let origH = CGFloat(cgImage.height)
+    guard origW > 0, origH > 0 else { return nil }
     let scale = min(1.0, maxWidth / max(1.0, origW))
-    let targetW = Int(origW * scale)
-    let targetH = Int(origH * scale)
-    let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: targetW,
-        pixelsHigh: targetH,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    )
-    guard let bitmap = rep else { return nil }
-    NSGraphicsContext.saveGraphicsState()
-    if let ctx = NSGraphicsContext(bitmapImageRep: bitmap) {
-        NSGraphicsContext.current = ctx
-        let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: targetW, height: targetH))
-        nsImg.draw(in: NSRect(x: 0, y: 0, width: targetW, height: targetH))
+    let targetW = max(2, Int((origW * scale).rounded()))
+    let targetH = max(2, Int((origH * scale).rounded()))
+
+    let imageToEncode: CGImage
+    if targetW < cgImage.width || targetH < cgImage.height {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        if let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) {
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            imageToEncode = ctx.makeImage() ?? cgImage
+        } else {
+            imageToEncode = cgImage
+        }
+    } else {
+        imageToEncode = cgImage
     }
-    NSGraphicsContext.restoreGraphicsState()
-    guard let jpg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) else {
+
+    let outData = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(
+        outData as CFMutableData,
+        "public.jpeg" as CFString,
+        1,
+        nil
+    ) else {
         return nil
     }
-    return "data:image/jpeg;base64," + jpg.base64EncodedString()
+    let opts: [CFString: Any] = [
+        kCGImageDestinationLossyCompressionQuality: 0.72
+    ]
+    CGImageDestinationAddImage(dest, imageToEncode, opts as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else {
+        return nil
+    }
+    return "data:image/jpeg;base64," + (outData as Data).base64EncodedString()
 }
 
 func axStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
@@ -699,13 +720,14 @@ func runOsaWithTimeout(_ script: String, timeoutMs: Int = 1200) -> String {
 /// Scans currently visible (active) tabs of running browsers to identify windows displaying
 /// Microsoft Teams Web, Google Meet, Zoom Web, Whereby, or Jitsi — even if the browser window
 /// title only shows the custom meeting name without the string "Microsoft Teams".
-func findActiveBrowserMeetingTabs() -> [(bundleID: String, tabTitle: String, url: String)] {
+func findActiveBrowserMeetingTabs(onlyBundles: Set<String>? = nil) -> [(bundleID: String, tabTitle: String, url: String)] {
     let runningBundles = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
     var results: [(bundleID: String, tabTitle: String, url: String)] = []
 
     let chromiumBundles: [(String, String)] = [
         ("com.google.Chrome", "Google Chrome"),
         ("company.thebrowser.Browser", "Arc"),
+        ("company.thebrowser.dia", "Dia"),
         ("com.microsoft.edgemac", "Microsoft Edge"),
         ("com.brave.Browser", "Brave Browser"),
         ("com.vivaldi.Vivaldi", "Vivaldi"),
@@ -715,6 +737,7 @@ func findActiveBrowserMeetingTabs() -> [(bundleID: String, tabTitle: String, url
 
     for (bid, appName) in chromiumBundles {
         if !runningBundles.contains(bid) { continue }
+        if let filter = onlyBundles, !filter.contains(bid.lowercased()) { continue }
         let script = """
         tell application "\(appName)"
             set outLines to ""
@@ -730,7 +753,7 @@ func findActiveBrowserMeetingTabs() -> [(bundleID: String, tabTitle: String, url
             return outLines
         end tell
         """
-        let res = runOsaWithTimeout(script, timeoutMs: 900)
+        let res = runOsaWithTimeout(script, timeoutMs: 350)
         if !res.isEmpty {
             for line in res.components(separatedBy: .newlines) where !line.isEmpty {
                 let parts = line.components(separatedBy: "|||")
@@ -741,7 +764,9 @@ func findActiveBrowserMeetingTabs() -> [(bundleID: String, tabTitle: String, url
         }
     }
 
-    if runningBundles.contains("com.apple.Safari") {
+    if runningBundles.contains("com.apple.Safari")
+        && (onlyBundles == nil || onlyBundles!.contains("com.apple.safari"))
+    {
         let script = """
         tell application "Safari"
             set outLines to ""
@@ -757,7 +782,7 @@ func findActiveBrowserMeetingTabs() -> [(bundleID: String, tabTitle: String, url
             return outLines
         end tell
         """
-        let res = runOsaWithTimeout(script, timeoutMs: 900)
+        let res = runOsaWithTimeout(script, timeoutMs: 350)
         if !res.isEmpty {
             for line in res.components(separatedBy: .newlines) where !line.isEmpty {
                 let parts = line.components(separatedBy: "|||")
@@ -771,8 +796,114 @@ func findActiveBrowserMeetingTabs() -> [(bundleID: String, tabTitle: String, url
     return results
 }
 
-@available(macOS 14.0, *)
-func captureSCWindowImage(targetWin: SCWindow, content: SCShareableContent) async -> CGImage? {
+/// Initializes CoreGraphics/SkyLight WindowServer state on the main thread for standalone CLI
+/// runs without showing a Dock icon. Prevents macOS `CGS_REQUIRE_INIT` SIGABRT inside
+/// `SCContentFilter(desktopIndependentWindow:)`.
+func ensureWindowServerInitialized() {
+    _ = CGMainDisplayID()
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+}
+
+@available(macOS 13.0, *)
+final class SingleFrameCaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable {
+    private let lock = NSLock()
+    private var capturedImage: CGImage? = nil
+    private let ciContext = CIContext()
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        lock.lock()
+        let alreadyHave = capturedImage != nil
+        lock.unlock()
+        if alreadyHave { return }
+
+        guard let pxBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let w = CVPixelBufferGetWidth(pxBuf)
+        let h = CVPixelBufferGetHeight(pxBuf)
+        guard w > 16, h > 16 else { return }
+        let ciImg = CIImage(cvPixelBuffer: pxBuf)
+        guard let cgImg = ciContext.createCGImage(ciImg, from: CGRect(x: 0, y: 0, width: w, height: h)) else {
+            return
+        }
+        lock.lock()
+        if capturedImage == nil {
+            capturedImage = cgImg
+        }
+        lock.unlock()
+    }
+
+    func image() -> CGImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        return capturedImage
+    }
+}
+
+@available(macOS 13.0, *)
+func captureSingleFrameViaSCStream(
+    filter: SCContentFilter,
+    width: Int,
+    height: Int,
+    sourceRect: CGRect? = nil
+) async -> CGImage? {
+    let cfg = SCStreamConfiguration()
+    cfg.width = max(2, width)
+    cfg.height = max(2, height)
+    cfg.scalesToFit = true
+    cfg.showsCursor = false
+    cfg.capturesAudio = false
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA
+    cfg.minimumFrameInterval = CMTime(value: 1, timescale: 15)
+    cfg.queueDepth = 3
+    if let rect = sourceRect, !rect.isNull, rect.width >= 32, rect.height >= 32 {
+        cfg.sourceRect = rect
+    }
+
+    let output = SingleFrameCaptureOutput()
+    let stream = SCStream(filter: filter, configuration: cfg, delegate: nil)
+    do {
+        try stream.addStreamOutput(
+            output,
+            type: .screen,
+            sampleHandlerQueue: DispatchQueue(label: "ai.backtext.sck.oneshot")
+        )
+        try await stream.startCapture()
+        let deadline = Date().addingTimeInterval(2.5)
+        while output.image() == nil && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        try? await stream.stopCapture()
+        return output.image()
+    } catch {
+        try? await stream.stopCapture()
+        return nil
+    }
+}
+
+func cropDisplayImage(_ fullImg: CGImage, dispFrame: CGRect, targetFrame: CGRect) -> CGImage {
+    let inter = targetFrame.intersection(dispFrame)
+    guard !inter.isNull, inter.width >= 80.0, inter.height >= 60.0 else {
+        return fullImg
+    }
+    let scaleX = CGFloat(fullImg.width) / max(1.0, dispFrame.width)
+    let scaleY = CGFloat(fullImg.height) / max(1.0, dispFrame.height)
+    let relX = max(0.0, (inter.origin.x - dispFrame.origin.x) * scaleX)
+    let relY = max(0.0, (inter.origin.y - dispFrame.origin.y) * scaleY)
+    let cropW = min(CGFloat(fullImg.width) - relX, inter.width * scaleX)
+    let cropH = min(CGFloat(fullImg.height) - relY, inter.height * scaleY)
+    if cropW >= 80.0 && cropH >= 60.0,
+       let cropped = fullImg.cropping(to: CGRect(x: relX, y: relY, width: cropW, height: cropH)) {
+        return cropped
+    }
+    return fullImg
+}
+
+@available(macOS 13.0, *)
+func captureSCWindowImage(
+    targetWin: SCWindow,
+    content: SCShareableContent
+) async -> (CGImage?, String?) {
     let srcW = max(2.0, Double(targetWin.frame.width))
     let srcH = max(2.0, Double(targetWin.frame.height))
     let maxW = 1600.0
@@ -780,77 +911,119 @@ func captureSCWindowImage(targetWin: SCWindow, content: SCShareableContent) asyn
     let scale = min(2.0, min(maxW / srcW, maxH / srcH))
     let outW = max(2, Int((srcW * scale).rounded()))
     let outH = max(2, Int((srcH * scale).rounded()))
+    var tierErrors: [String] = []
 
-    // Tier 1: Direct desktop-independent window capture (works even when occluded by backtext!)
-    do {
-        let filter = SCContentFilter(desktopIndependentWindow: targetWin)
-        let cfg = SCStreamConfiguration()
-        cfg.width = outW
-        cfg.height = outH
-        cfg.scalesToFit = true
-        cfg.showsCursor = false
-        cfg.capturesAudio = false
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-    } catch {
-        // Fall through to Tier 2
+    let matchingDisplay = content.displays.first { $0.frame.intersects(targetWin.frame) } ?? content.displays.first
+    let windowSourceRect: CGRect? = matchingDisplay.flatMap { disp in
+        let inter = targetWin.frame.intersection(disp.frame)
+        guard !inter.isNull, inter.width >= 80, inter.height >= 60 else { return nil }
+        return CGRect(
+            x: inter.origin.x - disp.frame.origin.x,
+            y: inter.origin.y - disp.frame.origin.y,
+            width: inter.width,
+            height: inter.height
+        )
     }
 
-    // Tier 2: Display-scoped single-window capture (helps with some WebView/Electron GPU windows)
-    let matchingDisplay = content.displays.first { $0.frame.intersects(targetWin.frame) } ?? content.displays.first
-    if let disp = matchingDisplay {
+    if #available(macOS 14.0, *) {
+        // Tier 1: Direct desktop-independent window capture (works even when occluded by backtext!)
         do {
-            let filter = SCContentFilter(display: disp, including: [targetWin])
+            let filter = SCContentFilter(desktopIndependentWindow: targetWin)
             let cfg = SCStreamConfiguration()
             cfg.width = outW
             cfg.height = outH
             cfg.scalesToFit = true
             cfg.showsCursor = false
             cfg.capturesAudio = false
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.captureResolution = .best
+            let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            return (img, nil)
         } catch {
-            // Fall through to Tier 3
+            tierErrors.append("tier1: \(error.localizedDescription)")
         }
 
-        // Tier 3: Display capture excluding backtext itself, cropped to the target window frame
-        do {
-            let excludeApps = content.applications.filter {
-                $0.bundleIdentifier.lowercased().hasPrefix("ai.backtext.")
-                    || $0.applicationName.lowercased() == "backtext"
+        // Tier 2: Display-scoped single-window capture (helps with Electron/GPU-composited windows)
+        if let disp = matchingDisplay {
+            do {
+                let filter = SCContentFilter(display: disp, including: [targetWin])
+                let cfg = SCStreamConfiguration()
+                cfg.width = outW
+                cfg.height = outH
+                cfg.scalesToFit = true
+                cfg.showsCursor = false
+                cfg.capturesAudio = false
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                cfg.captureResolution = .best
+                if let rect = windowSourceRect {
+                    cfg.sourceRect = rect
+                }
+                let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                return (img, nil)
+            } catch {
+                tierErrors.append("tier2: \(error.localizedDescription)")
             }
-            let filter = SCContentFilter(display: disp, excludingApplications: excludeApps, exceptingWindows: [])
-            let dispW = max(2, Int(disp.frame.width))
-            let dispH = max(2, Int(disp.frame.height))
-            let cfg = SCStreamConfiguration()
-            cfg.width = min(dispW * 2, 2560)
-            cfg.height = min(dispH * 2, 1600)
-            cfg.scalesToFit = true
-            cfg.showsCursor = false
-            cfg.capturesAudio = false
-            let fullImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-            let scaleX = CGFloat(fullImg.width) / max(1.0, disp.frame.width)
-            let scaleY = CGFloat(fullImg.height) / max(1.0, disp.frame.height)
-            let relX = max(0.0, (targetWin.frame.origin.x - disp.frame.origin.x) * scaleX)
-            let relY = max(0.0, (targetWin.frame.origin.y - disp.frame.origin.y) * scaleY)
-            let cropW = min(CGFloat(fullImg.width) - relX, targetWin.frame.width * scaleX)
-            let cropH = min(CGFloat(fullImg.height) - relY, targetWin.frame.height * scaleY)
-            if cropW >= 80.0 && cropH >= 60.0,
-               let cropped = fullImg.cropping(to: CGRect(x: relX, y: relY, width: cropW, height: cropH)) {
-                return cropped
+
+            // Tier 3: Display capture excluding backtext itself, cropped to the target window frame
+            do {
+                let excludeApps = content.applications.filter {
+                    $0.bundleIdentifier.lowercased().hasPrefix("ai.backtext.")
+                        || $0.applicationName.lowercased() == "backtext"
+                }
+                let filter = SCContentFilter(display: disp, excludingApplications: excludeApps, exceptingWindows: [])
+                let dispW = max(2, Int(disp.frame.width))
+                let dispH = max(2, Int(disp.frame.height))
+                let cfg = SCStreamConfiguration()
+                cfg.width = min(dispW * 2, 2560)
+                cfg.height = min(dispH * 2, 1600)
+                cfg.scalesToFit = true
+                cfg.showsCursor = false
+                cfg.capturesAudio = false
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                let fullImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                return (cropDisplayImage(fullImg, dispFrame: disp.frame, targetFrame: targetWin.frame), nil)
+            } catch {
+                tierErrors.append("tier3: \(error.localizedDescription)")
             }
-            return fullImg
-        } catch {
-            return nil
         }
     }
 
-    return nil
+    // Tier 4: One-shot SCStream video frame capture (works on macOS 13+ & when SCScreenshotManager fails)
+    if let disp = matchingDisplay {
+        let winFilter = SCContentFilter(display: disp, including: [targetWin])
+        if let img = await captureSingleFrameViaSCStream(
+            filter: winFilter,
+            width: outW,
+            height: outH,
+            sourceRect: windowSourceRect
+        ) {
+            return (img, nil)
+        }
+        let excludeApps = content.applications.filter {
+            $0.bundleIdentifier.lowercased().hasPrefix("ai.backtext.")
+                || $0.applicationName.lowercased() == "backtext"
+        }
+        let dispFilter = SCContentFilter(display: disp, excludingApplications: excludeApps, exceptingWindows: [])
+        let dispW = max(2, min(Int(disp.frame.width) * 2, 2560))
+        let dispH = max(2, min(Int(disp.frame.height) * 2, 1600))
+        if let fullImg = await captureSingleFrameViaSCStream(filter: dispFilter, width: dispW, height: dispH) {
+            return (cropDisplayImage(fullImg, dispFrame: disp.frame, targetFrame: targetWin.frame), nil)
+        }
+        tierErrors.append("tier4: SCStream produced no frame")
+    } else {
+        tierErrors.append("no matching SCDisplay")
+    }
+
+    return (nil, tierErrors.joined(separator: "; "))
 }
 
-@available(macOS 14.0, *)
-func captureFrontmostSCImage() async -> (CGImage, String, String)? {
+@available(macOS 13.0, *)
+func captureFrontmostSCImage() async -> ((CGImage, String, String)?, String?) {
     do {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return (nil, "no frontmost application")
+        }
         let frontPID = frontApp.processIdentifier
         let candidates = content.windows.filter {
             $0.owningApplication?.processID == frontPID
@@ -861,16 +1034,17 @@ func captureFrontmostSCImage() async -> (CGImage, String, String)? {
         guard let targetWin = candidates.max(by: {
             ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
         }) else {
-            return nil
+            return (nil, "no eligible frontmost window for \(frontApp.localizedName ?? "unknown")")
         }
-        guard let img = await captureSCWindowImage(targetWin: targetWin, content: content) else {
-            return nil
+        let (maybeImg, err) = await captureSCWindowImage(targetWin: targetWin, content: content)
+        guard let img = maybeImg else {
+            return (nil, err ?? "window capture returned nil")
         }
         let appName = targetWin.owningApplication?.applicationName ?? (frontApp.localizedName ?? "")
         let winTitle = (targetWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (img, appName, winTitle)
+        return ((img, appName, winTitle), nil)
     } catch {
-        return nil
+        return (nil, "SCShareableContent failed: \(error.localizedDescription)")
     }
 }
 
@@ -883,6 +1057,8 @@ func isBrowserBundleID(_ bundleIDLower: String) -> Bool {
         || bundleIDLower.contains("com.vivaldi.vivaldi")
         || bundleIDLower.contains("com.apple.safari")
         || bundleIDLower.contains("org.mozilla.firefox")
+        || bundleIDLower.contains("app.zen-browser")
+        || bundleIDLower.contains("com.kagi.kagimacos")
         || bundleIDLower.contains("com.operasoftware.opera")
 }
 
@@ -902,11 +1078,10 @@ func isPrivateOrPasswordWindow(bundleIDLower: String, appNameLower: String, titl
 /// Targets the active meeting / screen-share window across ALL on-screen windows (including
 /// Teams Desktop, Teams Browser Web App, Teams PWAs, Zoom, Google Meet, Webex, Slack Huddle),
 /// even while the user takes notes in backtext or watches passively without moving the mouse.
-@available(macOS 14.0, *)
-func captureMeetingWindowSCImage(preferredApp: String?) async -> (CGImage, String, String)? {
+@available(macOS 13.0, *)
+func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, String, String)?, String?) {
     do {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        let activeBrowserTabs = findActiveBrowserMeetingTabs()
         let prefLow = (preferredApp ?? "").lowercased()
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
 
@@ -924,145 +1099,165 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> (CGImage, Strin
 
         // Count windows per browser bundle to help match single-window browser sessions
         var browserWinCounts: [String: Int] = [:]
+        var visibleBrowserBundles: Set<String> = []
         for w in eligible {
             let bid = w.owningApplication?.bundleIdentifier ?? ""
             if !bid.isEmpty {
                 browserWinCounts[bid, default: 0] += 1
+                if isBrowserBundleID(bid.lowercased()) {
+                    visibleBrowserBundles.insert(bid.lowercased())
+                }
             }
         }
 
-        var bestWin: SCWindow? = nil
-        var bestScore: Int = 0
-        var bestArea: Double = 0.0
+        func scoreWindows(activeBrowserTabs: [(bundleID: String, tabTitle: String, url: String)]) -> (SCWindow?, Int) {
+            var bestWin: SCWindow? = nil
+            var bestScore: Int = 0
+            var bestArea: Double = 0.0
 
-        for win in eligible {
-            let rawBid = win.owningApplication?.bundleIdentifier ?? ""
-            let bid = rawBid.lowercased()
-            let rawApp = win.owningApplication?.applicationName ?? ""
-            let appLow = rawApp.lowercased()
-            let rawTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let tLow = rawTitle.lowercased()
-            let area = Double(win.frame.width * win.frame.height)
+            for win in eligible {
+                let rawBid = win.owningApplication?.bundleIdentifier ?? ""
+                let bid = rawBid.lowercased()
+                let rawApp = win.owningApplication?.applicationName ?? ""
+                let appLow = rawApp.lowercased()
+                let rawTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let tLow = rawTitle.lowercased()
+                let area = Double(win.frame.width * win.frame.height)
 
-            if isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow) {
-                continue
-            }
-
-            var score = 0
-
-            let isTeamsApp = bid.contains("com.microsoft.teams")
-                || appLow.contains("microsoft teams")
-                || appLow == "msteams"
-                || appLow == "teams"
-
-            let isTeamsIdleNav = tLow.isEmpty
-                || tLow == "microsoft teams"
-                || tLow == "teams"
-                || tLow.hasPrefix("chat |")
-                || tLow.hasPrefix("kalender |")
-                || tLow.hasPrefix("calendar |")
-                || tLow.hasPrefix("aktivität |")
-                || tLow.hasPrefix("activity |")
-                || tLow.hasPrefix("teams |")
-                || tLow.hasPrefix("anrufe |")
-                || tLow.hasPrefix("calls |")
-
-            if isTeamsApp {
-                if !isTeamsIdleNav {
-                    score = 1150
-                    if tLow.contains("besprechung")
-                        || tLow.contains("meeting")
-                        || tLow.contains("freigabe")
-                        || tLow.contains("sharing")
-                        || tLow.contains("präsentation")
-                        || tLow.contains("presenting")
-                        || tLow.contains("bildschirm")
-                        || tLow.contains("screen")
-                        || tLow.contains("anruf")
-                        || tLow.contains("call")
-                    {
-                        score += 150
-                    }
-                } else {
-                    // Single-window Teams Desktop or Teams PWA where the meeting stays inside the main window
-                    score = 720
+                if isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow) {
+                    continue
                 }
-                if prefLow.contains("teams") {
-                    score += 120
-                }
-            } else if isBrowserBundleID(bid) {
-                // 1. Check active browser tab URL match (catches Teams Web / Meet / Zoom Web even with custom meeting titles!)
-                let tabMatch = activeBrowserTabs.first { tab in
-                    if tab.bundleID.lowercased() != bid { return false }
-                    let tabLow = tab.tabTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if !tabLow.isEmpty && !tLow.isEmpty && (tLow.contains(tabLow) || tabLow.contains(tLow)) {
-                        return true
-                    }
-                    return (browserWinCounts[rawBid] ?? 0) == 1
-                }
-                if let tm = tabMatch {
-                    score = 1120
-                    let uLow = tm.url.lowercased()
-                    if uLow.contains("teams") && prefLow.contains("teams") {
-                        score += 120
-                    } else if uLow.contains("meet.google") && prefLow.contains("meet") {
-                        score += 120
-                    } else if uLow.contains("zoom.us") && prefLow.contains("zoom") {
-                        score += 120
-                    }
-                } else if tLow.contains("microsoft teams")
-                    || tLow.contains("teams.microsoft")
-                    || tLow.contains("teams.live")
-                    || tLow.contains("teams.cloud.microsoft")
-                    || tLow.contains("google meet")
-                    || tLow.hasPrefix("meet - ")
-                    || tLow.hasPrefix("meet – ")
-                    || tLow.contains("zoom meeting")
-                    || tLow.contains("zoom workplace")
-                    || tLow.contains("whereby")
-                    || tLow.contains("jitsi")
-                {
-                    score = 1080
+
+                var score = 0
+
+                let isTeamsApp = bid.contains("com.microsoft.teams")
+                    || appLow.contains("microsoft teams")
+                    || appLow == "msteams"
+                    || appLow == "teams"
+
+                let isTeamsIdleNav = tLow.isEmpty
+                    || tLow == "microsoft teams"
+                    || tLow == "teams"
+                    || tLow.hasPrefix("chat |")
+                    || tLow.hasPrefix("kalender |")
+                    || tLow.hasPrefix("calendar |")
+                    || tLow.hasPrefix("aktivität |")
+                    || tLow.hasPrefix("activity |")
+                    || tLow.hasPrefix("teams |")
+                    || tLow.hasPrefix("anrufe |")
+                    || tLow.hasPrefix("calls |")
+
+                if isTeamsApp {
                     if !isTeamsIdleNav {
-                        score += 60
+                        score = 1150
+                        if tLow.contains("besprechung")
+                            || tLow.contains("meeting")
+                            || tLow.contains("freigabe")
+                            || tLow.contains("sharing")
+                            || tLow.contains("präsentation")
+                            || tLow.contains("presenting")
+                            || tLow.contains("bildschirm")
+                            || tLow.contains("screen")
+                            || tLow.contains("anruf")
+                            || tLow.contains("call")
+                        {
+                            score += 150
+                        }
+                    } else {
+                        // Single-window Teams Desktop or Teams PWA where the meeting stays inside the main window
+                        score = 720
                     }
-                    if tLow.contains("teams") && prefLow.contains("teams") {
+                    if prefLow.contains("teams") {
                         score += 120
                     }
+                } else if isBrowserBundleID(bid) {
+                    let tabMatch = activeBrowserTabs.first { tab in
+                        if tab.bundleID.lowercased() != bid { return false }
+                        let tabLow = tab.tabTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !tabLow.isEmpty && !tLow.isEmpty && (tLow.contains(tabLow) || tabLow.contains(tLow)) {
+                            return true
+                        }
+                        return (browserWinCounts[rawBid] ?? 0) == 1
+                    }
+                    if let tm = tabMatch {
+                        score = 1120
+                        let uLow = tm.url.lowercased()
+                        if uLow.contains("teams") && prefLow.contains("teams") {
+                            score += 120
+                        } else if uLow.contains("meet.google") && prefLow.contains("meet") {
+                            score += 120
+                        } else if uLow.contains("zoom.us") && prefLow.contains("zoom") {
+                            score += 120
+                        }
+                    } else if tLow.contains("microsoft teams")
+                        || tLow.contains("teams.microsoft")
+                        || tLow.contains("teams.live")
+                        || tLow.contains("teams.cloud.microsoft")
+                        || tLow.contains("google meet")
+                        || tLow.hasPrefix("meet - ")
+                        || tLow.hasPrefix("meet – ")
+                        || tLow.contains("zoom meeting")
+                        || tLow.contains("zoom workplace")
+                        || tLow.contains("whereby")
+                        || tLow.contains("jitsi")
+                    {
+                        score = 1080
+                        if !isTeamsIdleNav {
+                            score += 60
+                        }
+                        if tLow.contains("teams") && prefLow.contains("teams") {
+                            score += 120
+                        }
+                    }
+                } else if bid == "us.zoom.xos" || appLow.contains("zoom") {
+                    if tLow.contains("zoom meeting")
+                        || tLow.contains("screen")
+                        || tLow.contains("freigabe")
+                        || tLow.contains("webinar")
+                        || area > 350_000.0
+                    {
+                        score = 1120
+                    } else {
+                        score = 680
+                    }
+                    if prefLow.contains("zoom") {
+                        score += 120
+                    }
+                } else if bid.contains("webex") || appLow.contains("webex") {
+                    score = 1050
+                    if prefLow.contains("webex") {
+                        score += 120
+                    }
+                } else if (bid.contains("slack") || appLow.contains("slack")) && tLow.contains("huddle") {
+                    score = 1020
+                } else if bid == "com.apple.facetime" || appLow == "facetime" {
+                    score = 980
                 }
-            } else if bid == "us.zoom.xos" || appLow.contains("zoom") {
-                if tLow.contains("zoom meeting")
-                    || tLow.contains("screen")
-                    || tLow.contains("freigabe")
-                    || tLow.contains("webinar")
-                    || area > 350_000.0
-                {
-                    score = 1120
-                } else {
-                    score = 680
+
+                if score > bestScore || (score == bestScore && score > 0 && area > bestArea) {
+                    bestScore = score
+                    bestArea = area
+                    bestWin = win
                 }
-                if prefLow.contains("zoom") {
-                    score += 120
-                }
-            } else if bid.contains("webex") || appLow.contains("webex") {
-                score = 1050
-                if prefLow.contains("webex") {
-                    score += 120
-                }
-            } else if (bid.contains("slack") || appLow.contains("slack")) && tLow.contains("huddle") {
-                score = 1020
-            } else if bid == "com.apple.facetime" || appLow == "facetime" {
-                score = 980
             }
 
-            if score > bestScore || (score == bestScore && score > 0 && area > bestArea) {
-                bestScore = score
-                bestArea = area
-                bestWin = win
+            return (bestWin, bestScore)
+        }
+
+        // Fast pass without spawning osascript; only inspect browser tabs if no strong meeting window matched yet
+        var (bestWin, bestScore) = scoreWindows(activeBrowserTabs: [])
+        if bestScore < 1000 && !visibleBrowserBundles.isEmpty {
+            let tabs = findActiveBrowserMeetingTabs(onlyBundles: visibleBrowserBundles)
+            if !tabs.isEmpty {
+                let (tabWin, tabScore) = scoreWindows(activeBrowserTabs: tabs)
+                if tabScore > bestScore {
+                    bestWin = tabWin
+                    bestScore = tabScore
+                }
             }
         }
 
-        // Fallback when user is presenting their own app/slides and the meeting app collapsed into a mini-bar
+        // Fallback 1: Frontmost non-private window (e.g. user presenting slides/IDE while call is minimized)
         if bestWin == nil {
             let frontCandidates = eligible.filter { win in
                 guard win.owningApplication?.processID == frontPID else { return false }
@@ -1076,42 +1271,99 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> (CGImage, Strin
             })
         }
 
-        guard let targetWin = bestWin,
-              let img = await captureSCWindowImage(targetWin: targetWin, content: content) else {
-            return nil
+        // Fallback 2: When backtext itself is frontmost (user taking notes!), capture the largest
+        // non-private visible window on screen instead of failing with nil.
+        if bestWin == nil {
+            let safeEligible = eligible.filter { win in
+                let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
+                let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
+                let tLow = (win.title ?? "").lowercased()
+                if bid == "com.apple.finder" && tLow.isEmpty {
+                    return false
+                }
+                return !isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow)
+            }
+            bestWin = safeEligible.max(by: {
+                ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
+            })
+        }
+
+        guard let targetWin = bestWin else {
+            return (nil, "no eligible non-private on-screen window (total=\(content.windows.count), eligible=\(eligible.count))")
+        }
+        let (maybeImg, err) = await captureSCWindowImage(targetWin: targetWin, content: content)
+        guard let img = maybeImg else {
+            return (nil, err ?? "window capture returned nil")
         }
 
         let appName = targetWin.owningApplication?.applicationName ?? ""
         let winTitle = (targetWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (img, appName, winTitle)
+        return ((img, appName, winTitle), nil)
     } catch {
-        return nil
+        return (nil, "SCShareableContent failed: \(error.localizedDescription)")
+    }
+}
+
+final class CaptureResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: (CGImage, String, String)? = nil
+    private var errorMsg: String? = nil
+    private var finished: Bool = false
+
+    func complete(result: (CGImage, String, String)?, error: String?) {
+        lock.lock()
+        self.result = result
+        self.errorMsg = error
+        self.finished = true
+        lock.unlock()
+    }
+
+    func snapshot() -> (Bool, (CGImage, String, String)?, String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (finished, result, errorMsg)
     }
 }
 
 func handleCaptureWindowOCR(includeImage: Bool, meetingMode: Bool = false, preferredApp: String? = nil) {
-    let sem = DispatchSemaphore(value: 0)
-    var captured: (CGImage, String, String)? = nil
+    // Initialize WindowServer/CGS connection on the main thread before creating SCContentFilter,
+    // otherwise macOS aborts the CLI helper with `CGS_REQUIRE_INIT`.
+    ensureWindowServerInitialized()
 
-    if #available(macOS 14.0, *) {
-        Task {
+    let box = CaptureResultBox()
+    if #available(macOS 13.0, *) {
+        Task.detached(priority: .userInitiated) {
+            let (res, err): ((CGImage, String, String)?, String?)
             if meetingMode {
-                captured = await captureMeetingWindowSCImage(preferredApp: preferredApp)
+                (res, err) = await captureMeetingWindowSCImage(preferredApp: preferredApp)
             } else {
-                captured = await captureFrontmostSCImage()
+                (res, err) = await captureFrontmostSCImage()
             }
-            sem.signal()
+            box.complete(result: res, error: err)
         }
-        _ = sem.wait(timeout: .now() + 8)
+        // Pump the main RunLoop while waiting so macOS 14/15/26 ScreenCaptureKit callbacks
+        // never stall behind a blocked main thread.
+        let deadline = Date().addingTimeInterval(10.0)
+        while Date() < deadline {
+            if box.snapshot().0 {
+                break
+            }
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        }
+    } else {
+        box.complete(result: nil, error: "macOS 13+ required for ScreenCaptureKit")
     }
 
+    let (done, captured, errMsg) = box.snapshot()
     guard let (img, appName, winTitle) = captured else {
+        let finalErr = done ? (errMsg ?? "capture returned nil") : "capture timed out after 10s"
         let emptyPayload: [String: Any] = [
             "ok": false,
             "dhash_hex": "0000000000000000",
             "ocr_text": "",
             "app_name": NSNull(),
-            "window_title": NSNull()
+            "window_title": NSNull(),
+            "error": finalErr
         ]
         JSONOut.emit(emptyPayload)
         return
@@ -2765,7 +3017,7 @@ func nsModifiersToCGMask(_ flags: NSEvent.ModifierFlags) -> UInt64 {
     return mask
 }
 
-func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceMode: String) {
+func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: String, voiceMode: String) {
     var slots: [ModifierTriggerSlot] = []
     if let h = ModifierTriggerSlot(spec: hoverSpec, actionPrefix: "hover", isHoldMode: false) {
         slots.append(h)
@@ -2773,6 +3025,9 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceMode: String) 
     let isHold = voiceMode.lowercased() == "hold"
     if let v = ModifierTriggerSlot(spec: voiceSpec, actionPrefix: "voice", isHoldMode: isHold) {
         slots.append(v)
+    }
+    if let vc = ModifierTriggerSlot(spec: voiceContextSpec, actionPrefix: "voice_context", isHoldMode: isHold) {
+        slots.append(vc)
     }
     if slots.isEmpty {
         JSONOut.emit(["event": "idle", "reason": "no_modifier_slots"])
@@ -2903,6 +3158,7 @@ case "watch-hotkey":
     handleWatchHotkey(
         hoverSpec: argValue("--hover", defaultVal: "none"),
         voiceSpec: argValue("--voice", defaultVal: "none"),
+        voiceContextSpec: argValue("--voice-context", defaultVal: "none"),
         voiceMode: argValue("--voice-mode", defaultVal: "toggle")
     )
 default:

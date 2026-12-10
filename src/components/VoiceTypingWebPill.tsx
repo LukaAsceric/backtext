@@ -1,6 +1,11 @@
-import React from 'react';
-import { AlertCircle, CheckCircle2, Loader2, Mic, Sparkles, Square, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { AlertCircle, CheckCircle2, Loader2, Mic, ScanEye, Sparkles, Square, X } from 'lucide-react';
 import type { AiProviderSettings, Language, VoiceTypingStatePayload } from '../types';
+import { callRpc } from '../lib/ipc';
+import {
+  DEFAULT_DICTATION_POLISH_TEMPLATES,
+  RadialDictationHud,
+} from './RadialDictationHud';
 
 interface VoiceTypingWebPillProps {
   lang: Language;
@@ -19,9 +24,43 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
   onInsert,
   onSelectPolish,
 }) => {
-  const isDetailed = aiSettings.voice_typing_hud_detail === 'detailed';
+  const [radialSelectedId, setRadialSelectedId] = useState<string | null>(null);
+  useEffect(() => {
+    if (voiceTypingState.active && !voiceTypingState.text) {
+      setRadialSelectedId(null);
+    }
+  }, [voiceTypingState.active, voiceTypingState.text]);
+  const hudDetail =
+    aiSettings.voice_typing_hud_detail === 'detailed'
+      ? 'detailed'
+      : aiSettings.voice_typing_hud_detail === 'radial'
+        ? 'radial'
+        : 'minimal';
+  const templates = Array.isArray(aiSettings.voice_typing_templates)
+    ? aiSettings.voice_typing_templates
+    : [...DEFAULT_DICTATION_POLISH_TEMPLATES];
+  const withScreenContext = Boolean(voiceTypingState.with_screen_context);
 
-  if (!isDetailed) {
+  if (hudDetail === 'radial') {
+    return (
+      <div id="voice-typing-floating-pill" className="voice-typing-pill-radial-wrap">
+        <RadialDictationHud
+          state={voiceTypingState}
+          templates={templates}
+          selectedTemplateId={radialSelectedId}
+          triggerMode={aiSettings.voice_typing_trigger_mode === 'hold' ? 'hold' : 'toggle'}
+          onSelectTemplate={(templateId) => {
+            setRadialSelectedId(templateId);
+            void callRpc('set_dictation_session_template', { templateId }).catch(() => {});
+          }}
+          onInsert={onInsert}
+          onCancel={onCancel}
+        />
+      </div>
+    );
+  }
+
+  if (hudDetail !== 'detailed') {
     const isProcessing = !voiceTypingState.active && voiceTypingState.status.includes('Transkribiert');
     const isCancelled = !voiceTypingState.active && voiceTypingState.status === 'Abgebrochen';
     const isError =
@@ -43,9 +82,13 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
             : 'done';
 
     const minimalLabel = voiceTypingState.active
-      ? lang === 'de'
-        ? 'Diktat läuft'
-        : 'Dictating'
+      ? withScreenContext
+        ? lang === 'de'
+          ? 'Kontext-Diktat'
+          : 'Context Dictation'
+        : lang === 'de'
+          ? 'Diktat läuft'
+          : 'Dictating'
       : isProcessing
         ? lang === 'de'
           ? 'Verarbeite…'
@@ -76,6 +119,9 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
         {voiceTypingState.active ? (
           <>
             <span className="dictation-hud-dot" aria-label="Aufnahme aktiv" />
+            {withScreenContext && (
+              <ScanEye size={13} className="dictation-radial-context-icon" />
+            )}
             <span className="dictation-hud-wave" aria-hidden="true">
               <span className="dictation-hud-wave-bar" />
               <span className="dictation-hud-wave-bar" />
@@ -104,7 +150,11 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
         <span className={`status-dot ${voiceTypingState.active ? 'recording' : 'active'}`} />
-        <Mic size={13} style={{ flexShrink: 0 }} />
+        {withScreenContext ? (
+          <ScanEye size={13} style={{ flexShrink: 0, color: 'var(--accent-terracotta)' }} />
+        ) : (
+          <Mic size={13} style={{ flexShrink: 0 }} />
+        )}
         <span
           style={{
             fontWeight: 600,
@@ -165,15 +215,9 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
         <div className="dictation-hud-style-pills">
           {(
             [
-              ['off', lang === 'de' ? 'Aus' : 'Off'],
-              ['minimal', 'Minimal'],
-              ['clean', lang === 'de' ? 'Klar' : 'Clean'],
-              ['bullets', lang === 'de' ? 'Stichpunkte' : 'Bullets'],
-              ...(aiSettings.voice_typing_custom_prompt?.trim() ||
-              aiSettings.voice_typing_polish_style === 'custom'
-                ? ([['custom', lang === 'de' ? 'Eigener' : 'Custom']] as const)
-                : []),
-            ] as const
+              ['off', lang === 'de' ? 'Aus' : 'Off'] as const,
+              ...templates.map((t) => [t.id, t.name] as const),
+            ]
           ).map(([choice, label]) => {
             const curMode =
               aiSettings.voice_typing_polish_mode ||

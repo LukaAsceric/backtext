@@ -771,6 +771,33 @@ pub struct McpAuditEntry {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DictationPolishTemplate {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+}
+
+pub fn default_dictation_polish_templates() -> Vec<DictationPolishTemplate> {
+    vec![
+        DictationPolishTemplate {
+            id: "minimal".to_string(),
+            name: "Minimal".to_string(),
+            prompt: "Korrigiere ausschließlich Zeichensetzung, Groß-/Kleinschreibung, entferne Füllwörter (äh, ähm, halt) und wende Fachbegriffe aus dem Wörterbuch an. Verändere niemals die Wortwahl oder Bedeutung.".to_string(),
+        },
+        DictationPolishTemplate {
+            id: "clean".to_string(),
+            name: "Klar".to_string(),
+            prompt: "Glätte Satzbau leicht für klare, professionelle Formulierungen, entferne Füllwörter (äh, ähm, halt), korrigiere Zeichensetzung und wende das Fachwörterbuch an.".to_string(),
+        },
+        DictationPolishTemplate {
+            id: "bullets".to_string(),
+            name: "Stichpunkte".to_string(),
+            prompt: "Formatiere das Diktat als knappe, saubere Stichpunkte (- …), entferne Füllwörter und wende das Fachwörterbuch an.".to_string(),
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiProviderSettings {
     pub stt_provider: String,
@@ -804,6 +831,8 @@ pub struct AiProviderSettings {
     pub voice_typing_enabled: bool,
     #[serde(default = "default_voice_typing_shortcut")]
     pub voice_typing_shortcut: String,
+    #[serde(default = "default_voice_typing_context_shortcut")]
+    pub voice_typing_context_shortcut: String,
     #[serde(default = "default_voice_typing_trigger_mode")]
     pub voice_typing_trigger_mode: String,
     #[serde(default = "default_voice_typing_hud_detail")]
@@ -818,6 +847,8 @@ pub struct AiProviderSettings {
     pub voice_typing_polish_style: String,
     #[serde(default)]
     pub voice_typing_custom_prompt: String,
+    #[serde(default = "default_dictation_polish_templates")]
+    pub voice_typing_templates: Vec<DictationPolishTemplate>,
     pub openai_api_key_set: bool,
     pub anthropic_api_key_set: bool,
     pub gemini_api_key_set: bool,
@@ -876,6 +907,10 @@ fn default_voice_typing_shortcut() -> String {
     "Alt+Shift+D".to_string()
 }
 
+fn default_voice_typing_context_shortcut() -> String {
+    "Alt+Shift+C".to_string()
+}
+
 fn default_voice_typing_trigger_mode() -> String {
     "toggle".to_string()
 }
@@ -921,6 +956,7 @@ impl Default for AiProviderSettings {
             hover_shortcut: default_hover_shortcut(),
             voice_typing_enabled: default_voice_typing_enabled(),
             voice_typing_shortcut: default_voice_typing_shortcut(),
+            voice_typing_context_shortcut: default_voice_typing_context_shortcut(),
             voice_typing_trigger_mode: default_voice_typing_trigger_mode(),
             voice_typing_hud_detail: default_voice_typing_hud_detail(),
             voice_typing_ai_polish: default_voice_typing_polish(),
@@ -928,6 +964,7 @@ impl Default for AiProviderSettings {
             voice_typing_ollama_model: default_voice_typing_ollama_model(),
             voice_typing_polish_style: default_voice_typing_polish_style(),
             voice_typing_custom_prompt: String::new(),
+            voice_typing_templates: default_dictation_polish_templates(),
             openai_api_key_set: false,
             anthropic_api_key_set: false,
             gemini_api_key_set: false,
@@ -997,6 +1034,8 @@ pub struct DaemonTelemetry {
     pub global_shortcut: String,
     #[serde(default)]
     pub voice_typing_shortcut: String,
+    #[serde(default)]
+    pub voice_typing_context_shortcut: String,
     #[serde(default = "default_voice_typing_trigger_mode")]
     pub voice_typing_trigger_mode: String,
     pub demo_data_present: bool,

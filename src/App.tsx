@@ -24,6 +24,7 @@ import {
   isTauriRuntime,
   setNativeAutostart,
   setNativeGlobalShortcut,
+  setNativeVoiceTypingContextShortcut,
   setNativeVoiceTypingShortcut,
   setNativeVoiceTypingTriggerMode,
 } from './lib/ipc';
@@ -522,8 +523,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     }
   };
 
-  const handleToggleSystemVoiceTyping = async () => {
-    const res = await callRpc('toggle_voice_typing', { mode: 'system' });
+  const handleToggleSystemVoiceTyping = async (withScreenContext = false) => {
+    const res = await callRpc('toggle_voice_typing', {
+      mode: 'system',
+      withScreenContext,
+    });
     if (res.dictations) {
       setData((prev) => (prev ? { ...prev, dictations: res.dictations! } : prev));
     }
@@ -532,9 +536,16 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         ? {
             active: true,
             mode: 'system',
-            status: lang === 'de' ? 'Voice Typing hört zu…' : 'Voice Typing listening…',
+            status: withScreenContext
+              ? lang === 'de'
+                ? 'Kontext-Diktat hört zu…'
+                : 'Context Dictation listening…'
+              : lang === 'de'
+                ? 'Voice Typing hört zu…'
+                : 'Voice Typing listening…',
             text: null,
             target_app: null,
+            with_screen_context: withScreenContext,
           }
         : res.entry
           ? {
@@ -545,6 +556,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 : 'Diktat gespeichert',
               text: res.entry.cleaned_text,
               target_app: res.entry.target_app,
+              with_screen_context: prev?.with_screen_context ?? withScreenContext,
             }
           : prev,
     );
@@ -1314,6 +1326,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
               return display;
             }}
+            onSetVoiceTypingContextShortcut={async (shortcut) => {
+              const display = await setNativeVoiceTypingContextShortcut(shortcut);
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      ai_settings: { ...prev.ai_settings, voice_typing_context_shortcut: shortcut },
+                      telemetry: { ...prev.telemetry, voice_typing_context_shortcut: display },
+                    }
+                  : prev,
+              );
+              return display;
+            }}
             onSetVoiceTypingTriggerMode={async (mode) => {
               const saved = await setNativeVoiceTypingTriggerMode(mode);
               setData((prev) =>
@@ -1327,7 +1352,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               );
               return saved;
             }}
-            onToggleVoiceTyping={handleToggleSystemVoiceTyping}
+            onToggleVoiceTyping={() => handleToggleSystemVoiceTyping(false)}
+            onToggleContextVoiceTyping={() => handleToggleSystemVoiceTyping(true)}
             onAddCalendarFeed={async (name, icsUrl) => {
               const calendar_feeds = await callRpc('add_calendar_feed', {
                 name,

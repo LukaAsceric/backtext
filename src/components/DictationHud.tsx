@@ -1,10 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Loader2, Sparkles, X, AlertCircle } from 'lucide-react';
-import type { VoiceTypingStatePayload } from '../types';
+import { AlertCircle, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
+import type { DictationPolishTemplate, VoiceTypingStatePayload } from '../types';
 import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
+import {
+  DEFAULT_DICTATION_POLISH_TEMPLATES,
+  RadialDictationHud,
+} from './RadialDictationHud';
 
-type PolishChoice = 'off' | 'minimal' | 'clean' | 'bullets' | 'custom';
-type HudDetailMode = 'minimal' | 'detailed';
+type HudDetailMode = 'minimal' | 'radial' | 'detailed';
+
+function normalizeHudDetail(raw?: string | null): HudDetailMode {
+  if (raw === 'detailed') return 'detailed';
+  if (raw === 'radial') return 'radial';
+  return 'minimal';
+}
 
 function formatSttEngineLabel(provider?: string | null, localModelId?: string | null): string {
   switch (provider) {
@@ -57,7 +66,7 @@ function syncThemeFromStorage(): void {
 
 function readHudDetailFromStorage(): HudDetailMode {
   try {
-    return localStorage.getItem('backtext-hud-detail') === 'detailed' ? 'detailed' : 'minimal';
+    return normalizeHudDetail(localStorage.getItem('backtext-hud-detail'));
   } catch {
     return 'minimal';
   }
@@ -65,8 +74,10 @@ function readHudDetailFromStorage(): HudDetailMode {
 
 /**
  * Global floating non-activating Dictation HUD window (`index.html?window=dictation`).
- * Supports two detail levels:
+ * Supports three display styles:
  * - `minimal` (default): ultra-compact visual indicator showing only that dictation is running.
+ * - `radial`: circular cursor-centered donut menu defaulting to pure transcription in the center
+ *   with user-managed polish templates arranged as selectable ring slices.
  * - `detailed`: full floating caption card with live transcript preview, polish selector, and actions.
  */
 export const DictationHud: React.FC = () => {
@@ -76,6 +87,7 @@ export const DictationHud: React.FC = () => {
     status: 'Diktat · Aktive App',
     text: null,
     target_app: null,
+    with_screen_context: false,
   });
   const [liveText, setLiveText] = useState<string>('');
   const [elapsedSec, setElapsedSec] = useState<number>(0);
@@ -84,10 +96,11 @@ export const DictationHud: React.FC = () => {
   const [hudDetail, setHudDetail] = useState<HudDetailMode>(readHudDetailFromStorage);
   const [engineLabel, setEngineLabel] = useState<string>('Cohere 2 (2B)');
   const [polishMode, setPolishMode] = useState<'off' | 'router' | 'local_ollama'>('router');
-  const [polishStyle, setPolishStyle] = useState<'minimal' | 'clean' | 'bullets' | 'custom'>(
-    'minimal',
-  );
-  const [hasCustomPrompt, setHasCustomPrompt] = useState<boolean>(false);
+  const [polishStyle, setPolishStyle] = useState<string>('minimal');
+  const [templates, setTemplates] = useState<DictationPolishTemplate[]>([
+    ...DEFAULT_DICTATION_POLISH_TEMPLATES,
+  ]);
+  const [radialSelectedId, setRadialSelectedId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const lastActivePolishModeRef = useRef<'router' | 'local_ollama'>('router');
   const captionRef = useRef<HTMLDivElement | null>(null);
@@ -106,8 +119,7 @@ export const DictationHud: React.FC = () => {
       .catch(() => {});
     callRpc('get_ai_settings')
       .then((ai) => {
-        const nextHudDetail: HudDetailMode =
-          ai?.voice_typing_hud_detail === 'detailed' ? 'detailed' : 'minimal';
+        const nextHudDetail = normalizeHudDetail(ai?.voice_typing_hud_detail);
         setHudDetail(nextHudDetail);
         try {
           localStorage.setItem('backtext-hud-detail', nextHudDetail);
@@ -131,16 +143,13 @@ export const DictationHud: React.FC = () => {
         if (resolvedMode !== 'off') {
           lastActivePolishModeRef.current = resolvedMode;
         }
-        const rawStyle = ai?.voice_typing_polish_style;
-        if (
-          rawStyle === 'minimal' ||
-          rawStyle === 'clean' ||
-          rawStyle === 'bullets' ||
-          rawStyle === 'custom'
-        ) {
+        if (Array.isArray(ai?.voice_typing_templates)) {
+          setTemplates(ai.voice_typing_templates);
+        }
+        const rawStyle = ai?.voice_typing_polish_style?.trim();
+        if (rawStyle) {
           setPolishStyle(rawStyle);
         }
-        setHasCustomPrompt(Boolean(ai?.voice_typing_custom_prompt?.trim()));
       })
       .catch(() => {});
   };
@@ -168,9 +177,10 @@ export const DictationHud: React.FC = () => {
           setBusyAction(false);
 
           if (payload.active && payload.text === null) {
-            // Fresh dictation session started — reset timer & preview and re-sync theme/engine/polish
+            // Fresh dictation session started — reset timer, preview & radial selection to Center (raw)
             setLiveText('');
             setElapsedSec(0);
+            setRadialSelectedId(null);
             refreshMetadata();
           } else if (payload.active && typeof payload.text === 'string') {
             setLiveText(payload.text);
@@ -181,13 +191,22 @@ export const DictationHud: React.FC = () => {
               setLiveText(payload.text);
             }
             // Note: while processing ("Transkribiert & bereinigt…"), payload.text is null,
-            // so we intentionally keep the latest liveText visible with zero flicker.
+            // so we intentionally keep the latest liveText and radial highlight visible with zero flicker.
           }
         }
       } else if (ev.event === 'daemon_telemetry_updated') {
-        const tel = ev.payload as { voice_typing_shortcut?: string };
+        const tel = ev.payload as {
+          voice_typing_shortcut?: string;
+          voice_typing_trigger_mode?: string;
+        };
         if (tel?.voice_typing_shortcut) {
           setShortcutLabel(tel.voice_typing_shortcut);
+        }
+        if (
+          tel?.voice_typing_trigger_mode === 'hold' ||
+          tel?.voice_typing_trigger_mode === 'toggle'
+        ) {
+          setTriggerMode(tel.voice_typing_trigger_mode);
         }
       }
     });
@@ -216,7 +235,7 @@ export const DictationHud: React.FC = () => {
     }
   }, [liveText]);
 
-  const handleSelectPolish = (choice: PolishChoice) => {
+  const handleSelectPolish = (choice: string) => {
     if (choice === 'off') {
       setPolishMode('off');
       void callRpc('set_voice_typing_polish', { mode: 'off' }).catch(() => {});
@@ -230,6 +249,11 @@ export const DictationHud: React.FC = () => {
       style: choice,
     }).catch(() => {});
   };
+
+  const handleSelectRadialTemplate = useCallback((templateId: string | null) => {
+    setRadialSelectedId(templateId);
+    void callRpc('set_dictation_session_template', { templateId }).catch(() => {});
+  }, []);
 
   const handleInsert = useCallback(async () => {
     if (busyAction || !state.active) return;
@@ -277,6 +301,7 @@ export const DictationHud: React.FC = () => {
       state.status.includes('Keine Sprache') ||
       state.status.includes('Fehler'));
   const isDone = !state.active && !isProcessing && !isCancelled && !isError;
+  const withScreenContext = Boolean(state.with_screen_context);
 
   const cardStateClass = state.active
     ? 'recording'
@@ -288,8 +313,27 @@ export const DictationHud: React.FC = () => {
           ? 'error'
           : 'done';
 
+  if (hudDetail === 'radial') {
+    return (
+      <div className="dictation-hud-root is-radial" id="global-dictation-hud">
+        <RadialDictationHud
+          state={state}
+          templates={templates}
+          selectedTemplateId={radialSelectedId}
+          triggerMode={triggerMode}
+          busyAction={busyAction}
+          onSelectTemplate={handleSelectRadialTemplate}
+          onInsert={() => void handleInsert()}
+          onCancel={() => void handleCancel()}
+        />
+      </div>
+    );
+  }
+
   const minimalStatusLabel = state.active
-    ? 'Diktat läuft'
+    ? withScreenContext
+      ? 'Kontext-Diktat'
+      : 'Diktat läuft'
     : isProcessing
       ? 'Verarbeite…'
       : isCancelled
@@ -312,6 +356,9 @@ export const DictationHud: React.FC = () => {
           {state.active ? (
             <>
               <span className="dictation-hud-dot" aria-label="Aufnahme aktiv" />
+              {withScreenContext && (
+                <ScanEye size={13} className="dictation-radial-context-icon" aria-label="Screen-Kontext aktiv" />
+              )}
               <span className="dictation-hud-wave" aria-hidden="true">
                 <span className="dictation-hud-wave-bar" />
                 <span className="dictation-hud-wave-bar" />
@@ -337,7 +384,7 @@ export const DictationHud: React.FC = () => {
   }
 
   const headerTitle = state.active
-    ? `Diktat · ${state.target_app || 'Aktive App'}`
+    ? `${withScreenContext ? 'Kontext-Diktat' : 'Diktat'} · ${state.target_app || 'Aktive App'}`
     : state.status;
 
   const displayPlaceholder = isCancelled
@@ -345,25 +392,22 @@ export const DictationHud: React.FC = () => {
     : isError
       ? state.status
       : isProcessing
-        ? 'Bereinige Text & wende Fachwörterbuch an…'
+        ? withScreenContext
+          ? 'Verarbeite mit Bildschirmkontext (OCR & Vision)…'
+          : 'Bereinige Text & wende Fachwörterbuch an…'
         : triggerMode === 'hold'
           ? 'Sprich jetzt — Taste loslassen zum Einfügen…'
           : 'Sprich jetzt — Live-Vorschau erscheint sofort…';
 
-  const activeChoice: PolishChoice = polishMode === 'off' ? 'off' : polishStyle;
-  const polishOptions: Array<{ id: PolishChoice; label: string; title: string }> = [
+  const activeChoice: string = polishMode === 'off' ? 'off' : polishStyle;
+  const polishOptions: Array<{ id: string; label: string; title: string }> = [
     { id: 'off', label: 'Aus', title: 'Rohtext ohne KI-Feinschliff einfügen' },
-    { id: 'minimal', label: 'Minimal', title: 'Nur Satzzeichen & Füllwörter bereinigen' },
-    { id: 'clean', label: 'Klar', title: 'Klar & professionell ausformulieren' },
-    { id: 'bullets', label: 'Stichpunkte', title: 'Als kompakte Stichpunkte strukturieren' },
+    ...templates.map((tpl) => ({
+      id: tpl.id,
+      label: tpl.name,
+      title: tpl.prompt,
+    })),
   ];
-  if (hasCustomPrompt || polishStyle === 'custom') {
-    polishOptions.push({
-      id: 'custom',
-      label: 'Eigener',
-      title: 'Eigenen Feinschliff-Prompt aus den Einstellungen verwenden',
-    });
-  }
 
   return (
     <div className="dictation-hud-root" id="global-dictation-hud">
@@ -385,6 +429,17 @@ export const DictationHud: React.FC = () => {
             <span className="dictation-hud-title" id="hud-dictation-status" title={headerTitle}>
               {headerTitle}
             </span>
+
+            {withScreenContext && (
+              <span
+                className="dictation-hud-engine dictation-hud-context-chip"
+                id="hud-dictation-context-chip"
+                title="Bildschirmkontext (OCR + Vision) aktiv"
+              >
+                <ScanEye size={10} />
+                Screen
+              </span>
+            )}
 
             <span className="dictation-hud-engine" id="hud-dictation-engine">
               {engineLabel}

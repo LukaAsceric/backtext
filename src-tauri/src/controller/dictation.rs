@@ -1,20 +1,67 @@
 use super::{ActiveDictationState, AppController};
 use anyhow::Result;
-use backtext_ai::transcribe_wav_file;
+use backtext_ai::{
+    extract_screen_context_vocab_hints, transcribe_wav_file, DictationPolishOverride,
+    DictationScreenContext,
+};
+use backtext_context::{
+    check_privacy_gate_with_shield, preview_filter_on_sample_with_shield, RawContextCandidate,
+};
 use backtext_core::*;
 use backtext_platform::DictationPreviewEvent;
 use chrono::Utc;
 use serde_json::Value;
 use std::path::PathBuf;
 
+/// Maximum number of user-configured polish templates rendered as slices around the Radial HUD ring.
+pub const MAX_RADIAL_SLICES: usize = 8;
+
+/// Computes the 0-based radial ring slice index for pointer offset `(dx, dy)` relative to the
+/// donut center (`+x` right, `+y` down), returning `None` inside `inner_radius` (Center Hub = raw).
+/// Slice `0` is centered at 12 o'clock (top) and subsequent slices proceed clockwise.
+pub fn radial_slice_index_for_delta(
+    dx: f64,
+    dy: f64,
+    inner_radius: f64,
+    slice_count: usize,
+) -> Option<usize> {
+    if slice_count == 0 || dx.hypot(dy) <= inner_radius {
+        return None;
+    }
+    let angle_from_top = dx.atan2(-dy);
+    let tau = std::f64::consts::TAU;
+    let step = tau / (slice_count as f64);
+    let shifted = (angle_from_top + step / 2.0).rem_euclid(tau);
+    let idx = ((shifted / step).floor() as usize) % slice_count;
+    Some(idx)
+}
+
 impl AppController {
     /// Starts continuous Voice Typing dictation (either system-wide paste or in-app chat mic)
-    /// and streams live transcription previews to the Design B Floating Caption Card.
+    /// and streams live transcription previews to the Dictation HUD.
     pub async fn start_dictation(&self, mode: &str) -> Result<bool> {
+        self.start_dictation_with_options(mode, false).await
+    }
+
+    /// Starts continuous Voice Typing dictation with optional foreground-window screen capture
+    /// (Apple Vision OCR + Vision screenshot image, guarded by Privacy Shield).
+    pub async fn start_dictation_with_options(
+        &self,
+        mode: &str,
+        with_screen_context: bool,
+    ) -> Result<bool> {
         let mode_clean = if mode == "chat" { "chat" } else { "system" }.to_string();
+        let ai_settings = self.storage.get_ai_settings().unwrap_or_default();
+        let initial_polish_override =
+            if mode_clean == "system" && ai_settings.voice_typing_hud_detail == "radial" {
+                // Radial HUD always defaults to Center ("Nur Transkribieren") on session start.
+                Some(DictationPolishOverride::RawOnly)
+            } else {
+                None
+            };
 
         // Start microphone capture FIRST so the audio tap is live in tens of milliseconds
-        // without blocking on slow active-window AX/AppleScript inspection.
+        // without blocking on slow active-window AX/AppleScript/screen inspection.
         let wav_path = std::env::temp_dir().join(format!(
             "backtext_dictation_{}.wav",
             uuid::Uuid::new_v4().simple()
@@ -43,6 +90,130 @@ impl AppController {
             sensor_target_app.unwrap_or_else(|| "Aktive App".to_string())
         };
 
+        // For Screen-Context Dictation (2nd trigger), capture the active window screenshot +
+        // Apple Vision OCR concurrently right at start while the user speaks, guarded by Privacy Shield.
+        let screen_context_handle = if with_screen_context {
+            let ctrl = self.clone();
+            let fallback_app = target_app.clone();
+            Some(tokio::spawn(async move {
+                let rules = ctrl.storage.list_privacy_rules().unwrap_or_default();
+                let shield = ctrl
+                    .storage
+                    .get_privacy_shield_settings()
+                    .unwrap_or_default();
+                let profile = ctrl.storage.get_user_profile().unwrap_or_default();
+                let vocab = ctrl.storage.list_vocabulary().unwrap_or_default();
+
+                // Pre-capture Privacy Shield gate using live AX window metadata (bundle ID, URL,
+                // private browsing flag, and AXSecureTextField) before reading any screen pixels.
+                let pre_obs = ctrl.sensors.observe_active_window().await.ok();
+                if let Some(ref obs) = pre_obs {
+                    let pre_candidate = RawContextCandidate {
+                        app_bundle_id: obs.app_bundle_id.clone(),
+                        app_name: obs.app_name.clone(),
+                        window_title: obs.window_title.clone(),
+                        browser_url: obs.browser_url.clone(),
+                        dwell_ms: 15_000,
+                        dhash_u64: 0,
+                        visible_text: String::new(),
+                        extraction_method: ExtractionMethod::Accessibility,
+                        is_private_browsing: obs.is_private_browsing,
+                        is_secure_field_focused: obs.is_secure_field_focused,
+                    };
+                    if let Some(reason) =
+                        check_privacy_gate_with_shield(&pre_candidate, &rules, &shield)
+                    {
+                        tracing::info!(
+                            "Screen-context dictation skipped screenshot before capture ({}): {reason}",
+                            obs.app_name
+                        );
+                        return None;
+                    }
+                }
+
+                let Ok(shot) = ctrl.sensors.capture_window_screenshot_ocr(true).await else {
+                    return None;
+                };
+                if !shot.ok {
+                    return None;
+                }
+                let app_name = shot
+                    .app_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fallback_app)
+                    .to_string();
+                let raw_title = shot
+                    .window_title
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let matched_url = pre_obs.as_ref().and_then(|obs| {
+                    if obs.app_name.eq_ignore_ascii_case(&app_name) {
+                        obs.browser_url.as_deref()
+                    } else {
+                        None
+                    }
+                });
+
+                let ocr_preview = preview_filter_on_sample_with_shield(
+                    &app_name,
+                    &raw_title,
+                    matched_url,
+                    &shot.ocr_text,
+                    &rules,
+                    &shield,
+                    &profile,
+                    &vocab,
+                );
+                if ocr_preview.blocked {
+                    tracing::info!(
+                        "Screen-context dictation skipped screen capture due to Privacy Shield ({app_name})"
+                    );
+                    return None;
+                }
+                let title_preview = preview_filter_on_sample_with_shield(
+                    &app_name,
+                    &raw_title,
+                    matched_url,
+                    &raw_title,
+                    &rules,
+                    &shield,
+                    &profile,
+                    &vocab,
+                );
+                let total_redacted =
+                    ocr_preview.redacted_secrets_count + title_preview.redacted_secrets_count;
+                // Never forward the raw screenshot image if Privacy Shield detected secrets in the window.
+                let safe_image = if total_redacted > 0 {
+                    tracing::info!(
+                        "Screen-context dictation dropped raw screenshot because Privacy Shield redacted {total_redacted} secret(s); keeping scrubbed OCR text"
+                    );
+                    None
+                } else {
+                    shot.image_data_url
+                };
+
+                if ocr_preview.scrubbed_text.trim().is_empty()
+                    && title_preview.scrubbed_text.trim().is_empty()
+                    && safe_image.is_none()
+                {
+                    return None;
+                }
+
+                Some(DictationScreenContext {
+                    app_name,
+                    window_title: title_preview.scrubbed_text,
+                    ocr_text: ocr_preview.scrubbed_text,
+                    image_data_url: safe_image,
+                })
+            }))
+        } else {
+            None
+        };
+
         let preview_rx_opt = session.take_preview_rx();
         {
             let mut guard = self.active_dictation.lock();
@@ -50,16 +221,28 @@ impl AppController {
                 if let Some(old_handle) = old.preview_handle {
                     old_handle.abort();
                 }
+                if let Some(old_ctx) = old.screen_context_handle {
+                    old_ctx.abort();
+                }
             }
             *guard = Some(ActiveDictationState {
                 mode: mode_clean.clone(),
                 target_app: target_app.clone(),
                 target_pid,
+                with_screen_context,
+                session_polish_override: initial_polish_override,
+                screen_context_handle,
                 session,
                 preview_handle: None,
             });
             *self.dictation_started_at.lock() = Some(std::time::Instant::now());
         }
+
+        let status_prefix = if with_screen_context {
+            "Kontext-Diktat"
+        } else {
+            "Diktat"
+        };
 
         // If the sensor didn't immediately report the frontmost app (non-macOS / fallback path),
         // resolve it asynchronously without delaying microphone start.
@@ -84,9 +267,10 @@ impl AppController {
                             ctrl.events.publish(BacktextEvent::VoiceTypingStateChanged {
                                 active: true,
                                 mode: mode_bg,
-                                status: format!("Diktat · {resolved}"),
+                                status: format!("{status_prefix} · {resolved}"),
                                 text: None,
                                 target_app: Some(resolved),
+                                with_screen_context,
                             });
                         }
                     }
@@ -164,9 +348,10 @@ impl AppController {
                             ctrl.events.publish(BacktextEvent::VoiceTypingStateChanged {
                                 active: true,
                                 mode: mode_bg.clone(),
-                                status: format!("Diktat · {current_app}"),
+                                status: format!("{status_prefix} · {current_app}"),
                                 text: Some(live_text),
                                 target_app: Some(current_app),
+                                with_screen_context,
                             });
                         }
                     }
@@ -183,11 +368,44 @@ impl AppController {
         self.events.publish(BacktextEvent::VoiceTypingStateChanged {
             active: true,
             mode: mode_clean,
-            status: format!("Diktat · {target_app}"),
+            status: format!("{status_prefix} · {target_app}"),
             text: None,
             target_app: Some(target_app),
+            with_screen_context,
         });
         Ok(true)
+    }
+
+    /// Updates the active dictation session's per-session polish template override (used by the
+    /// Radial HUD when hovering in Hold mode or clicking in Toggle mode) without mutating saved settings.
+    pub fn set_dictation_session_template(&self, template_id: Option<String>) -> bool {
+        let mut guard = self.active_dictation.lock();
+        let Some(ref mut st) = *guard else {
+            return false;
+        };
+        let cleaned = template_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        st.session_polish_override = Some(match cleaned {
+            Some(id) => DictationPolishOverride::TemplateId(id),
+            None => DictationPolishOverride::RawOnly,
+        });
+        true
+    }
+
+    /// Resolves the live macOS cursor delta `(dx, dy)` relative to the Radial HUD center when
+    /// releasing a Hold-mode shortcut, ensuring Hover/Flick-to-Select works reliably even when
+    /// the pointer flicks past the outer donut rim or the WebView did not receive a mousemove.
+    pub fn apply_radial_cursor_selection_if_active(&self, dx: f64, dy: f64, inner_radius: f64) {
+        let templates = self
+            .storage
+            .get_ai_settings()
+            .map(|s| s.voice_typing_templates)
+            .unwrap_or_default();
+        let visible_count = templates.len().min(MAX_RADIAL_SLICES);
+        let picked_id = radial_slice_index_for_delta(dx, dy, inner_radius, visible_count)
+            .and_then(|idx| templates.get(idx).map(|t| t.id.clone()));
+        let _ = self.set_dictation_session_template(picked_id);
     }
 
     /// Cancels an active Voice Typing session without transcribing or pasting anything.
@@ -200,13 +418,19 @@ impl AppController {
             mode,
             target_app,
             target_pid,
+            with_screen_context,
+            screen_context_handle,
             session,
             preview_handle,
+            ..
         }) = taken
         else {
             return Ok(false);
         };
         if let Some(handle) = preview_handle {
+            handle.abort();
+        }
+        if let Some(handle) = screen_context_handle {
             handle.abort();
         }
         let capture = session.stop_and_finish().await;
@@ -224,12 +448,13 @@ impl AppController {
             status: "Abgebrochen".into(),
             text: None,
             target_app: Some(target_app),
+            with_screen_context,
         });
         Ok(true)
     }
 
-    /// Stops active Voice Typing, transcribes + polishes with custom vocabulary,
-    /// pastes at cursor when in `system` mode, and stores a `DictationEntry`.
+    /// Stops active Voice Typing, transcribes + polishes with custom vocabulary (and optional
+    /// Radial template override + screen context), pastes at cursor in `system` mode, and stores a `DictationEntry`.
     pub async fn stop_dictation(&self) -> Result<DictationEntry> {
         let taken = {
             *self.dictation_started_at.lock() = None;
@@ -239,6 +464,9 @@ impl AppController {
             mode,
             target_app,
             target_pid,
+            with_screen_context,
+            session_polish_override,
+            screen_context_handle,
             session,
             preview_handle,
         }) = taken
@@ -255,13 +483,27 @@ impl AppController {
             status: "Transkribiert & bereinigt…".into(),
             text: None,
             target_app: Some(target_app.clone()),
+            with_screen_context,
         });
 
         let capture = session.stop_and_finish().await;
+        let screen_context = if let Some(handle) = screen_context_handle {
+            match tokio::time::timeout(std::time::Duration::from_millis(1800), handle).await {
+                Ok(Ok(ctx)) => ctx,
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let profile = self.storage.get_user_profile()?;
         let vocab = self.storage.list_vocabulary()?;
         let ai_settings = self.storage.get_ai_settings()?;
-        let vocab_prompt = build_stt_vocabulary_prompt(&profile, &vocab, &[]);
+        let screen_hints: Vec<String> = screen_context
+            .as_ref()
+            .map(|ctx| extract_screen_context_vocab_hints(ctx, 16))
+            .unwrap_or_default();
+        let vocab_prompt = build_stt_vocabulary_prompt(&profile, &vocab, &screen_hints);
 
         let raw_text = if let Some(sim) = capture.simulated_text {
             sim
@@ -292,6 +534,7 @@ impl AppController {
                         status: format!("STT-Fehler: {err}"),
                         text: None,
                         target_app: Some(target_app),
+                        with_screen_context,
                     });
                     anyhow::bail!("Voice Typing Transkription fehlgeschlagen: {err}");
                 }
@@ -306,6 +549,7 @@ impl AppController {
                 status: err_msg.clone(),
                 text: None,
                 target_app: Some(target_app),
+                with_screen_context,
             });
             anyhow::bail!(err_msg);
         };
@@ -314,7 +558,13 @@ impl AppController {
             String::new()
         } else {
             self.ai
-                .polish_dictation_text(&self.storage, &raw_text, &target_app)
+                .polish_dictation_text_with_options(
+                    &self.storage,
+                    &raw_text,
+                    &target_app,
+                    session_polish_override.as_ref(),
+                    screen_context.as_ref(),
+                )
                 .await
                 .unwrap_or_else(|_| raw_text.clone())
         };
@@ -364,12 +614,21 @@ impl AppController {
             status: status_label,
             text: Some(cleaned_text),
             target_app: Some(target_app),
+            with_screen_context,
         });
 
         Ok(entry)
     }
 
     pub async fn toggle_voice_typing(&self, mode: &str) -> Result<Value> {
+        self.toggle_voice_typing_with_context(mode, false).await
+    }
+
+    pub async fn toggle_voice_typing_with_context(
+        &self,
+        mode: &str,
+        with_screen_context: bool,
+    ) -> Result<Value> {
         let is_active = self.active_dictation.lock().is_some();
         if is_active {
             let entry = self.stop_dictation().await?;
@@ -380,9 +639,11 @@ impl AppController {
                 "dictations": dictations
             }))
         } else {
-            self.start_dictation(mode).await?;
+            self.start_dictation_with_options(mode, with_screen_context)
+                .await?;
             Ok(serde_json::json!({
-                "active": true
+                "active": true,
+                "with_screen_context": with_screen_context
             }))
         }
     }
@@ -393,10 +654,20 @@ impl AppController {
 
     /// Starts Push-to-Talk dictation on key press (no-op if already recording).
     pub async fn start_voice_typing_hold(&self, mode: &str) -> Result<bool> {
+        self.start_voice_typing_hold_with_context(mode, false).await
+    }
+
+    /// Starts Push-to-Talk dictation with optional Screen-Context capture on key press.
+    pub async fn start_voice_typing_hold_with_context(
+        &self,
+        mode: &str,
+        with_screen_context: bool,
+    ) -> Result<bool> {
         if self.is_dictation_active() {
             return Ok(false);
         }
-        self.start_dictation(mode).await
+        self.start_dictation_with_options(mode, with_screen_context)
+            .await
     }
 
     /// Finishes Push-to-Talk dictation on key release (cancels silently if held < 160ms).
