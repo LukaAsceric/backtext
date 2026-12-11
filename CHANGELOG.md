@@ -2,6 +2,11 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.5 — Kontext-Live-Diagnose & Pre-OCR Privacy Gate
+
+- **Privacy Gate strikt vor Vision OCR:** In der Hintergrund-Kontexterfassung läuft das Privacy Gate jetzt zwingend **vor** dem Vision-OCR-Screenshot. Blockierte Apps (z. B. 1Password), private/Inkognito-Fenster, Passwortfelder sowie gesperrte Domains werden gar nicht erst gescreenshottet und im Diagnose-Log ohne Fenstertitel, URL oder Klartext protokolliert (`redacted`).
+- **Neuer Tab „Kontext → Live-Diagnose“ (ephemer, nur im RAM):** Echtzeit-Protokoll der letzten 60 Erfassungs-Ticks mit KPI-Übersicht (Erfasst, Dedup, Privacy blockiert, Rauschen, Vision OCR ausgelöst, Zwischenablage), automatischem **Browser-Automation-Warnbanner** bei fehlender macOS-Automation-Freigabe, detaillierten AX-/OCR-Entscheidungsgründen, Filter-Pills sowie **„Bericht kopieren (JSON)“** für strukturierte Auswertungen. Beim Leeren des Kontexts (`purge_recent_context`) wird auch der Diagnose-Puffer vollständig geleert.
+
 ## v1.9.3 — Neue 4er-Standard-Templates (Radial-Kreuz), dynamische Codex-CLI-Modelle & getrennter Thinking-Effort
 
 - **Neues 4er-Standard-Template-Set für Diktat & Radialmenü (12 / 3 / 6 / 9 Uhr):** **Klar** (Standard-Stil, `Sparkles`), **Professionell** (neues `Briefcase`-Icon, geschäftsmäßig ohne dazugedichtete Anrede), **Stichpunkte** (`List`) und **Englisch** (`Globe`, übersetzt & glättet direkt in idiomatisches Englisch inkl. sauberem Sprach-Override im System-Prompt). Unmodifizierte v1.9.0–v1.9.2-Defaults werden automatisch auf das neue 4er-Set aktualisiert; eigene oder bearbeitete Templates bleiben unangetastet.
