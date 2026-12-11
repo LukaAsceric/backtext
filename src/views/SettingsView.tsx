@@ -183,7 +183,7 @@ const SUBSCRIPTION_CLIS = [
     label: 'ChatGPT / Codex Abo',
     cli: 'codex',
     loginCmd: 'codex login',
-    defaultModel: 'gpt-5.3-codex',
+    defaultModel: 'default',
     telemetryField: 'codex_cli_detected' as const,
   },
   {
@@ -201,7 +201,7 @@ type KeyProviderId = (typeof KEY_PROVIDERS)[number]['id'];
 const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
   hybrid_auto: 'claude-sonnet-4-20250514',
   claude_cli: 'sonnet',
-  codex_cli: 'gpt-5.3-codex',
+  codex_cli: 'default',
   antigravity_cli: 'default',
   openrouter: 'anthropic/claude-sonnet-4',
   primalabs: 'primalabs-ai/DeepSeek-V4.1-Flash-1017',
@@ -212,8 +212,24 @@ const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
 };
 
 const PROVIDER_PRESET_MODELS: Record<string, string[]> = {
-  claude_cli: ['sonnet', 'opus', 'haiku', 'claude-sonnet-4-5', 'claude-opus-4-1'],
-  codex_cli: ['gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-mini', 'gpt-5', 'o4-mini'],
+  claude_cli: [
+    'default',
+    'sonnet',
+    'opus',
+    'haiku',
+    'fable',
+    'claude-sonnet-5-5',
+    'claude-opus-5-5',
+    'claude-haiku-5-5',
+  ],
+  codex_cli: [
+    'default',
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
+    'gpt-6.1-sol',
+    'gpt-6.1-terra',
+    'gpt-6-luna',
+  ],
   antigravity_cli: [
     'default',
     'gemini-3.8-flash-high',
