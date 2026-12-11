@@ -2,6 +2,11 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.2 — Sofortiges Live-Hover-Highlighting im Radialmenü (60-fps Hintergrund-Tracking)
+
+- **60-fps Cursor-Tracking im nicht-aktivierenden macOS-HUD:** Da macOS AppKit / `WKWebView` im Hintergrund keine `mouseMoved:`-Events zustellt, streamt `backtext-desktop` bei geöffnetem Radialmenü jetzt die globale Cursor-Position mit 60 fps direkt an das HUD (`backtext://radial-pointer`) — ganz ohne Fokusklau und auch über den Außenrand des Rings hinaus.
+- **Sofortiges Terracotta-Highlighting beim Hovern:** Überfahrene Segmente leuchten jetzt bereits beim Hovern (nicht erst nach dem Klick) vollflächig in Terracotta mit weißem Icon & weißem Label, aktualisieren live die Vorschau im Center-Hub und ziehen den 60-fps Kompass-Indikator direkt mit.
+
 ## v1.9.1 — Tactile Frosted Ring Radial-HUD, 6er-Pagination mit Scrollrad & Self-Hosted macOS CI
 
 - **Redesign des Radialmenüs („Tactile Frosted Ring“):** C¹-abgerundete Frosted-Glass-Bogenkapseln (`340 × 340`) mit passenden Icons über jedem Label, luftigem Abstand zum `92 px`-Center-Hub, gestaffeltem radialem Aufblühen beim Einblenden, GPU-weichem radialem Hover-Lift, 60-fps magnetischem Kompass-Indikator, Bestätigungs-Welle (Terracotta/Sage) sowie sauberem Blur-Dissolve beim Ausblenden.

@@ -11,16 +11,20 @@ import type {
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const { callRpcMock, subscribeBacktextEventsMock } = vi.hoisted(() => ({
+const { callRpcMock, subscribeBacktextEventsMock, subscribeRadialPointerMock } = vi.hoisted(() => ({
   callRpcMock: vi.fn(),
   subscribeBacktextEventsMock: vi.fn<
     (cb: (ev: { event: string; payload: unknown }) => void) => () => void
+  >(() => () => {}),
+  subscribeRadialPointerMock: vi.fn<
+    (cb: (pos: { dx: number; dy: number }) => void) => () => void
   >(() => () => {}),
 }));
 
 vi.mock('../lib/ipc', () => ({
   callRpc: callRpcMock,
   subscribeBacktextEvents: subscribeBacktextEventsMock,
+  subscribeRadialPointer: subscribeRadialPointerMock,
   startNativeShortcutRecording: vi.fn(async () => {}),
   stopNativeShortcutRecording: vi.fn(async () => {}),
   subscribeShortcutRecorderModifiers: vi.fn(async () => () => {}),
@@ -583,6 +587,69 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
     expect(container.querySelectorAll('.dictation-radial-slice').length).toBe(6);
 
     nowSpy.mockRestore();
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('highlights radial slices immediately on native background hover deltas without clicking', async () => {
+    let pointerHandler: ((pos: { dx: number; dy: number }) => void) | null = null;
+    subscribeRadialPointerMock.mockImplementation((cb) => {
+      pointerHandler = cb;
+      return () => {
+        pointerHandler = null;
+      };
+    });
+
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return {
+          ...BASE_AI_SETTINGS,
+          voice_typing_hud_detail: 'radial',
+          voice_typing_trigger_mode: 'toggle',
+          voice_typing_templates: [...DEFAULT_DICTATION_POLISH_TEMPLATES],
+        };
+      }
+      return { ok: true };
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    expect(pointerHandler).not.toBeNull();
+    const minimalSlice = container.querySelector<SVGGElement>('#hud-radial-slice-minimal')!;
+    const cleanSlice = container.querySelector<SVGGElement>('#hud-radial-slice-clean')!;
+    expect(minimalSlice.classList.contains('hovered')).toBe(false);
+
+    // Emit native OS cursor delta pointing up (12 o'clock -> 'minimal') without any click or DOM pointermove
+    act(() => {
+      pointerHandler?.({ dx: 0, dy: -95 });
+    });
+    expect(minimalSlice.classList.contains('hovered')).toBe(true);
+    expect(cleanSlice.classList.contains('hovered')).toBe(false);
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Minimal');
+
+    // Sweep cursor to bottom-right (~4 o'clock -> 'clean')
+    act(() => {
+      pointerHandler?.({ dx: 82, dy: 48 });
+    });
+    expect(minimalSlice.classList.contains('hovered')).toBe(false);
+    expect(cleanSlice.classList.contains('hovered')).toBe(true);
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Klar');
+
+    // Return cursor to Center Hub -> clears slice hover and restores 'Rohtext'
+    act(() => {
+      pointerHandler?.({ dx: 0, dy: 0 });
+    });
+    expect(cleanSlice.classList.contains('hovered')).toBe(false);
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Rohtext');
+
     act(() => root.unmount());
     container.remove();
   });

@@ -219,6 +219,7 @@ struct ShortcutBindings {
     dictation_enter: parking_lot::Mutex<Option<Shortcut>>,
     dictation_escape: parking_lot::Mutex<Option<Shortcut>>,
     radial_origin: parking_lot::Mutex<Option<RadialHudOrigin>>,
+    radial_pointer_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     modifier_watcher_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     recorder_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     last_ax_granted: parking_lot::Mutex<Option<bool>>,
@@ -1223,14 +1224,81 @@ pub fn run() {
                                                     if let Some(b) = app_handle_for_events
                                                         .try_state::<ShortcutBindings>(
                                                     ) {
-                                                        *b.radial_origin.lock() =
-                                                            Some(RadialHudOrigin {
-                                                                center_phys_x: x as f64
-                                                                    + (w_phys as f64 / 2.0),
-                                                                center_phys_y: y as f64
-                                                                    + (h_phys as f64 / 2.0),
-                                                                scale,
-                                                            });
+                                                        let origin = RadialHudOrigin {
+                                                            center_phys_x: x as f64
+                                                                + (w_phys as f64 / 2.0),
+                                                            center_phys_y: y as f64
+                                                                + (h_phys as f64 / 2.0),
+                                                            scale,
+                                                        };
+                                                        *b.radial_origin.lock() = Some(origin);
+                                                        if let Some(prev_task) =
+                                                            b.radial_pointer_task.lock().take()
+                                                        {
+                                                            prev_task.abort();
+                                                        }
+                                                        // Stream global OS cursor deltas at ~60fps so macOS background
+                                                        // non-activating WKWebView gets instant live hover without clicking.
+                                                        let ptr_app = app_handle_for_events.clone();
+                                                        let ptr_task = tauri::async_runtime::spawn(
+                                                            async move {
+                                                                let mut last_q: Option<(i32, i32)> =
+                                                                    None;
+                                                                loop {
+                                                                    tokio::time::sleep(
+                                                                        std::time::Duration::from_millis(16),
+                                                                    )
+                                                                    .await;
+                                                                    let cur_origin = ptr_app
+                                                                        .try_state::<ShortcutBindings>()
+                                                                        .and_then(|st| {
+                                                                            *st.radial_origin.lock()
+                                                                        });
+                                                                    let Some(cur_origin) = cur_origin else {
+                                                                        break;
+                                                                    };
+                                                                    let Some(win) = ptr_app
+                                                                        .get_webview_window(
+                                                                            "dictation",
+                                                                        )
+                                                                    else {
+                                                                        break;
+                                                                    };
+                                                                    if let Ok(cp) =
+                                                                        win.cursor_position()
+                                                                    {
+                                                                        let s =
+                                                                            cur_origin.scale.max(1.0);
+                                                                        let dx = (cp.x
+                                                                            - cur_origin
+                                                                                .center_phys_x)
+                                                                            / s;
+                                                                        let dy = (cp.y
+                                                                            - cur_origin
+                                                                                .center_phys_y)
+                                                                            / s;
+                                                                        let q = (
+                                                                            dx.round() as i32,
+                                                                            dy.round() as i32,
+                                                                        );
+                                                                        if last_q != Some(q) {
+                                                                            last_q = Some(q);
+                                                                            let _ = tauri::Emitter::emit_to(
+                                                                                &ptr_app,
+                                                                                "dictation",
+                                                                                "backtext://radial-pointer",
+                                                                                serde_json::json!({
+                                                                                    "dx": dx,
+                                                                                    "dy": dy
+                                                                                }),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                        *b.radial_pointer_task.lock() =
+                                                            Some(ptr_task);
                                                     }
                                                 }
                                             }
@@ -1239,6 +1307,11 @@ pub fn run() {
                                                 .try_state::<ShortcutBindings>()
                                             {
                                                 *b.radial_origin.lock() = None;
+                                                if let Some(prev_task) =
+                                                    b.radial_pointer_task.lock().take()
+                                                {
+                                                    prev_task.abort();
+                                                }
                                             }
                                             let _ = hud.set_size(tauri::Size::Logical(
                                                 tauri::LogicalSize::new(logical_w, logical_h),
@@ -1268,6 +1341,17 @@ pub fn run() {
                                         show_macos_hud_without_activating(&hud);
                                         #[cfg(not(target_os = "macos"))]
                                         let _ = hud.show();
+                                    }
+                                    if !active {
+                                        if let Some(b) =
+                                            app_handle_for_events.try_state::<ShortcutBindings>()
+                                        {
+                                            if let Some(prev_task) =
+                                                b.radial_pointer_task.lock().take()
+                                            {
+                                                prev_task.abort();
+                                            }
+                                        }
                                     }
                                     // Keep HUD visible while listening or transcribing; hide quickly on cancel or 1s after completion
                                     if !active && !status.contains("Transkribiert & bereinigt") {

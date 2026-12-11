@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DictationPolishTemplate, VoiceTypingStatePayload } from '../types';
+import { subscribeRadialPointer } from '../lib/ipc';
 
 /** Maximum number of user-configured polish templates rendered per Radial HUD ring page. */
 export const MAX_RADIAL_SLICES = 6;
@@ -357,9 +358,8 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   const wheelAccumRef = useRef<number>(0);
   const wheelLastEventAtRef = useRef<number>(0);
   const wheelCooldownUntilRef = useRef<number>(0);
-  const lastClientPosRef = useRef<{ x: number; y: number } | null>(null);
   const lastPointerDeltaRef = useRef<{ dx: number; dy: number } | null>(null);
-  const wheelLockClientPosRef = useRef<{ x: number; y: number } | null>(null);
+  const wheelLockDeltaRef = useRef<{ dx: number; dy: number } | null>(null);
 
   const { pageTemplates, safePage, totalPages } = useMemo(
     () => getRadialPageTemplates(templates, currentPage),
@@ -407,7 +407,9 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     [pageTemplates, hoveredId],
   );
 
-  const activeFocusTemplate = selectedTemplate ?? (state.active ? hoveredTemplate : null);
+  const activeFocusTemplate = state.active
+    ? hoveredTemplate ?? selectedTemplate
+    : selectedTemplate;
 
   // Reset page & replay Entrance bloom on each fresh dictation session
   const prevActiveRef = useRef<boolean>(state.active);
@@ -423,7 +425,8 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
       setCurrentPage(0);
       setHoveredId(null);
       setPulseState(null);
-      wheelLockClientPosRef.current = null;
+      wheelLockDeltaRef.current = null;
+      lastPointerDeltaRef.current = null;
       wheelAccumRef.current = 0;
       compassInitializedRef.current = false;
       compassTargetRef.current = null;
@@ -637,7 +640,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
       } else {
         wheelCooldownUntilRef.current = now + WHEEL_COOLDOWN_SELECT_MS;
         const nextId = getNextWheelSelectionId(selectedTemplateId, pageTemplates, direction);
-        wheelLockClientPosRef.current = lastClientPosRef.current ?? { x: e.clientX, y: e.clientY };
+        wheelLockDeltaRef.current = lastPointerDeltaRef.current ?? { dx: 0, dy: 0 };
         setHoveredId(nextId);
         onSelectTemplate(nextId, { source: 'wheel', page: 0 });
       }
@@ -657,6 +660,47 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     onSelectTemplate,
   ]);
 
+  const lastNativePointerAtRef = useRef<number>(0);
+
+  const applyPointerDelta = useCallback(
+    (dx: number, dy: number) => {
+      if (!state.active || pageTemplates.length === 0) return;
+
+      // Ignore micro trackpad jitter immediately after a single-page wheel selection
+      if (wheelLockDeltaRef.current) {
+        const moved = Math.hypot(
+          dx - wheelLockDeltaRef.current.dx,
+          dy - wheelLockDeltaRef.current.dy,
+        );
+        if (moved < POINTER_WAKE_DISTANCE_PX) {
+          return;
+        }
+        wheelLockDeltaRef.current = null;
+      }
+
+      lastPointerDeltaRef.current = { dx, dy };
+
+      const sliceIdx = getRadialSliceIndex(dx, dy, RADIAL_INNER_RADIUS, pageTemplates.length);
+      const nextId = sliceIdx === null ? null : pageTemplates[sliceIdx].id;
+
+      setHoveredId((prev) => (prev === nextId ? prev : nextId));
+      if (triggerMode === 'hold' && nextId !== selectedTemplateId) {
+        onSelectTemplate(nextId, { source: 'pointer', page: safePage });
+      }
+    },
+    [state.active, pageTemplates, triggerMode, selectedTemplateId, safePage, onSelectTemplate],
+  );
+
+  // Subscribe to native 60fps global cursor deltas so hover highlighting works immediately on macOS
+  // even while the non-activating Radial HUD stays in the background without stealing focus.
+  useEffect(() => {
+    if (!state.active || pageTemplates.length === 0) return undefined;
+    return subscribeRadialPointer(({ dx, dy }) => {
+      lastNativePointerAtRef.current = performance.now();
+      applyPointerDelta(dx, dy);
+    });
+  }, [state.active, pageTemplates.length, applyPointerDelta]);
+
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (!state.active || pageTemplates.length === 0) return;
     const svg = svgRef.current;
@@ -664,40 +708,16 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    lastClientPosRef.current = { x: e.clientX, y: e.clientY };
-
-    // Ignore micro trackpad jitter immediately after a single-page wheel selection
-    if (wheelLockClientPosRef.current) {
-      const moved = Math.hypot(
-        e.clientX - wheelLockClientPosRef.current.x,
-        e.clientY - wheelLockClientPosRef.current.y,
-      );
-      if (moved < POINTER_WAKE_DISTANCE_PX) {
-        return;
-      }
-      wheelLockClientPosRef.current = null;
-    }
-
     const scaleX = RADIAL_VIEWBOX_SIZE / rect.width;
     const scaleY = RADIAL_VIEWBOX_SIZE / rect.height;
     const dx = (e.clientX - (rect.left + rect.width / 2)) * scaleX;
     const dy = (e.clientY - (rect.top + rect.height / 2)) * scaleY;
-    lastPointerDeltaRef.current = { dx, dy };
-
-    const sliceIdx = getRadialSliceIndex(dx, dy, RADIAL_INNER_RADIUS, pageTemplates.length);
-    const nextId = sliceIdx === null ? null : pageTemplates[sliceIdx].id;
-
-    if (nextId !== hoveredId) {
-      setHoveredId(nextId);
-    }
-    if (triggerMode === 'hold' && nextId !== selectedTemplateId) {
-      onSelectTemplate(nextId, { source: 'pointer', page: safePage });
-    }
+    applyPointerDelta(dx, dy);
   };
 
   const handleSliceClick = (tplId: string) => {
     if (!state.active || busyAction) return;
-    wheelLockClientPosRef.current = null;
+    wheelLockDeltaRef.current = null;
     if (triggerMode === 'toggle') {
       if (selectedTemplateId === tplId) {
         onInsert();
@@ -781,9 +801,12 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
         height={RADIAL_VIEWBOX_SIZE}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => {
-          lastPointerDeltaRef.current = null;
-          if (!wheelLockClientPosRef.current) {
-            setHoveredId(null);
+          const nativeStreamActive = performance.now() - lastNativePointerAtRef.current < 300;
+          if (!nativeStreamActive) {
+            lastPointerDeltaRef.current = null;
+            if (!wheelLockDeltaRef.current) {
+              setHoveredId(null);
+            }
           }
         }}
       >
@@ -852,7 +875,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
         className={`dictation-radial-center ${stateClass} ${centerActiveHighlight ? 'is-center-active' : ''} ${selectedTemplateId === null ? 'is-raw' : 'is-polished'}`}
         onMouseDown={(e) => e.preventDefault()}
         onMouseEnter={() => {
-          if (!wheelLockClientPosRef.current) {
+          if (!wheelLockDeltaRef.current) {
             setHoveredId(null);
             if (state.active && triggerMode === 'hold' && selectedTemplateId !== null) {
               onSelectTemplate(null, { source: 'pointer', page: safePage });
