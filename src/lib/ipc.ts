@@ -276,3 +276,43 @@ export async function subscribeShortcutRecorderModifiers(
   );
 }
 
+export interface RadialPointerDelta {
+  dx: number;
+  dy: number;
+}
+
+export function subscribeRadialPointer(
+  handler: (pos: RadialPointerDelta) => void,
+): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  listen<RadialPointerDelta>('backtext://radial-pointer', (event) => {
+    if (disposed) return;
+    const payload = event.payload;
+    if (
+      payload &&
+      typeof payload.dx === 'number' &&
+      typeof payload.dy === 'number' &&
+      Number.isFinite(payload.dx) &&
+      Number.isFinite(payload.dy)
+    ) {
+      handler(payload);
+    }
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlistenFn?.();
+    unlistenFn = null;
+  };
+}
+
+

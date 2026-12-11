@@ -2857,21 +2857,24 @@ html.hud-window #root {
 }
 
 .dictation-radial-slice.hovered .dictation-radial-slice-path {
-  fill: rgba(255, 255, 255, 0.98);
+  fill: var(--accent-terracotta);
   stroke: var(--accent-terracotta);
   stroke-width: 1.5;
+  filter: drop-shadow(0 6px 16px hsla(16, 62%, 44%, 0.34));
 }
 
 [data-theme='dark'] .dictation-radial-slice.hovered .dictation-radial-slice-path {
-  fill: rgba(36, 41, 50, 0.97);
-  stroke: var(--accent-terracotta);
+  fill: var(--accent-terracotta);
+  stroke: hsla(16, 85%, 72%, 0.8);
   stroke-width: 1.5;
+  filter: drop-shadow(0 8px 20px hsla(16, 70%, 45%, 0.42));
 }
 
 .dictation-radial-slice.selected .dictation-radial-slice-path {
   fill: var(--accent-terracotta);
-  stroke: var(--accent-terracotta);
-  stroke-width: 1.5;
+  stroke: rgba(255, 255, 255, 0.55);
+  stroke-width: 1.75;
+  filter: drop-shadow(0 8px 18px hsla(16, 62%, 42%, 0.38));
 }
 
 .dictation-radial-slice-icon {
@@ -2880,10 +2883,7 @@ html.hud-window #root {
   transition: color 140ms ease;
 }
 
-.dictation-radial-slice.hovered .dictation-radial-slice-icon {
-  color: var(--accent-terracotta);
-}
-
+.dictation-radial-slice.hovered .dictation-radial-slice-icon,
 .dictation-radial-slice.selected .dictation-radial-slice-icon {
   color: #ffffff;
 }
@@ -2897,6 +2897,7 @@ html.hud-window #root {
   transition: fill 140ms ease;
 }
 
+.dictation-radial-slice.hovered .dictation-radial-slice-label,
 .dictation-radial-slice.selected .dictation-radial-slice-label {
   fill: #ffffff;
 }
