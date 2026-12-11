@@ -1,6 +1,6 @@
 use crate::models::{
-    CaptureStatus, ContextEpisode, DaemonTelemetry, McpAuditEntry, MeetingParticipant,
-    ScreenShareFrame, TranscriptSegment,
+    CaptureStatus, ContextDiagnosticEntry, ContextEpisode, DaemonTelemetry, McpAuditEntry,
+    MeetingParticipant, ScreenShareFrame, TranscriptSegment,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -33,6 +33,7 @@ pub enum BacktextEvent {
         app_name: String,
         window_title: String,
     },
+    ContextDiagnosticLogged(ContextDiagnosticEntry),
     NativeNotificationRequested {
         title: String,
         body: String,

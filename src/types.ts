@@ -576,6 +576,33 @@ export interface GranolaImportProgressPayload {
   message: string;
 }
 
+export interface ContextDiagnosticEntry {
+  id: string;
+  timestamp: string;
+  source: 'window' | 'clipboard' | string;
+  decision:
+    | 'accepted'
+    | 'merged_duplicate'
+    | 'blocked_by_privacy'
+    | 'dropped_as_noise'
+    | 'sensor_error'
+    | string;
+  app_name: string;
+  app_bundle_id: string;
+  window_title: string | null;
+  browser_url: string | null;
+  url_status: 'captured' | 'missing_automation_or_unavailable' | 'not_browser' | 'redacted' | string;
+  extraction_method: 'accessibility' | 'vision_ocr' | 'none' | string;
+  ax_char_count: number;
+  final_char_count: number;
+  ocr_triggered: boolean;
+  ocr_reason: string | null;
+  dwell_ms: number;
+  relevance_score: number | null;
+  redacted_secrets_count: number;
+  reason: string;
+}
+
 export interface BootstrapPayload {
   capture_status: CaptureStatus;
   permissions: PermissionStatus;
@@ -602,6 +629,7 @@ export interface BootstrapPayload {
   mcp_snippets: McpClientConfigSnippets;
   mcp_audit_logs: McpAuditEntry[];
   ai_settings: AiProviderSettings;
+  context_diagnostics?: ContextDiagnosticEntry[];
 }
 
 export type BacktextRealtimeEvent =
@@ -610,6 +638,7 @@ export type BacktextRealtimeEvent =
       payload: { thread_id: string; message_id: string; delta: string; done: boolean };
     }
   | { event: 'daemon_telemetry_updated'; payload: DaemonTelemetry }
+  | { event: 'context_diagnostic_logged'; payload: ContextDiagnosticEntry }
   | {
       event: 'model_download_progress';
       payload: { model_id: string; progress_pct: number; installed: boolean; error: string | null };

@@ -7,6 +7,7 @@ import type {
   ChatMessage,
   ChatScope,
   ChatThreadSummary,
+  ContextDiagnosticEntry,
   DaemonTelemetry,
   DictationEntry,
   GranolaImportFile,
@@ -259,6 +260,8 @@ export interface RpcContract {
     result: ScrubberPreview;
   };
   purge_recent_context: { args: { minutes?: number }; result: { deleted: number } };
+  list_context_diagnostics: { args: EmptyRpcArgs; result: ContextDiagnosticEntry[] };
+  clear_context_diagnostics: { args: EmptyRpcArgs; result: { cleared: boolean } };
   save_user_profile: { args: { profile: UserProfile }; result: UserProfile };
   enroll_self_voiceprint: { args: { durationSecs?: number }; result: UserProfile };
   get_neural_voiceprint_status: { args: EmptyRpcArgs; result: NeuralVoiceprintModelStatus };

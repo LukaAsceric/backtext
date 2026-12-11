@@ -795,7 +795,15 @@ impl AppController {
             "purge_recent_context" => {
                 let mins = args.get("minutes").and_then(|v| v.as_i64()).unwrap_or(15);
                 let deleted = self.storage.purge_recent_context(mins)?;
+                self.clear_context_diagnostics();
                 Ok(serde_json::json!({ "deleted": deleted }))
+            }
+            "list_context_diagnostics" => {
+                Ok(serde_json::to_value(self.list_context_diagnostics())?)
+            }
+            "clear_context_diagnostics" => {
+                self.clear_context_diagnostics();
+                Ok(serde_json::json!({ "cleared": true }))
             }
             "save_user_profile" => {
                 let prof: UserProfile =

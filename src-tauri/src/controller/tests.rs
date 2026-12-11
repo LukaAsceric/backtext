@@ -1410,3 +1410,246 @@ async fn dictation_audio_ducking_and_meeting_auto_mute_lifecycle_is_safe() {
         "off modes must not call audio/meeting sensors"
     );
 }
+
+#[tokio::test]
+async fn ambient_tick_enforces_privacy_gate_before_ocr_and_logs_sanitized_diagnostics() {
+    use crate::daemon_loop::{
+        process_ambient_clipboard_tick, process_ambient_window_tick, AmbientTickState,
+    };
+    use backtext_platform::{
+        ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent,
+        DualAudioCaptureChunk, DualAudioStreamSession, SafeClipboardObservation,
+        WindowScreenshotOcr,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ContextDiagMockSensors {
+        inner: Arc<dyn PlatformSensors>,
+        obs: Mutex<ActiveWindowObservation>,
+        shot: Mutex<WindowScreenshotOcr>,
+        clip: Mutex<Option<SafeClipboardObservation>>,
+        ocr_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformSensors for ContextDiagMockSensors {
+        async fn check_permissions(&self) -> PermissionStatus {
+            self.inner.check_permissions().await
+        }
+        async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+            self.inner.request_permission(kind).await
+        }
+        async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+            self.inner.open_permission_settings(kind).await
+        }
+        async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+            Ok(self.obs.lock().clone())
+        }
+        async fn capture_window_screenshot_ocr(
+            &self,
+            _include_image: bool,
+        ) -> Result<WindowScreenshotOcr> {
+            self.ocr_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.shot.lock().clone())
+        }
+        async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+            self.inner.observe_audio_environment().await
+        }
+        async fn record_dual_audio_chunk(
+            &self,
+            out_dir: &str,
+            duration_secs: u64,
+        ) -> Result<DualAudioCaptureChunk> {
+            self.inner
+                .record_dual_audio_chunk(out_dir, duration_secs)
+                .await
+        }
+        async fn start_dual_audio_stream(
+            &self,
+            out_dir: &str,
+            chunk_secs: u64,
+        ) -> Result<DualAudioStreamSession> {
+            self.inner
+                .start_dual_audio_stream(out_dir, chunk_secs)
+                .await
+        }
+        async fn start_dictation_capture(
+            &self,
+            out_wav_path: &str,
+        ) -> Result<DictationCaptureSession> {
+            self.inner.start_dictation_capture(out_wav_path).await
+        }
+        async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+            self.inner.restore_app_focus(pid).await
+        }
+        async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
+            self.inner.paste_text_at_cursor(text).await
+        }
+        async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+            self.inner.record_mic_wav(out_path, duration_secs).await
+        }
+        async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+            self.inner.upcoming_calendar_events().await
+        }
+        async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+            Ok(self.clip.lock().clone())
+        }
+        async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+            self.inner.run_vision_ocr_on_image_path(image_path).await
+        }
+        async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+            self.inner.send_native_notification(title, body).await
+        }
+    }
+
+    let tmp_dir = TempDirGuard::new("backtext_context_diag_test");
+    let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let ocr_calls = Arc::new(AtomicUsize::new(0));
+    let sensors = Arc::new(ContextDiagMockSensors {
+        inner: ctrl.sensors.clone(),
+        obs: Mutex::new(ActiveWindowObservation {
+            window_id: 1001,
+            app_bundle_id: "com.1password.1password".into(),
+            app_name: "1Password".into(),
+            window_title: "Vault — Production Master Key".into(),
+            browser_url: None,
+            visible_text: "MasterPassword123".into(),
+            dhash_u64: 0,
+            extraction_method: ExtractionMethod::Accessibility,
+            is_private_browsing: false,
+            is_secure_field_focused: false,
+            detected_screen_share_presenter: None,
+            detected_active_speaker_tile: None,
+        }),
+        shot: Mutex::new(WindowScreenshotOcr {
+            ok: true,
+            app_name: Some("Google Chrome".into()),
+            window_title: Some("Architecture RFC — GitHub".into()),
+            ocr_text: "Detailed architecture review discussing backtext ambient context validation and Vision OCR quality.".into(),
+            dhash_hex: "fedcba9876543210".into(),
+            dhash_u64: 0xfedcba9876543210,
+            image_data_url: None,
+        }),
+        clip: Mutex::new(None),
+        ocr_calls: ocr_calls.clone(),
+    });
+    ctrl.sensors = sensors.clone();
+
+    let perms = PermissionStatus {
+        platform: "macos".into(),
+        accessibility_granted: true,
+        screen_capture_granted: true,
+        microphone_granted: true,
+        calendar_granted: true,
+        idle_seconds: 0,
+        screen_locked: false,
+    };
+    let mut state = AmbientTickState::default();
+
+    // 1. Blocked app (1Password) at 4s AND 8s dwell must NEVER invoke Vision OCR or leak title
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    assert_eq!(
+        ocr_calls.load(Ordering::SeqCst),
+        0,
+        "Privacy-blocked app must NEVER trigger Vision OCR"
+    );
+    let diags = ctrl.list_context_diagnostics();
+    assert_eq!(diags.len(), 2);
+    assert_eq!(diags[0].decision, "blocked_by_privacy");
+    assert!(!diags[0].ocr_triggered);
+    assert_eq!(
+        diags[0].ocr_reason.as_deref(),
+        Some("skipped_privacy_blocked")
+    );
+    assert!(diags[0].window_title.is_none());
+    assert!(diags[0].browser_url.is_none());
+    assert_eq!(diags[0].url_status, "redacted");
+
+    // 2. Blocked banking domain also blocks BEFORE OCR and never leaks sensitive URL/query token
+    *sensors.obs.lock() = ActiveWindowObservation {
+        window_id: 1002,
+        app_bundle_id: "com.google.Chrome".into(),
+        app_name: "Google Chrome".into(),
+        window_title: "Online Banking — ING".into(),
+        browser_url: Some("https://banking.ing.de/konto?token=supersecret999".into()),
+        visible_text: "Kontostand".into(),
+        dhash_u64: 0,
+        extraction_method: ExtractionMethod::Accessibility,
+        is_private_browsing: false,
+        is_secure_field_focused: false,
+        detected_screen_share_presenter: None,
+        detected_active_speaker_tile: None,
+    };
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    assert_eq!(
+        ocr_calls.load(Ordering::SeqCst),
+        0,
+        "Privacy-blocked domain must NEVER trigger Vision OCR"
+    );
+    let bank_diag = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(bank_diag.decision, "blocked_by_privacy");
+    assert!(bank_diag.browser_url.is_none());
+    assert!(!bank_diag.reason.contains("supersecret999"));
+
+    // 3. Allowed sparse-AX browser without URL -> flags missing_automation_or_unavailable & triggers OCR at 8s
+    *sensors.obs.lock() = ActiveWindowObservation {
+        window_id: 1003,
+        app_bundle_id: "com.google.Chrome".into(),
+        app_name: "Google Chrome".into(),
+        window_title: "Architecture RFC — GitHub".into(),
+        browser_url: None,
+        visible_text: "Short AX text".into(),
+        dhash_u64: 0,
+        extraction_method: ExtractionMethod::Accessibility,
+        is_private_browsing: false,
+        is_secure_field_focused: false,
+        detected_screen_share_presenter: None,
+        detected_active_speaker_tile: None,
+    };
+    // Tick 1 (4s): waits for 8s dwell
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 0);
+    let tick4 = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(tick4.url_status, "missing_automation_or_unavailable");
+    assert_eq!(tick4.ocr_reason.as_deref(), Some("waiting_for_8s_dwell"));
+
+    // Tick 2 (8s): runs Vision OCR and accepts rich OCR text
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    let tick8 = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(tick8.decision, "accepted");
+    assert!(tick8.ocr_triggered);
+    assert_eq!(tick8.extraction_method, "vision_ocr");
+    assert_eq!(tick8.ax_char_count, "Short AX text".chars().count());
+    assert!(tick8.final_char_count > 60);
+    assert_eq!(tick8.url_status, "missing_automation_or_unavailable");
+
+    // 4. Concealed clipboard logs once as privacy-blocked without leaking secret text
+    *sensors.clip.lock() = Some(SafeClipboardObservation {
+        source_app: "1Password".into(),
+        text: "TopSecretVaultPass!42".into(),
+        is_concealed: true,
+    });
+    let count_before = ctrl.list_context_diagnostics().len();
+    process_ambient_clipboard_tick(&ctrl, &mut state).await;
+    process_ambient_clipboard_tick(&ctrl, &mut state).await; // duplicate concealed tick must NOT spam
+    let after_clip = ctrl.list_context_diagnostics();
+    assert_eq!(after_clip.len(), count_before + 1);
+    assert_eq!(after_clip[0].source, "clipboard");
+    assert_eq!(after_clip[0].decision, "blocked_by_privacy");
+    assert!(!after_clip[0].reason.contains("TopSecretVaultPass"));
+
+    // 5. RPC list/clear & purge_recent_context wipe in-memory diagnostics cleanly
+    let listed = ctrl
+        .dispatch_rpc("list_context_diagnostics", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(listed.as_array().unwrap().len() >= 6);
+
+    ctrl.dispatch_rpc("purge_recent_context", serde_json::json!({ "minutes": 15 }))
+        .await
+        .unwrap();
+    assert!(ctrl.list_context_diagnostics().is_empty());
+}

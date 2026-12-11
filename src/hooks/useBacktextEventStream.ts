@@ -216,6 +216,17 @@ export function useBacktextEventStream({
               }
             : prev,
         );
+      } else if (ev.event === 'context_diagnostic_logged') {
+        const entry = ev.payload as NonNullable<BootstrapPayload['context_diagnostics']>[number];
+        setData((prev) => {
+          if (!prev) return prev;
+          const existing = prev.context_diagnostics ?? [];
+          if (existing.some((x) => x.id === entry.id)) return prev;
+          return {
+            ...prev,
+            context_diagnostics: [entry, ...existing].slice(0, 60),
+          };
+        });
       } else if (ev.event === 'capture_status_changed') {
         const nextStatus = ev.payload as CaptureStatus;
         if (nextStatus.mode !== 'recording_meeting') {
