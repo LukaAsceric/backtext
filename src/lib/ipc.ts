@@ -254,6 +254,14 @@ export interface ShortcutRecorderModifierState {
   command: boolean;
   control: boolean;
   shift: boolean;
+  left_option?: boolean;
+  right_option?: boolean;
+  left_command?: boolean;
+  right_command?: boolean;
+  left_control?: boolean;
+  right_control?: boolean;
+  left_shift?: boolean;
+  right_shift?: boolean;
 }
 
 export async function startNativeShortcutRecording(): Promise<void> {

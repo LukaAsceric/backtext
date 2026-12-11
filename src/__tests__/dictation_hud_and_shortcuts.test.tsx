@@ -1037,6 +1037,142 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
       }),
     );
 
+    // 5. Verify media ducking, meeting auto-mute, and independent dictation model controls
+    const shortcutsTabBtn = container.querySelector<HTMLButtonElement>('#settings-tab-shortcuts');
+    await act(async () => {
+      shortcutsTabBtn?.click();
+    });
+    const triggersTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-triggers');
+    await act(async () => {
+      triggersTabBtn?.click();
+    });
+
+    expect(container.querySelector('#vt-media-behavior-control')).not.toBeNull();
+    expect(container.querySelector('#vt-meeting-mute-control')).not.toBeNull();
+
+    const mediaMuteBtn = container.querySelector<HTMLButtonElement>('#vt-media-behavior-mute');
+    await act(async () => {
+      mediaMuteBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice_typing_media_behavior: 'mute',
+      }),
+    );
+
+    const meetingStayBtn = container.querySelector<HTMLButtonElement>('#vt-meeting-mute-stay_muted');
+    await act(async () => {
+      meetingStayBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice_typing_meeting_mute: 'stay_muted',
+      }),
+    );
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish')?.click();
+    });
+    await flushMicrotasks();
+
+    const vtProvSelect = container.querySelector<HTMLSelectElement>('#vt-llm-provider-select');
+    expect(vtProvSelect).not.toBeNull();
+    await act(async () => {
+      setFieldValue(vtProvSelect!, 'claude_cli');
+    });
+    await flushMicrotasks();
+    const afterVtProv = onSaveAiSettings.mock.calls.at(-1)?.[0] as AiProviderSettings;
+    expect(afterVtProv.voice_typing_llm_provider).toBe('claude_cli');
+    expect(afterVtProv.voice_typing_llm_model).toBe('sonnet');
+    // Main LLM and Chat LLM stay completely untouched
+    expect(afterVtProv.llm_provider).toBe('codex_cli');
+    expect(afterVtProv.chat_llm_provider ?? '').toBe('');
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('ChatModelSwitcher updates only chat_llm_provider/model independently of dictation settings', async () => {
+    const { ChatModelSwitcher } = await import('../components/ChatModelSwitcher');
+    const onSaveAiSettings = vi.fn().mockResolvedValue(undefined);
+    const onFetchProviderModels = vi.fn().mockResolvedValue(['gpt-6.2-sol', 'gpt-6.2-astra']);
+
+    const initialAi: AiProviderSettings = {
+      ...BASE_AI_SETTINGS,
+      llm_provider: 'openai',
+      llm_model: 'gpt-4o-mini',
+      voice_typing_llm_provider: 'claude_cli',
+      voice_typing_llm_model: 'haiku',
+      chat_llm_provider: '',
+      chat_llm_model: '',
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <ChatModelSwitcher
+          idPrefix="test-chat-model"
+          lang="de"
+          aiSettings={initialAi}
+          onSaveAiSettings={onSaveAiSettings}
+          onFetchProviderModels={onFetchProviderModels}
+        />,
+      );
+    });
+
+    const triggerBtn = container.querySelector<HTMLButtonElement>('#test-chat-model-switcher-btn');
+    expect(triggerBtn?.textContent).toContain('gpt-4o-mini');
+
+    await act(async () => {
+      triggerBtn?.click();
+    });
+    await flushMicrotasks();
+
+    const chatProvSelect = container.querySelector<HTMLSelectElement>(
+      '#test-chat-model-provider-select',
+    );
+    expect(chatProvSelect).not.toBeNull();
+
+    await act(async () => {
+      setFieldValue(chatProvSelect!, 'codex_cli');
+    });
+    await flushMicrotasks();
+
+    expect(onSaveAiSettings).toHaveBeenCalledTimes(1);
+    const saved = onSaveAiSettings.mock.calls[0][0] as AiProviderSettings;
+    expect(saved.chat_llm_provider).toBe('codex_cli');
+    expect(saved.chat_llm_model).toBe('default');
+    // Dictation & Main LLM remain untouched
+    expect(saved.voice_typing_llm_provider).toBe('claude_cli');
+    expect(saved.voice_typing_llm_model).toBe('haiku');
+    expect(saved.llm_provider).toBe('openai');
+    expect(saved.llm_model).toBe('gpt-4o-mini');
+
+    // Re-render with saved override and verify 1-click Reset restores default inheritance
+    act(() => {
+      root.render(
+        <ChatModelSwitcher
+          idPrefix="test-chat-model"
+          lang="de"
+          aiSettings={saved}
+          onSaveAiSettings={onSaveAiSettings}
+          onFetchProviderModels={onFetchProviderModels}
+        />,
+      );
+    });
+    const resetBtn = container.querySelector<HTMLButtonElement>('#test-chat-model-reset-btn');
+    expect(resetBtn).not.toBeNull();
+    await act(async () => {
+      resetBtn?.click();
+    });
+    const resetSaved = onSaveAiSettings.mock.calls.at(-1)?.[0] as AiProviderSettings;
+    expect(resetSaved.chat_llm_provider).toBe('');
+    expect(resetSaved.chat_llm_model).toBe('');
+    expect(resetSaved.voice_typing_llm_model).toBe('haiku');
+
     act(() => root.unmount());
     container.remove();
   });

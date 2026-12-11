@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { EyeOff, X } from 'lucide-react';
-import type { ChatMessage, ContextSnapshot, Language, Recipe } from '../types';
+import type {
+  AiProviderSettings,
+  ChatMessage,
+  ContextSnapshot,
+  Language,
+  Recipe,
+} from '../types';
 import { hideNativeHoverOverlay, subscribeHoverShown } from '../lib/ipc';
+import { ChatModelSwitcher } from './ChatModelSwitcher';
 import { RecipeChatBar } from './RecipeChatBar';
 
 interface HoverModalProps {
@@ -15,6 +22,10 @@ interface HoverModalProps {
   busy: boolean;
   onClose: () => void;
   onExecute: (input: string, recipeSlug?: string) => Promise<void>;
+  aiSettings?: AiProviderSettings;
+  ollamaModels?: string[];
+  onSaveAiSettings?: (next: AiProviderSettings) => Promise<void>;
+  onFetchProviderModels?: (provider: string) => Promise<string[]>;
 }
 
 export const HoverModal: React.FC<HoverModalProps> = ({
@@ -28,6 +39,10 @@ export const HoverModal: React.FC<HoverModalProps> = ({
   busy,
   onClose,
   onExecute,
+  aiSettings,
+  ollamaModels,
+  onSaveAiSettings,
+  onFetchProviderModels,
 }) => {
   const [focusSignal, setFocusSignal] = useState(0);
 
@@ -83,15 +98,28 @@ export const HoverModal: React.FC<HoverModalProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className="hover-close-btn"
-          onClick={handleDismiss}
-          title="ESC"
-          aria-label="Close"
-        >
-          <X size={13} />
-        </button>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          {aiSettings && onSaveAiSettings && onFetchProviderModels && (
+            <ChatModelSwitcher
+              idPrefix="hover-chat-model"
+              lang={lang}
+              aiSettings={aiSettings}
+              ollamaModels={ollamaModels}
+              placement="down"
+              onSaveAiSettings={onSaveAiSettings}
+              onFetchProviderModels={onFetchProviderModels}
+            />
+          )}
+          <button
+            type="button"
+            className="hover-close-btn"
+            onClick={handleDismiss}
+            title="ESC"
+            aria-label="Close"
+          >
+            <X size={13} />
+          </button>
+        </div>
       </div>
 
       <RecipeChatBar

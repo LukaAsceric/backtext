@@ -1127,3 +1127,286 @@ async fn radial_hud_pagination_cap_6_and_wheel_selection_preservation() {
 
     ctrl.cancel_dictation().await.unwrap();
 }
+
+#[test]
+fn power_shortcuts_validation_and_display_support_all_combinations() {
+    use super::{
+        format_shortcut_display, is_modifier_only_shortcut, is_valid_modifier_only_shortcut,
+    };
+
+    // Single side-specific modifiers, multi-modifier chords, double-taps, Fn/Right combos, and F13..F20
+    for (spec, expected_display) in [
+        ("Modifier:Fn", "Fn"),
+        ("Modifier:RightOption", "Rechte ⌥"),
+        ("Modifier:LeftOption", "Linke ⌥"),
+        ("Modifier:Fn+Option", "Fn + ⌥ Option"),
+        ("Modifier:Fn+RightOption", "Fn + Rechte ⌥"),
+        ("Modifier:LeftControl+LeftOption", "Linke ⌃ + Linke ⌥"),
+        ("DoubleTap:Fn", "2× Fn"),
+        ("DoubleTap:RightOption", "2× Rechte ⌥"),
+        ("Fn+Space", "Fn + Space"),
+        ("RightOption+D", "Rechte ⌥ + D"),
+        ("Fn+Command+V", "Fn + ⌘ Command + V"),
+        ("F13", "F13"),
+        ("F20", "F20"),
+    ] {
+        assert!(
+            is_modifier_only_shortcut(spec),
+            "expected native watcher routing for {spec}"
+        );
+        assert!(
+            is_valid_modifier_only_shortcut(spec),
+            "expected valid power shortcut for {spec}"
+        );
+        assert_eq!(format_shortcut_display(spec), expected_display);
+    }
+
+    // Standard Carbon global shortcuts stay routed to tauri-plugin-global-shortcut
+    for standard in ["Alt+Space", "Alt+Shift+D", "CommandOrControl+Shift+K", "F5"] {
+        assert!(
+            !is_modifier_only_shortcut(standard),
+            "standard shortcut {standard} should use Carbon global shortcut"
+        );
+    }
+
+    // Invalid specs are rejected cleanly
+    for invalid in [
+        "Modifier:",
+        "Modifier:Fn+Fn",
+        "Modifier:Bogus",
+        "DoubleTap:Fn+Option",
+        "DoubleTap:InvalidKey",
+        "Fn+NotAKey",
+        "F21",
+        "Space",
+    ] {
+        assert!(
+            !is_valid_modifier_only_shortcut(invalid),
+            "expected invalid rejection for {invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dictation_audio_ducking_and_meeting_auto_mute_lifecycle_is_safe() {
+    use backtext_platform::{
+        ActiveWindowObservation, AudioDuckSnapshot, AudioEnvironmentSignal, CalendarMeetingEvent,
+        DictationCaptureResult, DualAudioCaptureChunk, DualAudioStreamSession, MeetingMuteSnapshot,
+        SafeClipboardObservation, WindowScreenshotOcr,
+    };
+
+    struct AudioAndMeetingMockSensors {
+        inner: Arc<dyn PlatformSensors>,
+        already_muted_in_meeting: Mutex<bool>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformSensors for AudioAndMeetingMockSensors {
+        async fn check_permissions(&self) -> PermissionStatus {
+            self.inner.check_permissions().await
+        }
+        async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+            self.inner.request_permission(kind).await
+        }
+        async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+            self.inner.open_permission_settings(kind).await
+        }
+        async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+            self.inner.observe_active_window().await
+        }
+        async fn capture_window_screenshot_ocr(
+            &self,
+            include_image: bool,
+        ) -> Result<WindowScreenshotOcr> {
+            self.inner
+                .capture_window_screenshot_ocr(include_image)
+                .await
+        }
+        async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+            self.inner.observe_audio_environment().await
+        }
+        async fn record_dual_audio_chunk(
+            &self,
+            out_dir: &str,
+            duration_secs: u64,
+        ) -> Result<DualAudioCaptureChunk> {
+            self.inner
+                .record_dual_audio_chunk(out_dir, duration_secs)
+                .await
+        }
+        async fn start_dual_audio_stream(
+            &self,
+            out_dir: &str,
+            chunk_secs: u64,
+        ) -> Result<DualAudioStreamSession> {
+            self.inner
+                .start_dual_audio_stream(out_dir, chunk_secs)
+                .await
+        }
+        async fn start_dictation_capture(
+            &self,
+            _out_wav_path: &str,
+        ) -> Result<DictationCaptureSession> {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _ = stop_rx.await;
+                let _ = done_tx.send(DictationCaptureResult {
+                    wav_path: None,
+                    duration_ms: 250,
+                    simulated_text: Some("Test Diktat".into()),
+                    error: None,
+                });
+            });
+            Ok(
+                DictationCaptureSession::new(stop_tx, done_rx)
+                    .with_target_app(Some("Notes".into())),
+            )
+        }
+        async fn restore_app_focus(&self, _pid: i32) -> Result<bool> {
+            Ok(false)
+        }
+        async fn paste_text_at_cursor(&self, _text: &str) -> Result<bool> {
+            Ok(true)
+        }
+        async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+            self.inner.record_mic_wav(out_path, duration_secs).await
+        }
+        async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+            self.inner.upcoming_calendar_events().await
+        }
+        async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+            self.inner.read_safe_clipboard().await
+        }
+        async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+            self.inner.run_vision_ocr_on_image_path(image_path).await
+        }
+        async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+            self.inner.send_native_notification(title, body).await
+        }
+        async fn duck_system_audio(&self, mode: &str) -> Result<AudioDuckSnapshot> {
+            self.log.lock().push(format!("audio_duck:{mode}"));
+            Ok(AudioDuckSnapshot {
+                changed: true,
+                device_id: 42,
+                prev_volume: 0.75,
+                prev_muted: false,
+                applied_mode: mode.to_string(),
+            })
+        }
+        async fn restore_system_audio(&self, snapshot: &AudioDuckSnapshot) -> Result<bool> {
+            self.log.lock().push(format!(
+                "audio_restore:{}:{:.2}",
+                snapshot.applied_mode, snapshot.prev_volume
+            ));
+            Ok(true)
+        }
+        async fn mute_active_meeting(&self) -> Result<MeetingMuteSnapshot> {
+            let already = *self.already_muted_in_meeting.lock();
+            self.log
+                .lock()
+                .push(format!("meeting_mute:already={already}"));
+            if already {
+                Ok(MeetingMuteSnapshot {
+                    changed: false,
+                    already_muted: true,
+                    pid: 9001,
+                    app_name: "zoom.us".into(),
+                    method: "ax_menubar".into(),
+                })
+            } else {
+                Ok(MeetingMuteSnapshot {
+                    changed: true,
+                    already_muted: false,
+                    pid: 9001,
+                    app_name: "zoom.us".into(),
+                    method: "ax_menubar".into(),
+                })
+            }
+        }
+        async fn unmute_active_meeting(&self, snapshot: &MeetingMuteSnapshot) -> Result<bool> {
+            self.log.lock().push(format!(
+                "meeting_unmute:{}:{}",
+                snapshot.app_name, snapshot.pid
+            ));
+            Ok(true)
+        }
+    }
+
+    let tmp_dir = TempDirGuard::new("backtext_audio_meeting_test");
+    let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sensors = Arc::new(AudioAndMeetingMockSensors {
+        inner: ctrl.sensors.clone(),
+        already_muted_in_meeting: Mutex::new(false),
+        log: log.clone(),
+    });
+    ctrl.sensors = sensors.clone();
+
+    // 1. Default modes (`duck` + `during_dictation`): ducks + mutes on start, restores BOTH on stop
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.voice_typing_polish_mode = "off".into();
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    ctrl.start_dictation("system").await.unwrap();
+    ctrl.stop_dictation().await.unwrap();
+    {
+        let entries = log.lock().clone();
+        assert!(entries.contains(&"audio_duck:duck".to_string()));
+        assert!(entries.contains(&"meeting_mute:already=false".to_string()));
+        assert!(entries.contains(&"audio_restore:duck:0.75".to_string()));
+        assert!(entries.contains(&"meeting_unmute:zoom.us:9001".to_string()));
+    }
+    log.lock().clear();
+
+    // 2. If user was ALREADY muted in the meeting, backtext must NEVER unmute them on stop!
+    *sensors.already_muted_in_meeting.lock() = true;
+    ctrl.start_dictation("system").await.unwrap();
+    ctrl.cancel_dictation().await.unwrap();
+    {
+        let entries = log.lock().clone();
+        assert!(entries.contains(&"audio_duck:duck".to_string()));
+        assert!(entries.contains(&"audio_restore:duck:0.75".to_string()));
+        assert!(entries.contains(&"meeting_mute:already=true".to_string()));
+        assert!(
+            !entries.iter().any(|e| e.starts_with("meeting_unmute:")),
+            "must never unmute a user who was already muted: {entries:?}"
+        );
+    }
+    log.lock().clear();
+
+    // 3. `stay_muted` + `mute` mode: mutes audio + mutes meeting, restores audio ONLY, leaves meeting muted
+    *sensors.already_muted_in_meeting.lock() = false;
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.voice_typing_media_behavior = "mute".into();
+    ai.voice_typing_meeting_mute = "stay_muted".into();
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    ctrl.start_dictation("system").await.unwrap();
+    ctrl.stop_dictation().await.unwrap();
+    {
+        let entries = log.lock().clone();
+        assert!(entries.contains(&"audio_duck:mute".to_string()));
+        assert!(entries.contains(&"audio_restore:mute:0.75".to_string()));
+        assert!(entries.contains(&"meeting_mute:already=false".to_string()));
+        assert!(
+            !entries.iter().any(|e| e.starts_with("meeting_unmute:")),
+            "stay_muted mode must not unmute after dictation: {entries:?}"
+        );
+    }
+    log.lock().clear();
+
+    // 4. Both `off`: neither audio ducking nor meeting mute is invoked
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.voice_typing_media_behavior = "off".into();
+    ai.voice_typing_meeting_mute = "off".into();
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    ctrl.start_dictation("system").await.unwrap();
+    ctrl.cancel_dictation().await.unwrap();
+    assert!(
+        log.lock().is_empty(),
+        "off modes must not call audio/meeting sensors"
+    );
+}

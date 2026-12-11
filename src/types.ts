@@ -448,6 +448,8 @@ export interface AiProviderSettings {
   llm_provider: string;
   llm_model: string;
   llm_reasoning_effort?: 'default' | 'low' | 'medium' | 'high' | string;
+  chat_llm_provider?: string;
+  chat_llm_model?: string;
   embedding_provider: string;
   embedding_model: string;
   ollama_url: string;
@@ -457,8 +459,12 @@ export interface AiProviderSettings {
   voice_typing_context_shortcut?: string;
   voice_typing_trigger_mode?: 'toggle' | 'hold' | string;
   voice_typing_hud_detail?: 'minimal' | 'radial' | 'detailed' | string;
+  voice_typing_media_behavior?: 'off' | 'duck' | 'mute' | string;
+  voice_typing_meeting_mute?: 'off' | 'during_dictation' | 'stay_muted' | string;
   voice_typing_ai_polish: boolean;
   voice_typing_polish_mode?: 'off' | 'local_ollama' | 'router' | string;
+  voice_typing_llm_provider?: string;
+  voice_typing_llm_model?: string;
   voice_typing_reasoning_effort?: 'default' | 'low' | 'medium' | 'high' | string;
   voice_typing_ollama_model?: string;
   voice_typing_polish_style?: string;

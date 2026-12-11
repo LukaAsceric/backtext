@@ -233,6 +233,24 @@ impl Drop for DictationCaptureSession {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct AudioDuckSnapshot {
+    pub changed: bool,
+    pub device_id: u32,
+    pub prev_volume: f32,
+    pub prev_muted: bool,
+    pub applied_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MeetingMuteSnapshot {
+    pub changed: bool,
+    pub already_muted: bool,
+    pub pid: i32,
+    pub app_name: String,
+    pub method: String,
+}
+
 #[async_trait]
 pub trait PlatformSensors: Send + Sync {
     async fn check_permissions(&self) -> PermissionStatus;
@@ -266,6 +284,24 @@ pub trait PlatformSensors: Send + Sync {
         &self,
         out_wav_path: &str,
     ) -> anyhow::Result<DictationCaptureSession>;
+    /// Ducks or mutes system media output during dictation and returns a snapshot for exact restoration.
+    async fn duck_system_audio(&self, _mode: &str) -> anyhow::Result<AudioDuckSnapshot> {
+        Ok(AudioDuckSnapshot::default())
+    }
+    /// Restores system output volume / mute state captured by `duck_system_audio`.
+    async fn restore_system_audio(&self, _snapshot: &AudioDuckSnapshot) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Mutes the user inside an active meeting app (Zoom, Teams, Google Meet, Slack, FaceTime, etc.)
+    /// via non-activating Accessibility/MenuBar control without muting backtext's own dictation mic.
+    /// Never presses mute if the user is already muted.
+    async fn mute_active_meeting(&self) -> anyhow::Result<MeetingMuteSnapshot> {
+        Ok(MeetingMuteSnapshot::default())
+    }
+    /// Unmutes the active meeting app ONLY if previously muted by `mute_active_meeting`.
+    async fn unmute_active_meeting(&self, _snapshot: &MeetingMuteSnapshot) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Restores keyboard focus to the originally active target application (`pid`) when another
     /// window took focus during dictation. Returns `Ok(true)` if focus was switched back.
     async fn restore_app_focus(&self, _pid: i32) -> anyhow::Result<bool> {

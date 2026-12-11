@@ -143,6 +143,11 @@ pub(super) struct ActiveDictationState {
     pub(super) radial_wheel_selected: bool,
     pub(super) screen_context_handle:
         Option<tokio::task::JoinHandle<Option<backtext_ai::DictationScreenContext>>>,
+    pub(super) audio_duck_handle:
+        Option<tokio::task::JoinHandle<Option<backtext_platform::AudioDuckSnapshot>>>,
+    pub(super) meeting_mute_handle:
+        Option<tokio::task::JoinHandle<Option<backtext_platform::MeetingMuteSnapshot>>>,
+    pub(super) meeting_mute_mode: String,
     pub(super) session: DictationCaptureSession,
     pub(super) preview_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -166,29 +171,181 @@ pub struct AppController {
     pub(super) pending_manual_stop: Arc<Mutex<bool>>,
 }
 
-/// Returns `true` when `shortcut` is a modifier-only or double-tap trigger handled by our native
-/// macOS CGEvent/NSEvent hotkey watcher rather than Carbon `RegisterEventHotKey`.
-pub fn is_modifier_only_shortcut(shortcut: &str) -> bool {
-    let s = shortcut.trim();
-    s.starts_with("DoubleTap:") || s.starts_with("Modifier:")
+fn is_side_specific_or_fn_modifier_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "Fn" | "LeftOption"
+            | "RightOption"
+            | "LeftCommand"
+            | "RightCommand"
+            | "LeftControl"
+            | "RightControl"
+            | "LeftShift"
+            | "RightShift"
+    )
 }
 
-/// Validates canonical modifier-only shortcut specs (`DoubleTap:Option`, `Modifier:Option`,
-/// `Modifier:Fn`, etc.).
-pub fn is_valid_modifier_only_shortcut(shortcut: &str) -> bool {
+fn is_valid_modifier_token(tok: &str) -> bool {
     matches!(
-        shortcut.trim(),
-        "DoubleTap:Option"
-            | "DoubleTap:Command"
-            | "DoubleTap:Control"
-            | "DoubleTap:Shift"
-            | "DoubleTap:Fn"
-            | "Modifier:Option"
-            | "Modifier:Command"
-            | "Modifier:Control"
-            | "Modifier:Shift"
-            | "Modifier:Fn"
+        tok,
+        "Fn" | "Option"
+            | "Alt"
+            | "LeftOption"
+            | "RightOption"
+            | "Command"
+            | "Super"
+            | "Cmd"
+            | "CommandOrControl"
+            | "LeftCommand"
+            | "RightCommand"
+            | "Control"
+            | "Ctrl"
+            | "LeftControl"
+            | "RightControl"
+            | "Shift"
+            | "LeftShift"
+            | "RightShift"
     )
+}
+
+fn is_valid_extended_key_token(tok: &str) -> bool {
+    if tok.len() == 1 && tok.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    if let Some(rest) = tok.strip_prefix('F') {
+        if let Ok(num) = rest.parse::<u8>() {
+            return (1..=20).contains(&num);
+        }
+    }
+    matches!(
+        tok,
+        "Space"
+            | "Tab"
+            | "Enter"
+            | "Backspace"
+            | "Delete"
+            | "Up"
+            | "Down"
+            | "Left"
+            | "Right"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "Minus"
+            | "Equal"
+            | "BracketLeft"
+            | "BracketRight"
+            | "Backslash"
+            | "Semicolon"
+            | "Quote"
+            | "Comma"
+            | "Period"
+            | "Slash"
+            | "Backquote"
+    )
+}
+
+fn format_modifier_token_display(tok: &str) -> Option<&'static str> {
+    match tok {
+        "Fn" => Some("Fn"),
+        "Option" | "Alt" => Some("⌥ Option"),
+        "LeftOption" => Some("Linke ⌥"),
+        "RightOption" => Some("Rechte ⌥"),
+        "Command" | "Super" | "Cmd" | "CommandOrControl" => Some("⌘ Command"),
+        "LeftCommand" => Some("Linke ⌘"),
+        "RightCommand" => Some("Rechte ⌘"),
+        "Control" | "Ctrl" => Some("⌃ Control"),
+        "LeftControl" => Some("Linke ⌃"),
+        "RightControl" => Some("Rechte ⌃"),
+        "Shift" => Some("⇧ Shift"),
+        "LeftShift" => Some("Linke ⇧"),
+        "RightShift" => Some("Rechte ⇧"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `shortcut` must be handled by our native macOS `CGEventTap` hotkey watcher
+/// (`DoubleTap:*`, `Modifier:*` single or multi-modifier chords, or key combos using `Fn`,
+/// Left/Right side-specific modifiers, or `F13`–`F20`) rather than Carbon `RegisterEventHotKey`.
+pub fn is_modifier_only_shortcut(shortcut: &str) -> bool {
+    let s = shortcut.trim();
+    if s.starts_with("DoubleTap:") || s.starts_with("Modifier:") {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix('F') {
+        if let Ok(num) = rest.parse::<u8>() {
+            if (13..=20).contains(&num) {
+                return true;
+            }
+        }
+    }
+    s.split('+')
+        .map(str::trim)
+        .any(is_side_specific_or_fn_modifier_token)
+}
+
+/// Validates canonical specs handled by the native macOS hotkey watcher:
+/// - `DoubleTap:<Modifier>` (e.g. `DoubleTap:Fn`, `DoubleTap:RightOption`, `DoubleTap:Option`)
+/// - `Modifier:<Mod1>[+<Mod2>...]` (e.g. `Modifier:RightOption`, `Modifier:Fn+Option`, `Modifier:Fn+RightOption`)
+/// - Extended key combos containing `Fn` / Left/Right modifiers (e.g. `Fn+Space`, `RightOption+D`) or `F13`–`F20`.
+pub fn is_valid_modifier_only_shortcut(shortcut: &str) -> bool {
+    let s = shortcut.trim();
+    if let Some(rest) = s.strip_prefix("DoubleTap:") {
+        return is_valid_modifier_token(rest.trim());
+    }
+    if let Some(rest) = s.strip_prefix("Modifier:") {
+        let tokens: Vec<&str> = rest
+            .split('+')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() || tokens.len() > 5 {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for tok in &tokens {
+            if !is_valid_modifier_token(tok) || !seen.insert(*tok) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Extended key combo or standalone F13..F20 handled by native watcher
+    let parts: Vec<&str> = s
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    if parts.len() == 1 {
+        if let Some(rest) = parts[0].strip_prefix('F') {
+            if let Ok(num) = rest.parse::<u8>() {
+                return (13..=20).contains(&num);
+            }
+        }
+        return false;
+    }
+    let (key, mods) = match parts.split_last() {
+        Some((k, m)) => (*k, m),
+        None => return false,
+    };
+    if mods.is_empty() || !is_valid_extended_key_token(key) {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut has_native_mod = false;
+    for m in mods {
+        if !is_valid_modifier_token(m) || !seen.insert(*m) {
+            return false;
+        }
+        if is_side_specific_or_fn_modifier_token(m) {
+            has_native_mod = true;
+        }
+    }
+    has_native_mod
 }
 
 pub fn normalize_voice_typing_trigger_mode(mode: &str) -> &'static str {
@@ -200,18 +357,26 @@ pub fn normalize_voice_typing_trigger_mode(mode: &str) -> &'static str {
 }
 
 pub fn format_shortcut_display(shortcut: &str) -> String {
-    match shortcut.trim() {
-        "" => String::new(),
-        "DoubleTap:Option" => "2× ⌥ Option".to_string(),
-        "DoubleTap:Command" => "2× ⌘ Command".to_string(),
-        "DoubleTap:Control" => "2× ⌃ Control".to_string(),
-        "DoubleTap:Shift" => "2× ⇧ Shift".to_string(),
-        "DoubleTap:Fn" => "2× Fn".to_string(),
-        "Modifier:Option" => "⌥ Option".to_string(),
-        "Modifier:Command" => "⌘ Command".to_string(),
-        "Modifier:Control" => "⌃ Control".to_string(),
-        "Modifier:Shift" => "⇧ Shift".to_string(),
-        "Modifier:Fn" => "Fn".to_string(),
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("DoubleTap:") {
+        if let Some(label) = format_modifier_token_display(rest.trim()) {
+            return format!("2× {label}");
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Modifier:") {
+        let labels: Vec<&str> = rest
+            .split('+')
+            .map(str::trim)
+            .filter_map(format_modifier_token_display)
+            .collect();
+        if !labels.is_empty() {
+            return labels.join(" + ");
+        }
+    }
+    match trimmed {
         "Alt+Space" => "⌥ Space".to_string(),
         "CommandOrControl+Shift+Space" => "⌘⇧ Space".to_string(),
         "Alt+Shift+Space" => "⌥⇧ Space".to_string(),
@@ -223,10 +388,29 @@ pub fn format_shortcut_display(shortcut: &str) -> String {
         "CommandOrControl+Shift+D" => "⌘⇧ D".to_string(),
         "Alt+V" => "⌥ V".to_string(),
         other => {
+            let parts: Vec<&str> = other
+                .split('+')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            let has_named_mod = parts
+                .iter()
+                .any(|p| is_side_specific_or_fn_modifier_token(p));
+            if has_named_mod && parts.len() >= 2 {
+                let formatted: Vec<String> = parts
+                    .iter()
+                    .map(|p| {
+                        format_modifier_token_display(p)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| (*p).to_string())
+                    })
+                    .collect();
+                return formatted.join(" + ");
+            }
             let mut mods = String::new();
             let mut key = String::new();
-            for part in other.split('+') {
-                match part.trim() {
+            for part in parts {
+                match part {
                     "CommandOrControl" | "Super" | "Meta" | "Command" | "Cmd" => mods.push('⌘'),
                     "Control" | "Ctrl" => mods.push('⌃'),
                     "Alt" | "Option" => mods.push('⌥'),

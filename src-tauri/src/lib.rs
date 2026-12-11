@@ -667,9 +667,31 @@ mod macos_modifier_poll {
     const MASK_COMMAND: u64 = 0x0010_0000;
     const MASK_FN: u64 = 0x0080_0000;
 
+    // Device-dependent left/right modifier masks from <IOKit/hidsystem/IOLLEvent.h>
+    const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+    const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+    const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+    const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+    const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+    const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+    const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+    const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
+
+    // macOS virtual keycodes (<HIToolbox/Events.h>)
+    const VK_RIGHT_COMMAND: u16 = 54;
+    const VK_LEFT_COMMAND: u16 = 55;
+    const VK_LEFT_SHIFT: u16 = 56;
+    const VK_LEFT_OPTION: u16 = 58;
+    const VK_LEFT_CONTROL: u16 = 59;
+    const VK_RIGHT_SHIFT: u16 = 60;
+    const VK_RIGHT_OPTION: u16 = 61;
+    const VK_RIGHT_CONTROL: u16 = 62;
+    const VK_FUNCTION: u16 = 63;
+
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventSourceFlagsState(state_id: i32) -> u64;
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -679,19 +701,49 @@ mod macos_modifier_poll {
         pub command: bool,
         pub control: bool,
         pub shift: bool,
+        pub left_option: bool,
+        pub right_option: bool,
+        pub left_command: bool,
+        pub right_command: bool,
+        pub left_control: bool,
+        pub right_control: bool,
+        pub left_shift: bool,
+        pub right_shift: bool,
     }
 
     pub fn poll_flags() -> ModifierSnapshot {
-        // SAFETY: `CGEventSourceFlagsState` reads the combined Quartz session modifier
-        // bitmask as a pure value query without pointers or mutable shared state.
-        let flags =
-            unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
-        ModifierSnapshot {
-            fn_key: (flags & MASK_FN) != 0,
-            option: (flags & MASK_OPTION) != 0,
-            command: (flags & MASK_COMMAND) != 0,
-            control: (flags & MASK_CONTROL) != 0,
-            shift: (flags & MASK_SHIFT) != 0,
+        // SAFETY: Both CoreGraphics functions are pure read-only queries against the combined
+        // Quartz session HID state with no pointer parameters or mutable shared state.
+        unsafe {
+            let flags = CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE);
+            let key_down =
+                |vk: u16| CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE, vk);
+
+            let fn_key = ((flags & MASK_FN) != 0) || key_down(VK_FUNCTION);
+            let left_option = ((flags & NX_DEVICELALTKEYMASK) != 0) || key_down(VK_LEFT_OPTION);
+            let right_option = ((flags & NX_DEVICERALTKEYMASK) != 0) || key_down(VK_RIGHT_OPTION);
+            let left_command = ((flags & NX_DEVICELCMDKEYMASK) != 0) || key_down(VK_LEFT_COMMAND);
+            let right_command = ((flags & NX_DEVICERCMDKEYMASK) != 0) || key_down(VK_RIGHT_COMMAND);
+            let left_control = ((flags & NX_DEVICELCTLKEYMASK) != 0) || key_down(VK_LEFT_CONTROL);
+            let right_control = ((flags & NX_DEVICERCTLKEYMASK) != 0) || key_down(VK_RIGHT_CONTROL);
+            let left_shift = ((flags & NX_DEVICELSHIFTKEYMASK) != 0) || key_down(VK_LEFT_SHIFT);
+            let right_shift = ((flags & NX_DEVICERSHIFTKEYMASK) != 0) || key_down(VK_RIGHT_SHIFT);
+
+            ModifierSnapshot {
+                fn_key,
+                option: left_option || right_option || ((flags & MASK_OPTION) != 0),
+                command: left_command || right_command || ((flags & MASK_COMMAND) != 0),
+                control: left_control || right_control || ((flags & MASK_CONTROL) != 0),
+                shift: left_shift || right_shift || ((flags & MASK_SHIFT) != 0),
+                left_option,
+                right_option,
+                left_command,
+                right_command,
+                left_control,
+                right_control,
+                left_shift,
+                right_shift,
+            }
         }
     }
 }

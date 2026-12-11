@@ -6,6 +6,7 @@ import CoreImage
 import CoreVideo
 import ImageIO
 import CoreAudio
+import AudioToolbox
 import CoreMedia
 import AVFoundation
 import Vision
@@ -2838,92 +2839,390 @@ func handleRecordMic(outPath: String, seconds: Double) {
 }
 
 // ============================================================================
-// Native macOS Modifier & Double-Tap Global Hotkey Watcher (`watch-hotkey`)
-// Supports Double-Tap Option/Command/Control/Shift & Single-Modifier Hold/Toggle
-// with zero false triggers during normal keyboard chords (e.g. Option+L -> '@').
+// Native macOS Power-Shortcut Watcher (`watch-hotkey`)
+// Supports side-specific modifiers (Left/Right Option, Command, Control, Shift),
+// Fn, multi-modifier chords (`Modifier:Fn+Option`, `Modifier:Fn+RightOption`),
+// double-taps (`DoubleTap:Fn`, `DoubleTap:RightOption`), and extended key combos
+// (`Fn+Space`, `RightOption+D`, `F13`–`F20`) with zero false triggers during
+// normal typing chords (e.g. Option+L -> '@').
 // ============================================================================
 
+struct PhysMod: OptionSet {
+    let rawValue: UInt16
+
+    static let fn           = PhysMod(rawValue: 1 << 0)
+    static let leftControl  = PhysMod(rawValue: 1 << 1)
+    static let rightControl = PhysMod(rawValue: 1 << 2)
+    static let leftOption   = PhysMod(rawValue: 1 << 3)
+    static let rightOption  = PhysMod(rawValue: 1 << 4)
+    static let leftShift    = PhysMod(rawValue: 1 << 5)
+    static let rightShift   = PhysMod(rawValue: 1 << 6)
+    static let leftCommand  = PhysMod(rawValue: 1 << 7)
+    static let rightCommand = PhysMod(rawValue: 1 << 8)
+
+    static let anyControl: PhysMod = [.leftControl, .rightControl]
+    static let anyOption: PhysMod  = [.leftOption, .rightOption]
+    static let anyShift: PhysMod   = [.leftShift, .rightShift]
+    static let anyCommand: PhysMod = [.leftCommand, .rightCommand]
+}
+
+struct ModRequirement {
+    let accepted: PhysMod
+
+    func isSatisfied(by active: PhysMod) -> Bool {
+        return !active.intersection(accepted).isEmpty
+    }
+
+    static func parse(_ token: String) -> ModRequirement? {
+        switch token.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "Fn":
+            return ModRequirement(accepted: .fn)
+        case "Option", "Alt":
+            return ModRequirement(accepted: .anyOption)
+        case "LeftOption":
+            return ModRequirement(accepted: .leftOption)
+        case "RightOption":
+            return ModRequirement(accepted: .rightOption)
+        case "Command", "Super", "Cmd", "CommandOrControl":
+            return ModRequirement(accepted: .anyCommand)
+        case "LeftCommand":
+            return ModRequirement(accepted: .leftCommand)
+        case "RightCommand":
+            return ModRequirement(accepted: .rightCommand)
+        case "Control", "Ctrl":
+            return ModRequirement(accepted: .anyControl)
+        case "LeftControl":
+            return ModRequirement(accepted: .leftControl)
+        case "RightControl":
+            return ModRequirement(accepted: .rightControl)
+        case "Shift":
+            return ModRequirement(accepted: .anyShift)
+        case "LeftShift":
+            return ModRequirement(accepted: .leftShift)
+        case "RightShift":
+            return ModRequirement(accepted: .rightShift)
+        default:
+            return nil
+        }
+    }
+}
+
+private let kDeviceLControlMask: UInt64 = 0x0000_0001
+private let kDeviceLShiftMask: UInt64   = 0x0000_0002
+private let kDeviceRShiftMask: UInt64   = 0x0000_0004
+private let kDeviceLCommandMask: UInt64 = 0x0000_0008
+private let kDeviceRCommandMask: UInt64 = 0x0000_0010
+private let kDeviceLOptionMask: UInt64  = 0x0000_0020
+private let kDeviceROptionMask: UInt64  = 0x0000_0040
+private let kDeviceRControlMask: UInt64 = 0x0000_2000
+
+private let kVKRightCommand: CGKeyCode = 54
+private let kVKLeftCommand: CGKeyCode  = 55
+private let kVKLeftShift: CGKeyCode    = 56
+private let kVKLeftOption: CGKeyCode   = 58
+private let kVKLeftControl: CGKeyCode  = 59
+private let kVKRightShift: CGKeyCode   = 60
+private let kVKRightOption: CGKeyCode  = 61
+private let kVKRightControl: CGKeyCode = 62
+private let kVKFunction: CGKeyCode     = 63
+
+/// Keys where macOS HID sets `CGEventFlags.maskSecondaryFn` even when physical Fn is NOT pressed.
+private let kSpuriousFnKeyCodes: Set<CGKeyCode> = [
+    122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, // F1..F12
+    105, 107, 113, 106, 64, 79, 80, 90,                     // F13..F20
+    115, 116, 117, 119, 121, 123, 124, 125, 126             // Home, PageUp, Delete, End, PageDown, Arrows
+]
+
+func keyTokenToCGKeyCode(_ token: String) -> CGKeyCode? {
+    switch token.trimmingCharacters(in: .whitespacesAndNewlines) {
+    case "A": return 0
+    case "S": return 1
+    case "D": return 2
+    case "F": return 3
+    case "H": return 4
+    case "G": return 5
+    case "Z": return 6
+    case "X": return 7
+    case "C": return 8
+    case "V": return 9
+    case "B": return 11
+    case "Q": return 12
+    case "W": return 13
+    case "E": return 14
+    case "R": return 15
+    case "Y": return 16
+    case "T": return 17
+    case "1": return 18
+    case "2": return 19
+    case "3": return 20
+    case "4": return 21
+    case "6": return 22
+    case "5": return 23
+    case "Equal": return 24
+    case "9": return 25
+    case "7": return 26
+    case "Minus": return 27
+    case "8": return 28
+    case "0": return 29
+    case "BracketRight": return 30
+    case "O": return 31
+    case "U": return 32
+    case "BracketLeft": return 33
+    case "I": return 34
+    case "P": return 35
+    case "Enter": return 36
+    case "L": return 37
+    case "J": return 38
+    case "Quote": return 39
+    case "K": return 40
+    case "Semicolon": return 41
+    case "Backslash": return 42
+    case "Comma": return 43
+    case "Slash": return 44
+    case "N": return 45
+    case "M": return 46
+    case "Period": return 47
+    case "Tab": return 48
+    case "Space": return 49
+    case "Backquote": return 50
+    case "Backspace": return 51
+    case "Escape": return 53
+    case "F17": return 64
+    case "F18": return 79
+    case "F19": return 80
+    case "F20": return 90
+    case "F5": return 96
+    case "F6": return 97
+    case "F7": return 98
+    case "F3": return 99
+    case "F8": return 100
+    case "F9": return 101
+    case "F11": return 103
+    case "F13": return 105
+    case "F16": return 106
+    case "F14": return 107
+    case "F10": return 109
+    case "F12": return 111
+    case "F15": return 113
+    case "Home": return 115
+    case "PageUp": return 116
+    case "Delete": return 117
+    case "F4": return 118
+    case "End": return 119
+    case "F2": return 120
+    case "PageDown": return 121
+    case "F1": return 122
+    case "Left": return 123
+    case "Right": return 124
+    case "Down": return 125
+    case "Up": return 126
+    default:
+        return nil
+    }
+}
+
+func extractPhysMods(rawFlags: UInt64, eventKeyCode: CGKeyCode? = nil) -> PhysMod {
+    var mods: PhysMod = []
+
+    let isSpuriousFnKey = eventKeyCode.map { kSpuriousFnKeyCodes.contains($0) } ?? false
+    let physicalFnDown = CGEventSource.keyState(.combinedSessionState, key: kVKFunction)
+    if isSpuriousFnKey {
+        if physicalFnDown {
+            mods.insert(.fn)
+        }
+    } else if ((rawFlags & CGEventFlags.maskSecondaryFn.rawValue) != 0) || physicalFnDown {
+        mods.insert(.fn)
+    }
+
+    // Control
+    if (rawFlags & kDeviceLControlMask) != 0 { mods.insert(.leftControl) }
+    if (rawFlags & kDeviceRControlMask) != 0 { mods.insert(.rightControl) }
+    if (rawFlags & CGEventFlags.maskControl.rawValue) != 0 && mods.intersection(.anyControl).isEmpty {
+        if CGEventSource.keyState(.combinedSessionState, key: kVKRightControl) {
+            mods.insert(.rightControl)
+        }
+        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftControl) || mods.intersection(.anyControl).isEmpty {
+            mods.insert(.leftControl)
+        }
+    }
+
+    // Option / Alt
+    if (rawFlags & kDeviceLOptionMask) != 0 { mods.insert(.leftOption) }
+    if (rawFlags & kDeviceROptionMask) != 0 { mods.insert(.rightOption) }
+    if (rawFlags & CGEventFlags.maskAlternate.rawValue) != 0 && mods.intersection(.anyOption).isEmpty {
+        if CGEventSource.keyState(.combinedSessionState, key: kVKRightOption) {
+            mods.insert(.rightOption)
+        }
+        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftOption) || mods.intersection(.anyOption).isEmpty {
+            mods.insert(.leftOption)
+        }
+    }
+
+    // Shift
+    if (rawFlags & kDeviceLShiftMask) != 0 { mods.insert(.leftShift) }
+    if (rawFlags & kDeviceRShiftMask) != 0 { mods.insert(.rightShift) }
+    if (rawFlags & CGEventFlags.maskShift.rawValue) != 0 && mods.intersection(.anyShift).isEmpty {
+        if CGEventSource.keyState(.combinedSessionState, key: kVKRightShift) {
+            mods.insert(.rightShift)
+        }
+        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftShift) || mods.intersection(.anyShift).isEmpty {
+            mods.insert(.leftShift)
+        }
+    }
+
+    // Command
+    if (rawFlags & kDeviceLCommandMask) != 0 { mods.insert(.leftCommand) }
+    if (rawFlags & kDeviceRCommandMask) != 0 { mods.insert(.rightCommand) }
+    if (rawFlags & CGEventFlags.maskCommand.rawValue) != 0 && mods.intersection(.anyCommand).isEmpty {
+        if CGEventSource.keyState(.combinedSessionState, key: kVKRightCommand) {
+            mods.insert(.rightCommand)
+        }
+        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftCommand) || mods.intersection(.anyCommand).isEmpty {
+            mods.insert(.leftCommand)
+        }
+    }
+
+    return mods
+}
+
 enum ModifierTriggerKind {
-    case doubleTap
-    case singleModifier
+    case doubleTap(ModRequirement)
+    case modifierChord([ModRequirement])
+    case keyCombo([ModRequirement], CGKeyCode)
 }
 
 final class ModifierTriggerSlot {
     let kind: ModifierTriggerKind
-    let targetBit: UInt64
     let actionPrefix: String
     let isHoldMode: Bool
 
+    private var unionAllowed: PhysMod = []
     private var isDown: Bool = false
+    private var awaitingFullRelease: Bool = false
     private var contaminated: Bool = false
     private var downAt: TimeInterval = 0
     private var lastCleanTapReleaseAt: TimeInterval = 0
     private var holdActive: Bool = false
     private var holdWorkItem: DispatchWorkItem?
+    private var consumedKeyDown: Bool = false
 
     init?(spec: String, actionPrefix: String, isHoldMode: Bool) {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return nil }
-
-        switch parts[0] {
-        case "DoubleTap":
-            self.kind = .doubleTap
-        case "Modifier":
-            self.kind = .singleModifier
-        default:
+        if trimmed.isEmpty || trimmed == "none" {
             return nil
         }
 
-        switch parts[1] {
-        case "Option", "Alt":
-            self.targetBit = CGEventFlags.maskAlternate.rawValue
-        case "Command", "Super", "Cmd":
-            self.targetBit = CGEventFlags.maskCommand.rawValue
-        case "Control", "Ctrl":
-            self.targetBit = CGEventFlags.maskControl.rawValue
-        case "Shift":
-            self.targetBit = CGEventFlags.maskShift.rawValue
-        case "Fn":
-            self.targetBit = CGEventFlags.maskSecondaryFn.rawValue
-        default:
-            return nil
+        if trimmed.hasPrefix("DoubleTap:") {
+            let modPart = String(trimmed.dropFirst("DoubleTap:".count))
+            guard let req = ModRequirement.parse(modPart) else { return nil }
+            self.kind = .doubleTap(req)
+            self.unionAllowed = req.accepted
+        } else if trimmed.hasPrefix("Modifier:") {
+            let rest = String(trimmed.dropFirst("Modifier:".count))
+            let tokens = rest.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !tokens.isEmpty, tokens.count <= 5 else { return nil }
+            var reqs: [ModRequirement] = []
+            var union: PhysMod = []
+            for tok in tokens {
+                guard let req = ModRequirement.parse(tok) else { return nil }
+                reqs.append(req)
+                union.formUnion(req.accepted)
+            }
+            self.kind = .modifierChord(reqs)
+            self.unionAllowed = union
+        } else {
+            // Extended key combo (e.g. Fn+Space, RightOption+D) or standalone F13..F20
+            let parts = trimmed.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard let lastTok = parts.last, let keyCode = keyTokenToCGKeyCode(lastTok) else {
+                return nil
+            }
+            var reqs: [ModRequirement] = []
+            var union: PhysMod = []
+            for modTok in parts.dropLast() {
+                guard let req = ModRequirement.parse(modTok) else { return nil }
+                reqs.append(req)
+                union.formUnion(req.accepted)
+            }
+            self.kind = .keyCombo(reqs, keyCode)
+            self.unionAllowed = union
         }
 
         self.actionPrefix = actionPrefix
         self.isHoldMode = isHoldMode
     }
 
-    func onKeyDown() {
-        if isDown && !holdActive {
-            contaminated = true
-            holdWorkItem?.cancel()
-            holdWorkItem = nil
-        }
-        lastCleanTapReleaseAt = 0
+    var isKeyCombo: Bool {
+        if case .keyCombo = kind { return true }
+        return false
     }
 
-    func onFlagsChanged(activeBits: UInt64) {
-        let targetDown = (activeBits & targetBit) != 0
-        let otherDown = (activeBits & ~targetBit) != 0
+    /// Returns `true` when this slot matched and wants the keyDown event consumed.
+    func onKeyDown(keyCode: CGKeyCode, activeMods: PhysMod, isAutoRepeat: Bool) -> Bool {
+        switch kind {
+        case .doubleTap, .modifierChord:
+            if (isDown || !activeMods.isEmpty) && !holdActive {
+                contaminated = true
+                holdWorkItem?.cancel()
+                holdWorkItem = nil
+            }
+            lastCleanTapReleaseAt = 0
+            return false
 
-        if targetDown && !isDown {
-            isDown = true
-            downAt = ProcessInfo.processInfo.systemUptime
-            contaminated = otherDown
+        case .keyCombo(let reqs, let targetKeyCode):
+            guard keyCode == targetKeyCode else { return false }
+            let allSatisfied = reqs.allSatisfy { $0.isSatisfied(by: activeMods) }
+            let hasUnexpected = !activeMods.subtracting(unionAllowed).isEmpty
+            guard allSatisfied && !hasUnexpected else { return false }
 
-            if !contaminated {
-                if kind == .singleModifier && isHoldMode {
-                    let item = DispatchWorkItem { [weak self] in
-                        guard let self = self else { return }
-                        if self.isDown && !self.contaminated && !self.holdActive {
-                            self.holdActive = true
-                            JSONOut.emit(["event": "\(self.actionPrefix)_down"])
-                        }
-                    }
-                    holdWorkItem = item
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: item)
-                } else if kind == .doubleTap && isHoldMode && lastCleanTapReleaseAt > 0 && (downAt - lastCleanTapReleaseAt) <= 0.42 {
+            if isAutoRepeat {
+                return true
+            }
+            consumedKeyDown = true
+            if isHoldMode {
+                if !holdActive {
+                    holdActive = true
+                    JSONOut.emit(["event": "\(actionPrefix)_down"])
+                }
+            } else {
+                JSONOut.emit(["event": "\(actionPrefix)_toggle"])
+            }
+            return true
+        }
+    }
+
+    /// Returns `true` when this slot matched and wants the keyUp event consumed.
+    func onKeyUp(keyCode: CGKeyCode) -> Bool {
+        guard case .keyCombo(_, let targetKeyCode) = kind, keyCode == targetKeyCode else {
+            return false
+        }
+        var consumed = false
+        if holdActive {
+            holdActive = false
+            JSONOut.emit(["event": "\(actionPrefix)_up"])
+            consumed = true
+        }
+        if consumedKeyDown {
+            consumedKeyDown = false
+            consumed = true
+        }
+        return consumed
+    }
+
+    func onFlagsChanged(activeMods: PhysMod) {
+        switch kind {
+        case .keyCombo:
+            return
+
+        case .doubleTap(let req):
+            let targetDown = req.isSatisfied(by: activeMods)
+            let otherDown = !activeMods.subtracting(req.accepted).isEmpty
+
+            if targetDown && !isDown {
+                isDown = true
+                downAt = ProcessInfo.processInfo.systemUptime
+                contaminated = otherDown
+
+                if !contaminated && isHoldMode && lastCleanTapReleaseAt > 0 && (downAt - lastCleanTapReleaseAt) <= 0.42 {
                     let item = DispatchWorkItem { [weak self] in
                         guard let self = self else { return }
                         if self.isDown && !self.contaminated && !self.holdActive {
@@ -2935,30 +3234,24 @@ final class ModifierTriggerSlot {
                     holdWorkItem = item
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
                 }
-            }
-        } else if targetDown && isDown {
-            if otherDown && !holdActive {
-                contaminated = true
+            } else if targetDown && isDown {
+                if otherDown && !holdActive {
+                    contaminated = true
+                    holdWorkItem?.cancel()
+                    holdWorkItem = nil
+                    lastCleanTapReleaseAt = 0
+                }
+            } else if !targetDown && isDown {
+                let now = ProcessInfo.processInfo.systemUptime
+                let duration = now - downAt
                 holdWorkItem?.cancel()
                 holdWorkItem = nil
-                lastCleanTapReleaseAt = 0
-            }
-        } else if !targetDown && isDown {
-            let now = ProcessInfo.processInfo.systemUptime
-            let duration = now - downAt
-            holdWorkItem?.cancel()
-            holdWorkItem = nil
-            isDown = false
+                isDown = false
 
-            if holdActive {
-                holdActive = false
-                JSONOut.emit(["event": "\(actionPrefix)_up"])
-            } else if !contaminated {
-                if kind == .singleModifier && !isHoldMode {
-                    if duration <= 0.45 {
-                        JSONOut.emit(["event": "\(actionPrefix)_toggle"])
-                    }
-                } else if kind == .doubleTap {
+                if holdActive {
+                    holdActive = false
+                    JSONOut.emit(["event": "\(actionPrefix)_up"])
+                } else if !contaminated {
                     if duration <= 0.38 {
                         if lastCleanTapReleaseAt > 0 && (downAt - lastCleanTapReleaseAt) <= 0.42 {
                             lastCleanTapReleaseAt = 0
@@ -2969,11 +3262,75 @@ final class ModifierTriggerSlot {
                     } else {
                         lastCleanTapReleaseAt = 0
                     }
+                } else {
+                    lastCleanTapReleaseAt = 0
                 }
-            } else {
-                lastCleanTapReleaseAt = 0
+                contaminated = false
             }
-            contaminated = false
+
+        case .modifierChord(let reqs):
+            let allSatisfied = reqs.allSatisfy { $0.isSatisfied(by: activeMods) }
+            let hasUnexpected = !activeMods.subtracting(unionAllowed).isEmpty
+
+            if activeMods.isEmpty {
+                holdWorkItem?.cancel()
+                holdWorkItem = nil
+                if holdActive {
+                    holdActive = false
+                    JSONOut.emit(["event": "\(actionPrefix)_up"])
+                } else if isDown && !contaminated && !isHoldMode && !awaitingFullRelease {
+                    let duration = ProcessInfo.processInfo.systemUptime - downAt
+                    if duration <= 0.55 {
+                        JSONOut.emit(["event": "\(actionPrefix)_toggle"])
+                    }
+                }
+                isDown = false
+                awaitingFullRelease = false
+                contaminated = false
+                return
+            }
+
+            if hasUnexpected {
+                if !holdActive {
+                    contaminated = true
+                    holdWorkItem?.cancel()
+                    holdWorkItem = nil
+                }
+                return
+            }
+
+            if allSatisfied && !isDown && !awaitingFullRelease {
+                isDown = true
+                downAt = ProcessInfo.processInfo.systemUptime
+                if !contaminated && isHoldMode {
+                    let delay: TimeInterval = reqs.count >= 2 ? 0.10 : 0.16
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self = self else { return }
+                        if self.isDown && !self.contaminated && !self.holdActive {
+                            self.holdActive = true
+                            JSONOut.emit(["event": "\(self.actionPrefix)_down"])
+                        }
+                    }
+                    holdWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+                }
+            } else if !allSatisfied && isDown {
+                let duration = ProcessInfo.processInfo.systemUptime - downAt
+                holdWorkItem?.cancel()
+                holdWorkItem = nil
+                isDown = false
+
+                if holdActive {
+                    holdActive = false
+                    awaitingFullRelease = true
+                    JSONOut.emit(["event": "\(actionPrefix)_up"])
+                } else if !contaminated && !isHoldMode && !awaitingFullRelease {
+                    if duration <= 0.55 {
+                        awaitingFullRelease = true
+                        JSONOut.emit(["event": "\(actionPrefix)_toggle"])
+                    }
+                }
+            }
         }
     }
 }
@@ -2981,34 +3338,43 @@ final class ModifierTriggerSlot {
 final class ModifierHotkeyWatcher {
     let slots: [ModifierTriggerSlot]
     var eventTap: CFMachPort?
-
-    private static let relevantMask: UInt64 =
-        CGEventFlags.maskAlternate.rawValue |
-        CGEventFlags.maskCommand.rawValue |
-        CGEventFlags.maskControl.rawValue |
-        CGEventFlags.maskShift.rawValue |
-        CGEventFlags.maskSecondaryFn.rawValue
+    var canConsumeEvents: Bool = false
 
     init(slots: [ModifierTriggerSlot]) {
         self.slots = slots
     }
 
-    func handleKeyDown() {
+    func handleKeyDown(keyCode: CGKeyCode, rawFlags: UInt64, isAutoRepeat: Bool) -> Bool {
+        let active = extractPhysMods(rawFlags: rawFlags, eventKeyCode: keyCode)
+        var consumed = false
         for slot in slots {
-            slot.onKeyDown()
+            if slot.onKeyDown(keyCode: keyCode, activeMods: active, isAutoRepeat: isAutoRepeat) {
+                consumed = true
+            }
         }
+        return consumed
     }
 
-    func handleFlagsChanged(rawBits: UInt64) {
-        let active = rawBits & ModifierHotkeyWatcher.relevantMask
+    func handleKeyUp(keyCode: CGKeyCode) -> Bool {
+        var consumed = false
         for slot in slots {
-            slot.onFlagsChanged(activeBits: active)
+            if slot.onKeyUp(keyCode: keyCode) {
+                consumed = true
+            }
+        }
+        return consumed
+    }
+
+    func handleFlagsChanged(rawFlags: UInt64) {
+        let active = extractPhysMods(rawFlags: rawFlags, eventKeyCode: nil)
+        for slot in slots {
+            slot.onFlagsChanged(activeMods: active)
         }
     }
 }
 
 func nsModifiersToCGMask(_ flags: NSEvent.ModifierFlags) -> UInt64 {
-    var mask: UInt64 = 0
+    var mask: UInt64 = UInt64(flags.rawValue) & 0xFFFF
     if flags.contains(.option) { mask |= CGEventFlags.maskAlternate.rawValue }
     if flags.contains(.command) { mask |= CGEventFlags.maskCommand.rawValue }
     if flags.contains(.control) { mask |= CGEventFlags.maskControl.rawValue }
@@ -3044,10 +3410,14 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
         }
     }
 
+    let needsKeyComboConsumption = slots.contains { $0.isKeyCombo }
     let watcher = ModifierHotkeyWatcher(slots: slots)
-    let eventMask: CGEventMask =
+    var eventMask: CGEventMask =
         (CGEventMask(1) << CGEventType.flagsChanged.rawValue) |
         (CGEventMask(1) << CGEventType.keyDown.rawValue)
+    if needsKeyComboConsumption {
+        eventMask |= (CGEventMask(1) << CGEventType.keyUp.rawValue)
+    }
     let userInfo = Unmanaged.passUnretained(watcher).toOpaque()
 
     let callback: CGEventTapCallBack = { _, type, event, refcon in
@@ -3062,39 +3432,863 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
             return Unmanaged.passUnretained(event)
         }
         if type == .keyDown {
-            w.handleKeyDown()
+            let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode) & 0xFFFF)
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let consumed = w.handleKeyDown(keyCode: keyCode, rawFlags: event.flags.rawValue, isAutoRepeat: isRepeat)
+            if w.canConsumeEvents && consumed {
+                return nil
+            }
+        } else if type == .keyUp {
+            let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode) & 0xFFFF)
+            let consumed = w.handleKeyUp(keyCode: keyCode)
+            if w.canConsumeEvents && consumed {
+                return nil
+            }
         } else if type == .flagsChanged {
-            w.handleFlagsChanged(rawBits: event.flags.rawValue)
+            w.handleFlagsChanged(rawFlags: event.flags.rawValue)
         }
         return Unmanaged.passUnretained(event)
     }
 
-    if let tap = CGEvent.tapCreate(
-        tap: .cgSessionEventTap,
-        place: .headInsertEventTap,
-        options: .listenOnly,
-        eventsOfInterest: eventMask,
-        callback: callback,
-        userInfo: userInfo
-    ), let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) {
+    var createdTap: CFMachPort? = nil
+    var backendName = "cgevent_tap"
+    if needsKeyComboConsumption {
+        if let activeTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: eventMask,
+            callback: callback,
+            userInfo: userInfo
+        ) {
+            createdTap = activeTap
+            watcher.canConsumeEvents = true
+            backendName = "cgevent_default_tap"
+        }
+    }
+    if createdTap == nil {
+        createdTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: eventMask,
+            callback: callback,
+            userInfo: userInfo
+        )
+        watcher.canConsumeEvents = false
+    }
+
+    if let tap = createdTap, let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) {
         watcher.eventTap = tap
         CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-        JSONOut.emit(["event": "ready", "backend": "cgevent_tap"])
+        JSONOut.emit(["event": "ready", "backend": backendName])
         CFRunLoopRun()
     } else {
-        // Fallback when Accessibility permission is not yet granted: NSEvent global flagsChanged monitor
+        // Fallback when Accessibility permission is not yet granted: NSEvent global monitor
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { ev in
+        let matchMask: NSEvent.EventTypeMask = needsKeyComboConsumption
+            ? [.flagsChanged, .keyDown, .keyUp]
+            : [.flagsChanged, .keyDown]
+        NSEvent.addGlobalMonitorForEvents(matching: matchMask) { ev in
             if ev.type == .keyDown {
-                watcher.handleKeyDown()
+                _ = watcher.handleKeyDown(
+                    keyCode: CGKeyCode(ev.keyCode),
+                    rawFlags: nsModifiersToCGMask(ev.modifierFlags),
+                    isAutoRepeat: ev.isARepeat
+                )
+            } else if ev.type == .keyUp {
+                _ = watcher.handleKeyUp(keyCode: CGKeyCode(ev.keyCode))
             } else if ev.type == .flagsChanged {
-                watcher.handleFlagsChanged(rawBits: nsModifiersToCGMask(ev.modifierFlags))
+                watcher.handleFlagsChanged(rawFlags: nsModifiersToCGMask(ev.modifierFlags))
             }
         }
         JSONOut.emit(["event": "ready", "backend": "nsevent_global"])
         app.run()
+    }
+}
+
+// ============================================================================
+// System Output Audio Ducking / Muting (`audio-duck` / `audio-restore`)
+// Universally ducks or mutes macOS default output volume (Apple Music, Spotify,
+// YouTube, browser playback, etc.) via CoreAudio + AudioToolbox without touching
+// the microphone input device.
+// ============================================================================
+
+private func defaultOutputAudioDeviceID() -> AudioDeviceID {
+    var deviceID = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    let status = AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject),
+        &addr,
+        0,
+        nil,
+        &size,
+        &deviceID
+    )
+    return status == noErr ? deviceID : 0
+}
+
+private func isAudioPropertySettable(_ deviceID: AudioDeviceID, address: inout AudioObjectPropertyAddress) -> Bool {
+    guard AudioObjectHasProperty(deviceID, &address) else { return false }
+    var settable = DarwinBoolean(false)
+    let status = AudioObjectIsPropertySettable(deviceID, &address, &settable)
+    return status == noErr && settable.boolValue
+}
+
+private func getOutputDeviceMute(_ deviceID: AudioDeviceID) -> Bool? {
+    for element in [kAudioObjectPropertyElementMain, AudioObjectPropertyElement(1), AudioObjectPropertyElement(2)] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { continue }
+        var mutedVal: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &mutedVal) == noErr {
+            return mutedVal != 0
+        }
+    }
+    return nil
+}
+
+private func setOutputDeviceMute(_ deviceID: AudioDeviceID, muted: Bool) -> Bool {
+    var muteVal: UInt32 = muted ? 1 : 0
+    let size = UInt32(MemoryLayout<UInt32>.size)
+    var mainAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyMute,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    if isAudioPropertySettable(deviceID, address: &mainAddr) {
+        if AudioObjectSetPropertyData(deviceID, &mainAddr, 0, nil, size, &muteVal) == noErr {
+            return true
+        }
+    }
+    var setAny = false
+    for ch in [AudioObjectPropertyElement(1), AudioObjectPropertyElement(2)] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: ch
+        )
+        if isAudioPropertySettable(deviceID, address: &addr) {
+            if AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &muteVal) == noErr {
+                setAny = true
+            }
+        }
+    }
+    return setAny
+}
+
+private func getOutputDeviceVolume(_ deviceID: AudioDeviceID) -> Float32? {
+    var vmvAddr = AudioObjectPropertyAddress(
+        mSelector: AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume),
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    if AudioObjectHasProperty(deviceID, &vmvAddr) {
+        var vol: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectGetPropertyData(deviceID, &vmvAddr, 0, nil, &size, &vol) == noErr {
+            return vol
+        }
+    }
+    for element in [kAudioObjectPropertyElementMain, AudioObjectPropertyElement(1), AudioObjectPropertyElement(2)] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { continue }
+        var vol: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &vol) == noErr {
+            return vol
+        }
+    }
+    return nil
+}
+
+private func setOutputDeviceVolume(_ deviceID: AudioDeviceID, volume: Float32) -> Bool {
+    var clamped = max(Float32(0.0), min(Float32(1.0), volume))
+    let size = UInt32(MemoryLayout<Float32>.size)
+    var vmvAddr = AudioObjectPropertyAddress(
+        mSelector: AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume),
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    if isAudioPropertySettable(deviceID, address: &vmvAddr) {
+        if AudioObjectSetPropertyData(deviceID, &vmvAddr, 0, nil, size, &clamped) == noErr {
+            return true
+        }
+    }
+    var mainAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyVolumeScalar,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    if isAudioPropertySettable(deviceID, address: &mainAddr) {
+        if AudioObjectSetPropertyData(deviceID, &mainAddr, 0, nil, size, &clamped) == noErr {
+            return true
+        }
+    }
+    var setAny = false
+    for ch in [AudioObjectPropertyElement(1), AudioObjectPropertyElement(2)] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: ch
+        )
+        if isAudioPropertySettable(deviceID, address: &addr) {
+            if AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &clamped) == noErr {
+                setAny = true
+            }
+        }
+    }
+    return setAny
+}
+
+func handleAudioDuck(mode: String) {
+    let normMode = mode.lowercased() == "mute" ? "mute" : "duck"
+    let deviceID = defaultOutputAudioDeviceID()
+    guard deviceID != 0 else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "device_id": 0,
+            "prev_volume": 0.0,
+            "prev_muted": false,
+            "applied_mode": normMode
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let prevMuted = getOutputDeviceMute(deviceID) ?? false
+    let prevVolume = getOutputDeviceVolume(deviceID) ?? 0.0
+
+    // Never touch already-muted audio so we never accidentally unmute on restore
+    if prevMuted {
+        let payload: [String: Any] = [
+            "changed": false,
+            "device_id": Int(deviceID),
+            "prev_volume": Double(prevVolume),
+            "prev_muted": true,
+            "applied_mode": normMode
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    if normMode == "mute" {
+        var changed = setOutputDeviceMute(deviceID, muted: true)
+        var applied = "mute"
+        if !changed && prevVolume > 0.01 {
+            changed = setOutputDeviceVolume(deviceID, volume: 0.0)
+            if changed { applied = "duck" }
+        }
+        let payload: [String: Any] = [
+            "changed": changed,
+            "device_id": Int(deviceID),
+            "prev_volume": Double(prevVolume),
+            "prev_muted": false,
+            "applied_mode": applied
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    // Duck mode: lower volume to at most 15% (or 35% of current if already quiet), skipping near-silent output
+    guard prevVolume > 0.05 else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "device_id": Int(deviceID),
+            "prev_volume": Double(prevVolume),
+            "prev_muted": false,
+            "applied_mode": "duck"
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+    let duckTarget = max(Float32(0.02), min(Float32(0.15), prevVolume * Float32(0.35)))
+    let changed = setOutputDeviceVolume(deviceID, volume: duckTarget)
+    let payload: [String: Any] = [
+        "changed": changed,
+        "device_id": Int(deviceID),
+        "prev_volume": Double(prevVolume),
+        "prev_muted": false,
+        "applied_mode": "duck"
+    ]
+    JSONOut.emit(payload)
+}
+
+func handleAudioRestore(deviceIdArg: UInt32, prevVolume: Float32, prevMuted: Bool, mode: String) {
+    var targetDevice = AudioDeviceID(deviceIdArg)
+    if targetDevice == 0 {
+        targetDevice = defaultOutputAudioDeviceID()
+    }
+    guard targetDevice != 0 else {
+        JSONOut.emit(["ok": false])
+        return
+    }
+
+    let normMode = mode.lowercased() == "mute" ? "mute" : "duck"
+    var ok = false
+    if normMode == "mute" {
+        ok = setOutputDeviceMute(targetDevice, muted: prevMuted)
+        if !ok && prevVolume > 0.0 {
+            ok = setOutputDeviceVolume(targetDevice, volume: prevVolume)
+        }
+    } else {
+        ok = setOutputDeviceVolume(targetDevice, volume: prevVolume)
+    }
+    // Fallback to current default output device if saved device ID disconnected mid-dictation
+    if !ok {
+        let fallbackDev = defaultOutputAudioDeviceID()
+        if fallbackDev != 0 && fallbackDev != targetDevice {
+            if normMode == "mute" {
+                ok = setOutputDeviceMute(fallbackDev, muted: prevMuted)
+            } else {
+                ok = setOutputDeviceVolume(fallbackDev, volume: prevVolume)
+            }
+        }
+    }
+    JSONOut.emit(["ok": ok])
+}
+
+// ============================================================================
+// In-App Meeting Auto-Mute via macOS Accessibility (`meeting-mute` / `meeting-unmute`)
+// Mutes the user inside Zoom, Microsoft Teams, Google Meet, Slack Huddle,
+// FaceTime, Webex, or Discord WITHOUT muting the macOS hardware microphone so
+// backtext dictation stays active. Strictly verifies current state first so an
+// already-muted user is NEVER accidentally unmuted.
+// ============================================================================
+
+private enum MeetingMuteState {
+    case currentlyUnmuted
+    case currentlyMuted
+}
+
+private struct MeetingControlMatch {
+    let element: AXUIElement
+    let state: MeetingMuteState
+    let method: String
+}
+
+private let kNativeMeetingBundlePrefixes: [String] = [
+    "us.zoom.xos",
+    "com.microsoft.teams",
+    "com.apple.facetime",
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.discord",
+    "com.cisco.webex",
+    "com.webex.",
+    "app.tuple.",
+    "com.around.",
+    "com.loom.desktop"
+]
+
+private let kBrowserBundleIDs: Set<String> = [
+    "com.google.chrome",
+    "org.chromium.chromium",
+    "com.apple.safari",
+    "com.kagi.kagimacos",
+    "company.thebrowser.browser",
+    "company.thebrowser.dia",
+    "com.brave.browser",
+    "com.microsoft.edgemac",
+    "com.vivaldi.vivaldi",
+    "com.operasoftware.opera",
+    "org.mozilla.firefox",
+    "app.zen-browser.zen"
+]
+
+private func isNativeMeetingBundle(_ bundleID: String) -> Bool {
+    let b = bundleID.lowercased()
+    return kNativeMeetingBundlePrefixes.contains { b.hasPrefix($0) }
+}
+
+private func isBrowserBundle(_ bundleID: String) -> Bool {
+    return kBrowserBundleIDs.contains(bundleID.lowercased())
+}
+
+private func isMeetingBrowserWindowTitle(_ title: String) -> Bool {
+    let t = title.lowercased()
+    let hints = [
+        "google meet",
+        "meet -",
+        "meet –",
+        "meet.google.com",
+        "microsoft teams",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "zoom meeting",
+        "zoom workplace",
+        "webex",
+        "huddle",
+        "slack",
+        "discord",
+        "whereby",
+        "jitsi",
+        "riverside",
+        "gather",
+        "around",
+        "call with",
+        "anruf"
+    ]
+    return hints.contains { t.contains($0) }
+}
+
+private func axBoolAttr(_ el: AXUIElement, _ attr: String) -> Bool? {
+    var val: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success else { return nil }
+    if let b = val as? Bool { return b }
+    if let n = val as? NSNumber { return n.boolValue }
+    return nil
+}
+
+private func axIntAttr(_ el: AXUIElement, _ attr: String) -> Int? {
+    var val: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success else { return nil }
+    if let n = val as? NSNumber { return n.intValue }
+    if let i = val as? Int { return i }
+    return nil
+}
+
+private func axElementArray(_ el: AXUIElement, _ attr: String) -> [AXUIElement] {
+    var val: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+          let arr = val as? [AXUIElement] else {
+        return []
+    }
+    return arr
+}
+
+private func classifyMeetingMuteLabel(
+    rawLabel: String,
+    valueInt: Int?,
+    markChar: String?,
+    isBrowser: Bool,
+    windowLooksLikeMeeting: Bool
+) -> MeetingMuteState? {
+    let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !label.isEmpty, label.count <= 110 else { return nil }
+
+    let exclusions = [
+        "video", "camera", "kamera", "screen", "bildschirm", "share", "teilen",
+        "tab", "site", "website", "channel", "kanal", "server", "deafen", "taub",
+        "speaker", "lautsprecher", "output", "ausgabe", "notification", "benachrichtigung",
+        "everyone", "all participants", "alle teilnehmer", "alle stummschalten", "mute all",
+        "audio settings", "audioeinstellungen", "microphone settings", "mikrofoneinstellungen",
+        "select a microphone", "mikrofon auswählen", "more options", "weitere optionen",
+        "chat", "message", "nachricht", "volume", "lautstärke", "sound", "music", "musik"
+    ]
+    if exclusions.contains(where: { label.contains($0) }) {
+        return nil
+    }
+
+    let unmutePhrases = [
+        "unmute",
+        "turn on microphone",
+        "turn on mic",
+        "enable microphone",
+        "enable mic",
+        "stummschaltung aufheben",
+        "stumm aufheben",
+        "mikrofon aktivieren",
+        "mikrofon einschalten",
+        "audio aktivieren",
+        "ton aktivieren",
+        "mikrofon an"
+    ]
+    if unmutePhrases.contains(where: { label.contains($0) }) {
+        return .currentlyMuted
+    }
+
+    let strongMicMutePhrases = [
+        "turn off microphone",
+        "turn off mic",
+        "disable microphone",
+        "disable mic",
+        "mute microphone",
+        "mute mic",
+        "mute my audio",
+        "mute audio",
+        "mikrofon deaktivieren",
+        "mikrofon ausschalten",
+        "mikrofon stummschalten",
+        "audio stummschalten",
+        "mikrofon aus"
+    ]
+    let genericMutePhrases = [
+        "mute",
+        "stummschalten",
+        "stumm"
+    ]
+
+    let matchesStrongMic = strongMicMutePhrases.contains(where: { label.contains($0) })
+    let matchesGenericMute = genericMutePhrases.contains { phrase in
+        label == phrase
+            || label.hasPrefix("\(phrase) ")
+            || label.hasPrefix("\(phrase)(")
+            || label.hasPrefix("\(phrase),")
+    }
+
+    if !matchesStrongMic {
+        if !matchesGenericMute {
+            return nil
+        }
+        // On browsers, generic "Mute" without a confirmed meeting window could be a YouTube player
+        if isBrowser && !windowLooksLikeMeeting {
+            return nil
+        }
+    }
+
+    // Checkmark on menu item (e.g. FaceTime Video -> Mute) or checked toggle button (Discord/FaceTime)
+    if let mark = markChar?.trimmingCharacters(in: .whitespacesAndNewlines), !mark.isEmpty {
+        return .currentlyMuted
+    }
+    if valueInt == 1 {
+        return .currentlyMuted
+    }
+    return .currentlyUnmuted
+}
+
+private func findMenuBarMuteControl(appEl: AXUIElement) -> MeetingControlMatch? {
+    var menuBarRef: AnyObject?
+    guard AXUIElementCopyAttributeValue(appEl, "AXMenuBar" as CFString, &menuBarRef) == .success,
+          let menuBar = menuBarRef else {
+        return nil
+    }
+    let menuBarEl = menuBar as! AXUIElement
+    let topItems = axElementArray(menuBarEl, kAXChildrenAttribute)
+
+    var fallbackMuted: MeetingControlMatch? = nil
+    for (idx, topItem) in topItems.enumerated() {
+        // Skip Apple menu (index 0)
+        if idx == 0 { continue }
+        let menus = axElementArray(topItem, kAXChildrenAttribute)
+        for menu in menus {
+            let items = axElementArray(menu, kAXChildrenAttribute)
+            for item in items.prefix(40) {
+                if axBoolAttr(item, "AXEnabled") == false { continue }
+                let title = axStringAttr(item, kAXTitleAttribute) ?? ""
+                let mark = axStringAttr(item, "AXMenuItemMarkChar")
+                if let state = classifyMeetingMuteLabel(
+                    rawLabel: title,
+                    valueInt: nil,
+                    markChar: mark,
+                    isBrowser: false,
+                    windowLooksLikeMeeting: true
+                ) {
+                    let match = MeetingControlMatch(element: item, state: state, method: "ax_menubar")
+                    if state == .currentlyUnmuted {
+                        return match
+                    }
+                    if fallbackMuted == nil {
+                        fallbackMuted = match
+                    }
+                }
+            }
+        }
+    }
+    return fallbackMuted
+}
+
+private func findWindowMuteControl(appEl: AXUIElement, isBrowser: Bool) -> MeetingControlMatch? {
+    // Enable Chromium/Electron accessibility tree so Google Meet, Teams, Slack, Discord expose controls
+    _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+
+    var windows = axElementArray(appEl, "AXWindows")
+    var focusedRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, "AXFocusedWindow" as CFString, &focusedRef) == .success,
+       let focusedWin = focusedRef {
+        let winEl = focusedWin as! AXUIElement
+        windows.insert(winEl, at: 0)
+    }
+
+    // Prioritize windows whose title matches a meeting when scanning browsers
+    let orderedWindows = windows.prefix(8).sorted { lhs, rhs in
+        let lt = axStringAttr(lhs, kAXTitleAttribute) ?? ""
+        let rt = axStringAttr(rhs, kAXTitleAttribute) ?? ""
+        let lm = isMeetingBrowserWindowTitle(lt)
+        let rm = isMeetingBrowserWindowTitle(rt)
+        return lm && !rm
+    }
+
+    var fallbackMuted: MeetingControlMatch? = nil
+    for win in orderedWindows.prefix(4) {
+        let winTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+        let windowLooksLikeMeeting = !isBrowser || isMeetingBrowserWindowTitle(winTitle)
+
+        var queue: [(AXUIElement, Int)] = [(win, 0)]
+        var head = 0
+        var visited = 0
+        let maxNodes = 650
+        let maxDepth = 18
+
+        while head < queue.count && visited < maxNodes {
+            let (node, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            let role = axStringAttr(node, kAXRoleAttribute) ?? ""
+            if role == "AXButton" || role == "AXCheckBox" {
+                if axBoolAttr(node, "AXEnabled") != false {
+                    let candidates = [
+                        axStringAttr(node, kAXDescriptionAttribute),
+                        axStringAttr(node, kAXTitleAttribute),
+                        axStringAttr(node, "AXHelp")
+                    ].compactMap { $0 }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+                    let valInt = axIntAttr(node, kAXValueAttribute)
+                    for label in candidates {
+                        if let state = classifyMeetingMuteLabel(
+                            rawLabel: label,
+                            valueInt: valInt,
+                            markChar: nil,
+                            isBrowser: isBrowser,
+                            windowLooksLikeMeeting: windowLooksLikeMeeting
+                        ) {
+                            let match = MeetingControlMatch(element: node, state: state, method: "ax_window")
+                            if state == .currentlyUnmuted {
+                                return match
+                            }
+                            if fallbackMuted == nil {
+                                fallbackMuted = match
+                            }
+                        }
+                    }
+                }
+            }
+
+            if depth < maxDepth {
+                let children = axElementArray(node, kAXChildrenAttribute)
+                for child in children.prefix(45) {
+                    if queue.count >= maxNodes * 2 { break }
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+    }
+    return fallbackMuted
+}
+
+private func findMeetingMuteControl(
+    pid: Int32,
+    bundleID: String,
+    preferredMethod: String? = nil
+) -> MeetingControlMatch? {
+    let appEl = AXUIElementCreateApplication(pid)
+    let isBrowser = isBrowserBundle(bundleID)
+
+    if preferredMethod == "ax_window" {
+        if let m = findWindowMuteControl(appEl: appEl, isBrowser: isBrowser) {
+            return m
+        }
+        if !isBrowser {
+            return findMenuBarMuteControl(appEl: appEl)
+        }
+        return nil
+    }
+
+    // Native meeting apps: try fast Menu Bar first (Zoom, FaceTime, Webex), then Window AX tree (Teams, Slack, Discord)
+    if !isBrowser {
+        if let m = findMenuBarMuteControl(appEl: appEl) {
+            return m
+        }
+    }
+    return findWindowMuteControl(appEl: appEl, isBrowser: isBrowser)
+}
+
+private func resolveMeetingCandidateApps() -> [NSRunningApplication] {
+    let running = NSWorkspace.shared.runningApplications.filter {
+        !$0.isTerminated && $0.activationPolicy == .regular
+    }
+    var pidMap: [Int32: (String, String)] = [:]
+    for app in running {
+        pidMap[app.processIdentifier] = (app.bundleIdentifier ?? "", app.localizedName ?? "")
+    }
+
+    var seenPids: Set<Int32> = []
+    var nativeMicApps: [NSRunningApplication] = []
+    var browserMicApps: [NSRunningApplication] = []
+
+    if let activeMics = activeExternalMicProcesses(pidMap: pidMap) {
+        for proc in activeMics {
+            var matchedApp: NSRunningApplication? = running.first { $0.processIdentifier == proc.pid }
+            if matchedApp == nil && !proc.command.isEmpty {
+                matchedApp = running.first { app in
+                    guard let bundlePath = app.bundleURL?.path, !bundlePath.isEmpty else { return false }
+                    return proc.command.hasPrefix(bundlePath + "/") || proc.command == bundlePath
+                }
+            }
+            if matchedApp == nil {
+                let cLow = proc.command.lowercased()
+                if cLow.contains("avconferenced") {
+                    matchedApp = running.first { ($0.bundleIdentifier ?? "").lowercased() == "com.apple.facetime" }
+                } else if cLow.contains("webkit") {
+                    matchedApp = running.first { ($0.bundleIdentifier ?? "").lowercased() == "com.apple.safari" }
+                }
+            }
+            if let app = matchedApp, seenPids.insert(app.processIdentifier).inserted {
+                let bid = app.bundleIdentifier ?? ""
+                if isNativeMeetingBundle(bid) {
+                    nativeMicApps.append(app)
+                } else if isBrowserBundle(bid) {
+                    browserMicApps.append(app)
+                }
+            }
+        }
+    }
+
+    // Also include running dedicated native meeting apps (Zoom, Teams, FaceTime, Webex, etc.)
+    // in case macOS 13 fallback is active or audio stream is hosted in a detached daemon.
+    var fallbackNativeApps: [NSRunningApplication] = []
+    for app in running {
+        let bid = app.bundleIdentifier ?? ""
+        if isNativeMeetingBundle(bid) && seenPids.insert(app.processIdentifier).inserted {
+            fallbackNativeApps.append(app)
+        }
+    }
+
+    return nativeMicApps + browserMicApps + fallbackNativeApps
+}
+
+func handleMeetingMute() {
+    guard isAccessibilityGranted() else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "already_muted": false,
+            "pid": 0,
+            "app": "",
+            "method": "no_accessibility"
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let candidates = resolveMeetingCandidateApps()
+    var firstAlreadyMuted: (Int32, String, String)? = nil
+
+    for app in candidates {
+        let pid = app.processIdentifier
+        let bid = app.bundleIdentifier ?? ""
+        let name = app.localizedName ?? bid
+        guard let match = findMeetingMuteControl(pid: pid, bundleID: bid) else {
+            continue
+        }
+        switch match.state {
+        case .currentlyUnmuted:
+            let err = AXUIElementPerformAction(match.element, "AXPress" as CFString)
+            if err == .success {
+                let payload: [String: Any] = [
+                    "changed": true,
+                    "already_muted": false,
+                    "pid": Int(pid),
+                    "app": name,
+                    "method": match.method
+                ]
+                JSONOut.emit(payload)
+                return
+            }
+        case .currentlyMuted:
+            // Strictly NEVER click an already-muted control!
+            if firstAlreadyMuted == nil {
+                firstAlreadyMuted = (pid, name, match.method)
+            }
+        }
+    }
+
+    if let already = firstAlreadyMuted {
+        let payload: [String: Any] = [
+            "changed": false,
+            "already_muted": true,
+            "pid": Int(already.0),
+            "app": already.1,
+            "method": already.2
+        ]
+        JSONOut.emit(payload)
+    } else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "already_muted": false,
+            "pid": 0,
+            "app": "",
+            "method": "none"
+        ]
+        JSONOut.emit(payload)
+    }
+}
+
+func handleMeetingUnmute(pidArg: Int32, appName: String, method: String) {
+    guard isAccessibilityGranted() else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "pid": Int(pidArg),
+            "app": appName,
+            "method": "no_accessibility"
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+    var targetApp = running.first { $0.processIdentifier == pidArg }
+    if targetApp == nil && !appName.isEmpty {
+        targetApp = running.first { ($0.localizedName ?? "").lowercased() == appName.lowercased() }
+    }
+    guard let app = targetApp else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "pid": Int(pidArg),
+            "app": appName,
+            "method": method
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let pid = app.processIdentifier
+    let bid = app.bundleIdentifier ?? ""
+    let pref = method.isEmpty ? nil : method
+    guard let match = findMeetingMuteControl(pid: pid, bundleID: bid, preferredMethod: pref) else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "pid": Int(pid),
+            "app": app.localizedName ?? appName,
+            "method": method
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    // Only press if the meeting control is STILL muted (never accidentally re-mute if user unmuted manually!)
+    if match.state == .currentlyMuted {
+        let err = AXUIElementPerformAction(match.element, "AXPress" as CFString)
+        let payload: [String: Any] = [
+            "changed": err == .success,
+            "pid": Int(pid),
+            "app": app.localizedName ?? appName,
+            "method": match.method
+        ]
+        JSONOut.emit(payload)
+    } else {
+        let payload: [String: Any] = [
+            "changed": false,
+            "pid": Int(pid),
+            "app": app.localizedName ?? appName,
+            "method": match.method
+        ]
+        JSONOut.emit(payload)
     }
 }
 
@@ -3154,6 +4348,21 @@ case "record-mic":
     let outWav = args.count > 2 ? args[2] : secureTempFilePath("backtext-self.wav")
     let secs = args.count > 3 ? (Double(args[3]) ?? 6.0) : 6.0
     handleRecordMic(outPath: outWav, seconds: secs)
+case "audio-duck":
+    handleAudioDuck(mode: argValue("--mode", defaultVal: "duck"))
+case "audio-restore":
+    let devId = UInt32(argValue("--device-id", defaultVal: "0")) ?? 0
+    let vol = Float32(argValue("--volume", defaultVal: "0.5")) ?? 0.5
+    let muted = argValue("--muted", defaultVal: "false").lowercased() == "true"
+    let mode = argValue("--mode", defaultVal: "duck")
+    handleAudioRestore(deviceIdArg: devId, prevVolume: vol, prevMuted: muted, mode: mode)
+case "meeting-mute":
+    handleMeetingMute()
+case "meeting-unmute":
+    let pid = Int32(argValue("--pid", defaultVal: "0")) ?? 0
+    let appName = argValue("--app", defaultVal: "")
+    let method = argValue("--method", defaultVal: "")
+    handleMeetingUnmute(pidArg: pid, appName: appName, method: method)
 case "watch-hotkey":
     handleWatchHotkey(
         hoverSpec: argValue("--hover", defaultVal: "none"),

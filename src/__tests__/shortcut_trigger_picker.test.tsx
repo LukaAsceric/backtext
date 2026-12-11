@@ -10,6 +10,14 @@ type NativeModifierPayload = {
   command: boolean;
   control: boolean;
   shift: boolean;
+  left_option?: boolean;
+  right_option?: boolean;
+  left_command?: boolean;
+  right_command?: boolean;
+  left_control?: boolean;
+  right_control?: boolean;
+  left_shift?: boolean;
+  right_shift?: boolean;
 };
 
 const { invokeMock, listenMock } = vi.hoisted(() => ({
@@ -33,6 +41,14 @@ const ALL_MODS_UP: NativeModifierPayload = {
   command: false,
   control: false,
   shift: false,
+  left_option: false,
+  right_option: false,
+  left_command: false,
+  right_command: false,
+  left_control: false,
+  right_control: false,
+  left_shift: false,
+  right_shift: false,
 };
 
 let container: HTMLDivElement | null = null;
@@ -47,25 +63,39 @@ async function flushMicrotasks(): Promise<void> {
   });
 }
 
+function unmountPicker() {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  container?.remove();
+  container = null;
+}
+
 function mountPicker(
   onApply: (next: string) => void | Promise<void> = vi.fn(),
-  props: { presets?: { value: string; label: string }[] } = {},
-) {
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  root = createRoot(container);
+  props: { value?: string; displayLabel?: string; presets?: { value: string; label: string }[] } = {},
+): HTMLDivElement {
+  unmountPicker();
+  const el = document.createElement('div');
+  document.body.appendChild(el);
+  container = el;
+  root = createRoot(el);
   act(() => {
     root!.render(
       <ShortcutTriggerPicker
         id="vt-shortcut-picker"
         lang="de"
-        value="Modifier:Fn"
-        displayLabel="Fn"
+        value={props.value ?? 'Modifier:Fn'}
+        displayLabel={props.displayLabel ?? 'Fn'}
         presets={props.presets}
         onApply={onApply}
       />,
     );
   });
+  return el;
 }
 
 async function startRecording() {
@@ -115,10 +145,10 @@ describe('ShortcutTriggerPicker', () => {
     expect(presetRow).toBeNull();
   });
 
-  it('records a single Option tap as Modifier:Option after the double-tap window', async () => {
+  it('records a single Left Option tap as Modifier:LeftOption and Right Option as Modifier:RightOption', async () => {
     vi.useFakeTimers();
-    const onApply = vi.fn();
-    mountPicker(onApply);
+    const onApplyLeft = vi.fn();
+    mountPicker(onApplyLeft);
     await startRecording();
 
     act(() => {
@@ -126,25 +156,51 @@ describe('ShortcutTriggerPicker', () => {
       window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft' }));
     });
 
-    expect(onApply).not.toHaveBeenCalled();
+    expect(onApplyLeft).not.toHaveBeenCalled();
 
     act(() => {
       vi.advanceTimersByTime(400);
     });
 
-    expect(onApply).toHaveBeenCalledTimes(1);
-    expect(onApply).toHaveBeenCalledWith('Modifier:Option');
+    expect(onApplyLeft).toHaveBeenCalledTimes(1);
+    expect(onApplyLeft).toHaveBeenCalledWith('Modifier:LeftOption');
+
+    // Now test specifically Right Option
+    act(() => {
+      root!.unmount();
+      root = null;
+    });
+    container?.remove();
+    container = null;
+
+    const onApplyRight = vi.fn();
+    mountPicker(onApplyRight);
+    await startRecording();
+
+    act(() => {
+      nativeListener!({ payload: { ...ALL_MODS_UP, option: true, right_option: true } });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltRight', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltRight' }));
+      nativeListener!({ payload: ALL_MODS_UP });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+
+    expect(onApplyRight).toHaveBeenCalledTimes(1);
+    expect(onApplyRight).toHaveBeenCalledWith('Modifier:RightOption');
   });
 
-  it('records a double-tap Option press as DoubleTap:Option immediately', async () => {
+  it('records double-tap Right Option as DoubleTap:RightOption immediately', async () => {
     vi.useFakeTimers();
     const onApply = vi.fn();
     mountPicker(onApply);
     await startRecording();
 
     act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }));
-      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft' }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltRight', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltRight' }));
     });
 
     act(() => {
@@ -152,12 +208,76 @@ describe('ShortcutTriggerPicker', () => {
     });
 
     act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }));
-      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft' }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltRight', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltRight' }));
     });
 
     expect(onApply).toHaveBeenCalledTimes(1);
-    expect(onApply).toHaveBeenCalledWith('DoubleTap:Option');
+    expect(onApply).toHaveBeenCalledWith('DoubleTap:RightOption');
+  });
+
+  it('records multi-modifier chord Fn + RightOption as Modifier:Fn+RightOption and generalizes via one-click button', async () => {
+    const onApply = vi.fn();
+    mountPicker(onApply);
+    await startRecording();
+
+    act(() => {
+      nativeListener!({ payload: { ...ALL_MODS_UP, fn_key: true } });
+      nativeListener!({
+        payload: { ...ALL_MODS_UP, fn_key: true, option: true, right_option: true },
+      });
+      nativeListener!({ payload: { ...ALL_MODS_UP, fn_key: true } });
+      nativeListener!({ payload: ALL_MODS_UP });
+    });
+
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith('Modifier:Fn+RightOption');
+
+    const onGeneralize = vi.fn();
+    const generalizedEl = mountPicker(onGeneralize, {
+      value: 'Modifier:Fn+RightOption',
+      displayLabel: 'Fn + Rechte ⌥',
+    });
+    const anySideBtn = generalizedEl.querySelector<HTMLButtonElement>(
+      '#vt-shortcut-picker-any-side-btn',
+    );
+    expect(anySideBtn).not.toBeNull();
+    act(() => {
+      anySideBtn!.click();
+    });
+    expect(onGeneralize).toHaveBeenCalledWith('Modifier:Fn+Option');
+  });
+
+  it('captures Fn+Space, RightOption+D, and standalone F13 cleanly', async () => {
+    const onApplyFnSpace = vi.fn();
+    mountPicker(onApplyFnSpace);
+    await startRecording();
+
+    act(() => {
+      nativeListener!({ payload: { ...ALL_MODS_UP, fn_key: true } });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space' }));
+    });
+    expect(onApplyFnSpace).toHaveBeenCalledWith('Fn+Space');
+
+    const onApplyRightD = vi.fn();
+    mountPicker(onApplyRightD);
+    await startRecording();
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltRight', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', code: 'KeyD', altKey: true }));
+    });
+    expect(onApplyRightD).toHaveBeenCalledWith('RightOption+D');
+
+    const onApplyF13 = vi.fn();
+    mountPicker(onApplyF13);
+    await startRecording();
+
+    act(() => {
+      nativeListener!({ payload: { ...ALL_MODS_UP, fn_key: true } });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F13', code: 'F13' }));
+    });
+    expect(onApplyF13).toHaveBeenCalledWith('F13');
   });
 
   it('captures native Fn single tap and double tap without DOM double-counting', async () => {

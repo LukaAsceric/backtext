@@ -1883,6 +1883,89 @@ print(lines.joined(separator: "\n"))
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    async fn duck_system_audio(&self, mode: &str) -> Result<AudioDuckSnapshot> {
+        let norm_mode = if mode == "mute" { "mute" } else { "duck" };
+        if let Some(v) = self
+            .run_sensor_json(&["audio-duck", "--mode", norm_mode])
+            .await
+        {
+            return Ok(AudioDuckSnapshot {
+                changed: v["changed"].as_bool().unwrap_or(false),
+                device_id: v["device_id"].as_u64().unwrap_or(0) as u32,
+                prev_volume: v["prev_volume"].as_f64().unwrap_or(0.0) as f32,
+                prev_muted: v["prev_muted"].as_bool().unwrap_or(false),
+                applied_mode: v["applied_mode"].as_str().unwrap_or(norm_mode).to_string(),
+            });
+        }
+        Ok(AudioDuckSnapshot::default())
+    }
+
+    async fn restore_system_audio(&self, snapshot: &AudioDuckSnapshot) -> Result<bool> {
+        if !snapshot.changed {
+            return Ok(false);
+        }
+        let dev_str = snapshot.device_id.to_string();
+        let vol_str = format!("{:.4}", snapshot.prev_volume);
+        let muted_str = if snapshot.prev_muted { "true" } else { "false" };
+        let mode_str = if snapshot.applied_mode.is_empty() {
+            "duck"
+        } else {
+            snapshot.applied_mode.as_str()
+        };
+        if let Some(v) = self
+            .run_sensor_json(&[
+                "audio-restore",
+                "--device-id",
+                &dev_str,
+                "--volume",
+                &vol_str,
+                "--muted",
+                muted_str,
+                "--mode",
+                mode_str,
+            ])
+            .await
+        {
+            return Ok(v["ok"].as_bool().unwrap_or(false));
+        }
+        Ok(false)
+    }
+
+    async fn mute_active_meeting(&self) -> Result<MeetingMuteSnapshot> {
+        if let Some(v) = self.run_sensor_json(&["meeting-mute"]).await {
+            return Ok(MeetingMuteSnapshot {
+                changed: v["changed"].as_bool().unwrap_or(false),
+                already_muted: v["already_muted"].as_bool().unwrap_or(false),
+                pid: v["pid"].as_i64().unwrap_or(0) as i32,
+                app_name: v["app"].as_str().unwrap_or("").to_string(),
+                method: v["method"].as_str().unwrap_or("").to_string(),
+            });
+        }
+        Ok(MeetingMuteSnapshot::default())
+    }
+
+    async fn unmute_active_meeting(&self, snapshot: &MeetingMuteSnapshot) -> Result<bool> {
+        if !snapshot.changed || snapshot.pid <= 0 {
+            return Ok(false);
+        }
+        let pid_str = snapshot.pid.to_string();
+        if let Some(v) = self
+            .run_sensor_json(&[
+                "meeting-unmute",
+                "--pid",
+                &pid_str,
+                "--app",
+                &snapshot.app_name,
+                "--method",
+                &snapshot.method,
+            ])
+            .await
+        {
+            return Ok(v["changed"].as_bool().unwrap_or(false));
+        }
+        Ok(false)
+    }
+
     async fn send_native_notification(&self, _title: &str, _body: &str) -> Result<()> {
         // NOTE: Never invoke `osascript -e 'display notification ...'` on macOS — notifications
         // sent via osascript belong to Script Editor, so clicking them launches Script Editor!

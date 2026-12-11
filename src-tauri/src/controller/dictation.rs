@@ -230,17 +230,48 @@ impl AppController {
             None
         };
 
+        // Concurrently duck/mute system media audio (Apple Music, Spotify, YouTube, etc.) and/or
+        // mute the user inside an active meeting app without blocking microphone startup.
+        let media_behavior = ai_settings.voice_typing_media_behavior.clone();
+        let audio_duck_handle = if media_behavior == "duck" || media_behavior == "mute" {
+            let sensors = self.sensors.clone();
+            let mode_arg = media_behavior.clone();
+            Some(tokio::spawn(async move {
+                match sensors.duck_system_audio(&mode_arg).await {
+                    Ok(snap) if snap.changed => Some(snap),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::debug!("Dictation audio duck/mute skipped: {err}");
+                        None
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let meeting_mute_mode = ai_settings.voice_typing_meeting_mute.clone();
+        let meeting_mute_handle =
+            if meeting_mute_mode == "during_dictation" || meeting_mute_mode == "stay_muted" {
+                let sensors = self.sensors.clone();
+                Some(tokio::spawn(async move {
+                    match sensors.mute_active_meeting().await {
+                        Ok(snap) if snap.changed => Some(snap),
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::debug!("Dictation meeting auto-mute skipped: {err}");
+                            None
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
         let preview_rx_opt = session.take_preview_rx();
-        {
+        let displaced = {
             let mut guard = self.active_dictation.lock();
-            if let Some(old) = guard.take() {
-                if let Some(old_handle) = old.preview_handle {
-                    old_handle.abort();
-                }
-                if let Some(old_ctx) = old.screen_context_handle {
-                    old_ctx.abort();
-                }
-            }
+            let old = guard.take();
             *guard = Some(ActiveDictationState {
                 mode: mode_clean.clone(),
                 target_app: target_app.clone(),
@@ -250,10 +281,28 @@ impl AppController {
                 radial_page: 0,
                 radial_wheel_selected: false,
                 screen_context_handle,
+                audio_duck_handle,
+                meeting_mute_handle,
+                meeting_mute_mode,
                 session,
                 preview_handle: None,
             });
             *self.dictation_started_at.lock() = Some(std::time::Instant::now());
+            old
+        };
+        if let Some(old) = displaced {
+            if let Some(old_handle) = old.preview_handle {
+                old_handle.abort();
+            }
+            if let Some(old_ctx) = old.screen_context_handle {
+                old_ctx.abort();
+            }
+            self.restore_dictation_audio_and_meeting(
+                old.audio_duck_handle,
+                old.meeting_mute_handle,
+                &old.meeting_mute_mode,
+            )
+            .await;
         }
 
         let status_prefix = if with_screen_context {
@@ -462,6 +511,36 @@ impl AppController {
         );
     }
 
+    /// Restores any ducked/muted system audio and (when `meeting_mute_mode == "during_dictation"`)
+    /// unmutes the meeting app that backtext muted on dictation start.
+    async fn restore_dictation_audio_and_meeting(
+        &self,
+        audio_duck_handle: Option<
+            tokio::task::JoinHandle<Option<backtext_platform::AudioDuckSnapshot>>,
+        >,
+        meeting_mute_handle: Option<
+            tokio::task::JoinHandle<Option<backtext_platform::MeetingMuteSnapshot>>,
+        >,
+        meeting_mute_mode: &str,
+    ) {
+        if let Some(handle) = audio_duck_handle {
+            if let Ok(Ok(Some(snap))) =
+                tokio::time::timeout(std::time::Duration::from_millis(600), handle).await
+            {
+                let _ = self.sensors.restore_system_audio(&snap).await;
+            }
+        }
+        if let Some(handle) = meeting_mute_handle {
+            if let Ok(Ok(Some(snap))) =
+                tokio::time::timeout(std::time::Duration::from_millis(600), handle).await
+            {
+                if meeting_mute_mode == "during_dictation" {
+                    let _ = self.sensors.unmute_active_meeting(&snap).await;
+                }
+            }
+        }
+    }
+
     /// Cancels an active Voice Typing session without transcribing or pasting anything.
     pub async fn cancel_dictation(&self) -> Result<bool> {
         let taken = {
@@ -474,6 +553,9 @@ impl AppController {
             target_pid,
             with_screen_context,
             screen_context_handle,
+            audio_duck_handle,
+            meeting_mute_handle,
+            meeting_mute_mode,
             session,
             preview_handle,
             ..
@@ -488,6 +570,12 @@ impl AppController {
             handle.abort();
         }
         let capture = session.stop_and_finish().await;
+        self.restore_dictation_audio_and_meeting(
+            audio_duck_handle,
+            meeting_mute_handle,
+            &meeting_mute_mode,
+        )
+        .await;
         if let Some(wav_path) = capture.wav_path {
             let _ = std::fs::remove_file(wav_path);
         }
@@ -521,6 +609,9 @@ impl AppController {
             with_screen_context,
             session_polish_override,
             screen_context_handle,
+            audio_duck_handle,
+            meeting_mute_handle,
+            meeting_mute_mode,
             session,
             preview_handle,
             ..
@@ -542,6 +633,13 @@ impl AppController {
         });
 
         let capture = session.stop_and_finish().await;
+        // Restore music & meeting mic immediately once speech recording stops (before STT/LLM latency)
+        self.restore_dictation_audio_and_meeting(
+            audio_duck_handle,
+            meeting_mute_handle,
+            &meeting_mute_mode,
+        )
+        .await;
         let screen_context = if let Some(handle) = screen_context_handle {
             match tokio::time::timeout(std::time::Duration::from_millis(1800), handle).await {
                 Ok(Ok(ctx)) => ctx,

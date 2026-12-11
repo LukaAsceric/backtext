@@ -6783,6 +6783,39 @@ html.hud-window #root {
   animation: dockPopoverIn 170ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.chat-model-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 175px;
+}
+
+.chat-model-popover {
+  position: absolute;
+  right: 0;
+  width: 300px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  z-index: 90;
+  animation: dockPopoverIn 170ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.chat-model-popover.placement-up {
+  bottom: calc(100% + 8px);
+  transform-origin: bottom right;
+}
+
+.chat-model-popover.placement-down {
+  top: calc(100% + 6px);
+  transform-origin: top right;
+}
+
 .unified-dock-threads-head {
   display: flex;
   align-items: center;

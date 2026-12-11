@@ -663,6 +663,18 @@ impl StorageEngine {
         ) {
             settings.voice_typing_reasoning_effort = "low".to_string();
         }
+        if !matches!(
+            settings.voice_typing_media_behavior.as_str(),
+            "off" | "duck" | "mute"
+        ) {
+            settings.voice_typing_media_behavior = "duck".to_string();
+        }
+        if !matches!(
+            settings.voice_typing_meeting_mute.as_str(),
+            "off" | "during_dictation" | "stay_muted"
+        ) {
+            settings.voice_typing_meeting_mute = "during_dictation".to_string();
+        }
         if settings.voice_typing_templates == legacy_v1_default_dictation_polish_templates() {
             settings.voice_typing_templates = default_dictation_polish_templates();
         }

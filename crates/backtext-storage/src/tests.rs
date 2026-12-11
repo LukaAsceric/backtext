@@ -1269,3 +1269,42 @@ fn cli_reasoning_effort_settings_default_persist_and_normalize_safely() {
     assert_eq!(normalized.llm_reasoning_effort, "default");
     assert_eq!(normalized.voice_typing_reasoning_effort, "low");
 }
+
+#[test]
+fn independent_models_media_ducking_and_meeting_mute_settings_persist_and_normalize() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let defaults = store.get_ai_settings().unwrap();
+    assert_eq!(defaults.chat_llm_provider, "");
+    assert_eq!(defaults.chat_llm_model, "");
+    assert_eq!(defaults.voice_typing_llm_provider, "");
+    assert_eq!(defaults.voice_typing_llm_model, "");
+    assert_eq!(defaults.voice_typing_media_behavior, "duck");
+    assert_eq!(defaults.voice_typing_meeting_mute, "during_dictation");
+
+    let mut updated = defaults;
+    updated.chat_llm_provider = "claude_cli".into();
+    updated.chat_llm_model = "opus".into();
+    updated.voice_typing_llm_provider = "codex_cli".into();
+    updated.voice_typing_llm_model = "gpt-6.2-astra".into();
+    updated.voice_typing_media_behavior = "mute".into();
+    updated.voice_typing_meeting_mute = "stay_muted".into();
+    store.save_ai_settings(&updated).unwrap();
+
+    let loaded = store.get_ai_settings().unwrap();
+    assert_eq!(loaded.chat_llm_provider, "claude_cli");
+    assert_eq!(loaded.chat_llm_model, "opus");
+    assert_eq!(loaded.voice_typing_llm_provider, "codex_cli");
+    assert_eq!(loaded.voice_typing_llm_model, "gpt-6.2-astra");
+    assert_eq!(loaded.voice_typing_media_behavior, "mute");
+    assert_eq!(loaded.voice_typing_meeting_mute, "stay_muted");
+
+    // Invalid enum values normalize safely back to defaults
+    let mut invalid = loaded;
+    invalid.voice_typing_media_behavior = "loud".into();
+    invalid.voice_typing_meeting_mute = "always_unmute".into();
+    store.save_ai_settings(&invalid).unwrap();
+
+    let normalized = store.get_ai_settings().unwrap();
+    assert_eq!(normalized.voice_typing_media_behavior, "duck");
+    assert_eq!(normalized.voice_typing_meeting_mute, "during_dictation");
+}
