@@ -131,6 +131,8 @@ pub struct BootstrapPayload {
     pub mcp_snippets: McpClientConfigSnippets,
     pub mcp_audit_logs: Vec<McpAuditEntry>,
     pub ai_settings: AiProviderSettings,
+    #[serde(default)]
+    pub context_diagnostics: Vec<ContextDiagnosticEntry>,
 }
 
 pub(super) struct ActiveDictationState {
@@ -168,6 +170,7 @@ pub struct AppController {
     pub(super) active_dictation: Arc<Mutex<Option<ActiveDictationState>>>,
     pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
+    pub(super) context_diagnostics: Arc<Mutex<std::collections::VecDeque<ContextDiagnosticEntry>>>,
     pub(super) pending_manual_stop: Arc<Mutex<bool>>,
 }
 
@@ -511,12 +514,35 @@ impl AppController {
             active_dictation: Arc::new(Mutex::new(None)),
             dictation_started_at: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(initial_telemetry)),
+            context_diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(
+                64,
+            ))),
             pending_manual_stop: Arc::new(Mutex::new(false)),
         })
     }
 
     pub fn http_auth_token(&self) -> &str {
         &self.http_auth_token
+    }
+
+    pub fn record_context_diagnostic(&self, entry: ContextDiagnosticEntry) {
+        {
+            let mut guard = self.context_diagnostics.lock();
+            guard.push_front(entry.clone());
+            while guard.len() > 60 {
+                guard.pop_back();
+            }
+        }
+        self.events
+            .publish(BacktextEvent::ContextDiagnosticLogged(entry));
+    }
+
+    pub fn list_context_diagnostics(&self) -> Vec<ContextDiagnosticEntry> {
+        self.context_diagnostics.lock().iter().cloned().collect()
+    }
+
+    pub fn clear_context_diagnostics(&self) {
+        self.context_diagnostics.lock().clear();
     }
 
     pub fn take_manual_stop_flag(&self) -> bool {
@@ -586,6 +612,7 @@ impl AppController {
             mcp_snippets: self.mcp.client_config_snippets(bin_hint.as_deref())?,
             mcp_audit_logs: self.storage.list_mcp_audit_logs(40)?,
             ai_settings,
+            context_diagnostics: self.list_context_diagnostics(),
         })
     }
 

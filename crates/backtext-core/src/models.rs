@@ -547,6 +547,30 @@ pub struct ClipboardItem {
     pub project_tag: Option<String>,
 }
 
+/// Ephemeral in-memory trace record for a single ambient context capture tick
+/// (never persisted to SQLite; omits window titles and URLs on privacy blocks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextDiagnosticEntry {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub source: String,
+    pub decision: String,
+    pub app_name: String,
+    pub app_bundle_id: String,
+    pub window_title: Option<String>,
+    pub browser_url: Option<String>,
+    pub url_status: String,
+    pub extraction_method: String,
+    pub ax_char_count: usize,
+    pub final_char_count: usize,
+    pub ocr_triggered: bool,
+    pub ocr_reason: Option<String>,
+    pub dwell_ms: u64,
+    pub relevance_score: Option<f32>,
+    pub redacted_secrets_count: u32,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecipeScope {

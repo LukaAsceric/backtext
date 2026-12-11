@@ -1033,8 +1033,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             episodes={data.episodes}
             snapshots={data.snapshots}
             clipboard={data.clipboard}
+            diagnostics={data.context_diagnostics ?? []}
             onRefresh={() => refreshBootstrap()}
             onOpenSettings={() => setActiveNav('settings')}
+            onClearDiagnostics={async () => {
+              await callRpc('clear_context_diagnostics');
+              setData((prev) => (prev ? { ...prev, context_diagnostics: [] } : prev));
+            }}
             onPurgeRecent={async (minutes) => {
               await callRpc('purge_recent_context', { minutes });
               await refreshBootstrap();

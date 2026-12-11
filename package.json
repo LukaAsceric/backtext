@@ -1,7 +1,7 @@
 {
   "name": "backtext-ui",
   "private": true,
-  "version": "1.9.4",
+  "version": "1.9.5",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
