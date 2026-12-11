@@ -148,12 +148,19 @@ async function flushMicrotasks(): Promise<void> {
   });
 }
 
-function setFieldValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+function setFieldValue(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  value: string,
+): void {
   const proto =
-    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    el instanceof HTMLSelectElement
+      ? HTMLSelectElement.prototype
+      : el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
   setter?.call(el, value);
-  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
 }
 
 beforeEach(() => {
@@ -911,12 +918,22 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     });
     expect(onSetVoiceTypingContextShortcut).toHaveBeenCalledWith('');
 
-    // 3. Switch to AI Polish sub-tab and verify full multi-template CRUD (Add, Edit, Delete, Reset)
+    // 3. Switch to AI Polish sub-tab and verify Dictation Thinking-Effort picker + multi-template CRUD
     const polishTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish');
     act(() => {
       polishTabBtn?.click();
     });
     expect(container.querySelector('#vt-polish-templates-section')).not.toBeNull();
+    expect(container.querySelector('#vt-reasoning-effort-picker')).not.toBeNull();
+    const vtEffortMedBtn = container.querySelector<HTMLButtonElement>('#vt-effort-medium');
+    await act(async () => {
+      vtEffortMedBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice_typing_reasoning_effort: 'medium',
+      }),
+    );
 
     // Create a new template
     const addTplBtn = container.querySelector<HTMLButtonElement>('#add-vt-template-btn');
@@ -991,6 +1008,32 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     expect(onSaveAiSettings).toHaveBeenLastCalledWith(
       expect.objectContaining({
         voice_typing_templates: DEFAULT_DICTATION_POLISH_TEMPLATES,
+      }),
+    );
+
+    // 4. Switch to AI tab: Thinking-Effort picker is hidden for pure API provider, appears for codex_cli
+    const aiTabBtn = container.querySelector<HTMLButtonElement>('#settings-tab-ai');
+    await act(async () => {
+      aiTabBtn?.click();
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('#llm-reasoning-effort-picker')).toBeNull();
+
+    const providerSelect = container.querySelector<HTMLSelectElement>('#llm-provider-select');
+    expect(providerSelect).not.toBeNull();
+    await act(async () => {
+      setFieldValue(providerSelect!, 'codex_cli');
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector('#llm-reasoning-effort-picker')).not.toBeNull();
+    const llmEffortHighBtn = container.querySelector<HTMLButtonElement>('#llm-effort-high');
+    await act(async () => {
+      llmEffortHighBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        llm_reasoning_effort: 'high',
       }),
     );
 

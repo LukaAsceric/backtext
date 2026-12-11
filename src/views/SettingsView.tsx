@@ -1059,6 +1059,70 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )}
                   </div>
 
+                  {(aiForm.llm_provider === 'claude_cli' ||
+                    aiForm.llm_provider === 'codex_cli' ||
+                    aiForm.llm_provider === 'antigravity_cli' ||
+                    aiForm.llm_provider === 'hybrid_auto') && (
+                    <div
+                      id="llm-reasoning-effort-picker"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                        paddingTop: 6,
+                      }}
+                    >
+                      <div>
+                        <strong style={{ fontSize: 12.5 }}>
+                          {lang === 'de'
+                            ? 'Thinking-Effort (Meetings & Chat)'
+                            : 'Thinking Effort (Meetings & Chat)'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {lang === 'de'
+                            ? 'Gilt für ChatGPT/Codex-, Claude- & Antigravity-CLIs. „CLI-Standard“ nutzt deine lokale CLI-Konfiguration.'
+                            : 'Applies to ChatGPT/Codex, Claude & Antigravity CLIs. “CLI Default” uses your local CLI config.'}
+                        </div>
+                      </div>
+                      <div
+                        className="segmented-pill-group"
+                        role="radiogroup"
+                        aria-label={
+                          lang === 'de'
+                            ? 'Thinking-Effort für Meetings und Chat'
+                            : 'Thinking effort for meetings and chat'
+                        }
+                      >
+                        {(
+                          [
+                            ['default', lang === 'de' ? 'CLI-Standard' : 'CLI Default'],
+                            ['low', 'Low'],
+                            ['medium', 'Medium'],
+                            ['high', 'High'],
+                          ] as const
+                        ).map(([levelKey, label]) => {
+                          const currentEffort = aiForm.llm_reasoning_effort || 'default';
+                          const active = currentEffort === levelKey;
+                          return (
+                            <button
+                              key={levelKey}
+                              type="button"
+                              id={`llm-effort-${levelKey}`}
+                              role="radio"
+                              aria-checked={active}
+                              className={`segmented-pill-btn ${active ? 'active' : ''}`}
+                              onClick={() => void saveAiPatch({ llm_reasoning_effort: levelKey })}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="settings-inline-callout">
                     <span style={{ fontSize: 12.2, color: 'var(--text-secondary)' }}>
                       {lang === 'de'
@@ -2451,6 +2515,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               {m}
                             </button>
                           ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {currentPolishMode === 'router' && (
+                      <div
+                        id="vt-reasoning-effort-picker"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div>
+                          <strong style={{ fontSize: 12.5 }}>
+                            {lang === 'de'
+                              ? 'Thinking-Effort (Diktat-Feinschliff)'
+                              : 'Thinking Effort (Dictation Polish)'}
+                          </strong>
+                          <div className="mono-ts" style={{ marginTop: 2 }}>
+                            {lang === 'de'
+                              ? 'Für Abo-CLIs (ChatGPT/Codex, Claude, Antigravity). „Low“ hält Diktate schnell, selbst wenn im Terminal ein höheres Level aktiv ist.'
+                              : 'For subscription CLIs (ChatGPT/Codex, Claude, Antigravity). “Low” keeps dictation fast even if your terminal uses a higher level.'}
+                          </div>
+                        </div>
+                        <div
+                          className="segmented-pill-group"
+                          role="radiogroup"
+                          aria-label={
+                            lang === 'de'
+                              ? 'Thinking-Effort für Diktat-Feinschliff'
+                              : 'Thinking effort for dictation polish'
+                          }
+                        >
+                          {(
+                            [
+                              ['default', lang === 'de' ? 'CLI-Standard' : 'CLI Default'],
+                              ['low', lang === 'de' ? 'Low (schnell)' : 'Low (fast)'],
+                              ['medium', 'Medium'],
+                              ['high', 'High'],
+                            ] as const
+                          ).map(([levelKey, label]) => {
+                            const currentEffort = aiForm.voice_typing_reasoning_effort || 'low';
+                            const active = currentEffort === levelKey;
+                            return (
+                              <button
+                                key={levelKey}
+                                type="button"
+                                id={`vt-effort-${levelKey}`}
+                                role="radio"
+                                aria-checked={active}
+                                className={`segmented-pill-btn ${active ? 'active' : ''}`}
+                                onClick={() =>
+                                  void saveAiPatch({ voice_typing_reasoning_effort: levelKey })
+                                }
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
                     )}

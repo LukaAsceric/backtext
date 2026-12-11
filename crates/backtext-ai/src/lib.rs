@@ -899,6 +899,8 @@ impl HybridAiEngine {
             };
 
             let mut routed_settings = ai_settings.clone();
+            routed_settings.llm_reasoning_effort =
+                ai_settings.voice_typing_reasoning_effort.clone();
             if effective_mode == "local_ollama" {
                 routed_settings.llm_provider = "local_ollama".to_string();
                 let m = ai_settings.voice_typing_ollama_model.trim();

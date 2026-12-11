@@ -651,6 +651,18 @@ impl StorageEngine {
         ) {
             settings.voice_typing_hud_detail = "minimal".to_string();
         }
+        if !matches!(
+            settings.llm_reasoning_effort.as_str(),
+            "default" | "low" | "medium" | "high"
+        ) {
+            settings.llm_reasoning_effort = "default".to_string();
+        }
+        if !matches!(
+            settings.voice_typing_reasoning_effort.as_str(),
+            "default" | "low" | "medium" | "high"
+        ) {
+            settings.voice_typing_reasoning_effort = "low".to_string();
+        }
         if settings.voice_typing_templates == legacy_v1_default_dictation_polish_templates() {
             settings.voice_typing_templates = default_dictation_polish_templates();
         }

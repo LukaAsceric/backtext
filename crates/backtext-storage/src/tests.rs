@@ -1242,3 +1242,30 @@ fn untouched_legacy_v1_polish_templates_auto_upgrade_while_custom_templates_stay
         .any(|t| t.id == "tpl_jira"));
     assert_eq!(loaded_custom.voice_typing_polish_style, "minimal");
 }
+
+#[test]
+fn cli_reasoning_effort_settings_default_persist_and_normalize_safely() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let defaults = store.get_ai_settings().unwrap();
+    assert_eq!(defaults.llm_reasoning_effort, "default");
+    assert_eq!(defaults.voice_typing_reasoning_effort, "low");
+
+    let mut updated = defaults;
+    updated.llm_reasoning_effort = "high".into();
+    updated.voice_typing_reasoning_effort = "medium".into();
+    store.save_ai_settings(&updated).unwrap();
+
+    let loaded = store.get_ai_settings().unwrap();
+    assert_eq!(loaded.llm_reasoning_effort, "high");
+    assert_eq!(loaded.voice_typing_reasoning_effort, "medium");
+
+    // Unknown effort values safely fall back to their respective defaults
+    let mut invalid = loaded;
+    invalid.llm_reasoning_effort = "turbo_max".into();
+    invalid.voice_typing_reasoning_effort = "invalid".into();
+    store.save_ai_settings(&invalid).unwrap();
+
+    let normalized = store.get_ai_settings().unwrap();
+    assert_eq!(normalized.llm_reasoning_effort, "default");
+    assert_eq!(normalized.voice_typing_reasoning_effort, "low");
+}

@@ -847,6 +847,8 @@ pub struct AiProviderSettings {
     pub default_meeting_template_id: String,
     pub llm_provider: String,
     pub llm_model: String,
+    #[serde(default = "default_llm_reasoning_effort")]
+    pub llm_reasoning_effort: String,
     #[serde(default = "default_embedding_provider")]
     pub embedding_provider: String,
     #[serde(default = "default_embedding_model")]
@@ -868,6 +870,8 @@ pub struct AiProviderSettings {
     pub voice_typing_ai_polish: bool,
     #[serde(default = "default_voice_typing_polish_mode")]
     pub voice_typing_polish_mode: String,
+    #[serde(default = "default_voice_typing_reasoning_effort")]
+    pub voice_typing_reasoning_effort: String,
     #[serde(default = "default_voice_typing_ollama_model")]
     pub voice_typing_ollama_model: String,
     #[serde(default = "default_voice_typing_polish_style")]
@@ -950,8 +954,16 @@ fn default_voice_typing_polish() -> bool {
     true
 }
 
+fn default_llm_reasoning_effort() -> String {
+    "default".to_string()
+}
+
 fn default_voice_typing_polish_mode() -> String {
     "router".to_string()
+}
+
+fn default_voice_typing_reasoning_effort() -> String {
+    "low".to_string()
 }
 
 fn default_voice_typing_ollama_model() -> String {
@@ -977,6 +989,7 @@ impl Default for AiProviderSettings {
             default_meeting_template_id: default_meeting_template_id(),
             llm_provider: "hybrid_auto".to_string(),
             llm_model: "claude-sonnet-4-20250514".to_string(),
+            llm_reasoning_effort: default_llm_reasoning_effort(),
             embedding_provider: default_embedding_provider(),
             embedding_model: default_embedding_model(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
@@ -988,6 +1001,7 @@ impl Default for AiProviderSettings {
             voice_typing_hud_detail: default_voice_typing_hud_detail(),
             voice_typing_ai_polish: default_voice_typing_polish(),
             voice_typing_polish_mode: default_voice_typing_polish_mode(),
+            voice_typing_reasoning_effort: default_voice_typing_reasoning_effort(),
             voice_typing_ollama_model: default_voice_typing_ollama_model(),
             voice_typing_polish_style: default_voice_typing_polish_style(),
             voice_typing_custom_prompt: String::new(),
