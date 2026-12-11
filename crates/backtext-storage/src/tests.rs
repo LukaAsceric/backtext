@@ -1156,7 +1156,16 @@ fn radial_hud_detail_context_shortcut_and_legacy_prompt_migration_persist() {
     let defaults = store.get_ai_settings().unwrap();
     assert_eq!(defaults.voice_typing_hud_detail, "minimal");
     assert_eq!(defaults.voice_typing_context_shortcut, "Alt+Shift+C");
-    assert_eq!(defaults.voice_typing_templates.len(), 3);
+    assert_eq!(defaults.voice_typing_polish_style, "clean");
+    assert_eq!(defaults.voice_typing_templates.len(), 4);
+    assert_eq!(
+        defaults
+            .voice_typing_templates
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["clean", "professional", "bullets", "english"]
+    );
 
     // Persisting "radial" and custom context shortcut + legacy custom prompt
     let mut updated = defaults.clone();
@@ -1189,4 +1198,47 @@ fn radial_hud_detail_context_shortcut_and_legacy_prompt_migration_persist() {
         store.get_ai_settings().unwrap().voice_typing_hud_detail,
         "minimal"
     );
+}
+
+#[test]
+fn untouched_legacy_v1_polish_templates_auto_upgrade_while_custom_templates_stay_intact() {
+    let store = StorageEngine::open_in_memory().unwrap();
+
+    // 1. Untouched legacy v1.9.0–v1.9.2 defaults auto-upgrade to Option A (4 templates) + "clean"
+    let legacy = AiProviderSettings {
+        voice_typing_templates: legacy_v1_default_dictation_polish_templates(),
+        voice_typing_polish_style: "minimal".into(),
+        ..Default::default()
+    };
+    store.save_ai_settings(&legacy).unwrap();
+
+    let upgraded = store.get_ai_settings().unwrap();
+    assert_eq!(
+        upgraded.voice_typing_templates,
+        default_dictation_polish_templates()
+    );
+    assert_eq!(upgraded.voice_typing_polish_style, "clean");
+
+    // 2. Customized template lists (even based on legacy defaults) must NEVER be overwritten
+    let mut customized = legacy;
+    customized
+        .voice_typing_templates
+        .push(DictationPolishTemplate {
+            id: "tpl_jira".into(),
+            name: "Jira".into(),
+            prompt: "Formuliere als Jira-Ticket.".into(),
+        });
+    store.save_ai_settings(&customized).unwrap();
+
+    let loaded_custom = store.get_ai_settings().unwrap();
+    assert_eq!(loaded_custom.voice_typing_templates.len(), 4);
+    assert!(loaded_custom
+        .voice_typing_templates
+        .iter()
+        .any(|t| t.id == "minimal"));
+    assert!(loaded_custom
+        .voice_typing_templates
+        .iter()
+        .any(|t| t.id == "tpl_jira"));
+    assert_eq!(loaded_custom.voice_typing_polish_style, "minimal");
 }

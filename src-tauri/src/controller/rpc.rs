@@ -1521,11 +1521,13 @@ impl AppController {
                         .iter()
                         .any(|t| t.id == trimmed_style);
                     let norm_style = if is_known_template
-                        || matches!(trimmed_style, "minimal" | "clean" | "bullets" | "custom")
-                    {
+                        || matches!(
+                            trimmed_style,
+                            "clean" | "professional" | "bullets" | "english" | "minimal" | "custom"
+                        ) {
                         trimmed_style
                     } else {
-                        "minimal"
+                        "clean"
                     };
                     settings.voice_typing_polish_style = norm_style.to_string();
                     // Selecting an active style while polish was turned off automatically re-enables polish

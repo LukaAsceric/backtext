@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlignLeft,
+  Briefcase,
   CheckCircle2,
   Code2,
   Feather,
@@ -39,22 +40,28 @@ const POINTER_WAKE_DISTANCE_PX = 6;
 
 export const DEFAULT_DICTATION_POLISH_TEMPLATES: readonly DictationPolishTemplate[] = [
   {
-    id: 'minimal',
-    name: 'Minimal',
-    prompt:
-      'Korrigiere ausschließlich Zeichensetzung, Groß-/Kleinschreibung, entferne Füllwörter (äh, ähm, halt) und wende Fachbegriffe aus dem Wörterbuch an. Verändere niemals die Wortwahl oder Bedeutung.',
-  },
-  {
     id: 'clean',
     name: 'Klar',
     prompt:
-      'Glätte Satzbau leicht für klare, professionelle Formulierungen, entferne Füllwörter (äh, ähm, halt), korrigiere Zeichensetzung und wende das Fachwörterbuch an.',
+      'Entferne Füllwörter (äh, ähm, halt), korrigiere Zeichensetzung und Groß-/Kleinschreibung, glätte den Satzbau leicht für klare, natürliche Formulierungen nahe am Gesprochenen und wende das Fachwörterbuch an.',
+  },
+  {
+    id: 'professional',
+    name: 'Professionell',
+    prompt:
+      'Formuliere das Diktat höflich, präzise und geschäftsmäßig mit sauberer Struktur, entferne Füllwörter und wende das Fachwörterbuch an. Ergänze keine Anrede oder Grußformel, sofern sie nicht diktiert wurden.',
   },
   {
     id: 'bullets',
     name: 'Stichpunkte',
     prompt:
-      'Formatiere das Diktat als knappe, saubere Stichpunkte (- …), entferne Füllwörter und wende das Fachwörterbuch an.',
+      'Formatiere das Diktat als knappe, saubere Stichpunkte (- …), entferne Füllwörter, korrigiere Zeichensetzung und wende das Fachwörterbuch an.',
+  },
+  {
+    id: 'english',
+    name: 'Englisch',
+    prompt:
+      'Übersetze das Diktat in natürliches, idiomatisches Englisch, entferne Füllwörter, glätte den Satzbau leicht und wende Fachbegriffe aus dem Wörterbuch korrekt an. Gib den Text immer auf Englisch aus (überschreibe die Standard-Sprache).',
   },
 ];
 
@@ -221,6 +228,7 @@ function truncateSliceLabel(name: string, maxChars: number): string {
 
 type TemplateIconKind =
   | 'feather'
+  | 'briefcase'
   | 'sparkle'
   | 'list'
   | 'mail'
@@ -234,6 +242,16 @@ function pickTemplateIconKind(tpl: DictationPolishTemplate): TemplateIconKind {
   const hay = `${tpl.id} ${tpl.name} ${tpl.prompt}`.toLowerCase();
   if (tpl.id === 'minimal' || hay.includes('minimal') || hay.includes('rechtschreib')) {
     return 'feather';
+  }
+  if (
+    tpl.id === 'professional' ||
+    hay.includes('professionell') ||
+    hay.includes('professional') ||
+    hay.includes('geschäft') ||
+    hay.includes('business') ||
+    hay.includes('formal')
+  ) {
+    return 'briefcase';
   }
   if (
     tpl.id === 'bullets' ||
@@ -252,6 +270,7 @@ function pickTemplateIconKind(tpl: DictationPolishTemplate): TemplateIconKind {
     return 'chat';
   }
   if (
+    tpl.id === 'english' ||
     hay.includes('englisch') ||
     hay.includes('english') ||
     hay.includes('übersetz') ||
@@ -272,7 +291,7 @@ function pickTemplateIconKind(tpl: DictationPolishTemplate): TemplateIconKind {
   if (hay.includes('zusammenfass') || hay.includes('summary') || hay.includes('tldr') || hay.includes('kurz')) {
     return 'summary';
   }
-  if (tpl.id === 'clean' || hay.includes('klar') || hay.includes('professionell') || hay.includes('glätt')) {
+  if (tpl.id === 'clean' || hay.includes('klar') || hay.includes('glätt')) {
     return 'sparkle';
   }
   return 'wand';
@@ -282,6 +301,8 @@ function renderTemplateIcon(kind: TemplateIconKind, size: number, className?: st
   switch (kind) {
     case 'feather':
       return <Feather size={size} className={className} aria-hidden="true" />;
+    case 'briefcase':
+      return <Briefcase size={size} className={className} aria-hidden="true" />;
     case 'list':
       return <List size={size} className={className} aria-hidden="true" />;
     case 'mail':
@@ -736,7 +757,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
 
   const centerPrimaryLabel = state.active
     ? activeFocusTemplate
-      ? truncateSliceLabel(activeFocusTemplate.name, 12)
+      ? truncateSliceLabel(activeFocusTemplate.name, 14)
       : withScreenContext
         ? 'Kontext'
         : 'Rohtext'
@@ -767,7 +788,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
             : 'Standard'
           : 'Standard'
     : isDone && selectedTemplate
-      ? truncateSliceLabel(selectedTemplate.name, 12)
+      ? truncateSliceLabel(selectedTemplate.name, 14)
       : null;
 
   const hasHoveredSlice = state.active && hoveredId !== null;

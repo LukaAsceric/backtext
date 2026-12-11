@@ -97,7 +97,7 @@ export const DictationHud: React.FC = () => {
   const [hudDetail, setHudDetail] = useState<HudDetailMode>(readHudDetailFromStorage);
   const [engineLabel, setEngineLabel] = useState<string>('Cohere 2 (2B)');
   const [polishMode, setPolishMode] = useState<'off' | 'router' | 'local_ollama'>('router');
-  const [polishStyle, setPolishStyle] = useState<string>('minimal');
+  const [polishStyle, setPolishStyle] = useState<string>('clean');
   const [templates, setTemplates] = useState<DictationPolishTemplate[]>([
     ...DEFAULT_DICTATION_POLISH_TEMPLATES,
   ]);

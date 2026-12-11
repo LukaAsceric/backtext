@@ -651,6 +651,9 @@ impl StorageEngine {
         ) {
             settings.voice_typing_hud_detail = "minimal".to_string();
         }
+        if settings.voice_typing_templates == legacy_v1_default_dictation_polish_templates() {
+            settings.voice_typing_templates = default_dictation_polish_templates();
+        }
         let legacy_prompt = settings.voice_typing_custom_prompt.trim().to_string();
         if !legacy_prompt.is_empty()
             && !settings
@@ -665,6 +668,18 @@ impl StorageEngine {
                     name: "Eigener".to_string(),
                     prompt: legacy_prompt,
                 });
+        }
+        if settings.voice_typing_polish_style == "minimal"
+            && !settings
+                .voice_typing_templates
+                .iter()
+                .any(|t| t.id == "minimal")
+        {
+            settings.voice_typing_polish_style = settings
+                .voice_typing_templates
+                .first()
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| "clean".to_string());
         }
         settings.openai_api_key_set = self.secrets.has_secret(secrets::KEY_OPENAI);
         settings.anthropic_api_key_set = self.secrets.has_secret(secrets::KEY_ANTHROPIC);

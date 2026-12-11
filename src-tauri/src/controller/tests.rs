@@ -895,7 +895,7 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
         Some(DictationPolishOverride::TemplateId("tpl_slack".into()))
     );
 
-    // Native Hold-release cursor resolution: top slice (0) = "minimal", center = RawOnly
+    // Native Hold-release cursor resolution: top slice (0) = "clean", center = RawOnly
     ctrl.apply_radial_cursor_selection_if_active(0.0, -90.0, 48.0);
     assert_eq!(
         ctrl.active_dictation
@@ -903,7 +903,7 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
             .as_ref()
             .unwrap()
             .session_polish_override,
-        Some(DictationPolishOverride::TemplateId("minimal".into()))
+        Some(DictationPolishOverride::TemplateId("clean".into()))
     );
     ctrl.apply_radial_cursor_selection_if_active(5.0, 5.0, 48.0);
     assert_eq!(

@@ -723,7 +723,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const nextTemplates = polishTemplates.filter((t) => t.id !== tplId);
     const patch: Partial<AiProviderSettings> = { voice_typing_templates: nextTemplates };
     if (aiForm.voice_typing_polish_style === tplId) {
-      patch.voice_typing_polish_style = nextTemplates[0]?.id ?? 'minimal';
+      patch.voice_typing_polish_style = nextTemplates[0]?.id ?? 'clean';
     }
     if (tplId === 'custom') {
       patch.voice_typing_custom_prompt = '';
@@ -2485,8 +2485,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onClick={() => void handleResetPolishTemplates()}
                             title={
                               lang === 'de'
-                                ? 'Standard-Templates (Minimal, Klar, Stichpunkte) wiederherstellen'
-                                : 'Restore default templates (Minimal, Clean, Bullets)'
+                                ? 'Standard-Templates (Klar, Professionell, Stichpunkte, Englisch) wiederherstellen'
+                                : 'Restore default templates (Clean, Professional, Bullets, English)'
                             }
                           >
                             <RotateCcw size={11} />
@@ -2529,8 +2529,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onChange={(e) => setNewTemplateName(e.target.value)}
                             placeholder={
                               lang === 'de'
-                                ? 'Name (z. B. E-Mail, Slack, Englisch, Jira-Ticket)'
-                                : 'Name (e.g. Email, Slack, English, Ticket)'
+                                ? 'Name (z. B. E-Mail, Slack, KI-Prompt, Jira-Ticket)'
+                                : 'Name (e.g. Email, Slack, AI Prompt, Ticket)'
                             }
                             maxLength={32}
                             required
@@ -2583,7 +2583,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                           {polishTemplates.map((tpl, idx) => {
                             const isDefaultStyle =
-                              (aiForm.voice_typing_polish_style || 'minimal') === tpl.id;
+                              (aiForm.voice_typing_polish_style || 'clean') === tpl.id;
                             const isEditing = editingTemplateId === tpl.id;
                             return (
                               <div

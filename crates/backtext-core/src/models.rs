@@ -781,6 +781,33 @@ pub struct DictationPolishTemplate {
 pub fn default_dictation_polish_templates() -> Vec<DictationPolishTemplate> {
     vec![
         DictationPolishTemplate {
+            id: "clean".to_string(),
+            name: "Klar".to_string(),
+            prompt: "Entferne Füllwörter (äh, ähm, halt), korrigiere Zeichensetzung und Groß-/Kleinschreibung, glätte den Satzbau leicht für klare, natürliche Formulierungen nahe am Gesprochenen und wende das Fachwörterbuch an.".to_string(),
+        },
+        DictationPolishTemplate {
+            id: "professional".to_string(),
+            name: "Professionell".to_string(),
+            prompt: "Formuliere das Diktat höflich, präzise und geschäftsmäßig mit sauberer Struktur, entferne Füllwörter und wende das Fachwörterbuch an. Ergänze keine Anrede oder Grußformel, sofern sie nicht diktiert wurden.".to_string(),
+        },
+        DictationPolishTemplate {
+            id: "bullets".to_string(),
+            name: "Stichpunkte".to_string(),
+            prompt: "Formatiere das Diktat als knappe, saubere Stichpunkte (- …), entferne Füllwörter, korrigiere Zeichensetzung und wende das Fachwörterbuch an.".to_string(),
+        },
+        DictationPolishTemplate {
+            id: "english".to_string(),
+            name: "Englisch".to_string(),
+            prompt: "Übersetze das Diktat in natürliches, idiomatisches Englisch, entferne Füllwörter, glätte den Satzbau leicht und wende Fachbegriffe aus dem Wörterbuch korrekt an. Gib den Text immer auf Englisch aus (überschreibe die Standard-Sprache).".to_string(),
+        },
+    ]
+}
+
+/// Previous v1.9.0–v1.9.2 default templates used to transparently upgrade untouched defaults
+/// without overwriting any user-customized template list.
+pub fn legacy_v1_default_dictation_polish_templates() -> Vec<DictationPolishTemplate> {
+    vec![
+        DictationPolishTemplate {
             id: "minimal".to_string(),
             name: "Minimal".to_string(),
             prompt: "Korrigiere ausschließlich Zeichensetzung, Groß-/Kleinschreibung, entferne Füllwörter (äh, ähm, halt) und wende Fachbegriffe aus dem Wörterbuch an. Verändere niemals die Wortwahl oder Bedeutung.".to_string(),
@@ -932,7 +959,7 @@ fn default_voice_typing_ollama_model() -> String {
 }
 
 fn default_voice_typing_polish_style() -> String {
-    "minimal".to_string()
+    "clean".to_string()
 }
 
 impl Default for AiProviderSettings {

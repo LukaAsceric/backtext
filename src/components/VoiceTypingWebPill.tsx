@@ -240,7 +240,7 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
             const curMode =
               aiSettings.voice_typing_polish_mode ||
               (aiSettings.voice_typing_ai_polish === false ? 'off' : 'router');
-            const curStyle = aiSettings.voice_typing_polish_style || 'minimal';
+            const curStyle = aiSettings.voice_typing_polish_style || 'clean';
             const active = curMode === 'off' ? choice === 'off' : curStyle === choice;
             return (
               <button
