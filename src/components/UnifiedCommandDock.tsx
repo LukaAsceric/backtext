@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiProviderSettings,
   ChatMessage,
   ChatThreadSummary,
   Language,
@@ -20,6 +21,7 @@ import type {
   Recipe,
   TranscriptSegment,
 } from '../types';
+import { ChatModelSwitcher } from './ChatModelSwitcher';
 import { RecipeChatBar } from './RecipeChatBar';
 
 interface UnifiedCommandDockProps {
@@ -48,6 +50,10 @@ interface UnifiedCommandDockProps {
   busy: boolean;
   onExecuteChat: (input: string, recipeSlug?: string) => Promise<void>;
   onSearchMemory: (query: string) => Promise<MemorySearchHit[]>;
+  aiSettings?: AiProviderSettings;
+  ollamaModels?: string[];
+  onSaveAiSettings?: (next: AiProviderSettings) => Promise<void>;
+  onFetchProviderModels?: (provider: string) => Promise<string[]>;
 }
 
 function resolveHitMeetingId(hit: MemorySearchHit): string | null {
@@ -83,6 +89,10 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
   busy,
   onExecuteChat,
   onSearchMemory,
+  aiSettings,
+  ollamaModels,
+  onSaveAiSettings,
+  onFetchProviderModels,
 }) => {
   const [large, setLarge] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
@@ -367,6 +377,18 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
               </div>
 
               <div className="unified-dock-header-right">
+                {mode === 'chat' && aiSettings && onSaveAiSettings && onFetchProviderModels && (
+                  <ChatModelSwitcher
+                    idPrefix="dock-chat-model"
+                    lang={lang}
+                    aiSettings={aiSettings}
+                    ollamaModels={ollamaModels}
+                    placement="up"
+                    onSaveAiSettings={onSaveAiSettings}
+                    onFetchProviderModels={onFetchProviderModels}
+                  />
+                )}
+
                 {mode === 'chat' && (
                   <div style={{ position: 'relative' }}>
                     <button

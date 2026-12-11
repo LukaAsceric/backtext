@@ -17,6 +17,7 @@ swiftc -O \
   -framework CoreVideo \
   -framework ImageIO \
   -framework CoreAudio \
+  -framework AudioToolbox \
   -framework CoreMedia \
   -framework AVFoundation \
   -framework Vision \

@@ -24,53 +24,199 @@ interface ShortcutTriggerPickerProps {
   onApply: (nextSpec: string) => Promise<void> | void;
 }
 
-type ModifierName = 'Fn' | 'Option' | 'Command' | 'Control' | 'Shift';
+type ModifierToken =
+  | 'Fn'
+  | 'Control'
+  | 'LeftControl'
+  | 'RightControl'
+  | 'Option'
+  | 'LeftOption'
+  | 'RightOption'
+  | 'Shift'
+  | 'LeftShift'
+  | 'RightShift'
+  | 'Command'
+  | 'LeftCommand'
+  | 'RightCommand';
 
-const MODIFIER_NAMES: readonly ModifierName[] = [
-  'Fn',
-  'Option',
-  'Command',
-  'Control',
-  'Shift',
-];
+type FamilyName = 'Option' | 'Command' | 'Control' | 'Shift';
+
+interface FamilyState {
+  left: boolean;
+  right: boolean;
+  generic: boolean;
+}
+
+interface RawModSnapshot {
+  fn: boolean;
+  Option: FamilyState;
+  Command: FamilyState;
+  Control: FamilyState;
+  Shift: FamilyState;
+}
 
 const SINGLE_TAP_DISAMBIGUATION_MS = 400;
 const DOUBLE_TAP_WINDOW_MS = 400;
 const HOLD_RELEASE_COMMIT_MS = 450;
 const SPURIOUS_FN_WINDOW_MS = 120;
 
-const MODIFIER_DISPLAY_NAMES: Record<ModifierName, string> = {
+const MODIFIER_ORDER: readonly ModifierToken[] = [
+  'Fn',
+  'Control',
+  'LeftControl',
+  'RightControl',
+  'Option',
+  'LeftOption',
+  'RightOption',
+  'Shift',
+  'LeftShift',
+  'RightShift',
+  'Command',
+  'LeftCommand',
+  'RightCommand',
+];
+
+const MODIFIER_DISPLAY_DE: Record<ModifierToken, string> = {
   Fn: 'Fn',
   Option: '⌥ Option',
+  LeftOption: 'Linke ⌥',
+  RightOption: 'Rechte ⌥',
   Command: '⌘ Command',
+  LeftCommand: 'Linke ⌘',
+  RightCommand: 'Rechte ⌘',
   Control: '⌃ Control',
+  LeftControl: 'Linke ⌃',
+  RightControl: 'Rechte ⌃',
   Shift: '⇧ Shift',
+  LeftShift: 'Linke ⇧',
+  RightShift: 'Rechte ⇧',
 };
 
-function emptyModFlags(): Record<ModifierName, boolean> {
+const MODIFIER_DISPLAY_EN: Record<ModifierToken, string> = {
+  Fn: 'Fn',
+  Option: '⌥ Option',
+  LeftOption: 'Left ⌥',
+  RightOption: 'Right ⌥',
+  Command: '⌘ Command',
+  LeftCommand: 'Left ⌘',
+  RightCommand: 'Right ⌘',
+  Control: '⌃ Control',
+  LeftControl: 'Left ⌃',
+  RightControl: 'Right ⌃',
+  Shift: '⇧ Shift',
+  LeftShift: 'Left ⇧',
+  RightShift: 'Right ⇧',
+};
+
+const SIDE_SPECIFIC_TOKENS = new Set<string>([
+  'LeftOption',
+  'RightOption',
+  'LeftCommand',
+  'RightCommand',
+  'LeftControl',
+  'RightControl',
+  'LeftShift',
+  'RightShift',
+]);
+
+const SPURIOUS_FN_KEY_PARTS = new Set<string>([
+  'Up',
+  'Down',
+  'Left',
+  'Right',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'Delete',
+]);
+
+function isFKeyToken(keyPart: string): boolean {
+  return /^F([1-9]|1[0-9]|20)$/.test(keyPart);
+}
+
+function emptyRawSnapshot(): RawModSnapshot {
   return {
-    Fn: false,
-    Option: false,
-    Command: false,
-    Control: false,
-    Shift: false,
+    fn: false,
+    Option: { left: false, right: false, generic: false },
+    Command: { left: false, right: false, generic: false },
+    Control: { left: false, right: false, generic: false },
+    Shift: { left: false, right: false, generic: false },
   };
 }
 
-function eventToModifierName(e: KeyboardEvent): ModifierName | null {
+function nativePayloadToRaw(payload: ShortcutRecorderModifierState): RawModSnapshot {
+  return {
+    fn: Boolean(payload.fn_key),
+    Option: {
+      left: Boolean(payload.left_option),
+      right: Boolean(payload.right_option),
+      generic: Boolean(payload.option),
+    },
+    Command: {
+      left: Boolean(payload.left_command),
+      right: Boolean(payload.right_command),
+      generic: Boolean(payload.command),
+    },
+    Control: {
+      left: Boolean(payload.left_control),
+      right: Boolean(payload.right_control),
+      generic: Boolean(payload.control),
+    },
+    Shift: {
+      left: Boolean(payload.left_shift),
+      right: Boolean(payload.right_shift),
+      generic: Boolean(payload.shift),
+    },
+  };
+}
+
+function mergeEffectiveTokens(
+  nativeSnap: RawModSnapshot,
+  domSnap: RawModSnapshot,
+): Set<ModifierToken> {
+  const active = new Set<ModifierToken>();
+  if (nativeSnap.fn || domSnap.fn) {
+    active.add('Fn');
+  }
+
+  const families: readonly FamilyName[] = ['Control', 'Option', 'Shift', 'Command'];
+  for (const fam of families) {
+    const left = nativeSnap[fam].left || domSnap[fam].left;
+    const right = nativeSnap[fam].right || domSnap[fam].right;
+    const generic = nativeSnap[fam].generic || domSnap[fam].generic;
+
+    if (left) active.add(`Left${fam}` as ModifierToken);
+    if (right) active.add(`Right${fam}` as ModifierToken);
+    if (!left && !right && generic) active.add(fam);
+  }
+
+  return active;
+}
+
+function orderTokens(tokens: Iterable<ModifierToken>): ModifierToken[] {
+  const set = new Set(tokens);
+  return MODIFIER_ORDER.filter((m) => set.has(m));
+}
+
+function eventToModifierToken(e: KeyboardEvent): ModifierToken | null {
   switch (e.code) {
     case 'AltLeft':
+      return 'LeftOption';
     case 'AltRight':
-      return 'Option';
+      return 'RightOption';
     case 'MetaLeft':
+      return 'LeftCommand';
     case 'MetaRight':
-      return 'Command';
+      return 'RightCommand';
     case 'ControlLeft':
+      return 'LeftControl';
     case 'ControlRight':
-      return 'Control';
+      return 'RightControl';
     case 'ShiftLeft':
+      return 'LeftShift';
     case 'ShiftRight':
-      return 'Shift';
+      return 'RightShift';
     case 'Fn':
     case 'Function':
       return 'Fn';
@@ -96,6 +242,50 @@ function eventToModifierName(e: KeyboardEvent): ModifierName | null {
   }
 }
 
+function setDomToken(domSnap: RawModSnapshot, tok: ModifierToken, down: boolean): void {
+  switch (tok) {
+    case 'Fn':
+      domSnap.fn = down;
+      break;
+    case 'LeftOption':
+      domSnap.Option.left = down;
+      break;
+    case 'RightOption':
+      domSnap.Option.right = down;
+      break;
+    case 'Option':
+      domSnap.Option.generic = down;
+      break;
+    case 'LeftCommand':
+      domSnap.Command.left = down;
+      break;
+    case 'RightCommand':
+      domSnap.Command.right = down;
+      break;
+    case 'Command':
+      domSnap.Command.generic = down;
+      break;
+    case 'LeftControl':
+      domSnap.Control.left = down;
+      break;
+    case 'RightControl':
+      domSnap.Control.right = down;
+      break;
+    case 'Control':
+      domSnap.Control.generic = down;
+      break;
+    case 'LeftShift':
+      domSnap.Shift.left = down;
+      break;
+    case 'RightShift':
+      domSnap.Shift.right = down;
+      break;
+    case 'Shift':
+      domSnap.Shift.generic = down;
+      break;
+  }
+}
+
 function normalizeKeyPart(e: KeyboardEvent): string | null {
   if (e.code === 'Space' || e.key === ' ') return 'Space';
   if (e.code.startsWith('Key') && e.code.length === 4) {
@@ -110,21 +300,73 @@ function normalizeKeyPart(e: KeyboardEvent): string | null {
   if (/^[0-9]$/.test(e.key)) {
     return e.key;
   }
-  if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+  if (isFKeyToken(e.code)) {
     return e.code;
   }
-  if (/^F([1-9]|1[0-2])$/.test(e.key)) {
+  if (isFKeyToken(e.key)) {
     return e.key;
   }
-  if (e.key === 'Tab' || e.key === 'Enter' || e.key === 'Backspace') {
-    return e.key;
+
+  switch (e.code) {
+    case 'Minus':
+    case 'Equal':
+    case 'BracketLeft':
+    case 'BracketRight':
+    case 'Backslash':
+    case 'Semicolon':
+    case 'Quote':
+    case 'Comma':
+    case 'Period':
+    case 'Slash':
+    case 'Backquote':
+      return e.code;
+    case 'ArrowUp':
+      return 'Up';
+    case 'ArrowDown':
+      return 'Down';
+    case 'ArrowLeft':
+      return 'Left';
+    case 'ArrowRight':
+      return 'Right';
+    case 'Home':
+    case 'End':
+    case 'PageUp':
+    case 'PageDown':
+    case 'Delete':
+      return e.code;
+    default:
+      break;
   }
-  return null;
+
+  switch (e.key) {
+    case 'Tab':
+    case 'Enter':
+    case 'Backspace':
+    case 'Delete':
+    case 'Home':
+    case 'End':
+    case 'PageUp':
+    case 'PageDown':
+      return e.key;
+    case 'ArrowUp':
+      return 'Up';
+    case 'ArrowDown':
+      return 'Down';
+    case 'ArrowLeft':
+      return 'Left';
+    case 'ArrowRight':
+      return 'Right';
+    default:
+      return null;
+  }
 }
 
-function keyEventToComboSpec(e: KeyboardEvent): string | null {
+function keyEventToComboSpec(
+  e: KeyboardEvent,
+  effectiveMods: Set<ModifierToken>,
+): string | null {
   if (
-    eventToModifierName(e) !== null ||
+    eventToModifierToken(e) !== null ||
     e.key === 'CapsLock' ||
     e.key === 'Dead' ||
     e.key === 'Unidentified'
@@ -135,36 +377,138 @@ function keyEventToComboSpec(e: KeyboardEvent): string | null {
   const keyPart = normalizeKeyPart(e);
   if (!keyPart) return null;
 
-  const mods: string[] = [];
-  if (e.metaKey) mods.push('CommandOrControl');
-  if (e.ctrlKey) mods.push('Control');
-  if (e.altKey) mods.push('Alt');
-  if (e.shiftKey) mods.push('Shift');
+  // macOS HID automatically sets SecondaryFn when F-keys or navigation keys are pressed.
+  const suppressSpuriousFn = isFKeyToken(keyPart) || SPURIOUS_FN_KEY_PARTS.has(keyPart);
+  const hasGenuineFn = !suppressSpuriousFn && effectiveMods.has('Fn');
 
-  // Allow standalone F1-F12 keys without modifiers, otherwise require >=1 modifier.
+  const hasRightMod =
+    effectiveMods.has('RightOption') ||
+    effectiveMods.has('RightCommand') ||
+    effectiveMods.has('RightControl') ||
+    effectiveMods.has('RightShift');
+
+  // When a right-side modifier or genuine Fn is held, emit an exact native power-combo spec
+  // handled by our macOS CGEventTap watcher (e.g. `Fn+Space`, `RightOption+D`).
+  if (hasGenuineFn || hasRightMod) {
+    const mods: string[] = [];
+    if (hasGenuineFn) mods.push('Fn');
+
+    if (effectiveMods.has('RightControl')) mods.push('RightControl');
+    else if (effectiveMods.has('LeftControl')) mods.push('LeftControl');
+    else if (effectiveMods.has('Control') || e.ctrlKey) mods.push('Control');
+
+    if (effectiveMods.has('RightOption')) mods.push('RightOption');
+    else if (effectiveMods.has('LeftOption')) mods.push('LeftOption');
+    else if (effectiveMods.has('Option') || e.altKey) mods.push('Option');
+
+    if (effectiveMods.has('RightShift')) mods.push('RightShift');
+    else if (effectiveMods.has('LeftShift')) mods.push('LeftShift');
+    else if (effectiveMods.has('Shift') || e.shiftKey) mods.push('Shift');
+
+    if (effectiveMods.has('RightCommand')) mods.push('RightCommand');
+    else if (effectiveMods.has('LeftCommand')) mods.push('LeftCommand');
+    else if (effectiveMods.has('Command') || e.metaKey) mods.push('Command');
+
+    if (mods.length === 0) {
+      return isFKeyToken(keyPart) ? keyPart : null;
+    }
+    return [...mods, keyPart].join('+');
+  }
+
+  // Standard left/generic modifier + key combo -> canonical Tauri / Carbon global shortcut format
+  const mods: string[] = [];
+  if (e.metaKey || effectiveMods.has('LeftCommand') || effectiveMods.has('Command')) {
+    mods.push('CommandOrControl');
+  }
+  if (e.ctrlKey || effectiveMods.has('LeftControl') || effectiveMods.has('Control')) {
+    mods.push('Control');
+  }
+  if (e.altKey || effectiveMods.has('LeftOption') || effectiveMods.has('Option')) {
+    mods.push('Alt');
+  }
+  if (e.shiftKey || effectiveMods.has('LeftShift') || effectiveMods.has('Shift')) {
+    mods.push('Shift');
+  }
+
+  // Allow standalone F1-F20 keys without modifiers, otherwise require >=1 modifier.
   if (mods.length === 0) {
-    return /^F([1-9]|1[0-2])$/.test(keyPart) ? keyPart : null;
+    return isFKeyToken(keyPart) ? keyPart : null;
   }
 
   return [...mods, keyPart].join('+');
 }
 
-function nativePayloadToFlags(
-  payload: ShortcutRecorderModifierState,
-): Record<ModifierName, boolean> {
-  return {
-    Fn: Boolean(payload.fn_key),
-    Option: Boolean(payload.option),
-    Command: Boolean(payload.command),
-    Control: Boolean(payload.control),
-    Shift: Boolean(payload.shift),
+function generalizeShortcutSides(spec: string): string | null {
+  const trimmed = spec.trim();
+  if (!trimmed) return null;
+
+  const mapTokenForPrefix = (tok: string, isNativeCombo: boolean): string => {
+    switch (tok) {
+      case 'LeftOption':
+      case 'RightOption':
+        return isNativeCombo ? 'Option' : 'Alt';
+      case 'LeftCommand':
+      case 'RightCommand':
+        return isNativeCombo ? 'Command' : 'CommandOrControl';
+      case 'LeftControl':
+      case 'RightControl':
+        return 'Control';
+      case 'LeftShift':
+      case 'RightShift':
+        return 'Shift';
+      default:
+        return tok;
+    }
   };
+
+  if (trimmed.startsWith('DoubleTap:')) {
+    const mod = trimmed.slice('DoubleTap:'.length).trim();
+    if (!SIDE_SPECIFIC_TOKENS.has(mod)) return null;
+    return `DoubleTap:${mapTokenForPrefix(mod, true)}`;
+  }
+
+  if (trimmed.startsWith('Modifier:')) {
+    const tokens = trimmed
+      .slice('Modifier:'.length)
+      .split('+')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (!tokens.some((t) => SIDE_SPECIFIC_TOKENS.has(t))) return null;
+    const deduped: string[] = [];
+    for (const t of tokens) {
+      const next = mapTokenForPrefix(t, true);
+      if (!deduped.includes(next)) deduped.push(next);
+    }
+    return `Modifier:${deduped.join('+')}`;
+  }
+
+  const parts = trimmed
+    .split('+')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (parts.length < 2 || !parts.some((t) => SIDE_SPECIFIC_TOKENS.has(t))) {
+    return null;
+  }
+  const hasFn = parts.includes('Fn');
+  const key = parts[parts.length - 1];
+  const dedupedMods: string[] = [];
+  for (const m of parts.slice(0, -1)) {
+    const next = mapTokenForPrefix(m, hasFn);
+    if (!dedupedMods.includes(next)) dedupedMods.push(next);
+  }
+  return [...dedupedMods, key].join('+');
+}
+
+function formatLiveMods(tokens: readonly ModifierToken[], lang: Language): string {
+  const labels = lang === 'de' ? MODIFIER_DISPLAY_DE : MODIFIER_DISPLAY_EN;
+  return tokens.map((t) => labels[t]).join(' + ');
 }
 
 /**
- * Tactile macOS shortcut selector with optional quick preset chips and a live native-backed
- * recorder capturing single-modifier taps/holds (including Fn and Option), double-taps,
- * standalone F1-F12 keys, and standard key combinations.
+ * Tactile macOS power-shortcut selector supporting single-side modifiers (e.g. Right Option),
+ * Fn, multi-modifier chords (`Fn + Option`, `Fn + Right Option`), double-taps (`2× Fn`,
+ * `2× Right Option`), extended key combos (`Fn + Space`, `Right Option + D`, `F13`–`F20`),
+ * and standard global key combinations.
  */
 export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
   id,
@@ -176,7 +520,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
   onApply,
 }) => {
   const [recording, setRecording] = useState(false);
-  const [liveModifier, setLiveModifier] = useState<ModifierName | null>(null);
+  const [liveMods, setLiveMods] = useState<ModifierToken[]>([]);
   const committedRef = useRef(false);
   const onApplyRef = useRef(onApply);
 
@@ -186,7 +530,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
 
   useEffect(() => {
     if (!recording) {
-      setLiveModifier(null);
+      setLiveMods([]);
       return;
     }
 
@@ -194,15 +538,15 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
     let disposed = false;
     let unlistenNative: (() => void) | null = null;
     let singleTapTimer: ReturnType<typeof setTimeout> | null = null;
-    let nativeFlags = emptyModFlags();
-    const domFlags = emptyModFlags();
-    let prevEffective = emptyModFlags();
-    let activePress: {
-      mod: ModifierName;
+    let nativeSnap = emptyRawSnapshot();
+    const domSnap = emptyRawSnapshot();
+    let prevEffective = new Set<ModifierToken>();
+    let gesture: {
+      peakMods: Set<ModifierToken>;
       downAt: number;
       contaminated: boolean;
     } | null = null;
-    let lastTap: { mod: ModifierName; at: number } | null = null;
+    let lastTap: { mod: ModifierToken; at: number } | null = null;
     const nonModDownKeys = new Set<string>();
     let lastNonModActivityAt = 0;
 
@@ -217,7 +561,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
       if (disposed || committedRef.current) return;
       committedRef.current = true;
       clearSingleTapTimer();
-      setLiveModifier(null);
+      setLiveMods([]);
       setRecording(false);
       Promise.resolve(onApplyRef.current(spec)).catch(() => {
         void stopNativeShortcutRecording();
@@ -227,103 +571,100 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
     const syncEffectiveModifiers = () => {
       if (disposed || committedRef.current) return;
 
-      const nextEffective = emptyModFlags();
-      let activeCount = 0;
-      for (const m of MODIFIER_NAMES) {
-        const isDown = nativeFlags[m] || domFlags[m];
-        nextEffective[m] = isDown;
-        if (isDown) activeCount += 1;
-      }
-
+      const nextEffective = mergeEffectiveTokens(nativeSnap, domSnap);
       const now = Date.now();
-      for (const m of MODIFIER_NAMES) {
-        if (!prevEffective[m] && nextEffective[m]) {
-          // Handle false->true modifier press
+
+      // Detect newly pressed modifiers
+      for (const tok of nextEffective) {
+        if (!prevEffective.has(tok)) {
           const likelySpuriousFn =
-            m === 'Fn' &&
+            tok === 'Fn' &&
             (nonModDownKeys.size > 0 ||
               now - lastNonModActivityAt < SPURIOUS_FN_WINDOW_MS);
 
           clearSingleTapTimer();
-          if (lastTap && (lastTap.mod !== m || activeCount > 1 || likelySpuriousFn)) {
+          if (lastTap && (lastTap.mod !== tok || nextEffective.size > 1 || likelySpuriousFn)) {
             lastTap = null;
-            setLiveModifier(null);
           }
 
-          if (activePress === null && activeCount === 1) {
-            activePress = {
-              mod: m,
+          if (likelySpuriousFn) {
+            if (gesture) gesture.contaminated = true;
+            continue;
+          }
+
+          if (gesture === null) {
+            gesture = {
+              peakMods: new Set<ModifierToken>([tok]),
               downAt: now,
-              contaminated: likelySpuriousFn,
+              contaminated: nonModDownKeys.size > 0,
             };
-            if (!likelySpuriousFn) {
-              setLiveModifier(m);
-            }
           } else {
-            if (activePress) {
-              activePress.contaminated = true;
+            // If generic family token was previously recorded and exact side arrives, replace generic with exact side
+            for (const fam of ['Option', 'Command', 'Control', 'Shift'] as const) {
+              if (tok === `Left${fam}` || tok === `Right${fam}`) {
+                gesture.peakMods.delete(fam);
+              }
             }
-            lastTap = null;
-            setLiveModifier(null);
+            gesture.peakMods.add(tok);
           }
         }
       }
 
-      for (const m of MODIFIER_NAMES) {
-        if (prevEffective[m] && !nextEffective[m]) {
-          // Handle true->false modifier release
-          if (activePress && activePress.mod === m && activeCount === 0) {
-            const finished = activePress;
-            activePress = null;
+      if (gesture && !gesture.contaminated && nextEffective.size > 0) {
+        setLiveMods(orderTokens(gesture.peakMods));
+      }
 
-            if (
-              finished.contaminated ||
-              (m === 'Fn' &&
-                (nonModDownKeys.size > 0 ||
-                  now - lastNonModActivityAt < SPURIOUS_FN_WINDOW_MS))
-            ) {
-              lastTap = null;
-              setLiveModifier(null);
-              continue;
-            }
+      // When all modifiers have been released, finalize the gesture
+      if (prevEffective.size > 0 && nextEffective.size === 0 && gesture !== null) {
+        const finished = gesture;
+        gesture = null;
 
-            if (lastTap && lastTap.mod === m && now - lastTap.at <= DOUBLE_TAP_WINDOW_MS) {
-              lastTap = null;
-              prevEffective = nextEffective;
-              commitSpec(`DoubleTap:${m}`);
-              return;
-            }
+        const ordered = orderTokens(finished.peakMods);
+        const isOnlySpuriousFn =
+          ordered.length === 1 &&
+          ordered[0] === 'Fn' &&
+          (nonModDownKeys.size > 0 ||
+            now - lastNonModActivityAt < SPURIOUS_FN_WINDOW_MS);
 
-            if (now - finished.downAt > HOLD_RELEASE_COMMIT_MS) {
-              lastTap = null;
-              prevEffective = nextEffective;
-              commitSpec(`Modifier:${m}`);
-              return;
-            }
-
-            lastTap = { mod: m, at: now };
-            setLiveModifier(m);
-            singleTapTimer = setTimeout(() => {
-              singleTapTimer = null;
-              if (lastTap && lastTap.mod === m) {
-                lastTap = null;
-                commitSpec(`Modifier:${m}`);
-              }
-            }, SINGLE_TAP_DISAMBIGUATION_MS);
-          } else if (activeCount > 0) {
-            if (activePress) {
-              activePress.contaminated = true;
-            }
-            clearSingleTapTimer();
-            lastTap = null;
-            setLiveModifier(null);
-          } else {
-            activePress = null;
-            clearSingleTapTimer();
-            lastTap = null;
-            setLiveModifier(null);
-          }
+        if (finished.contaminated || ordered.length === 0 || isOnlySpuriousFn) {
+          lastTap = null;
+          setLiveMods([]);
+          prevEffective = nextEffective;
+          return;
         }
+
+        if (ordered.length >= 2) {
+          // Multi-modifier chord (e.g. Fn + RightOption, Fn + Option, LeftControl + LeftOption)
+          lastTap = null;
+          prevEffective = nextEffective;
+          commitSpec(`Modifier:${ordered.join('+')}`);
+          return;
+        }
+
+        const singleMod = ordered[0];
+        if (lastTap && lastTap.mod === singleMod && now - lastTap.at <= DOUBLE_TAP_WINDOW_MS) {
+          lastTap = null;
+          prevEffective = nextEffective;
+          commitSpec(`DoubleTap:${singleMod}`);
+          return;
+        }
+
+        if (now - finished.downAt > HOLD_RELEASE_COMMIT_MS) {
+          lastTap = null;
+          prevEffective = nextEffective;
+          commitSpec(`Modifier:${singleMod}`);
+          return;
+        }
+
+        lastTap = { mod: singleMod, at: now };
+        setLiveMods([singleMod]);
+        singleTapTimer = setTimeout(() => {
+          singleTapTimer = null;
+          if (lastTap && lastTap.mod === singleMod) {
+            lastTap = null;
+            commitSpec(`Modifier:${singleMod}`);
+          }
+        }, SINGLE_TAP_DISAMBIGUATION_MS);
       }
 
       prevEffective = nextEffective;
@@ -342,33 +683,26 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
         return;
       }
 
-      const modName = eventToModifierName(e);
-      if (modName) {
+      const modTok = eventToModifierToken(e);
+      if (modTok) {
         if (e.repeat) return;
-        const otherDomMods =
-          (modName !== 'Option' && e.altKey) ||
-          (modName !== 'Command' && e.metaKey) ||
-          (modName !== 'Control' && e.ctrlKey) ||
-          (modName !== 'Shift' && e.shiftKey);
-        if (otherDomMods && activePress) {
-          activePress.contaminated = true;
-        }
-        domFlags[modName] = true;
+        setDomToken(domSnap, modTok, true);
         syncEffectiveModifiers();
         return;
       }
 
-      // Non-modifier key pressed -> cancel modifier tap capture and evaluate combo / F-key
+      // Non-modifier key pressed -> cancel modifier-only capture and evaluate combo / F-key
       nonModDownKeys.add(e.code || e.key);
       lastNonModActivityAt = Date.now();
       clearSingleTapTimer();
       lastTap = null;
-      setLiveModifier(null);
-      if (activePress) {
-        activePress.contaminated = true;
+      setLiveMods([]);
+      if (gesture) {
+        gesture.contaminated = true;
       }
 
-      const combo = keyEventToComboSpec(e);
+      const effectiveNow = mergeEffectiveTokens(nativeSnap, domSnap);
+      const combo = keyEventToComboSpec(e, effectiveNow);
       if (combo) {
         commitSpec(combo);
       }
@@ -379,8 +713,8 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
         return;
       }
 
-      const modName = eventToModifierName(e);
-      if (!modName) {
+      const modTok = eventToModifierToken(e);
+      if (!modTok) {
         nonModDownKeys.delete(e.code || e.key);
         lastNonModActivityAt = Date.now();
         return;
@@ -388,7 +722,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
 
       e.preventDefault();
       e.stopPropagation();
-      domFlags[modName] = false;
+      setDomToken(domSnap, modTok, false);
       syncEffectiveModifiers();
     };
 
@@ -398,7 +732,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
     void startNativeShortcutRecording();
     void subscribeShortcutRecorderModifiers((payload) => {
       if (disposed || committedRef.current) return;
-      nativeFlags = nativePayloadToFlags(payload);
+      nativeSnap = nativePayloadToRaw(payload);
       syncEffectiveModifiers();
     }).then((unlisten) => {
       if (disposed) {
@@ -422,6 +756,8 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
     };
   }, [recording]);
 
+  const generalizedSpec = !recording ? generalizeShortcutSides(value) : null;
+
   return (
     <div className="shortcut-picker" id={id}>
       <div className="shortcut-picker-top">
@@ -433,13 +769,13 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
           <div className="shortcut-recorder-live" id={`${id}-recording`}>
             <span className="shortcut-recorder-dot" aria-hidden="true" />
             <span>
-              {liveModifier
+              {liveMods.length > 0
                 ? lang === 'de'
-                  ? `Erkannt: ${MODIFIER_DISPLAY_NAMES[liveModifier]} …`
-                  : `Detected: ${MODIFIER_DISPLAY_NAMES[liveModifier]} …`
+                  ? `Erkannt: ${formatLiveMods(liveMods, lang)} …`
+                  : `Detected: ${formatLiveMods(liveMods, lang)} …`
                 : lang === 'de'
-                  ? 'Taste, Fn, Option oder Kombi drücken… (Esc = Abbruch)'
-                  : 'Press key, Fn, Option, or combo… (Esc to cancel)'}
+                  ? 'Beliebige Taste, Fn+Option, 2× Fn oder Rechte ⌥ drücken… (Esc = Abbruch)'
+                  : 'Press any key, Fn+Option, 2× Fn, or Right ⌥… (Esc to cancel)'}
             </span>
             <button
               type="button"
@@ -452,19 +788,42 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
             </button>
           </div>
         ) : (
-          <button
-            type="button"
-            id={`${id}-record-btn`}
-            className="mini-btn"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-            onClick={() => {
-              committedRef.current = false;
-              setRecording(true);
-            }}
-          >
-            <Keyboard size={12} />
-            {lang === 'de' ? 'Eigene Taste aufzeichnen…' : 'Record custom key…'}
-          </button>
+          <>
+            <button
+              type="button"
+              id={`${id}-record-btn`}
+              className="mini-btn"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              onClick={() => {
+                committedRef.current = false;
+                setRecording(true);
+              }}
+            >
+              <Keyboard size={12} />
+              {lang === 'de' ? 'Eigene Taste aufzeichnen…' : 'Record custom key…'}
+            </button>
+
+            {generalizedSpec && (
+              <button
+                type="button"
+                id={`${id}-any-side-btn`}
+                className="mini-btn"
+                title={
+                  lang === 'de'
+                    ? 'Linke und rechte Taste gleichermaßen erlauben'
+                    : 'Allow both left and right side keys'
+                }
+                onClick={() => {
+                  committedRef.current = true;
+                  Promise.resolve(onApply(generalizedSpec)).catch(() => {
+                    void stopNativeShortcutRecording();
+                  });
+                }}
+              >
+                {lang === 'de' ? 'Beide Seiten erlauben' : 'Allow either side'}
+              </button>
+            )}
+          </>
         )}
       </div>
 

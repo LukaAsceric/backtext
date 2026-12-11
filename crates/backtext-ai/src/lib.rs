@@ -738,6 +738,59 @@ pub fn resolve_dictation_template_prompt(
     }
 }
 
+/// Resolves the effective `AiProviderSettings` for AI Chat & Recipes, applying
+/// `chat_llm_provider` / `chat_llm_model` overrides without affecting Dictation or Meetings.
+pub fn resolve_chat_llm_settings(ai_settings: &AiProviderSettings) -> AiProviderSettings {
+    let mut resolved = ai_settings.clone();
+    let custom_provider = ai_settings.chat_llm_provider.trim();
+    let custom_model = ai_settings.chat_llm_model.trim();
+    if !custom_provider.is_empty() && !custom_provider.eq_ignore_ascii_case("same") {
+        resolved.llm_provider = custom_provider.to_string();
+        resolved.llm_model = if custom_model.is_empty() {
+            providers::default_model_for_provider(custom_provider).to_string()
+        } else {
+            custom_model.to_string()
+        };
+    } else if !custom_model.is_empty() {
+        resolved.llm_model = custom_model.to_string();
+    }
+    resolved
+}
+
+/// Resolves the effective `AiProviderSettings` for Voice Typing dictation polish, applying
+/// `voice_typing_reasoning_effort` and either `local_ollama` or independent
+/// `voice_typing_llm_provider` / `voice_typing_llm_model` overrides.
+pub fn resolve_dictation_llm_settings(
+    ai_settings: &AiProviderSettings,
+    effective_mode: &str,
+) -> AiProviderSettings {
+    let mut resolved = ai_settings.clone();
+    resolved.llm_reasoning_effort = ai_settings.voice_typing_reasoning_effort.clone();
+    if effective_mode == "local_ollama" {
+        resolved.llm_provider = "local_ollama".to_string();
+        let m = ai_settings.voice_typing_ollama_model.trim();
+        resolved.llm_model = if m.is_empty() {
+            "qwen3:4b".to_string()
+        } else {
+            m.to_string()
+        };
+        return resolved;
+    }
+    let custom_provider = ai_settings.voice_typing_llm_provider.trim();
+    let custom_model = ai_settings.voice_typing_llm_model.trim();
+    if !custom_provider.is_empty() && !custom_provider.eq_ignore_ascii_case("same") {
+        resolved.llm_provider = custom_provider.to_string();
+        resolved.llm_model = if custom_model.is_empty() {
+            providers::default_model_for_provider(custom_provider).to_string()
+        } else {
+            custom_model.to_string()
+        };
+    } else if !custom_model.is_empty() {
+        resolved.llm_model = custom_model.to_string();
+    }
+    resolved
+}
+
 /// Extracts high-signal proper nouns, acronyms, and identifiers from captured screen OCR/title
 /// to enrich STT vocabulary prompting without flooding the prompt budget.
 pub fn extract_screen_context_vocab_hints(
@@ -898,18 +951,7 @@ impl HybridAiEngine {
                 (sys, trimmed.to_string(), None)
             };
 
-            let mut routed_settings = ai_settings.clone();
-            routed_settings.llm_reasoning_effort =
-                ai_settings.voice_typing_reasoning_effort.clone();
-            if effective_mode == "local_ollama" {
-                routed_settings.llm_provider = "local_ollama".to_string();
-                let m = ai_settings.voice_typing_ollama_model.trim();
-                routed_settings.llm_model = if m.is_empty() {
-                    "qwen3:4b".to_string()
-                } else {
-                    m.to_string()
-                };
-            }
+            let routed_settings = resolve_dictation_llm_settings(&ai_settings, effective_mode);
 
             let outcome = providers::stream_completion_with_image(
                 &self.http,
@@ -1416,10 +1458,11 @@ impl HybridAiEngine {
 
         let assistant_msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
         let stream_ctx = events.map(|bus| (bus, thread_id.as_str(), assistant_msg_id.as_str()));
+        let chat_settings = resolve_chat_llm_settings(&ai_settings);
 
         let outcome = providers::stream_completion(
             &self.http,
-            &ai_settings,
+            &chat_settings,
             storage.secrets(),
             &dossier,
             &rendered_prompt,
@@ -2496,5 +2539,46 @@ mod tests {
             .unwrap();
         assert!(!raw_result.to_lowercase().contains("ähm"));
         assert!(raw_result.contains("ScreenCaptureKit"));
+    }
+
+    #[test]
+    fn independent_chat_and_dictation_llm_resolution_stays_decoupled() {
+        let mut settings = AiProviderSettings {
+            llm_provider: "claude_cli".into(),
+            llm_model: "sonnet".into(),
+            ..Default::default()
+        };
+
+        // Empty overrides inherit main LLM cleanly
+        let inherited_chat = resolve_chat_llm_settings(&settings);
+        let inherited_dict = resolve_dictation_llm_settings(&settings, "router");
+        assert_eq!(inherited_chat.llm_provider, "claude_cli");
+        assert_eq!(inherited_chat.llm_model, "sonnet");
+        assert_eq!(inherited_dict.llm_provider, "claude_cli");
+        assert_eq!(inherited_dict.llm_model, "sonnet");
+
+        // Independent Chat override does not affect Dictation, and Dictation override does not affect Chat
+        settings.chat_llm_provider = "codex_cli".into();
+        settings.chat_llm_model = "gpt-6.2-sol".into();
+        settings.voice_typing_llm_provider = "openai".into();
+        settings.voice_typing_llm_model = "gpt-4.1-mini".into();
+
+        let chat_cfg = resolve_chat_llm_settings(&settings);
+        let dict_cfg = resolve_dictation_llm_settings(&settings, "router");
+        assert_eq!(chat_cfg.llm_provider, "codex_cli");
+        assert_eq!(chat_cfg.llm_model, "gpt-6.2-sol");
+        assert_eq!(dict_cfg.llm_provider, "openai");
+        assert_eq!(dict_cfg.llm_model, "gpt-4.1-mini");
+
+        // Local Ollama dictation mode overrides to local_ollama cleanly
+        let local_dict = resolve_dictation_llm_settings(&settings, "local_ollama");
+        assert_eq!(local_dict.llm_provider, "local_ollama");
+
+        // Model-only override inherits provider cleanly
+        settings.chat_llm_provider = String::new();
+        settings.chat_llm_model = "opus".into();
+        let chat_model_only = resolve_chat_llm_settings(&settings);
+        assert_eq!(chat_model_only.llm_provider, "claude_cli");
+        assert_eq!(chat_model_only.llm_model, "opus");
     }
 }

@@ -353,6 +353,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [fetchedForProvider, setFetchedForProvider] = useState<string | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
 
+  const [vtFetchedModels, setVtFetchedModels] = useState<string[]>([]);
+  const [vtFetchedForProvider, setVtFetchedForProvider] = useState<string | null>(null);
+  const [vtFetchingModels, setVtFetchingModels] = useState(false);
+
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [catalogFeedback, setCatalogFeedback] = useState<{
@@ -840,6 +844,95 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const currentPolishMode =
     aiForm.voice_typing_polish_mode || (aiForm.voice_typing_ai_polish === false ? 'off' : 'router');
+
+  const currentMediaBehavior: 'off' | 'duck' | 'mute' =
+    aiForm.voice_typing_media_behavior === 'off'
+      ? 'off'
+      : aiForm.voice_typing_media_behavior === 'mute'
+        ? 'mute'
+        : 'duck';
+
+  const currentMeetingMute: 'off' | 'during_dictation' | 'stay_muted' =
+    aiForm.voice_typing_meeting_mute === 'off'
+      ? 'off'
+      : aiForm.voice_typing_meeting_mute === 'stay_muted'
+        ? 'stay_muted'
+        : 'during_dictation';
+
+  const vtProviderOverride = (aiForm.voice_typing_llm_provider ?? '').trim();
+  const vtModelOverride = (aiForm.voice_typing_llm_model ?? '').trim();
+  const vtEffectiveProvider = vtProviderOverride || aiForm.llm_provider || 'hybrid_auto';
+
+  useEffect(() => {
+    if (activeTab !== 'shortcuts' || shortcutsSubTab !== 'polish' || currentPolishMode !== 'router') {
+      return;
+    }
+    if (vtFetchedForProvider === vtEffectiveProvider) return;
+    let cancelled = false;
+    setVtFetchingModels(true);
+    onFetchProviderModels(vtEffectiveProvider)
+      .then((list) => {
+        if (!cancelled) {
+          setVtFetchedModels(list);
+          setVtFetchedForProvider(vtEffectiveProvider);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setVtFetchedModels([]);
+          setVtFetchedForProvider(vtEffectiveProvider);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setVtFetchingModels(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTab,
+    shortcutsSubTab,
+    currentPolishMode,
+    vtEffectiveProvider,
+    vtFetchedForProvider,
+    onFetchProviderModels,
+  ]);
+
+  const vtModelSuggestions = useMemo(() => {
+    if (vtFetchedForProvider === vtEffectiveProvider && vtFetchedModels.length > 0) {
+      return Array.from(new Set(vtFetchedModels));
+    }
+    if (vtEffectiveProvider === 'local_ollama') {
+      return Array.from(
+        new Set([...ollamaModels, ...(vtModelOverride ? [vtModelOverride] : [])]),
+      );
+    }
+    const presets = PROVIDER_PRESET_MODELS[vtEffectiveProvider] ?? [];
+    return Array.from(new Set([...presets, ...(vtModelOverride ? [vtModelOverride] : [])]));
+  }, [
+    vtFetchedForProvider,
+    vtEffectiveProvider,
+    vtFetchedModels,
+    ollamaModels,
+    vtModelOverride,
+  ]);
+
+  const handleVtProviderChange = async (nextProvider: string) => {
+    setVtFetchedForProvider(null);
+    setVtFetchedModels([]);
+    if (!nextProvider) {
+      await saveAiPatch({
+        voice_typing_llm_provider: '',
+        voice_typing_llm_model: '',
+      });
+      return;
+    }
+    const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
+    await saveAiPatch({
+      voice_typing_llm_provider: nextProvider,
+      voice_typing_llm_model: nextProvider === 'primalabs' ? '' : defaultModel,
+    });
+  };
 
   return (
     <div className="page-container settings-page-container">
@@ -2252,6 +2345,121 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
 
+                    {/* Music / Media Ducking or Muting During Dictation */}
+                    <div className="settings-row-split">
+                      <div>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de'
+                            ? 'Musik & Medien beim Diktat'
+                            : 'Music & Media During Dictation'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {currentMediaBehavior === 'mute'
+                            ? lang === 'de'
+                              ? 'Schaltet die System-Ausgabe (Apple Music, Spotify, YouTube …) während des Diktats stumm und hebt Stumm danach sofort wieder auf.'
+                              : 'Mutes system output (Apple Music, Spotify, YouTube…) while dictating and restores it immediately on stop.'
+                            : currentMediaBehavior === 'duck'
+                              ? lang === 'de'
+                                ? 'Regelt Musik & Medien während des Diktats automatisch leiser (max. 15 %) und stellt die exakte Lautstärke danach sofort wieder her.'
+                                : 'Automatically lowers music & media while dictating (max 15%) and restores exact volume immediately on stop.'
+                              : lang === 'de'
+                                ? 'System-Lautstärke bleibt beim Diktieren unverändert.'
+                                : 'System output volume stays unchanged during dictation.'}
+                        </div>
+                      </div>
+                      <div
+                        className="segmented-pill-group"
+                        id="vt-media-behavior-control"
+                        role="radiogroup"
+                        aria-label={
+                          lang === 'de'
+                            ? 'Musik- und Medienverhalten beim Diktat'
+                            : 'Music and media behavior during dictation'
+                        }
+                      >
+                        {(
+                          [
+                            ['off', lang === 'de' ? 'Aus' : 'Off'],
+                            ['duck', lang === 'de' ? 'Leiser (15 %)' : 'Duck (15%)'],
+                            ['mute', lang === 'de' ? 'Stumm' : 'Mute'],
+                          ] as const
+                        ).map(([modeKey, label]) => (
+                          <button
+                            key={modeKey}
+                            type="button"
+                            id={`vt-media-behavior-${modeKey}`}
+                            role="radio"
+                            aria-checked={currentMediaBehavior === modeKey}
+                            className={`segmented-pill-btn ${currentMediaBehavior === modeKey ? 'active' : ''}`}
+                            onClick={() =>
+                              void saveAiPatch({ voice_typing_media_behavior: modeKey })
+                            }
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Auto-Mute User in Active Meetings on Dictation Start */}
+                    <div className="settings-row-split">
+                      <div>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de'
+                            ? 'In Meetings automatisch stummschalten'
+                            : 'Auto-Mute in Active Meetings'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {currentMeetingMute === 'during_dictation'
+                            ? lang === 'de'
+                              ? 'Schaltet dich in Zoom, Teams, Google Meet, Slack Huddle, FaceTime, Webex & Discord stumm (Diktat-Mikro bleibt aktiv) und hebt Stumm danach nur auf, wenn backtext dich stummgeschaltet hat.'
+                              : 'Mutes you inside Zoom, Teams, Google Meet, Slack Huddle, FaceTime, Webex & Discord (dictation mic stays active) and unmutes on stop only if backtext muted you.'
+                            : currentMeetingMute === 'stay_muted'
+                              ? lang === 'de'
+                                ? 'Schaltet dich beim Diktatstart im Meeting stumm und lässt dich nach dem Diktat sicherheitshalber stummgeschaltet.'
+                                : 'Mutes you in the meeting when dictation starts and leaves you muted afterward.'
+                              : lang === 'de'
+                                ? 'Greift beim Diktat nicht in aktive Meeting-Apps ein.'
+                                : 'Does not change mute state in active meeting apps.'}
+                        </div>
+                      </div>
+                      <div
+                        className="segmented-pill-group"
+                        id="vt-meeting-mute-control"
+                        role="radiogroup"
+                        aria-label={
+                          lang === 'de'
+                            ? 'Meeting-Stummschaltung beim Diktat'
+                            : 'Meeting auto-mute during dictation'
+                        }
+                      >
+                        {(
+                          [
+                            ['off', lang === 'de' ? 'Aus' : 'Off'],
+                            [
+                              'during_dictation',
+                              lang === 'de' ? 'Während Diktat' : 'During dictation',
+                            ],
+                            ['stay_muted', lang === 'de' ? 'Stumm bleiben' : 'Stay muted'],
+                          ] as const
+                        ).map(([modeKey, label]) => (
+                          <button
+                            key={modeKey}
+                            type="button"
+                            id={`vt-meeting-mute-${modeKey}`}
+                            role="radio"
+                            aria-checked={currentMeetingMute === modeKey}
+                            className={`segmented-pill-btn ${currentMeetingMute === modeKey ? 'active' : ''}`}
+                            onClick={() =>
+                              void saveAiPatch({ voice_typing_meeting_mute: modeKey })
+                            }
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <strong style={{ fontSize: 12.6 }}>
                         {lang === 'de' ? 'Auslöse-Taste / Tastenkürzel (Standard-Diktat)' : 'Trigger Key / Shortcut (Standard Dictation)'}
@@ -2436,7 +2644,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           ? 'Nur Wörterbuch'
                           : currentPolishMode === 'local_ollama'
                             ? `Lokal (${aiForm.voice_typing_ollama_model || 'qwen3:4b'})`
-                            : 'KI-Router'}
+                            : vtModelOverride
+                              ? `KI-Router (${vtModelOverride})`
+                              : 'KI-Router'}
                       </span>
                     </h2>
 
@@ -2521,62 +2731,179 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     {currentPolishMode === 'router' && (
                       <div
-                        id="vt-reasoning-effort-picker"
+                        id="vt-llm-override-section"
                         style={{
                           display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
+                          flexDirection: 'column',
                           gap: 10,
-                          flexWrap: 'wrap',
+                          paddingTop: 8,
+                          borderTop: '1px solid var(--border-subtle)',
                         }}
                       >
-                        <div>
-                          <strong style={{ fontSize: 12.5 }}>
-                            {lang === 'de'
-                              ? 'Thinking-Effort (Diktat-Feinschliff)'
-                              : 'Thinking Effort (Dictation Polish)'}
-                          </strong>
-                          <div className="mono-ts" style={{ marginTop: 2 }}>
-                            {lang === 'de'
-                              ? 'Für Abo-CLIs (ChatGPT/Codex, Claude, Antigravity). „Low“ hält Diktate schnell, selbst wenn im Terminal ein höheres Level aktiv ist.'
-                              : 'For subscription CLIs (ChatGPT/Codex, Claude, Antigravity). “Low” keeps dictation fast even if your terminal uses a higher level.'}
+                        <div className="settings-field-grid">
+                          <label className="settings-field-label">
+                            <span>
+                              {lang === 'de'
+                                ? 'Diktat-Feinschliff Provider (unabhängig vom Chat)'
+                                : 'Dictation Polish Provider (independent of Chat)'}
+                            </span>
+                            <select
+                              id="vt-llm-provider-select"
+                              className="select-field"
+                              value={vtProviderOverride}
+                              onChange={(e) => void handleVtProviderChange(e.target.value)}
+                            >
+                              <option value="">
+                                {lang === 'de'
+                                  ? `Wie Haupt-LLM (${aiForm.llm_provider})`
+                                  : `Same as Main LLM (${aiForm.llm_provider})`}
+                              </option>
+                              <optgroup label={lang === 'de' ? 'Abo-Modelle (CLI)' : 'Subscriptions (CLI)'}>
+                                <option value="claude_cli">Claude Abo (claude CLI)</option>
+                                <option value="codex_cli">ChatGPT / Codex Abo (codex CLI)</option>
+                                <option value="antigravity_cli">Antigravity Abo (agy CLI)</option>
+                              </optgroup>
+                              <optgroup label={lang === 'de' ? 'API-Provider' : 'API Providers'}>
+                                <option value="openrouter">OpenRouter</option>
+                                <option value="primalabs">PrimaLabs (Zero Data Retention)</option>
+                                <option value="anthropic">Anthropic Claude (API)</option>
+                                <option value="openai">OpenAI (API)</option>
+                                <option value="gemini">Google Gemini (API)</option>
+                              </optgroup>
+                              <optgroup label={lang === 'de' ? 'Lokal & Auto' : 'Local & Auto'}>
+                                <option value="local_ollama">Lokal via Ollama</option>
+                                <option value="hybrid_auto">Automatisch (Hybrid)</option>
+                              </optgroup>
+                            </select>
+                          </label>
+
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <label
+                                htmlFor="vt-llm-model-input"
+                                style={{ fontSize: 12.5, fontWeight: 600 }}
+                              >
+                                {lang === 'de' ? 'Diktat-Feinschliff Modell' : 'Dictation Polish Model'}
+                              </label>
+                              {vtFetchingModels && (
+                                <span className="mono-ts">{lang === 'de' ? 'Lädt…' : 'Loading…'}</span>
+                              )}
+                            </div>
+                            <ModelCombobox
+                              id="vt-llm-model-input"
+                              value={vtModelOverride || aiForm.llm_model}
+                              options={vtModelSuggestions}
+                              loading={vtFetchingModels}
+                              placeholder={
+                                lang === 'de'
+                                  ? 'Schnelles Modell wählen…'
+                                  : 'Choose a fast model…'
+                              }
+                              emptyLabel={
+                                lang === 'de'
+                                  ? 'Kein passendes Modell gefunden'
+                                  : 'No matching model found'
+                              }
+                              refreshLabel={lang === 'de' ? 'Aktualisieren' : 'Refresh'}
+                              onChange={(nextModel) => {
+                                setAiForm((prev) => ({
+                                  ...prev,
+                                  voice_typing_llm_provider:
+                                    vtProviderOverride || vtEffectiveProvider,
+                                  voice_typing_llm_model: nextModel,
+                                }));
+                                if (nextModel.trim()) {
+                                  void saveAiPatch({
+                                    voice_typing_llm_provider:
+                                      vtProviderOverride || vtEffectiveProvider,
+                                    voice_typing_llm_model: nextModel.trim(),
+                                  });
+                                }
+                              }}
+                              onRefresh={async () => {
+                                setVtFetchingModels(true);
+                                try {
+                                  const list = await onFetchProviderModels(vtEffectiveProvider);
+                                  setVtFetchedModels(list);
+                                  setVtFetchedForProvider(vtEffectiveProvider);
+                                } finally {
+                                  setVtFetchingModels(false);
+                                }
+                              }}
+                            />
                           </div>
                         </div>
+
+                        <div className="mono-ts">
+                          {lang === 'de'
+                            ? 'Tipp: Das Chat-Modell kannst du jederzeit direkt im Chat-Fenster (⌘K oder Hover) unabhängig vom Diktat umstellen.'
+                            : 'Tip: You can switch the Chat model independently right inside the Chat bar (⌘K or Hover) anytime.'}
+                        </div>
+
                         <div
-                          className="segmented-pill-group"
-                          role="radiogroup"
-                          aria-label={
-                            lang === 'de'
-                              ? 'Thinking-Effort für Diktat-Feinschliff'
-                              : 'Thinking effort for dictation polish'
-                          }
+                          id="vt-reasoning-effort-picker"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                            flexWrap: 'wrap',
+                          }}
                         >
-                          {(
-                            [
-                              ['default', lang === 'de' ? 'CLI-Standard' : 'CLI Default'],
-                              ['low', lang === 'de' ? 'Low (schnell)' : 'Low (fast)'],
-                              ['medium', 'Medium'],
-                              ['high', 'High'],
-                            ] as const
-                          ).map(([levelKey, label]) => {
-                            const currentEffort = aiForm.voice_typing_reasoning_effort || 'low';
-                            const active = currentEffort === levelKey;
-                            return (
-                              <button
-                                key={levelKey}
-                                type="button"
-                                id={`vt-effort-${levelKey}`}
-                                role="radio"
-                                aria-checked={active}
-                                className={`segmented-pill-btn ${active ? 'active' : ''}`}
-                                onClick={() =>
-                                  void saveAiPatch({ voice_typing_reasoning_effort: levelKey })
-                                }
-                              >
-                                {label}
-                              </button>
-                            );
-                          })}
+                          <div>
+                            <strong style={{ fontSize: 12.5 }}>
+                              {lang === 'de'
+                                ? 'Thinking-Effort (Diktat-Feinschliff)'
+                                : 'Thinking Effort (Dictation Polish)'}
+                            </strong>
+                            <div className="mono-ts" style={{ marginTop: 2 }}>
+                              {lang === 'de'
+                                ? 'Für Abo-CLIs (ChatGPT/Codex, Claude, Antigravity). „Low“ hält Diktate schnell, selbst wenn im Terminal ein höheres Level aktiv ist.'
+                                : 'For subscription CLIs (ChatGPT/Codex, Claude, Antigravity). “Low” keeps dictation fast even if your terminal uses a higher level.'}
+                            </div>
+                          </div>
+                          <div
+                            className="segmented-pill-group"
+                            role="radiogroup"
+                            aria-label={
+                              lang === 'de'
+                                ? 'Thinking-Effort für Diktat-Feinschliff'
+                                : 'Thinking effort for dictation polish'
+                            }
+                          >
+                            {(
+                              [
+                                ['default', lang === 'de' ? 'CLI-Standard' : 'CLI Default'],
+                                ['low', lang === 'de' ? 'Low (schnell)' : 'Low (fast)'],
+                                ['medium', 'Medium'],
+                                ['high', 'High'],
+                              ] as const
+                            ).map(([levelKey, label]) => {
+                              const currentEffort = aiForm.voice_typing_reasoning_effort || 'low';
+                              const active = currentEffort === levelKey;
+                              return (
+                                <button
+                                  key={levelKey}
+                                  type="button"
+                                  id={`vt-effort-${levelKey}`}
+                                  role="radio"
+                                  aria-checked={active}
+                                  className={`segmented-pill-btn ${active ? 'active' : ''}`}
+                                  onClick={() =>
+                                    void saveAiPatch({ voice_typing_reasoning_effort: levelKey })
+                                  }
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
                       </div>
                     )}

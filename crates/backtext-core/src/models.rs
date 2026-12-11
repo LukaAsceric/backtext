@@ -849,6 +849,10 @@ pub struct AiProviderSettings {
     pub llm_model: String,
     #[serde(default = "default_llm_reasoning_effort")]
     pub llm_reasoning_effort: String,
+    #[serde(default)]
+    pub chat_llm_provider: String,
+    #[serde(default)]
+    pub chat_llm_model: String,
     #[serde(default = "default_embedding_provider")]
     pub embedding_provider: String,
     #[serde(default = "default_embedding_model")]
@@ -866,10 +870,18 @@ pub struct AiProviderSettings {
     pub voice_typing_trigger_mode: String,
     #[serde(default = "default_voice_typing_hud_detail")]
     pub voice_typing_hud_detail: String,
+    #[serde(default = "default_voice_typing_media_behavior")]
+    pub voice_typing_media_behavior: String,
+    #[serde(default = "default_voice_typing_meeting_mute")]
+    pub voice_typing_meeting_mute: String,
     #[serde(default = "default_voice_typing_polish")]
     pub voice_typing_ai_polish: bool,
     #[serde(default = "default_voice_typing_polish_mode")]
     pub voice_typing_polish_mode: String,
+    #[serde(default)]
+    pub voice_typing_llm_provider: String,
+    #[serde(default)]
+    pub voice_typing_llm_model: String,
     #[serde(default = "default_voice_typing_reasoning_effort")]
     pub voice_typing_reasoning_effort: String,
     #[serde(default = "default_voice_typing_ollama_model")]
@@ -950,6 +962,14 @@ fn default_voice_typing_hud_detail() -> String {
     "minimal".to_string()
 }
 
+fn default_voice_typing_media_behavior() -> String {
+    "duck".to_string()
+}
+
+fn default_voice_typing_meeting_mute() -> String {
+    "during_dictation".to_string()
+}
+
 fn default_voice_typing_polish() -> bool {
     true
 }
@@ -990,6 +1010,8 @@ impl Default for AiProviderSettings {
             llm_provider: "hybrid_auto".to_string(),
             llm_model: "claude-sonnet-4-20250514".to_string(),
             llm_reasoning_effort: default_llm_reasoning_effort(),
+            chat_llm_provider: String::new(),
+            chat_llm_model: String::new(),
             embedding_provider: default_embedding_provider(),
             embedding_model: default_embedding_model(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
@@ -999,8 +1021,12 @@ impl Default for AiProviderSettings {
             voice_typing_context_shortcut: default_voice_typing_context_shortcut(),
             voice_typing_trigger_mode: default_voice_typing_trigger_mode(),
             voice_typing_hud_detail: default_voice_typing_hud_detail(),
+            voice_typing_media_behavior: default_voice_typing_media_behavior(),
+            voice_typing_meeting_mute: default_voice_typing_meeting_mute(),
             voice_typing_ai_polish: default_voice_typing_polish(),
             voice_typing_polish_mode: default_voice_typing_polish_mode(),
+            voice_typing_llm_provider: String::new(),
+            voice_typing_llm_model: String::new(),
             voice_typing_reasoning_effort: default_voice_typing_reasoning_effort(),
             voice_typing_ollama_model: default_voice_typing_ollama_model(),
             voice_typing_polish_style: default_voice_typing_polish_style(),

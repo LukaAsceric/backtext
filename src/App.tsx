@@ -575,6 +575,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         busy={busy}
         onClose={() => {}}
         onExecute={handleRunGlobalChat}
+        aiSettings={data.ai_settings}
+        ollamaModels={data.ollama_models}
+        onSaveAiSettings={async (settings) => {
+          const saved = await callRpc('save_ai_settings', { settings });
+          setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
+        }}
+        onFetchProviderModels={(provider) => callRpc('list_provider_models', { provider })}
       />
     );
   }
@@ -1588,6 +1595,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         busy={busy}
         onExecuteChat={handleRunUnifiedChat}
         onSearchMemory={(query) => callRpc('search_memory', { query })}
+        aiSettings={data.ai_settings}
+        ollamaModels={data.ollama_models}
+        onSaveAiSettings={async (settings) => {
+          const saved = await callRpc('save_ai_settings', { settings });
+          setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
+        }}
+        onFetchProviderModels={(provider) => callRpc('list_provider_models', { provider })}
       />
 
       {/* In-window Hover Overlay Modal (for Web Preview & In-Window ⌥ Space) */}
@@ -1601,6 +1615,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         busy={busy}
         onClose={() => setHoverOpen(false)}
         onExecute={handleRunGlobalChat}
+        aiSettings={data.ai_settings}
+        ollamaModels={data.ollama_models}
+        onSaveAiSettings={async (settings) => {
+          const saved = await callRpc('save_ai_settings', { settings });
+          setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
+        }}
+        onFetchProviderModels={(provider) => callRpc('list_provider_models', { provider })}
       />
 
       {/* Granola Export Importer Modal (CSV, JSON / cache-v3.json, Markdown, ZIP) */}
