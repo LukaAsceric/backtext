@@ -2,6 +2,12 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.3 — Neue 4er-Standard-Templates (Radial-Kreuz), dynamische Codex-CLI-Modelle & getrennter Thinking-Effort
+
+- **Neues 4er-Standard-Template-Set für Diktat & Radialmenü (12 / 3 / 6 / 9 Uhr):** **Klar** (Standard-Stil, `Sparkles`), **Professionell** (neues `Briefcase`-Icon, geschäftsmäßig ohne dazugedichtete Anrede), **Stichpunkte** (`List`) und **Englisch** (`Globe`, übersetzt & glättet direkt in idiomatisches Englisch inkl. sauberem Sprach-Override im System-Prompt). Unmodifizierte v1.9.0–v1.9.2-Defaults werden automatisch auf das neue 4er-Set aktualisiert; eigene oder bearbeitete Templates bleiben unangetastet.
+- **Dynamische Modellabfrage für ChatGPT / Codex Abo-CLI:** `codex_cli` fragt verfügbare Modelle jetzt live über `codex debug models` ab (mit Offline-Fallback auf `~/.codex/models_cache.json`, `codex debug models --bundled`, `~/.codex/config.toml` und aktuellem `gpt-6.2-*` / `gpt-6.1-*` / `gpt-6-luna` Lineup), pinnt `default` ganz oben und unterstützt GPT-6.x-Slugs im Routing.
+- **Getrennte Thinking-Effort-Auswahl für Abo-CLIs (ChatGPT/Codex, Claude & Antigravity):** Neuer 4-stufiger Regler (`CLI-Standard`, `Low`, `Medium`, `High`) getrennt für **Meetings & Chat** (Standard: `CLI-Standard`) und **Diktat-Feinschliff** (Standard: `Low` für schnelle Diktate, selbst wenn im Terminal `xhigh`/`max` aktiv ist) — inkl. `CLAUDE_CODE_EFFORT_LEVEL`-Bereinigung bei expliziter Wahl und automatischem Fallback-Retry für ältere CLI-Versionen.
+
 ## v1.9.2 — Sofortiges Live-Hover-Highlighting im Radialmenü (60-fps Hintergrund-Tracking)
 
 - **60-fps Cursor-Tracking im nicht-aktivierenden macOS-HUD:** Da macOS AppKit / `WKWebView` im Hintergrund keine `mouseMoved:`-Events zustellt, streamt `backtext-desktop` bei geöffnetem Radialmenü jetzt die globale Cursor-Position mit 60 fps direkt an das HUD (`backtext://radial-pointer`) — ganz ohne Fokusklau und auch über den Außenrand des Rings hinaus.

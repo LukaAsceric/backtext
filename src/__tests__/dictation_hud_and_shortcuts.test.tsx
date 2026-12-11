@@ -99,7 +99,7 @@ const BASE_AI_SETTINGS: AiProviderSettings = {
   voice_typing_hud_detail: 'minimal',
   voice_typing_ai_polish: true,
   voice_typing_polish_mode: 'router',
-  voice_typing_polish_style: 'minimal',
+  voice_typing_polish_style: 'clean',
   voice_typing_templates: [...DEFAULT_DICTATION_POLISH_TEMPLATES],
   openai_api_key_set: false,
   anthropic_api_key_set: true,
@@ -148,12 +148,19 @@ async function flushMicrotasks(): Promise<void> {
   });
 }
 
-function setFieldValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+function setFieldValue(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  value: string,
+): void {
   const proto =
-    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    el instanceof HTMLSelectElement
+      ? HTMLSelectElement.prototype
+      : el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
   setter?.call(el, value);
-  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
 }
 
 beforeEach(() => {
@@ -393,14 +400,14 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
       toJSON: () => ({}),
     });
 
-    // Move pointer into top slice (12 o'clock -> index 0 -> 'minimal')
+    // Move pointer into top slice (12 o'clock -> index 0 -> 'clean')
     await act(async () => {
       svg!.dispatchEvent(
         new MouseEvent('pointermove', { bubbles: true, clientX: 170, clientY: 60 }),
       );
     });
     expect(callRpcMock).toHaveBeenCalledWith('set_dictation_session_template', {
-      templateId: 'minimal',
+      templateId: 'clean',
     });
 
     // Move pointer back into Center Hub -> resets to null (pure transcription)
@@ -419,15 +426,21 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
 
   it('cycles selection via scroll wheel when all templates fit on a single page (<= 6)', async () => {
     expect(MAX_RADIAL_SLICES).toBe(6);
+    expect(DEFAULT_DICTATION_POLISH_TEMPLATES.map((t) => t.id)).toEqual([
+      'clean',
+      'professional',
+      'bullets',
+      'english',
+    ]);
     expect(
       getNextWheelSelectionId(null, DEFAULT_DICTATION_POLISH_TEMPLATES, 1),
-    ).toBe('minimal');
+    ).toBe('clean');
     expect(
-      getNextWheelSelectionId('bullets', DEFAULT_DICTATION_POLISH_TEMPLATES, 1),
+      getNextWheelSelectionId('english', DEFAULT_DICTATION_POLISH_TEMPLATES, 1),
     ).toBeNull();
     expect(
       getNextWheelSelectionId(null, DEFAULT_DICTATION_POLISH_TEMPLATES, -1),
-    ).toBe('bullets');
+    ).toBe('english');
     expect(describeRoundedArcPath(170, 170, 57, 132, -0.5, 0.5, 12)).toContain('Q ');
 
     callRpcMock.mockImplementation(async (method: string) => {
@@ -459,18 +472,7 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
     expect(radial.getAttribute('data-total-pages')).toBe('1');
     expect(container.querySelector('#hud-radial-pager')).toBeNull();
 
-    // Scroll down once -> selects 'minimal' with source='wheel'
-    await act(async () => {
-      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 }));
-    });
-    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
-      templateId: 'minimal',
-      source: 'wheel',
-    });
-    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Minimal');
-
-    // Advance past wheel cooldown and scroll down again -> selects 'clean'
-    fakeNow += 250;
+    // Scroll down once -> selects 'clean' with source='wheel'
     await act(async () => {
       radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 }));
     });
@@ -480,7 +482,18 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
     });
     expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Klar');
 
-    // Scroll back up twice -> returns to 'minimal', then Center (null = 'Rohtext')
+    // Advance past wheel cooldown and scroll down again -> selects 'professional'
+    fakeNow += 250;
+    await act(async () => {
+      radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 }));
+    });
+    expect(callRpcMock).toHaveBeenLastCalledWith('set_dictation_session_template', {
+      templateId: 'professional',
+      source: 'wheel',
+    });
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Professionell');
+
+    // Scroll back up twice -> returns to 'clean', then Center (null = 'Rohtext')
     fakeNow += 250;
     await act(async () => {
       radial.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -60 }));
@@ -623,31 +636,46 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
     await flushMicrotasks();
 
     expect(pointerHandler).not.toBeNull();
-    const minimalSlice = container.querySelector<SVGGElement>('#hud-radial-slice-minimal')!;
     const cleanSlice = container.querySelector<SVGGElement>('#hud-radial-slice-clean')!;
-    expect(minimalSlice.classList.contains('hovered')).toBe(false);
+    const profSlice = container.querySelector<SVGGElement>('#hud-radial-slice-professional')!;
+    const bulletsSlice = container.querySelector<SVGGElement>('#hud-radial-slice-bullets')!;
+    const englishSlice = container.querySelector<SVGGElement>('#hud-radial-slice-english')!;
+    expect(cleanSlice.classList.contains('hovered')).toBe(false);
 
-    // Emit native OS cursor delta pointing up (12 o'clock -> 'minimal') without any click or DOM pointermove
+    // Emit native OS cursor delta pointing up (12 o'clock -> 'clean') without any click or DOM pointermove
     act(() => {
       pointerHandler?.({ dx: 0, dy: -95 });
     });
-    expect(minimalSlice.classList.contains('hovered')).toBe(true);
-    expect(cleanSlice.classList.contains('hovered')).toBe(false);
-    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Minimal');
-
-    // Sweep cursor to bottom-right (~4 o'clock -> 'clean')
-    act(() => {
-      pointerHandler?.({ dx: 82, dy: 48 });
-    });
-    expect(minimalSlice.classList.contains('hovered')).toBe(false);
     expect(cleanSlice.classList.contains('hovered')).toBe(true);
+    expect(profSlice.classList.contains('hovered')).toBe(false);
     expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Klar');
+
+    // Sweep cursor right (3 o'clock -> 'professional')
+    act(() => {
+      pointerHandler?.({ dx: 95, dy: 0 });
+    });
+    expect(cleanSlice.classList.contains('hovered')).toBe(false);
+    expect(profSlice.classList.contains('hovered')).toBe(true);
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Professionell');
+
+    // Sweep cursor down (6 o'clock -> 'bullets') & left (9 o'clock -> 'english')
+    act(() => {
+      pointerHandler?.({ dx: 0, dy: 95 });
+    });
+    expect(bulletsSlice.classList.contains('hovered')).toBe(true);
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Stichpunkte');
+
+    act(() => {
+      pointerHandler?.({ dx: -95, dy: 0 });
+    });
+    expect(englishSlice.classList.contains('hovered')).toBe(true);
+    expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Englisch');
 
     // Return cursor to Center Hub -> clears slice hover and restores 'Rohtext'
     act(() => {
       pointerHandler?.({ dx: 0, dy: 0 });
     });
-    expect(cleanSlice.classList.contains('hovered')).toBe(false);
+    expect(englishSlice.classList.contains('hovered')).toBe(false);
     expect(container.querySelector('#hud-dictation-status')?.textContent).toBe('Rohtext');
 
     act(() => root.unmount());
@@ -890,12 +918,22 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     });
     expect(onSetVoiceTypingContextShortcut).toHaveBeenCalledWith('');
 
-    // 3. Switch to AI Polish sub-tab and verify full multi-template CRUD (Add, Edit, Delete, Reset)
+    // 3. Switch to AI Polish sub-tab and verify Dictation Thinking-Effort picker + multi-template CRUD
     const polishTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish');
     act(() => {
       polishTabBtn?.click();
     });
     expect(container.querySelector('#vt-polish-templates-section')).not.toBeNull();
+    expect(container.querySelector('#vt-reasoning-effort-picker')).not.toBeNull();
+    const vtEffortMedBtn = container.querySelector<HTMLButtonElement>('#vt-effort-medium');
+    await act(async () => {
+      vtEffortMedBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice_typing_reasoning_effort: 'medium',
+      }),
+    );
 
     // Create a new template
     const addTplBtn = container.querySelector<HTMLButtonElement>('#add-vt-template-btn');
@@ -962,7 +1000,7 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     const lastAfterDelete = onSaveAiSettings.mock.calls.at(-1)?.[0] as AiProviderSettings;
     expect(lastAfterDelete.voice_typing_templates?.some((t) => t.id === 'bullets')).toBe(false);
 
-    // Reset back to default templates (Minimal, Klar, Stichpunkte)
+    // Reset back to default templates (Klar, Professionell, Stichpunkte, Englisch)
     const resetBtn = container.querySelector<HTMLButtonElement>('#reset-vt-templates-btn');
     await act(async () => {
       resetBtn?.click();
@@ -970,6 +1008,32 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     expect(onSaveAiSettings).toHaveBeenLastCalledWith(
       expect.objectContaining({
         voice_typing_templates: DEFAULT_DICTATION_POLISH_TEMPLATES,
+      }),
+    );
+
+    // 4. Switch to AI tab: Thinking-Effort picker is hidden for pure API provider, appears for codex_cli
+    const aiTabBtn = container.querySelector<HTMLButtonElement>('#settings-tab-ai');
+    await act(async () => {
+      aiTabBtn?.click();
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('#llm-reasoning-effort-picker')).toBeNull();
+
+    const providerSelect = container.querySelector<HTMLSelectElement>('#llm-provider-select');
+    expect(providerSelect).not.toBeNull();
+    await act(async () => {
+      setFieldValue(providerSelect!, 'codex_cli');
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector('#llm-reasoning-effort-picker')).not.toBeNull();
+    const llmEffortHighBtn = container.querySelector<HTMLButtonElement>('#llm-effort-high');
+    await act(async () => {
+      llmEffortHighBtn?.click();
+    });
+    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        llm_reasoning_effort: 'high',
       }),
     );
 

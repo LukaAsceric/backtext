@@ -179,6 +179,204 @@ pub async fn list_antigravity_cli_models() -> Vec<String> {
     ]
 }
 
+fn codex_home_dir() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("CODEX_HOME") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::PathBuf::from(h).join(".codex"))
+}
+
+/// Parses Codex CLI model catalog JSON (from `codex debug models` or `$CODEX_HOME/models_cache.json`),
+/// keeping picker-visible entries sorted by ascending `priority` and pinning `"default"` first.
+pub fn parse_codex_models_json(val: &serde_json::Value) -> Vec<String> {
+    let Some(items) = val
+        .get("models")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+    else {
+        return Vec::new();
+    };
+
+    // `(priority_bucket, priority_val, original_index, slug)`
+    // bucket 0: non-negative priorities sorted ascending; bucket 1: missing priority; bucket 2: negative priority
+    let mut ranked: Vec<(u8, i64, usize, String)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(slug_raw) = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let slug = slug_raw.trim();
+        if slug.is_empty() || slug == "default" || slug == "codex-auto-review" {
+            continue;
+        }
+        if item.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(vis) = item.get("visibility").and_then(|v| v.as_str()) {
+            if !vis.eq_ignore_ascii_case("list") {
+                continue;
+            }
+        }
+        let (bucket, prio) = match item.get("priority").and_then(|v| v.as_i64()) {
+            Some(p) if p >= 0 => (0, p),
+            None => (1, 0),
+            Some(p) => (2, p),
+        };
+        ranked.push((bucket, prio, idx, slug.to_string()));
+    }
+
+    if ranked.is_empty() {
+        return Vec::new();
+    }
+
+    ranked.sort_by_key(|a| (a.0, a.1, a.2));
+
+    let mut out = vec!["default".to_string()];
+    for (_, _, _, slug) in ranked {
+        if !out.iter().any(|s| s == &slug) {
+            out.push(slug);
+        }
+    }
+    out
+}
+
+/// Extracts a top-level `model = "..."` pin from `$CODEX_HOME/config.toml` (ignoring table sections and comments).
+pub fn parse_codex_config_toml_model(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            // Only inspect top-level keys before the first TOML section header
+            break;
+        }
+        let Some((key, rest)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "model" {
+            continue;
+        }
+        let val_part = rest.trim();
+        let extracted = if let Some(after_dq) = val_part.strip_prefix('"') {
+            after_dq.split('"').next()
+        } else if let Some(after_sq) = val_part.strip_prefix('\'') {
+            after_sq.split('\'').next()
+        } else {
+            val_part.split('#').next().map(str::trim)
+        };
+        if let Some(m) = extracted.map(str::trim) {
+            if !m.is_empty() && m != "default" {
+                return Some(m.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_codex_json_output(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Some(val);
+    }
+    // Tolerate leading diagnostic/warning lines emitted before the JSON object
+    let start = trimmed.find('{')?;
+    serde_json::from_str::<serde_json::Value>(&trimmed[start..]).ok()
+}
+
+/// Queries live models from the locally installed Codex CLI (`codex debug models`),
+/// falling back to `$CODEX_HOME/models_cache.json`, `codex debug models --bundled`,
+/// and finally the current official Codex model lineup (always pinning `"default"` first).
+pub async fn list_codex_cli_models() -> Vec<String> {
+    let bin_path = detect_subscription_cli_path("codex");
+    let mut discovered: Vec<String> = Vec::new();
+
+    // 1. Live catalog from `codex debug models` (tracks signed-in ChatGPT account availability)
+    if let Some(ref bin) = bin_path {
+        let fut = tokio::process::Command::new(bin)
+            .env("PATH", augmented_cli_path_env())
+            .env("NO_COLOR", "1")
+            .args(["debug", "models"])
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Some(val) = parse_codex_json_output(&stdout) {
+                    discovered = parse_codex_models_json(&val);
+                }
+            }
+        }
+    }
+
+    // 2. Local Codex cache `$CODEX_HOME/models_cache.json` (instant & offline-safe)
+    if discovered.is_empty() {
+        if let Some(cache_path) = codex_home_dir().map(|d| d.join("models_cache.json")) {
+            if let Ok(raw) = tokio::fs::read_to_string(&cache_path).await {
+                if let Some(val) = parse_codex_json_output(&raw) {
+                    discovered = parse_codex_models_json(&val);
+                }
+            }
+        }
+    }
+
+    // 3. Offline bundled catalog compiled into the installed `codex` binary
+    if discovered.is_empty() {
+        if let Some(ref bin) = bin_path {
+            let fut = tokio::process::Command::new(bin)
+                .env("PATH", augmented_cli_path_env())
+                .env("NO_COLOR", "1")
+                .args(["debug", "models", "--bundled"])
+                .output();
+            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), fut).await {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(val) = parse_codex_json_output(&stdout) {
+                        discovered = parse_codex_models_json(&val);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Current official fallback lineup when Codex is not installed or catalog unavailable
+    if discovered.is_empty() {
+        discovered = vec![
+            "default".to_string(),
+            "gpt-6.2-sol".to_string(),
+            "gpt-6.2-astra".to_string(),
+            "gpt-6.1-sol".to_string(),
+            "gpt-6.1-terra".to_string(),
+            "gpt-6-luna".to_string(),
+        ];
+    }
+
+    // 5. Ensure any model explicitly pinned in `$CODEX_HOME/config.toml` is selectable
+    if let Some(cfg_path) = codex_home_dir().map(|d| d.join("config.toml")) {
+        if let Ok(raw) = tokio::fs::read_to_string(&cfg_path).await {
+            if let Some(pinned) = parse_codex_config_toml_model(&raw) {
+                if !discovered.iter().any(|s| s == &pinned) {
+                    let insert_at =
+                        usize::from(discovered.first().map(String::as_str) == Some("default"));
+                    discovered.insert(insert_at, pinned);
+                }
+            }
+        }
+    }
+
+    discovered
+}
+
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
         "anthropic" => "claude-sonnet-4-20250514",
@@ -187,7 +385,7 @@ pub fn default_model_for_provider(provider: &str) -> &'static str {
         "openrouter" => "anthropic/claude-sonnet-4",
         "primalabs" => "primalabs-ai/DeepSeek-V4.1-Flash-1017",
         "claude_cli" => "sonnet",
-        "codex_cli" => "gpt-5.3-codex",
+        "codex_cli" => "default",
         "antigravity_cli" | "gemini_cli" => "default",
         "local_ollama" | "ollama" => "qwen3:8b",
         _ => "claude-sonnet-4-20250514",
@@ -519,20 +717,16 @@ pub async fn list_provider_models(
             Vec::new()
         }
         "claude_cli" => vec![
+            "default".to_string(),
             "sonnet".to_string(),
             "opus".to_string(),
             "haiku".to_string(),
-            "claude-sonnet-4-5".to_string(),
-            "claude-opus-4-1".to_string(),
-            "claude-haiku-4-5".to_string(),
+            "fable".to_string(),
+            "claude-sonnet-5-5".to_string(),
+            "claude-opus-5-5".to_string(),
+            "claude-haiku-5-5".to_string(),
         ],
-        "codex_cli" => vec![
-            "gpt-5.3-codex".to_string(),
-            "gpt-5.2-codex".to_string(),
-            "gpt-5.1-codex-mini".to_string(),
-            "gpt-5".to_string(),
-            "o4-mini".to_string(),
-        ],
+        "codex_cli" => list_codex_cli_models().await,
         "antigravity_cli" | "gemini_cli" => list_antigravity_cli_models().await,
         _ => {
             // `hybrid_auto`: aggregate ONLY from providers that actually have configured API keys, detected CLIs, or local Ollama
@@ -695,13 +889,19 @@ fn select_model_for_provider<'a>(provider: &str, settings: &'a AiProviderSetting
         "primalabs" if configured.starts_with("primalabs-ai/") => configured,
         "claude_cli"
             if configured.starts_with("claude")
-                || matches!(configured, "sonnet" | "opus" | "haiku") =>
+                || matches!(
+                    configured,
+                    "default" | "sonnet" | "opus" | "haiku" | "fable"
+                ) =>
         {
             configured
         }
         "codex_cli"
-            if configured.contains("codex")
+            if configured == "default"
+                || configured.contains("codex")
+                || configured.starts_with("gpt-6")
                 || configured.starts_with("gpt-5")
+                || configured.starts_with("o3")
                 || configured.starts_with("o4") =>
         {
             configured
@@ -1050,10 +1250,12 @@ pub async fn stream_completion_with_image(
                 match detect_subscription_cli_path(bin) {
                     Some(bin_path) => {
                         let model = select_model_for_provider(provider, settings);
+                        let effort = normalize_cli_reasoning_effort(&settings.llm_reasoning_effort);
                         match stream_subscription_cli(
                             provider,
                             &bin_path,
                             model,
+                            effort,
                             system_prompt,
                             user_prompt,
                             stream_ctx,
@@ -1419,21 +1621,107 @@ async fn stream_ollama(
     Ok(full)
 }
 
-async fn stream_subscription_cli(
+/// Normalizes a configured CLI Thinking/Reasoning Effort value (`"low"` | `"medium"` | `"high"`),
+/// returning `None` for `"default"` or any unrecognized value so the CLI falls back to its own default.
+pub fn normalize_cli_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
+}
+
+/// Builds the exact command-line arguments for `claude`, `codex`, and `agy` headless invocations,
+/// including optional model and Thinking/Reasoning Effort overrides.
+pub fn build_subscription_cli_args(
+    provider: &str,
+    model: &str,
+    effort: Option<&str>,
+    combined_prompt: &str,
+    codex_out_file: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let trimmed_model = model.trim();
+    let has_model = !trimmed_model.is_empty() && trimmed_model != "default";
+
+    match provider {
+        "claude_cli" => {
+            args.push("-p".into());
+            args.push("--output-format".into());
+            args.push("text".into());
+            if has_model {
+                args.push("--model".into());
+                args.push(trimmed_model.into());
+            }
+            if let Some(level) = effort {
+                args.push("--effort".into());
+                args.push(level.into());
+            }
+        }
+        "codex_cli" => {
+            args.push("exec".into());
+            args.push("--skip-git-repo-check".into());
+            args.push("--sandbox".into());
+            args.push("read-only".into());
+            args.push("--color".into());
+            args.push("never".into());
+            if let Some(out_path) = codex_out_file {
+                args.push("-o".into());
+                args.push(out_path.to_string_lossy().into_owned());
+            }
+            if has_model {
+                args.push("-m".into());
+                args.push(trimmed_model.into());
+            }
+            if let Some(level) = effort {
+                args.push("-c".into());
+                args.push(format!("model_reasoning_effort=\"{level}\""));
+            }
+            args.push("-".into());
+        }
+        _ => {
+            // antigravity_cli (`agy`)
+            args.push("-p".into());
+            args.push(combined_prompt.into());
+            args.push("--output-format".into());
+            args.push("text".into());
+            args.push("--disable-slash-commands".into());
+            args.push("--mode".into());
+            args.push("plan".into());
+            if has_model {
+                args.push("--model".into());
+                args.push(trimmed_model.into());
+            }
+            if let Some(level) = effort {
+                args.push("--effort".into());
+                args.push(level.into());
+            }
+        }
+    }
+    args
+}
+
+/// Returns true when a CLI failure looks like an older CLI binary or model rejecting the effort flag,
+/// signaling `stream_subscription_cli` to retry cleanly without the effort override.
+fn should_retry_cli_without_effort(err_msg: &str) -> bool {
+    let low = err_msg.to_ascii_lowercase();
+    low.contains("effort")
+        || low.contains("unexpected argument")
+        || low.contains("unknown flag")
+        || low.contains("unknown option")
+        || low.contains("unrecognized option")
+}
+
+async fn run_subscription_cli_once(
     provider: &str,
     bin_path: &std::path::Path,
     model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
+    effort: Option<&str>,
+    combined_prompt: &str,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let combined_prompt = if system_prompt.trim().is_empty() {
-        user_prompt.to_string()
-    } else {
-        format!("<system_instructions>\n{system_prompt}\n</system_instructions>\n\n{user_prompt}")
-    };
 
     let cli_workdir = if provider == "antigravity_cli" || provider == "codex_cli" {
         let dir =
@@ -1452,6 +1740,13 @@ async fn stream_subscription_cli(
     let mut cmd = tokio::process::Command::new(bin_path);
     cmd.env("PATH", augmented_cli_path_env());
     cmd.env("NO_COLOR", "1");
+    if provider == "claude_cli" {
+        cmd.env_remove("CLAUDECODE");
+        if effort.is_some() {
+            // Ensure shell-exported CLAUDE_CODE_EFFORT_LEVEL does not override explicit backtext effort
+            cmd.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
+        }
+    }
     if provider == "antigravity_cli" {
         // Passing prompt directly to `-p` with null stdin avoids macOS `agy -p -` stdin issues,
         // and running in an isolated 0700 workdir with `--mode plan` keeps headless calls strictly read-only.
@@ -1472,43 +1767,14 @@ async fn stream_subscription_cli(
         None
     };
 
-    match provider {
-        "claude_cli" => {
-            cmd.env_remove("CLAUDECODE");
-            cmd.arg("-p").arg("--output-format").arg("text");
-            if !model.trim().is_empty() && model != "default" {
-                cmd.arg("--model").arg(model.trim());
-            }
-        }
-        "codex_cli" => {
-            cmd.arg("exec")
-                .arg("--skip-git-repo-check")
-                .arg("--sandbox")
-                .arg("read-only")
-                .arg("--color")
-                .arg("never");
-            if let Some(ref out_path) = codex_out_file {
-                cmd.arg("-o").arg(out_path);
-            }
-            if !model.trim().is_empty() && model != "default" {
-                cmd.arg("-m").arg(model.trim());
-            }
-            cmd.arg("-");
-        }
-        _ => {
-            // antigravity_cli (`agy`)
-            cmd.arg("-p")
-                .arg(&combined_prompt)
-                .arg("--output-format")
-                .arg("text")
-                .arg("--disable-slash-commands")
-                .arg("--mode")
-                .arg("plan");
-            if !model.trim().is_empty() && model != "default" {
-                cmd.arg("--model").arg(model.trim());
-            }
-        }
-    }
+    let args = build_subscription_cli_args(
+        provider,
+        model,
+        effort,
+        combined_prompt,
+        codex_out_file.as_deref(),
+    );
+    cmd.args(&args);
 
     let mut child = cmd.spawn()?;
     if provider != "antigravity_cli" {
@@ -1582,6 +1848,50 @@ async fn stream_subscription_cli(
     match outcome {
         Ok(res) => res,
         Err(_) => bail!("Zeitüberschreitung nach 120 Sekunden."),
+    }
+}
+
+async fn stream_subscription_cli(
+    provider: &str,
+    bin_path: &std::path::Path,
+    model: &str,
+    effort: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> Result<String> {
+    let combined_prompt = if system_prompt.trim().is_empty() {
+        user_prompt.to_string()
+    } else {
+        format!("<system_instructions>\n{system_prompt}\n</system_instructions>\n\n{user_prompt}")
+    };
+
+    match run_subscription_cli_once(
+        provider,
+        bin_path,
+        model,
+        effort,
+        &combined_prompt,
+        stream_ctx,
+    )
+    .await
+    {
+        Ok(text) => Ok(text),
+        Err(err) if effort.is_some() && should_retry_cli_without_effort(&err.to_string()) => {
+            eprintln!(
+                "[backtext-ai] Subscription CLI {provider} ({model}) rejected effort={effort:?}; retrying with CLI default: {err}"
+            );
+            run_subscription_cli_once(
+                provider,
+                bin_path,
+                model,
+                None,
+                &combined_prompt,
+                stream_ctx,
+            )
+            .await
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1871,11 +2181,8 @@ mod tests {
         assert_eq!(select_model_for_provider("claude_cli", &cfg), "opus");
 
         cfg.llm_provider = "codex_cli".into();
-        cfg.llm_model = "gpt-5.3-codex".into();
-        assert_eq!(
-            select_model_for_provider("codex_cli", &cfg),
-            "gpt-5.3-codex"
-        );
+        cfg.llm_model = "gpt-6.2-sol".into();
+        assert_eq!(select_model_for_provider("codex_cli", &cfg), "gpt-6.2-sol");
 
         cfg.llm_provider = "antigravity_cli".into();
         cfg.llm_model = "gemini-3.8-flash-high".into();
@@ -1902,14 +2209,67 @@ mod tests {
             select_model_for_provider("openrouter", &cfg),
             "anthropic/claude-sonnet-4"
         );
-        assert_eq!(
-            select_model_for_provider("codex_cli", &cfg),
-            "gpt-5.3-codex"
-        );
+        assert_eq!(select_model_for_provider("codex_cli", &cfg), "default");
         assert_eq!(
             select_model_for_provider("antigravity_cli", &cfg),
             "default"
         );
+        cfg.llm_model = "gpt-6.2-astra".into();
+        assert_eq!(
+            select_model_for_provider("codex_cli", &cfg),
+            "gpt-6.2-astra"
+        );
+    }
+
+    #[test]
+    fn codex_models_json_parser_filters_hidden_sorts_by_priority_and_pins_default() {
+        let sample = serde_json::json!({
+            "client_version": "0.169.0",
+            "models": [
+                { "slug": "gpt-6-luna", "visibility": "list", "priority": 3 },
+                { "slug": "gpt-5.3-codex", "visibility": "hide", "priority": 10 },
+                { "slug": "codex-auto-review", "visibility": "list", "priority": -1 },
+                { "slug": "gpt-6.2-sol", "visibility": "list", "priority": 0 },
+                { "slug": "gpt-6.2-astra", "visibility": "list", "priority": 1 },
+                { "slug": "gpt-6.2-sol", "visibility": "list", "priority": 2 },
+                { "slug": "gpt-5.4", "visibility": "none", "priority": 9 },
+                { "slug": "hidden-preview", "hidden": true, "priority": 0 },
+                { "slug": "gpt-6.1-terra", "visibility": "list" }
+            ]
+        });
+        assert_eq!(
+            parse_codex_models_json(&sample),
+            vec![
+                "default",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6-luna",
+                "gpt-6.1-terra"
+            ]
+        );
+        assert!(parse_codex_models_json(&serde_json::json!({ "models": [] })).is_empty());
+    }
+
+    #[test]
+    fn codex_config_toml_parser_extracts_top_level_model_only() {
+        let cfg = "\
+# comment
+model = \"gpt-6.2-astra\" # inline comment
+model_reasoning_effort = \"medium\"
+
+[profiles.fast]
+model = \"gpt-6-luna\"
+";
+        assert_eq!(
+            parse_codex_config_toml_model(cfg).as_deref(),
+            Some("gpt-6.2-astra")
+        );
+
+        let section_only = "\
+[profiles.fast]
+model = \"gpt-6-luna\"
+";
+        assert_eq!(parse_codex_config_toml_model(section_only), None);
     }
 
     #[test]
@@ -1987,5 +2347,121 @@ mod tests {
         );
         assert!(!redacted.contains("AIzaSy"));
         assert!(!redacted.contains("sk-secret"));
+    }
+
+    #[test]
+    fn subscription_cli_args_apply_reasoning_effort_per_provider_and_omit_when_default() {
+        assert_eq!(normalize_cli_reasoning_effort("default"), None);
+        assert_eq!(normalize_cli_reasoning_effort(""), None);
+        assert_eq!(normalize_cli_reasoning_effort("low"), Some("low"));
+        assert_eq!(normalize_cli_reasoning_effort("MEDIUM"), Some("medium"));
+        assert_eq!(normalize_cli_reasoning_effort(" high "), Some("high"));
+        assert_eq!(normalize_cli_reasoning_effort("invalid"), None);
+
+        // Claude CLI: omits --effort for default, appends --effort <level> otherwise
+        let claude_default = build_subscription_cli_args("claude_cli", "sonnet", None, "hi", None);
+        assert_eq!(
+            claude_default,
+            vec!["-p", "--output-format", "text", "--model", "sonnet"]
+        );
+        let claude_low =
+            build_subscription_cli_args("claude_cli", "default", Some("low"), "hi", None);
+        assert_eq!(
+            claude_low,
+            vec!["-p", "--output-format", "text", "--effort", "low"]
+        );
+
+        // Codex CLI: omits -m when default, passes -c model_reasoning_effort="<level>" before "-"
+        let out_file = std::path::Path::new("/tmp/codex_out.txt");
+        let codex_default =
+            build_subscription_cli_args("codex_cli", "default", None, "hi", Some(out_file));
+        assert_eq!(
+            codex_default,
+            vec![
+                "exec",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--color",
+                "never",
+                "-o",
+                "/tmp/codex_out.txt",
+                "-"
+            ]
+        );
+        let codex_high = build_subscription_cli_args(
+            "codex_cli",
+            "gpt-6.2-sol",
+            Some("high"),
+            "hi",
+            Some(out_file),
+        );
+        assert_eq!(
+            codex_high,
+            vec![
+                "exec",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--color",
+                "never",
+                "-o",
+                "/tmp/codex_out.txt",
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-"
+            ]
+        );
+
+        // Antigravity CLI (`agy`): passes --effort <level> alongside --mode plan
+        let agy_default =
+            build_subscription_cli_args("antigravity_cli", "default", None, "prompt", None);
+        assert_eq!(
+            agy_default,
+            vec![
+                "-p",
+                "prompt",
+                "--output-format",
+                "text",
+                "--disable-slash-commands",
+                "--mode",
+                "plan"
+            ]
+        );
+        let agy_med = build_subscription_cli_args(
+            "antigravity_cli",
+            "gemini-4-neon",
+            Some("medium"),
+            "prompt",
+            None,
+        );
+        assert_eq!(
+            agy_med,
+            vec![
+                "-p",
+                "prompt",
+                "--output-format",
+                "text",
+                "--disable-slash-commands",
+                "--mode",
+                "plan",
+                "--model",
+                "gemini-4-neon",
+                "--effort",
+                "medium"
+            ]
+        );
+
+        assert!(should_retry_cli_without_effort(
+            "error: unknown option '--effort'"
+        ));
+        assert!(should_retry_cli_without_effort(
+            "unexpected argument '--effort' found"
+        ));
+        assert!(!should_retry_cli_without_effort(
+            "Authentication failed: please run codex login"
+        ));
     }
 }

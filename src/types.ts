@@ -447,6 +447,7 @@ export interface AiProviderSettings {
   stt_language?: 'profile' | 'de' | 'en' | 'auto' | string;
   llm_provider: string;
   llm_model: string;
+  llm_reasoning_effort?: 'default' | 'low' | 'medium' | 'high' | string;
   embedding_provider: string;
   embedding_model: string;
   ollama_url: string;
@@ -458,6 +459,7 @@ export interface AiProviderSettings {
   voice_typing_hud_detail?: 'minimal' | 'radial' | 'detailed' | string;
   voice_typing_ai_polish: boolean;
   voice_typing_polish_mode?: 'off' | 'local_ollama' | 'router' | string;
+  voice_typing_reasoning_effort?: 'default' | 'low' | 'medium' | 'high' | string;
   voice_typing_ollama_model?: string;
   voice_typing_polish_style?: string;
   voice_typing_custom_prompt?: string;

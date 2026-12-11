@@ -183,7 +183,7 @@ const SUBSCRIPTION_CLIS = [
     label: 'ChatGPT / Codex Abo',
     cli: 'codex',
     loginCmd: 'codex login',
-    defaultModel: 'gpt-5.3-codex',
+    defaultModel: 'default',
     telemetryField: 'codex_cli_detected' as const,
   },
   {
@@ -201,7 +201,7 @@ type KeyProviderId = (typeof KEY_PROVIDERS)[number]['id'];
 const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
   hybrid_auto: 'claude-sonnet-4-20250514',
   claude_cli: 'sonnet',
-  codex_cli: 'gpt-5.3-codex',
+  codex_cli: 'default',
   antigravity_cli: 'default',
   openrouter: 'anthropic/claude-sonnet-4',
   primalabs: 'primalabs-ai/DeepSeek-V4.1-Flash-1017',
@@ -212,8 +212,24 @@ const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
 };
 
 const PROVIDER_PRESET_MODELS: Record<string, string[]> = {
-  claude_cli: ['sonnet', 'opus', 'haiku', 'claude-sonnet-4-5', 'claude-opus-4-1'],
-  codex_cli: ['gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-mini', 'gpt-5', 'o4-mini'],
+  claude_cli: [
+    'default',
+    'sonnet',
+    'opus',
+    'haiku',
+    'fable',
+    'claude-sonnet-5-5',
+    'claude-opus-5-5',
+    'claude-haiku-5-5',
+  ],
+  codex_cli: [
+    'default',
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
+    'gpt-6.1-sol',
+    'gpt-6.1-terra',
+    'gpt-6-luna',
+  ],
   antigravity_cli: [
     'default',
     'gemini-3.8-flash-high',
@@ -723,7 +739,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const nextTemplates = polishTemplates.filter((t) => t.id !== tplId);
     const patch: Partial<AiProviderSettings> = { voice_typing_templates: nextTemplates };
     if (aiForm.voice_typing_polish_style === tplId) {
-      patch.voice_typing_polish_style = nextTemplates[0]?.id ?? 'minimal';
+      patch.voice_typing_polish_style = nextTemplates[0]?.id ?? 'clean';
     }
     if (tplId === 'custom') {
       patch.voice_typing_custom_prompt = '';
@@ -1042,6 +1058,70 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {(aiForm.llm_provider === 'claude_cli' ||
+                    aiForm.llm_provider === 'codex_cli' ||
+                    aiForm.llm_provider === 'antigravity_cli' ||
+                    aiForm.llm_provider === 'hybrid_auto') && (
+                    <div
+                      id="llm-reasoning-effort-picker"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                        paddingTop: 6,
+                      }}
+                    >
+                      <div>
+                        <strong style={{ fontSize: 12.5 }}>
+                          {lang === 'de'
+                            ? 'Thinking-Effort (Meetings & Chat)'
+                            : 'Thinking Effort (Meetings & Chat)'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {lang === 'de'
+                            ? 'Gilt für ChatGPT/Codex-, Claude- & Antigravity-CLIs. „CLI-Standard“ nutzt deine lokale CLI-Konfiguration.'
+                            : 'Applies to ChatGPT/Codex, Claude & Antigravity CLIs. “CLI Default” uses your local CLI config.'}
+                        </div>
+                      </div>
+                      <div
+                        className="segmented-pill-group"
+                        role="radiogroup"
+                        aria-label={
+                          lang === 'de'
+                            ? 'Thinking-Effort für Meetings und Chat'
+                            : 'Thinking effort for meetings and chat'
+                        }
+                      >
+                        {(
+                          [
+                            ['default', lang === 'de' ? 'CLI-Standard' : 'CLI Default'],
+                            ['low', 'Low'],
+                            ['medium', 'Medium'],
+                            ['high', 'High'],
+                          ] as const
+                        ).map(([levelKey, label]) => {
+                          const currentEffort = aiForm.llm_reasoning_effort || 'default';
+                          const active = currentEffort === levelKey;
+                          return (
+                            <button
+                              key={levelKey}
+                              type="button"
+                              id={`llm-effort-${levelKey}`}
+                              role="radio"
+                              aria-checked={active}
+                              className={`segmented-pill-btn ${active ? 'active' : ''}`}
+                              onClick={() => void saveAiPatch({ llm_reasoning_effort: levelKey })}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="settings-inline-callout">
                     <span style={{ fontSize: 12.2, color: 'var(--text-secondary)' }}>
@@ -2439,6 +2519,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     )}
 
+                    {currentPolishMode === 'router' && (
+                      <div
+                        id="vt-reasoning-effort-picker"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div>
+                          <strong style={{ fontSize: 12.5 }}>
+                            {lang === 'de'
+                              ? 'Thinking-Effort (Diktat-Feinschliff)'
+                              : 'Thinking Effort (Dictation Polish)'}
+                          </strong>
+                          <div className="mono-ts" style={{ marginTop: 2 }}>
+                            {lang === 'de'
+                              ? 'Für Abo-CLIs (ChatGPT/Codex, Claude, Antigravity). „Low“ hält Diktate schnell, selbst wenn im Terminal ein höheres Level aktiv ist.'
+                              : 'For subscription CLIs (ChatGPT/Codex, Claude, Antigravity). “Low” keeps dictation fast even if your terminal uses a higher level.'}
+                          </div>
+                        </div>
+                        <div
+                          className="segmented-pill-group"
+                          role="radiogroup"
+                          aria-label={
+                            lang === 'de'
+                              ? 'Thinking-Effort für Diktat-Feinschliff'
+                              : 'Thinking effort for dictation polish'
+                          }
+                        >
+                          {(
+                            [
+                              ['default', lang === 'de' ? 'CLI-Standard' : 'CLI Default'],
+                              ['low', lang === 'de' ? 'Low (schnell)' : 'Low (fast)'],
+                              ['medium', 'Medium'],
+                              ['high', 'High'],
+                            ] as const
+                          ).map(([levelKey, label]) => {
+                            const currentEffort = aiForm.voice_typing_reasoning_effort || 'low';
+                            const active = currentEffort === levelKey;
+                            return (
+                              <button
+                                key={levelKey}
+                                type="button"
+                                id={`vt-effort-${levelKey}`}
+                                role="radio"
+                                aria-checked={active}
+                                className={`segmented-pill-btn ${active ? 'active' : ''}`}
+                                onClick={() =>
+                                  void saveAiPatch({ voice_typing_reasoning_effort: levelKey })
+                                }
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Multi-template Polish Manager (powers Radial HUD slices + Detailed HUD pills) */}
                     <div
                       id="vt-polish-templates-section"
@@ -2485,8 +2627,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onClick={() => void handleResetPolishTemplates()}
                             title={
                               lang === 'de'
-                                ? 'Standard-Templates (Minimal, Klar, Stichpunkte) wiederherstellen'
-                                : 'Restore default templates (Minimal, Clean, Bullets)'
+                                ? 'Standard-Templates (Klar, Professionell, Stichpunkte, Englisch) wiederherstellen'
+                                : 'Restore default templates (Clean, Professional, Bullets, English)'
                             }
                           >
                             <RotateCcw size={11} />
@@ -2529,8 +2671,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onChange={(e) => setNewTemplateName(e.target.value)}
                             placeholder={
                               lang === 'de'
-                                ? 'Name (z. B. E-Mail, Slack, Englisch, Jira-Ticket)'
-                                : 'Name (e.g. Email, Slack, English, Ticket)'
+                                ? 'Name (z. B. E-Mail, Slack, KI-Prompt, Jira-Ticket)'
+                                : 'Name (e.g. Email, Slack, AI Prompt, Ticket)'
                             }
                             maxLength={32}
                             required
@@ -2583,7 +2725,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                           {polishTemplates.map((tpl, idx) => {
                             const isDefaultStyle =
-                              (aiForm.voice_typing_polish_style || 'minimal') === tpl.id;
+                              (aiForm.voice_typing_polish_style || 'clean') === tpl.id;
                             const isEditing = editingTemplateId === tpl.id;
                             return (
                               <div
