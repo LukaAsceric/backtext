@@ -129,8 +129,12 @@ pub struct CalendarMeetingEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafeClipboardObservation {
     pub source_app: String,
+    #[serde(default)]
+    pub source_bundle_id: String,
     pub text: String,
     pub is_concealed: bool,
+    #[serde(default)]
+    pub change_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1848,8 +1848,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             }
             return Ok(Some(SafeClipboardObservation {
                 source_app: v["source_app"].as_str().unwrap_or("macOS").to_string(),
+                source_bundle_id: v["source_bundle_id"].as_str().unwrap_or("").to_string(),
                 text,
                 is_concealed,
+                change_count: v["change_count"].as_i64(),
             }));
         }
         Ok(None)

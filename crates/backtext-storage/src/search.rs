@@ -297,6 +297,30 @@ impl StorageEngine {
         )
     }
 
+    pub fn get_memory_body(&self, doc_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let fts_rowid: Option<Option<i64>> = conn
+            .prepare_cached("SELECT fts_rowid FROM memory_vectors WHERE doc_id = ?1")?
+            .query_row(params![doc_id], |r| r.get::<_, Option<i64>>(0))
+            .optional()?;
+
+        if let Some(Some(rid)) = fts_rowid {
+            let body: Option<String> = conn
+                .prepare_cached("SELECT body FROM memory_fts WHERE rowid = ?1")?
+                .query_row(params![rid], |r| r.get(0))
+                .optional()?;
+            if body.is_some() {
+                return Ok(body);
+            }
+        }
+
+        let body: Option<String> = conn
+            .prepare_cached("SELECT body FROM memory_fts WHERE doc_id = ?1 LIMIT 1")?
+            .query_row(params![doc_id], |r| r.get(0))
+            .optional()?;
+        Ok(body)
+    }
+
     pub fn search_hybrid(
         &self,
         query: &str,

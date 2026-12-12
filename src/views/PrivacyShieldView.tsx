@@ -323,7 +323,7 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
         <div className="privacy-row-text">
           <span className="privacy-row-title">
             {app.name}
-            {app.seen_in_context && (
+            {app.seen_in_context && app.included && (
               <span className="privacy-seen-pill">
                 {lang === 'de' ? 'Erfasst' : 'Seen'}
               </span>
@@ -393,7 +393,7 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
         <div className="privacy-row-text">
           <span className="privacy-row-title">
             {site.domain}
-            {site.seen_in_context && (
+            {site.seen_in_context && site.included && (
               <span className="privacy-seen-pill">
                 {lang === 'de' ? 'Besucht' : 'Visited'}
               </span>

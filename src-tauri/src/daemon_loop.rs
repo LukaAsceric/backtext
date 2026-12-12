@@ -1,7 +1,7 @@
 use crate::controller::AppController;
 use backtext_context::{
     check_privacy_gate_with_shield, compact_snapshots_to_episode,
-    evaluate_clipboard_capture_with_shield, evaluate_context_candidate_with_shield,
+    evaluate_clipboard_capture_with_bundle_and_shield, evaluate_context_candidate_with_shield,
     scrub_secrets_and_pii, scrub_url_secrets, FilterDecision, RawContextCandidate,
 };
 use backtext_core::*;
@@ -20,33 +20,78 @@ pub(crate) struct AmbientTickState {
     pub accepted_since_compact: u32,
     pub last_clip_hash: Option<String>,
     pub last_clip_diag_key: Option<u64>,
+    pub last_clip_change_count: Option<i64>,
+    pub active_window_privacy_blocked: Option<String>,
+}
+
+const APPLESCRIPT_BROWSER_BUNDLES: &[&str] = &[
+    "com.google.chrome",
+    "com.google.chrome.canary",
+    "com.google.chrome.beta",
+    "org.chromium.chromium",
+    "com.apple.safari",
+    "com.apple.safaritechnologypreview",
+    "com.kagi.kagimacos",
+    "company.thebrowser.browser",
+    "company.thebrowser.dia",
+    "com.brave.browser",
+    "com.microsoft.edgemac",
+    "com.vivaldi.vivaldi",
+    "com.operasoftware.opera",
+];
+
+const AX_ONLY_BROWSER_BUNDLES: &[&str] = &[
+    "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
+    "app.zen-browser.zen",
+    "org.mozilla.librewolf",
+];
+
+pub(crate) fn is_applescript_url_browser(app_bundle_id: &str, app_name: &str) -> bool {
+    let bid = app_bundle_id.trim().to_ascii_lowercase();
+    if !bid.is_empty() && bid != "unknown" {
+        return APPLESCRIPT_BROWSER_BUNDLES.contains(&bid.as_str());
+    }
+    let name = app_name.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "google chrome"
+            | "chrome"
+            | "chromium"
+            | "safari"
+            | "safari technology preview"
+            | "arc"
+            | "dia"
+            | "brave"
+            | "brave browser"
+            | "microsoft edge"
+            | "edge"
+            | "vivaldi"
+            | "opera"
+            | "orion"
+    )
 }
 
 pub(crate) fn is_known_browser(app_bundle_id: &str, app_name: &str) -> bool {
     let bid = app_bundle_id.trim().to_ascii_lowercase();
+    if !bid.is_empty() && bid != "unknown" {
+        return APPLESCRIPT_BROWSER_BUNDLES.contains(&bid.as_str())
+            || AX_ONLY_BROWSER_BUNDLES.contains(&bid.as_str());
+    }
+    if is_applescript_url_browser(app_bundle_id, app_name) {
+        return true;
+    }
     let name = app_name.trim().to_ascii_lowercase();
-    [
-        "com.google.chrome",
-        "org.chromium.chromium",
-        "com.apple.safari",
-        "com.kagi.kagimacos",
-        "company.thebrowser.browser",
-        "company.thebrowser.dia",
-        "com.brave.browser",
-        "com.microsoft.edgemac",
-        "com.vivaldi.vivaldi",
-        "com.operasoftware.opera",
-        "org.mozilla.firefox",
-        "app.zen-browser.zen",
-    ]
-    .iter()
-    .any(|b| bid == *b)
-        || [
-            "chrome", "safari", "arc", "brave", "edge", "firefox", "vivaldi", "opera", "orion",
-            "zen", "dia", "chromium",
-        ]
-        .iter()
-        .any(|k| name.contains(k))
+    matches!(
+        name.as_str(),
+        "firefox"
+            | "firefox developer edition"
+            | "firefox nightly"
+            | "zen"
+            | "zen browser"
+            | "librewolf"
+    )
 }
 
 fn sanitize_privacy_reason(reason: &str) -> String {
@@ -62,9 +107,8 @@ fn diag_id() -> String {
     format!("diag_{}", uuid::Uuid::new_v4().simple())
 }
 
-fn clip_diag_fingerprint(source_app: &str, text: &str, is_concealed: bool) -> u64 {
+fn clip_diag_fingerprint(text: &str, is_concealed: bool) -> u64 {
     let mut h = DefaultHasher::new();
-    source_app.hash(&mut h);
     text.hash(&mut h);
     is_concealed.hash(&mut h);
     h.finish()
@@ -112,6 +156,7 @@ pub(crate) async fn process_ambient_window_tick(
         || obs.app_name.eq_ignore_ascii_case("backtext");
 
     if is_self_app || obs.app_name.is_empty() {
+        state.active_window_privacy_blocked = None;
         return;
     }
 
@@ -149,6 +194,8 @@ pub(crate) async fn process_ambient_window_tick(
 
     if let Some(block_reason) = check_privacy_gate_with_shield(&pre_gate_candidate, &rules, &shield)
     {
+        let sanitized_reason = sanitize_privacy_reason(&block_reason);
+        state.active_window_privacy_blocked = Some(sanitized_reason.clone());
         controller.update_telemetry(|t| {
             t.snapshots_filtered += 1;
             t.last_window_app = Some(obs.app_name.clone());
@@ -171,7 +218,7 @@ pub(crate) async fn process_ambient_window_tick(
             dwell_ms: state.focus_dwell_ms,
             relevance_score: None,
             redacted_secrets_count: 0,
-            reason: sanitize_privacy_reason(&block_reason),
+            reason: sanitized_reason,
         });
         return;
     }
@@ -187,14 +234,12 @@ pub(crate) async fn process_ambient_window_tick(
         (false, "skipped_no_screen_permission".to_string())
     } else if ax_char_count >= 120 {
         (false, "skipped_ax_sufficient_gte_120".to_string())
-    } else if state.focus_dwell_ms == 8_000 {
-        (true, "ran_8s_sparse_ax".to_string())
-    } else if state.focus_dwell_ms >= 60_000 && state.focus_dwell_ms.is_multiple_of(60_000) {
-        (true, "ran_60s_periodic_sparse_ax".to_string())
-    } else if state.focus_dwell_ms < 8_000 {
-        (false, "waiting_for_8s_dwell".to_string())
+    } else if state.focus_dwell_ms == 4_000 {
+        (true, "ran_4s_sparse_ax".to_string())
+    } else if state.focus_dwell_ms >= 24_000 && state.focus_dwell_ms.is_multiple_of(24_000) {
+        (true, "ran_24s_periodic_sparse_ax".to_string())
     } else {
-        (false, "waiting_next_60s_interval".to_string())
+        (false, "waiting_next_24s_interval".to_string())
     };
 
     let mut ocr_triggered = false;
@@ -229,8 +274,10 @@ pub(crate) async fn process_ambient_window_tick(
 
     let url_status = if obs.browser_url.is_some() {
         "captured"
-    } else if is_known_browser(&obs.app_bundle_id, &obs.app_name) {
+    } else if is_applescript_url_browser(&obs.app_bundle_id, &obs.app_name) {
         "missing_automation_or_unavailable"
+    } else if is_known_browser(&obs.app_bundle_id, &obs.app_name) {
+        "unavailable_ax_browser"
     } else {
         "not_browser"
     }
@@ -264,6 +311,7 @@ pub(crate) async fn process_ambient_window_tick(
 
     match decision {
         FilterDecision::Accepted { snapshot } => {
+            state.active_window_privacy_blocked = None;
             if controller
                 .storage
                 .insert_context_snapshot(&snapshot)
@@ -348,6 +396,7 @@ pub(crate) async fn process_ambient_window_tick(
             previous_snapshot_id,
             added_dwell_ms,
         } => {
+            state.active_window_privacy_blocked = None;
             let clamped = added_dwell_ms.min(4_000);
             let _ = controller
                 .storage
@@ -381,6 +430,8 @@ pub(crate) async fn process_ambient_window_tick(
             });
         }
         FilterDecision::BlockedByPrivacy { reason } => {
+            let sanitized_reason = sanitize_privacy_reason(&reason);
+            state.active_window_privacy_blocked = Some(sanitized_reason.clone());
             controller.update_telemetry(|t| {
                 t.snapshots_filtered += 1;
                 t.last_window_app = Some(obs.app_name.clone());
@@ -403,10 +454,11 @@ pub(crate) async fn process_ambient_window_tick(
                 dwell_ms: state.focus_dwell_ms,
                 relevance_score: None,
                 redacted_secrets_count: 0,
-                reason: sanitize_privacy_reason(&reason),
+                reason: sanitized_reason,
             });
         }
         FilterDecision::DroppedAsNoise { reason } => {
+            state.active_window_privacy_blocked = None;
             controller.update_telemetry(|t| {
                 t.snapshots_filtered += 1;
                 t.last_window_app = Some(obs.app_name.clone());
@@ -446,8 +498,15 @@ pub(crate) async fn process_ambient_clipboard_tick(
         return;
     };
 
-    let fp = clip_diag_fingerprint(&clip.source_app, &clip.text, clip.is_concealed);
-    let is_new_clip_event = state.last_clip_diag_key != Some(fp);
+    if let Some(cc) = clip.change_count {
+        if state.last_clip_change_count == Some(cc) {
+            return;
+        }
+        state.last_clip_change_count = Some(cc);
+    }
+
+    let fp = clip_diag_fingerprint(&clip.text, clip.is_concealed);
+    let is_new_clip_event = clip.change_count.is_some() || state.last_clip_diag_key != Some(fp);
 
     if clip.is_concealed {
         if is_new_clip_event {
@@ -458,7 +517,7 @@ pub(crate) async fn process_ambient_clipboard_tick(
                 source: "clipboard".into(),
                 decision: "blocked_by_privacy".into(),
                 app_name: clip.source_app,
-                app_bundle_id: String::new(),
+                app_bundle_id: clip.source_bundle_id,
                 window_title: None,
                 browser_url: None,
                 url_status: "redacted".into(),
@@ -477,6 +536,35 @@ pub(crate) async fn process_ambient_clipboard_tick(
         return;
     }
 
+    if let Some(ref win_reason) = state.active_window_privacy_blocked {
+        if is_new_clip_event && !clip.text.trim().is_empty() {
+            state.last_clip_diag_key = Some(fp);
+            controller.record_context_diagnostic(ContextDiagnosticEntry {
+                id: diag_id(),
+                timestamp: Utc::now(),
+                source: "clipboard".into(),
+                decision: "blocked_by_privacy".into(),
+                app_name: clip.source_app,
+                app_bundle_id: clip.source_bundle_id,
+                window_title: None,
+                browser_url: None,
+                url_status: "redacted".into(),
+                extraction_method: "none".into(),
+                ax_char_count: 0,
+                final_char_count: 0,
+                ocr_triggered: false,
+                ocr_reason: None,
+                dwell_ms: 0,
+                relevance_score: None,
+                redacted_secrets_count: 0,
+                reason: format!(
+                    "Zwischenablage blockiert (aktives Fenster geschützt: {win_reason})"
+                ),
+            });
+        }
+        return;
+    }
+
     let rules = controller.storage.list_privacy_rules().unwrap_or_default();
     let shield = controller
         .storage
@@ -485,8 +573,9 @@ pub(crate) async fn process_ambient_clipboard_tick(
     let profile = controller.storage.get_user_profile().unwrap_or_default();
     let vocab = controller.storage.list_vocabulary().unwrap_or_default();
 
-    if let Some(item) = evaluate_clipboard_capture_with_shield(
+    if let Some(item) = evaluate_clipboard_capture_with_bundle_and_shield(
         &clip.source_app,
+        &clip.source_bundle_id,
         &clip.text,
         clip.is_concealed,
         state.last_clip_hash.as_deref(),
@@ -511,7 +600,7 @@ pub(crate) async fn process_ambient_clipboard_tick(
                 source: "clipboard".into(),
                 decision: "accepted".into(),
                 app_name: item.source_app,
-                app_bundle_id: String::new(),
+                app_bundle_id: clip.source_bundle_id,
                 window_title: Some(format!("Zwischenablage ({})", item.content_kind)),
                 browser_url: None,
                 url_status: "not_browser".into(),
@@ -537,7 +626,7 @@ pub(crate) async fn process_ambient_clipboard_tick(
             source: "clipboard".into(),
             decision: "blocked_by_privacy".into(),
             app_name: clip.source_app,
-            app_bundle_id: String::new(),
+            app_bundle_id: clip.source_bundle_id,
             window_title: None,
             browser_url: None,
             url_status: "redacted".into(),

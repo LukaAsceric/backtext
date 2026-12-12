@@ -36,7 +36,7 @@ function makePrivacyState(capture_mode: 'all_except_excluded' | 'only_included')
         included: false,
         is_custom: false,
         rule_id: 'r_2',
-        seen_in_context: false,
+        seen_in_context: true,
       },
       {
         id: 'app_slack',
@@ -102,6 +102,7 @@ describe('PrivacyShieldView exceptions-only mode', () => {
     expect(listText).toContain('1Password');
     expect(listText).toContain('WhatsApp');
     expect(listText).not.toContain('Slack');
+    expect(container.querySelector('[data-privacy-app="WhatsApp"]')?.textContent).not.toContain('Erfasst');
     expect(container.querySelector('#privacy-filter-all')).toBeNull();
     expect(container.querySelector('#privacy-included-counter')?.textContent).toContain('2 Ausnahmen');
 
@@ -144,6 +145,8 @@ describe('PrivacyShieldView exceptions-only mode', () => {
     const listText = container.querySelector('#privacy-items-list')?.textContent ?? '';
     expect(listText).toContain('Slack');
     expect(listText).toContain('1Password');
+    expect(container.querySelector('[data-privacy-app="Slack"]')?.textContent).toContain('Erfasst');
+    expect(container.querySelector('[data-privacy-app="WhatsApp"]')?.textContent).not.toContain('Erfasst');
     expect(container.querySelector('#privacy-filter-all')).not.toBeNull();
 
     act(() => root.unmount());

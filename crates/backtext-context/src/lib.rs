@@ -470,11 +470,26 @@ pub fn check_privacy_gate_with_shield(
     rules: &[PrivacyRule],
     shield: &PrivacyShieldSettings,
 ) -> Option<String> {
-    if candidate.is_private_browsing {
-        return Some("Privates / Inkognito-Browserfenster erkannt".into());
-    }
     if candidate.is_secure_field_focused {
         return Some("Sicheres Passwortfeld (AXSecureTextField) fokussiert".into());
+    }
+
+    // Explicit app_bundle exclusions in blocklist mode take precedence over heuristic private-window checks
+    // so excluded apps like Safari report "Blockierte App-Regel: ..." accurately.
+    if shield.capture_mode != "only_included" {
+        for rule in rules
+            .iter()
+            .filter(|r| r.is_enabled && r.kind == "app_bundle")
+        {
+            if app_bundle_rule_matches(&rule.pattern, &candidate.app_bundle_id, &candidate.app_name)
+            {
+                return Some(format!("Blockierte App-Regel: {}", rule.description));
+            }
+        }
+    }
+
+    if candidate.is_private_browsing {
+        return Some("Privates / Inkognito-Browserfenster erkannt".into());
     }
 
     // Window-title rules always apply regardless of capture mode
@@ -522,26 +537,15 @@ pub fn check_privacy_gate_with_shield(
         return None;
     }
 
-    // Default mode: "all_except_excluded" (blocklist)
-    for rule in rules.iter().filter(|r| r.is_enabled) {
-        match rule.kind.as_str() {
-            "app_bundle" => {
-                if app_bundle_rule_matches(
-                    &rule.pattern,
-                    &candidate.app_bundle_id,
-                    &candidate.app_name,
-                ) {
-                    return Some(format!("Blockierte App-Regel: {}", rule.description));
-                }
+    // Default mode: "all_except_excluded" (blocklist) remaining domain_pattern rules
+    for rule in rules
+        .iter()
+        .filter(|r| r.is_enabled && r.kind == "domain_pattern")
+    {
+        if let Some(ref url) = candidate.browser_url {
+            if domain_matches_pattern(&rule.pattern, url) {
+                return Some(format!("Blockierte Domain-Regel: {}", rule.description));
             }
-            "domain_pattern" => {
-                if let Some(ref url) = candidate.browser_url {
-                    if domain_matches_pattern(&rule.pattern, url) {
-                        return Some(format!("Blockierte Domain-Regel: {}", rule.description));
-                    }
-                }
-            }
-            _ => {}
         }
     }
     None
@@ -781,7 +785,12 @@ pub fn evaluate_context_candidate_with_shield(
                 && candidate.dhash_u64 != 0
                 && dhash_hamming_distance(prev_dhash, candidate.dhash_u64) < 5;
             let text_sim = token_jaccard_similarity(&prev.extracted_text, &scrubbed_text);
-            if visual_similar || text_sim > 0.90 {
+            let ocr_retained = prev.extraction_method == ExtractionMethod::VisionOcr
+                && candidate.extraction_method != ExtractionMethod::VisionOcr
+                && prev.browser_url == scrubbed_url
+                && scrubbed_text.chars().count() < 120
+                && prev.extracted_text.chars().count() > scrubbed_text.chars().count();
+            if visual_similar || text_sim > 0.90 || ocr_retained {
                 return FilterDecision::MergedDuplicate {
                     previous_snapshot_id: prev.id.clone(),
                     added_dwell_ms: candidate.dwell_ms,
@@ -943,6 +952,31 @@ pub fn evaluate_clipboard_capture_with_shield(
     profile: &UserProfile,
     vocabulary: &[VocabularyEntry],
 ) -> Option<ClipboardItem> {
+    evaluate_clipboard_capture_with_bundle_and_shield(
+        source_app,
+        "",
+        raw_text,
+        is_concealed,
+        last_hash,
+        rules,
+        shield,
+        profile,
+        vocabulary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_clipboard_capture_with_bundle_and_shield(
+    source_app: &str,
+    source_bundle_id: &str,
+    raw_text: &str,
+    is_concealed: bool,
+    last_hash: Option<&str>,
+    rules: &[PrivacyRule],
+    shield: &PrivacyShieldSettings,
+    profile: &UserProfile,
+    vocabulary: &[VocabularyEntry],
+) -> Option<ClipboardItem> {
     let trimmed = raw_text.trim();
     if is_concealed || trimmed.len() < 4 {
         return None;
@@ -975,7 +1009,7 @@ pub fn evaluate_clipboard_capture_with_shield(
         let allowed = shield
             .included_apps
             .iter()
-            .any(|inc| app_matches_identifier(inc, source_app, source_app));
+            .any(|inc| app_matches_identifier(inc, source_bundle_id, source_app));
         if !allowed {
             return None;
         }
@@ -994,7 +1028,7 @@ pub fn evaluate_clipboard_capture_with_shield(
             .iter()
             .filter(|r| r.is_enabled && r.kind == "app_bundle")
         {
-            if wildcard_or_list_match(&rule.pattern, source_app) {
+            if app_bundle_rule_matches(&rule.pattern, source_bundle_id, source_app) {
                 return None;
             }
         }
@@ -1461,5 +1495,110 @@ mod tests {
             &[],
         );
         assert!(blocked_clip.is_none());
+    }
+
+    #[test]
+    fn excluded_app_clipboard_blocks_safari_and_sparse_ax_merges_after_ocr() {
+        let profile = UserProfile::default();
+        let shield = PrivacyShieldSettings::default();
+        let safari_rule = vec![PrivacyRule {
+            id: "rule_safari".into(),
+            kind: "app_bundle".into(),
+            pattern: "com.apple.Safari".into(),
+            description: "Safari".into(),
+            is_enabled: true,
+            is_builtin: false,
+        }];
+
+        // Explicit bundle rule reports "Blockierte App-Regel" even if heuristic private browsing was set
+        let block_msg = check_privacy_gate_with_shield(
+            &RawContextCandidate {
+                app_bundle_id: "com.apple.Safari".into(),
+                app_name: "Safari".into(),
+                window_title: "Privat — Startseite".into(),
+                browser_url: None,
+                dwell_ms: 4_000,
+                dhash_u64: 0,
+                visible_text: "Text".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: true,
+                is_secure_field_focused: false,
+            },
+            &safari_rule,
+            &shield,
+        )
+        .unwrap();
+        assert!(block_msg.starts_with("Blockierte App-Regel"));
+
+        // Clipboard from Safari is blocked whether source_bundle_id is supplied or only source_app is "Safari"
+        assert!(evaluate_clipboard_capture_with_bundle_and_shield(
+            "Safari",
+            "com.apple.Safari",
+            "Kopierter Safari-Text",
+            false,
+            None,
+            &safari_rule,
+            &shield,
+            &profile,
+            &[],
+        )
+        .is_none());
+        assert!(evaluate_clipboard_capture_with_bundle_and_shield(
+            "Safari",
+            "",
+            "Kopierter Safari-Text",
+            false,
+            None,
+            &safari_rule,
+            &shield,
+            &profile,
+            &[],
+        )
+        .is_none());
+
+        // Sparse-AX tick (< 120 chars) on the same window after a VisionOcr snapshot merges instead of adding a stub
+        let ocr_first = evaluate_context_candidate(
+            RawContextCandidate {
+                app_bundle_id: "org.mozilla.firefox".into(),
+                app_name: "Firefox".into(),
+                window_title: "Architecture RFC".into(),
+                browser_url: Some("https://github.com/org/repo".into()),
+                dwell_ms: 4_000,
+                dhash_u64: 0x1122334455667788,
+                visible_text: "Detailed architecture review discussing backtext ambient context validation and Vision OCR quality across Firefox and Preview windows.".into(),
+                extraction_method: ExtractionMethod::VisionOcr,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            None,
+            &[],
+            &profile,
+            &[],
+        );
+        let FilterDecision::Accepted { snapshot: ocr_snap } = ocr_first else {
+            panic!("expected OCR snapshot to be accepted");
+        };
+        let subsequent_sparse_ax = evaluate_context_candidate(
+            RawContextCandidate {
+                app_bundle_id: "org.mozilla.firefox".into(),
+                app_name: "Firefox".into(),
+                window_title: "Architecture RFC".into(),
+                browser_url: Some("https://github.com/org/repo".into()),
+                dwell_ms: 8_000,
+                dhash_u64: 0,
+                visible_text: "Firefox toolbar".into(),
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            },
+            Some(&ocr_snap),
+            &[],
+            &profile,
+            &[],
+        );
+        assert!(matches!(
+            subsequent_sparse_ax,
+            FilterDecision::MergedDuplicate { .. }
+        ));
     }
 }

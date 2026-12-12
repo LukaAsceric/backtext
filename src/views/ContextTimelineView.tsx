@@ -71,7 +71,9 @@ function formatOcrReason(reason: string | null, lang: Language): string | null {
   if (!reason) return null;
   const de: Record<string, string> = {
     skipped_privacy_blocked: 'OCR blockiert (Privacy Gate vor Screenshot)',
+    ran_4s_sparse_ax: 'OCR ausgelöst (4 s, AX < 120 Zeichen)',
     ran_8s_sparse_ax: 'OCR ausgelöst (8 s, AX < 120 Zeichen)',
+    ran_24s_periodic_sparse_ax: 'OCR ausgelöst (24 s-Intervall)',
     ran_60s_periodic_sparse_ax: 'OCR ausgelöst (60 s-Intervall)',
     ran_but_empty_or_failed: 'OCR lief, lieferte aber keinen Text',
     ran_but_sensor_error: 'OCR-Sensor-Fehler',
@@ -79,12 +81,15 @@ function formatOcrReason(reason: string | null, lang: Language): string | null {
     skipped_no_screen_permission: 'OCR übersprungen (Bildschirmaufnahme fehlt)',
     skipped_meeting_recording: 'OCR übersprungen (Meeting-Aufnahme aktiv)',
     waiting_for_8s_dwell: 'Wartet auf 8 s Verweildauer',
+    waiting_next_24s_interval: 'Wartet auf nächstes 24 s-Intervall',
     waiting_next_60s_interval: 'Wartet auf nächstes 60 s-Intervall',
     sensor_error: 'Sensor-Fehler',
   };
   const en: Record<string, string> = {
     skipped_privacy_blocked: 'OCR blocked (Privacy Gate ran before screenshot)',
+    ran_4s_sparse_ax: 'OCR triggered (4s dwell, AX < 120 chars)',
     ran_8s_sparse_ax: 'OCR triggered (8s dwell, AX < 120 chars)',
+    ran_24s_periodic_sparse_ax: 'OCR triggered (24s interval)',
     ran_60s_periodic_sparse_ax: 'OCR triggered (60s interval)',
     ran_but_empty_or_failed: 'OCR ran but returned no text',
     ran_but_sensor_error: 'OCR sensor error',
@@ -92,6 +97,7 @@ function formatOcrReason(reason: string | null, lang: Language): string | null {
     skipped_no_screen_permission: 'OCR skipped (Screen Recording missing)',
     skipped_meeting_recording: 'OCR skipped (Meeting recording active)',
     waiting_for_8s_dwell: 'Waiting for 8s dwell',
+    waiting_next_24s_interval: 'Waiting for next 24s interval',
     waiting_next_60s_interval: 'Waiting for next 60s interval',
     sensor_error: 'Sensor error',
   };
