@@ -98,6 +98,46 @@ const SAMPLE_DIAGNOSTICS: ContextDiagnosticEntry[] = [
     redacted_secrets_count: 0,
     reason: 'Zwischenablage erfasst (code_snippet, 120 Zeichen)',
   },
+  {
+    id: 'diag_4',
+    timestamp: '2026-12-11T13:20:12Z',
+    source: 'window',
+    decision: 'accepted',
+    app_name: 'Firefox',
+    app_bundle_id: 'org.mozilla.firefox',
+    window_title: 'PR #29 — GitHub',
+    browser_url: null,
+    url_status: 'unavailable_ax_browser',
+    extraction_method: 'vision_ocr',
+    ax_char_count: 18,
+    final_char_count: 820,
+    ocr_triggered: true,
+    ocr_reason: 'ran_4s_sparse_ax',
+    dwell_ms: 4000,
+    relevance_score: 0.91,
+    redacted_secrets_count: 0,
+    reason: 'Erfasst (Score 91 %, 820 Zeichen)',
+  },
+  {
+    id: 'diag_5',
+    timestamp: '2026-12-11T13:20:16Z',
+    source: 'window',
+    decision: 'accepted',
+    app_name: 'Notizen',
+    app_bundle_id: 'com.apple.Notes',
+    window_title: 'Urlaubsplanung',
+    browser_url: null,
+    url_status: 'not_browser',
+    extraction_method: 'accessibility',
+    ax_char_count: 420,
+    final_char_count: 420,
+    ocr_triggered: false,
+    ocr_reason: 'skipped_ax_sufficient_gte_120',
+    dwell_ms: 4000,
+    relevance_score: 0.82,
+    redacted_secrets_count: 0,
+    reason: 'Erfasst (Score 82 %, 420 Zeichen)',
+  },
 ];
 
 afterEach(() => {
@@ -105,7 +145,7 @@ afterEach(() => {
 });
 
 describe('ContextTimelineView Live Diagnostics tab', () => {
-  it('displays KPI summary, Automation URL warning, filters entries, copies JSON report, and clears log', async () => {
+  it('displays KPI summary, Automation URL warning only for AppleScript browsers, 4s OCR reason, filters entries, copies JSON report, and clears log', async () => {
     const onClearDiagnostics = vi.fn().mockResolvedValue(undefined);
     const writeTextMock = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
@@ -148,7 +188,7 @@ describe('ContextTimelineView Live Diagnostics tab', () => {
     const diagTab = container.querySelector<HTMLButtonElement>('#context-tab-diagnostics');
     expect(diagTab).not.toBeNull();
     expect(diagTab?.textContent).toContain('Live-Diagnose');
-    expect(diagTab?.textContent).toContain('(3)');
+    expect(diagTab?.textContent).toContain('(5)');
 
     act(() => {
       diagTab?.click();
@@ -156,19 +196,21 @@ describe('ContextTimelineView Live Diagnostics tab', () => {
 
     expect(container.querySelector('#context-diagnostics-panel')).not.toBeNull();
     const summaryText = container.querySelector('#context-diagnostics-summary')?.textContent ?? '';
-    expect(summaryText).toContain('Erfasst: 2');
+    expect(summaryText).toContain('Erfasst: 4');
     expect(summaryText).toContain('Privacy blockiert: 1');
-    expect(summaryText).toContain('OCR ausgelöst: 1');
+    expect(summaryText).toContain('OCR ausgelöst: 2');
     expect(summaryText).toContain('Zwischenablage: 1');
 
-    // Browser missing URL warning highlights Google Chrome + Automation
+    // Browser missing URL warning highlights ONLY Google Chrome, never Firefox or Notizen
     const urlWarn = container.querySelector('#diagnostics-browser-url-warning');
     expect(urlWarn).not.toBeNull();
     expect(urlWarn?.textContent).toContain('Google Chrome');
+    expect(urlWarn?.textContent).not.toContain('Firefox');
+    expect(urlWarn?.textContent).not.toContain('Notizen');
     expect(urlWarn?.textContent).toContain('Automation');
 
-    // All 3 rows visible initially
-    expect(container.querySelectorAll('[data-diag-decision]').length).toBe(3);
+    // All 5 rows visible initially
+    expect(container.querySelectorAll('[data-diag-decision]').length).toBe(5);
 
     // Filter to Privacy Blocked -> shows only 1Password with redacted privacy message & pre-OCR block
     act(() => {
@@ -180,15 +222,17 @@ describe('ContextTimelineView Live Diagnostics tab', () => {
     expect(blockedRows[0].textContent).toContain('Privacy Gate vor Screenshot');
     expect(blockedRows[0].textContent).toContain('Datenschutzgründen ausgeblendet');
 
-    // Filter to OCR -> shows only Google Chrome Vision OCR tick
+    // Filter to OCR -> shows Google Chrome (8s) + Firefox (4s OCR label)
     act(() => {
       container.querySelector<HTMLButtonElement>('#diag-filter-ocr')?.click();
     });
     const ocrRows = container.querySelectorAll('[data-diag-decision]');
-    expect(ocrRows.length).toBe(1);
+    expect(ocrRows.length).toBe(2);
     expect(ocrRows[0].textContent).toContain('Google Chrome');
     expect(ocrRows[0].textContent).toContain('AX: 24 Z.');
     expect(ocrRows[0].textContent).toContain('Final: 680 Z.');
+    expect(ocrRows[1].textContent).toContain('Firefox');
+    expect(ocrRows[1].textContent).toContain('OCR ausgelöst (4 s, AX < 120 Zeichen)');
 
     // Copy report copies structured JSON payload
     await act(async () => {
@@ -199,10 +243,10 @@ describe('ContextTimelineView Live Diagnostics tab', () => {
       summary: { accepted: number; blocked: number; browsersMissingUrl: string[] };
       entries: ContextDiagnosticEntry[];
     };
-    expect(copiedJson.summary.accepted).toBe(2);
+    expect(copiedJson.summary.accepted).toBe(4);
     expect(copiedJson.summary.blocked).toBe(1);
     expect(copiedJson.summary.browsersMissingUrl).toEqual(['Google Chrome']);
-    expect(copiedJson.entries).toHaveLength(3);
+    expect(copiedJson.entries).toHaveLength(5);
 
     // Clear log invokes callback
     await act(async () => {

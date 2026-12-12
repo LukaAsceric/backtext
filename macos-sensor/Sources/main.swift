@@ -398,10 +398,19 @@ func axStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
     return nil
 }
 
-func collectAXText(_ el: AXUIElement, depth: Int, maxDepth: Int, buffer: inout [String], seenChars: inout Int, secureDetected: inout Bool) {
-    if depth > maxDepth || seenChars > 3800 { return }
+func collectAXText(
+    _ el: AXUIElement,
+    depth: Int,
+    maxDepth: Int,
+    visitedNodes: inout Int,
+    buffer: inout [String],
+    seenChars: inout Int,
+    secureDetected: inout Bool
+) {
+    if depth > maxDepth || seenChars > 4800 || visitedNodes >= 350 { return }
+    visitedNodes += 1
     let role = axStringAttr(el, kAXRoleAttribute) ?? ""
-    if role == "AXSecureTextField" {
+    if role == "AXSecureTextField" || axStringAttr(el, "AXSubrole") == "AXSecureTextField" {
         secureDetected = true
         return
     }
@@ -421,12 +430,21 @@ func collectAXText(_ el: AXUIElement, depth: Int, maxDepth: Int, buffer: inout [
 
     let isChromeButton = (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton") && depth <= 3
     if !isChromeButton {
-        for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
-            if let txt = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               txt.count >= 2 && txt.count <= 800 {
-                if buffer.last != txt {
+        let isContentRole = role == "AXTextArea" || role == "AXStaticText" || role == "AXTextField" || role == "AXWebArea"
+        let attrs = isContentRole
+            ? [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute]
+            : [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute]
+        for attr in attrs {
+            if seenChars > 4800 { break }
+            if let rawTxt = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               rawTxt.count >= 2 {
+                let txt = rawTxt.count > 2400 ? String(rawTxt.prefix(2400)) : rawTxt
+                if !buffer.contains(txt) {
                     buffer.append(txt)
                     seenChars += txt.count
+                }
+                if isContentRole && attr == kAXValueAttribute && txt.count >= 40 {
+                    break
                 }
             }
         }
@@ -435,8 +453,16 @@ func collectAXText(_ el: AXUIElement, depth: Int, maxDepth: Int, buffer: inout [
     if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
        let children = childrenRef as? [AXUIElement] {
         for child in children.prefix(35) {
-            if seenChars > 3800 { break }
-            collectAXText(child, depth: depth + 1, maxDepth: maxDepth, buffer: &buffer, seenChars: &seenChars, secureDetected: &secureDetected)
+            if seenChars > 4800 || visitedNodes >= 350 { break }
+            collectAXText(
+                child,
+                depth: depth + 1,
+                maxDepth: maxDepth,
+                visitedNodes: &visitedNodes,
+                buffer: &buffer,
+                seenChars: &seenChars,
+                secureDetected: &secureDetected
+            )
         }
     }
 }
@@ -454,12 +480,161 @@ private let browserURLScriptsByBundleID: [String: String] = [
     "com.operasoftware.Opera": "tell application id \"com.operasoftware.Opera\" to if (count of windows) > 0 then return URL of active tab of front window"
 ]
 
-func queryBrowserURL(bundleID: String, appName _: String) -> String? {
-    guard let script = browserURLScriptsByBundleID[bundleID] else {
+func normalizeAddressBarURL(_ raw: String, strictPrefix: Bool) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.count < 4 || trimmed.contains(" ") || trimmed.contains("\n") {
         return nil
     }
-    let s = runOsaWithTimeout(script, timeoutMs: 750)
-    return s.isEmpty ? nil : s
+    let low = trimmed.lowercased()
+    if low.hasPrefix("https://") || low.hasPrefix("http://") {
+        return trimmed
+    }
+    if strictPrefix {
+        return nil
+    }
+    let hostPart = trimmed.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+    guard hostPart.contains("."), !hostPart.hasPrefix("."), !hostPart.hasSuffix("."), !hostPart.contains("..") else {
+        return nil
+    }
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-:"))
+    guard hostPart.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+        return nil
+    }
+    return "https://" + trimmed
+}
+
+func queryBrowserURLFromAX(axWin: AXUIElement) -> String? {
+    var visited = 0
+    func walk(_ el: AXUIElement, depth: Int) -> String? {
+        if depth > 8 || visited >= 180 { return nil }
+        visited += 1
+        let role = axStringAttr(el, kAXRoleAttribute) ?? ""
+        if role == "AXWebArea" {
+            if let rawUrl = axStringAttr(el, "AXURL"),
+               let normalized = normalizeAddressBarURL(rawUrl, strictPrefix: true) {
+                return normalized
+            }
+        } else if role == "AXTextField" || role == "AXComboBox" {
+            let ident = (axStringAttr(el, "AXIdentifier") ?? "").lowercased()
+            let desc = (axStringAttr(el, kAXDescriptionAttribute) ?? "").lowercased()
+            let title = (axStringAttr(el, kAXTitleAttribute) ?? "").lowercased()
+            let placeholder = (axStringAttr(el, "AXPlaceholderValue") ?? "").lowercased()
+            let meta = ident + " " + desc + " " + title + " " + placeholder
+            let isUrlBarField = ident.contains("urlbar")
+                || ident.contains("address")
+                || meta.contains("url")
+                || meta.contains("address")
+                || meta.contains("adresse")
+                || meta.contains("location")
+                || meta.contains("search or enter")
+                || meta.contains("suchen oder adresse")
+            if let val = axStringAttr(el, kAXValueAttribute),
+               let normalized = normalizeAddressBarURL(val, strictPrefix: !isUrlBarField) {
+                return normalized
+            }
+        }
+        var childrenRef: AnyObject?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children.prefix(35) {
+                if visited >= 180 { break }
+                if let found = walk(child, depth: depth + 1) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+    return walk(axWin, depth: 0)
+}
+
+func isSafariPrivateToolbarAX(_ axWin: AXUIElement) -> Bool {
+    var toolbarNodes = 0
+    func checkToolbarSubtree(_ el: AXUIElement, depth: Int) -> Bool {
+        if depth > 4 || toolbarNodes >= 60 { return false }
+        toolbarNodes += 1
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, "AXHelp"] {
+            if let txt = axStringAttr(el, attr)?.lowercased(),
+               txt.contains("privates surfen") || txt.contains("private browsing") {
+                return true
+            }
+        }
+        var childrenRef: AnyObject?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children.prefix(25) {
+                if toolbarNodes >= 60 { break }
+                if checkToolbarSubtree(child, depth: depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    var windowScan = 0
+    func findToolbar(_ el: AXUIElement, depth: Int) -> Bool {
+        if depth > 3 || windowScan >= 50 { return false }
+        windowScan += 1
+        let role = axStringAttr(el, kAXRoleAttribute) ?? ""
+        if role == "AXToolbar" {
+            return checkToolbarSubtree(el, depth: 0)
+        }
+        var childrenRef: AnyObject?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children.prefix(20) {
+                if windowScan >= 50 { break }
+                if findToolbar(child, depth: depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    return findToolbar(axWin, depth: 0)
+}
+
+func detectPrivateBrowserWindow(bundleID: String, windowTitle: String, axWin: AXUIElement?) -> Bool {
+    let bidLow = bundleID.lowercased()
+    guard isBrowserBundleID(bidLow) else {
+        return false
+    }
+    let lowTitle = windowTitle.lowercased()
+    let unambiguousMarkers = [
+        "incognito",
+        "inkognito",
+        "inprivate",
+        "private browsing",
+        "privates surfen",
+        "private window",
+        "privates fenster",
+        "privater modus"
+    ]
+    if unambiguousMarkers.contains(where: { lowTitle.contains($0) }) {
+        return true
+    }
+    if bidLow.contains("com.apple.safari"), let win = axWin {
+        return isSafariPrivateToolbarAX(win)
+    }
+    return false
+}
+
+func queryBrowserURL(bundleID: String, appName _: String, axWin: AXUIElement?) -> String? {
+    let bidLow = bundleID.lowercased()
+    guard isBrowserBundleID(bidLow) else {
+        return nil
+    }
+    if let script = browserURLScriptsByBundleID[bundleID] {
+        let s = runOsaWithTimeout(script, timeoutMs: 750)
+        if !s.isEmpty {
+            return s
+        }
+    }
+    if let win = axWin {
+        return queryBrowserURLFromAX(axWin: win)
+    }
+    return nil
 }
 
 func frontmostCGWindowTitle(for pid: pid_t) -> String {
@@ -624,23 +799,40 @@ func handleActiveWindow() {
     var secureFocused = false
     var textChunks: [String] = []
     var seenChars = 0
+    var axWin: AXUIElement? = nil
 
     if isAccessibilityGranted() {
         let appEl = AXUIElementCreateApplication(pid)
-        var focusedWinRef: AnyObject?
-        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
-           let winEl = focusedWinRef {
-            let axWin = winEl as! AXUIElement
-            windowTitle = axStringAttr(axWin, kAXTitleAttribute) ?? ""
-            collectAXText(axWin, depth: 0, maxDepth: 6, buffer: &textChunks, seenChars: &seenChars, secureDetected: &secureFocused)
-        }
         var focusedElRef: AnyObject?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedElRef) == .success,
            let focEl = focusedElRef {
             let axFoc = focEl as! AXUIElement
-            if axStringAttr(axFoc, kAXRoleAttribute) == "AXSecureTextField" {
+            let focRole = axStringAttr(axFoc, kAXRoleAttribute) ?? ""
+            if focRole == "AXSecureTextField" || axStringAttr(axFoc, "AXSubrole") == "AXSecureTextField" {
                 secureFocused = true
+            } else if let focVal = axStringAttr(axFoc, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      focVal.count >= 2 {
+                let capped = focVal.count > 2400 ? String(focVal.prefix(2400)) : focVal
+                textChunks.append(capped)
+                seenChars += capped.count
             }
+        }
+        var focusedWinRef: AnyObject?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+           let winEl = focusedWinRef {
+            let win = winEl as! AXUIElement
+            axWin = win
+            windowTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+            var visitedNodes = 0
+            collectAXText(
+                win,
+                depth: 0,
+                maxDepth: 10,
+                visitedNodes: &visitedNodes,
+                buffer: &textChunks,
+                seenChars: &seenChars,
+                secureDetected: &secureFocused
+            )
         }
     }
 
@@ -649,8 +841,8 @@ func handleActiveWindow() {
     }
 
     let lowTitle = windowTitle.lowercased()
-    let isPrivate = lowTitle.contains("private") || lowTitle.contains("inkognito") || lowTitle.contains("incognito") || lowTitle.contains("privat")
-    let browserURL = isPrivate ? nil : queryBrowserURL(bundleID: bundleID, appName: appName)
+    let isPrivate = detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: axWin)
+    let browserURL = isPrivate ? nil : queryBrowserURL(bundleID: bundleID, appName: appName, axWin: axWin)
 
     var activeSpeaker: String? = nil
     var presenter: String? = nil
@@ -1058,6 +1250,7 @@ func isBrowserBundleID(_ bundleIDLower: String) -> Bool {
         || bundleIDLower.contains("com.vivaldi.vivaldi")
         || bundleIDLower.contains("com.apple.safari")
         || bundleIDLower.contains("org.mozilla.firefox")
+        || bundleIDLower.contains("org.mozilla.librewolf")
         || bundleIDLower.contains("app.zen-browser")
         || bundleIDLower.contains("com.kagi.kagimacos")
         || bundleIDLower.contains("com.operasoftware.opera")
@@ -1395,10 +1588,13 @@ func handleClipboard() {
         || types.contains("com.agilebits.1password")
         || types.contains("com.bitwarden.desktop")
     let text = concealed ? "" : (pb.string(forType: .string) ?? "")
-    let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "macOS"
+    let frontApp = NSWorkspace.shared.frontmostApplication
+    let frontName = frontApp?.localizedName ?? "macOS"
+    let frontBundleID = frontApp?.bundleIdentifier ?? ""
     let payload: [String: Any] = [
         "change_count": pb.changeCount,
-        "source_app": front,
+        "source_app": frontName,
+        "source_bundle_id": frontBundleID,
         "text": text,
         "is_concealed": concealed
     ]

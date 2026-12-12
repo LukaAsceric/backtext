@@ -2,6 +2,14 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.6 — Kontext-Retrieval, AX-Volltext, 4s-OCR, Firefox-URLs & Clipboard-Privacy-Fixes
+
+- **Echtes Kontext-Retrieval im globalen Chat (`⌘K`):** Der globale Workspace-Chat injiziert bei allgemeinen Fragen kein fremdes letztes Meeting-Transkript mehr. Stattdessen erhält das LLM die vollständigen `search_hybrid`-Treffer (via `get_memory_body` für Bildschirm-Snapshots, PDFs, Notizen, Browser & Clipboard) sowie die jüngsten `context_snapshots` direkt im Prompt.
+- **AX-Volltext statt 800-Zeichen-Abbruch (`Notizen`, Code, Mails):** `collectAXText` in `backtext-macos-sensor` verwirft lange `AXTextArea`-Inhalte (> 800 Zeichen) nicht mehr ersatzlos, liest das fokussierte Element (`kAXFocusedUIElementAttribute`) priorisiert zuerst aus (bis 2.400 Zeichen ohne Doppelzählung) und durchsucht Fensterbäume bis Tiefe 10.
+- **Sofortiges 4s-Vision-OCR für Sparse-AX (`Vorschau`-PDFs, Firefox, Electron):** Bei `< 120` AX-Zeichen startet Vision OCR jetzt bereits beim ersten 4-Sekunden-Tick (kein leerer Stub mehr davor, plus 24s Re-OCR-Intervall); nachträgliche Sparse-AX-Ticks werden sauber mit dem vorhandenen OCR-Snapshot zusammengeführt.
+- **Präzise Browser- & Privatmodus-Erkennung:** `is_known_browser` matcht exakt per Bundle-ID statt Teilstring (damit „Notizen“ wegen `"zen"` nicht länger als Browser ohne URL gilt). `queryBrowserURLFromAX` liest Adressleisten von Firefox, Zen & LibreWolf per Accessibility aus; `detectPrivateBrowserWindow` prüft nur Browser auf eindeutige Privatmodus-Marker inkl. Safari-Toolbar — normale Safari-Profile namens „Privat“ werden nicht mehr fälschlich als Inkognito markiert.
+- **Zwischenablage-Privacy-Schutz & `changeCount`-Deduplizierung:** `handleClipboard` liefert `source_bundle_id` mit; `app_bundle`-Ausschlussregeln (z. B. Safari) blockieren jetzt auch Clipboard-Kopien zuverlässig. Zudem werden Kopien während eines geschützten aktiven Fensters gesperrt, identische `changeCount`-Ticks beim App-Wechsel ignoriert und das grüne „Erfasst“-Badge im Privacy Shield bei ausgeschlossenen Apps/Websites ausgeblendet.
+
 ## v1.9.5 — Kontext-Live-Diagnose & Pre-OCR Privacy Gate
 
 - **Privacy Gate strikt vor Vision OCR:** In der Hintergrund-Kontexterfassung läuft das Privacy Gate jetzt zwingend **vor** dem Vision-OCR-Screenshot. Blockierte Apps (z. B. 1Password), private/Inkognito-Fenster, Passwortfelder sowie gesperrte Domains werden gar nicht erst gescreenshottet und im Diagnose-Log ohne Fenstertitel, URL oder Klartext protokolliert (`redacted`).

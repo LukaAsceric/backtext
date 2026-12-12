@@ -1593,7 +1593,7 @@ async fn ambient_tick_enforces_privacy_gate_before_ocr_and_logs_sanitized_diagno
     assert!(bank_diag.browser_url.is_none());
     assert!(!bank_diag.reason.contains("supersecret999"));
 
-    // 3. Allowed sparse-AX browser without URL -> flags missing_automation_or_unavailable & triggers OCR at 8s
+    // 3. Allowed sparse-AX browser without URL -> flags missing_automation_or_unavailable & triggers OCR IMMEDIATELY at 4s, then 8s sparse-AX merges as duplicate
     *sensors.obs.lock() = ActiveWindowObservation {
         window_id: 1003,
         app_bundle_id: "com.google.Chrome".into(),
@@ -1608,45 +1608,168 @@ async fn ambient_tick_enforces_privacy_gate_before_ocr_and_logs_sanitized_diagno
         detected_screen_share_presenter: None,
         detected_active_speaker_tile: None,
     };
-    // Tick 1 (4s): waits for 8s dwell
+    // Tick 1 (4s): runs Vision OCR immediately and accepts rich OCR text
     process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
-    assert_eq!(ocr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
     let tick4 = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(tick4.decision, "accepted");
+    assert!(tick4.ocr_triggered);
+    assert_eq!(tick4.ocr_reason.as_deref(), Some("ran_4s_sparse_ax"));
+    assert_eq!(tick4.extraction_method, "vision_ocr");
+    assert_eq!(tick4.ax_char_count, "Short AX text".chars().count());
+    assert!(tick4.final_char_count > 60);
     assert_eq!(tick4.url_status, "missing_automation_or_unavailable");
-    assert_eq!(tick4.ocr_reason.as_deref(), Some("waiting_for_8s_dwell"));
 
-    // Tick 2 (8s): runs Vision OCR and accepts rich OCR text
+    // Tick 2 (8s): sparse AX merges into the existing Vision OCR snapshot instead of inserting a stub
     process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
     assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
     let tick8 = &ctrl.list_context_diagnostics()[0];
-    assert_eq!(tick8.decision, "accepted");
-    assert!(tick8.ocr_triggered);
-    assert_eq!(tick8.extraction_method, "vision_ocr");
-    assert_eq!(tick8.ax_char_count, "Short AX text".chars().count());
-    assert!(tick8.final_char_count > 60);
-    assert_eq!(tick8.url_status, "missing_automation_or_unavailable");
+    assert_eq!(tick8.decision, "merged_duplicate");
+    assert!(!tick8.ocr_triggered);
+    assert_eq!(
+        tick8.ocr_reason.as_deref(),
+        Some("waiting_next_24s_interval")
+    );
 
-    // 4. Concealed clipboard logs once as privacy-blocked without leaking secret text
+    // 4. Apple Notes ("Notizen" containing "zen") must report url_status="not_browser", and Firefox without URL reports "unavailable_ax_browser"
+    *sensors.obs.lock() = ActiveWindowObservation {
+        window_id: 1004,
+        app_bundle_id: "com.apple.Notes".into(),
+        app_name: "Notizen".into(),
+        window_title: "Reiseplanung".into(),
+        browser_url: None,
+        visible_text: "Dies ist eine ausführliche Notiz über die geplante Reise nach Edinburgh und die Flugzeiten für unseren nächsten Urlaub im Frühling 2026.".into(),
+        dhash_u64: 0,
+        extraction_method: ExtractionMethod::Accessibility,
+        is_private_browsing: false,
+        is_secure_field_focused: false,
+        detected_screen_share_presenter: None,
+        detected_active_speaker_tile: None,
+    };
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    let notes_diag = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(notes_diag.decision, "accepted");
+    assert_eq!(notes_diag.url_status, "not_browser");
+
+    *sensors.obs.lock() = ActiveWindowObservation {
+        window_id: 1005,
+        app_bundle_id: "org.mozilla.firefox".into(),
+        app_name: "Firefox".into(),
+        window_title: "PR #29 — GitHub".into(),
+        browser_url: None,
+        visible_text: "Short".into(),
+        dhash_u64: 0,
+        extraction_method: ExtractionMethod::Accessibility,
+        is_private_browsing: false,
+        is_secure_field_focused: false,
+        detected_screen_share_presenter: None,
+        detected_active_speaker_tile: None,
+    };
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    let ff_diag = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(ff_diag.url_status, "unavailable_ax_browser");
+
+    // 5. Concealed clipboard logs once as privacy-blocked without leaking secret text; identical change_count skips duplicates across app switch
+    let clip_items_before = ctrl.storage.list_clipboard_items(50).unwrap().len();
     *sensors.clip.lock() = Some(SafeClipboardObservation {
         source_app: "1Password".into(),
+        source_bundle_id: "com.1password.1password".into(),
         text: "TopSecretVaultPass!42".into(),
         is_concealed: true,
+        change_count: Some(10),
     });
     let count_before = ctrl.list_context_diagnostics().len();
     process_ambient_clipboard_tick(&ctrl, &mut state).await;
-    process_ambient_clipboard_tick(&ctrl, &mut state).await; // duplicate concealed tick must NOT spam
+    // App focus changed while change_count stayed 10 -> MUST NOT spam another entry
+    sensors.clip.lock().as_mut().unwrap().source_app = "Firefox".into();
+    process_ambient_clipboard_tick(&ctrl, &mut state).await;
     let after_clip = ctrl.list_context_diagnostics();
     assert_eq!(after_clip.len(), count_before + 1);
     assert_eq!(after_clip[0].source, "clipboard");
     assert_eq!(after_clip[0].decision, "blocked_by_privacy");
     assert!(!after_clip[0].reason.contains("TopSecretVaultPass"));
 
-    // 5. RPC list/clear & purge_recent_context wipe in-memory diagnostics cleanly
+    // 6. Copying normal text while active window is privacy-blocked (1Password / excluded Safari) MUST be blocked!
+    *sensors.obs.lock() = ActiveWindowObservation {
+        window_id: 1001,
+        app_bundle_id: "com.1password.1password".into(),
+        app_name: "1Password".into(),
+        window_title: "Private Vault".into(),
+        browser_url: None,
+        visible_text: "".into(),
+        dhash_u64: 0,
+        extraction_method: ExtractionMethod::Accessibility,
+        is_private_browsing: false,
+        is_secure_field_focused: false,
+        detected_screen_share_presenter: None,
+        detected_active_speaker_tile: None,
+    };
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    *sensors.clip.lock() = Some(SafeClipboardObservation {
+        source_app: "Safari".into(),
+        source_bundle_id: "com.apple.Safari".into(),
+        text: "Geheime Seite kopiert".into(),
+        is_concealed: false,
+        change_count: Some(11),
+    });
+    process_ambient_clipboard_tick(&ctrl, &mut state).await;
+    let active_blocked_clip = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(active_blocked_clip.source, "clipboard");
+    assert_eq!(active_blocked_clip.decision, "blocked_by_privacy");
+    let clip_items_after_step6 = ctrl.storage.list_clipboard_items(50).unwrap();
+    assert_eq!(clip_items_after_step6.len(), clip_items_before);
+    assert!(!clip_items_after_step6
+        .iter()
+        .any(|c| c.text_preview.contains("Geheime Seite kopiert")));
+
+    // 7. Switching to allowed Notes clears active window lock, while clipboard from excluded Safari rule is STILL blocked
+    ctrl.dispatch_rpc(
+        "set_privacy_app_included",
+        serde_json::json!({
+            "name": "Safari",
+            "bundleId": "com.apple.Safari",
+            "included": false
+        }),
+    )
+    .await
+    .unwrap();
+    *sensors.obs.lock() = ActiveWindowObservation {
+        window_id: 1004,
+        app_bundle_id: "com.apple.Notes".into(),
+        app_name: "Notizen".into(),
+        window_title: "Reiseplanung".into(),
+        browser_url: None,
+        visible_text: "Dies ist eine ausführliche Notiz über die geplante Reise nach Edinburgh und die Flugzeiten für unseren nächsten Urlaub im Frühling 2026.".into(),
+        dhash_u64: 0,
+        extraction_method: ExtractionMethod::Accessibility,
+        is_private_browsing: false,
+        is_secure_field_focused: false,
+        detected_screen_share_presenter: None,
+        detected_active_speaker_tile: None,
+    };
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    *sensors.clip.lock() = Some(SafeClipboardObservation {
+        source_app: "Safari".into(),
+        source_bundle_id: "com.apple.Safari".into(),
+        text: "Noch etwas aus Safari kopiert".into(),
+        is_concealed: false,
+        change_count: Some(12),
+    });
+    process_ambient_clipboard_tick(&ctrl, &mut state).await;
+    let safari_clip_diag = &ctrl.list_context_diagnostics()[0];
+    assert_eq!(safari_clip_diag.decision, "blocked_by_privacy");
+    let clip_items_after_step7 = ctrl.storage.list_clipboard_items(50).unwrap();
+    assert_eq!(clip_items_after_step7.len(), clip_items_before);
+    assert!(!clip_items_after_step7
+        .iter()
+        .any(|c| c.text_preview.contains("Noch etwas aus Safari kopiert")));
+
+    // 8. RPC list/clear & purge_recent_context wipe in-memory diagnostics cleanly
     let listed = ctrl
         .dispatch_rpc("list_context_diagnostics", serde_json::json!({}))
         .await
         .unwrap();
-    assert!(listed.as_array().unwrap().len() >= 6);
+    assert!(listed.as_array().unwrap().len() >= 8);
 
     ctrl.dispatch_rpc("purge_recent_context", serde_json::json!({ "minutes": 15 }))
         .await
