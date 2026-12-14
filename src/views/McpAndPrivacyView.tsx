@@ -212,6 +212,40 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
             </div>
             <pre className="code-block">{snippets.claude_code_cli}</pre>
           </div>
+
+          {snippets.codex_cli_toml && (
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
+                <strong style={{ fontSize: 12.5 }}>ChatGPT / Codex CLI (<code>~/.codex/config.toml</code>)</strong>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => copyText('codex', snippets.codex_cli_toml ?? '')}
+                >
+                  {copiedKey === 'codex' ? <Check size={11} /> : <Copy size={11} />}{' '}
+                  {copiedKey === 'codex' ? 'Kopiert' : 'Kopieren'}
+                </button>
+              </div>
+              <pre className="code-block">{snippets.codex_cli_toml}</pre>
+            </div>
+          )}
+
+          {snippets.antigravity_cli_json && (
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
+                <strong style={{ fontSize: 12.5 }}>Antigravity IDE & CLI (<code>~/.gemini/antigravity/mcp_config.json</code>)</strong>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => copyText('antigravity', snippets.antigravity_cli_json ?? '')}
+                >
+                  {copiedKey === 'antigravity' ? <Check size={11} /> : <Copy size={11} />}{' '}
+                  {copiedKey === 'antigravity' ? 'Kopiert' : 'Kopieren'}
+                </button>
+              </div>
+              <pre className="code-block">{snippets.antigravity_cli_json}</pre>
+            </div>
+          )}
         </section>
       )}
 

@@ -3112,6 +3112,7 @@ private let kDeviceLOptionMask: UInt64  = 0x0000_0020
 private let kDeviceROptionMask: UInt64  = 0x0000_0040
 private let kDeviceRControlMask: UInt64 = 0x0000_2000
 
+private let kVKEscape: CGKeyCode       = 53
 private let kVKRightCommand: CGKeyCode = 54
 private let kVKLeftCommand: CGKeyCode  = 55
 private let kVKLeftShift: CGKeyCode    = 56
@@ -3529,18 +3530,57 @@ final class ModifierTriggerSlot {
             }
         }
     }
+
+    func cancelActiveHold() {
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        if holdActive {
+            holdActive = false
+            awaitingFullRelease = true
+        }
+        if isDown {
+            contaminated = true
+        }
+        consumedKeyDown = false
+        lastCleanTapReleaseAt = 0
+    }
 }
 
 final class ModifierHotkeyWatcher {
     let slots: [ModifierTriggerSlot]
     var eventTap: CFMachPort?
     var canConsumeEvents: Bool = false
+    var dictationActive: Bool = false
+    private var consumedEscapeKeyDown: Bool = false
 
     init(slots: [ModifierTriggerSlot]) {
         self.slots = slots
     }
 
+    func setDictationActive(_ active: Bool) {
+        dictationActive = active
+        if !active {
+            for slot in slots where slot.actionPrefix.hasPrefix("voice") {
+                slot.cancelActiveHold()
+            }
+        }
+    }
+
     func handleKeyDown(keyCode: CGKeyCode, rawFlags: UInt64, isAutoRepeat: Bool) -> Bool {
+        if dictationActive && keyCode == kVKEscape {
+            if !isAutoRepeat {
+                dictationActive = false
+                consumedEscapeKeyDown = true
+                for slot in slots where slot.actionPrefix.hasPrefix("voice") {
+                    slot.cancelActiveHold()
+                }
+                JSONOut.emit(["event": "dictation_escape"])
+            }
+            return true
+        }
+        if slots.isEmpty {
+            return false
+        }
         let active = extractPhysMods(rawFlags: rawFlags, eventKeyCode: keyCode)
         var consumed = false
         for slot in slots {
@@ -3552,6 +3592,13 @@ final class ModifierHotkeyWatcher {
     }
 
     func handleKeyUp(keyCode: CGKeyCode) -> Bool {
+        if keyCode == kVKEscape && consumedEscapeKeyDown {
+            consumedEscapeKeyDown = false
+            return true
+        }
+        if slots.isEmpty {
+            return false
+        }
         var consumed = false
         for slot in slots {
             if slot.onKeyUp(keyCode: keyCode) {
@@ -3562,6 +3609,9 @@ final class ModifierHotkeyWatcher {
     }
 
     func handleFlagsChanged(rawFlags: UInt64) {
+        if slots.isEmpty {
+            return
+        }
         let active = extractPhysMods(rawFlags: rawFlags, eventKeyCode: nil)
         for slot in slots {
             slot.onFlagsChanged(activeMods: active)
@@ -3579,7 +3629,7 @@ func nsModifiersToCGMask(_ flags: NSEvent.ModifierFlags) -> UInt64 {
     return mask
 }
 
-func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: String, voiceMode: String) {
+func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: String, voiceMode: String, watchEscape: Bool = false) {
     var slots: [ModifierTriggerSlot] = []
     if let h = ModifierTriggerSlot(spec: hoverSpec, actionPrefix: "hover", isHoldMode: false) {
         slots.append(h)
@@ -3591,27 +3641,47 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
     if let vc = ModifierTriggerSlot(spec: voiceContextSpec, actionPrefix: "voice_context", isHoldMode: isHold) {
         slots.append(vc)
     }
-    if slots.isEmpty {
+    if slots.isEmpty && !watchEscape {
         JSONOut.emit(["event": "idle", "reason": "no_modifier_slots"])
         return
     }
 
-    // Exit automatically when parent process closes stdin pipe
+    let watcher = ModifierHotkeyWatcher(slots: slots)
+
+    // Listen for live `dictation_active=1|0` lines and exit automatically when parent closes stdin pipe
     DispatchQueue.global(qos: .utility).async {
+        var lineBuffer = Data()
         while true {
             let chunk = FileHandle.standardInput.availableData
             if chunk.isEmpty {
                 exit(0)
             }
+            lineBuffer.append(chunk)
+            while let nlIdx = lineBuffer.firstIndex(of: 0x0A) {
+                let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<nlIdx)
+                lineBuffer.removeSubrange(lineBuffer.startIndex...nlIdx)
+                if let rawLine = String(data: lineData, encoding: .utf8) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed == "dictation_active=1" {
+                        DispatchQueue.main.async {
+                            watcher.setDictationActive(true)
+                        }
+                    } else if trimmed == "dictation_active=0" {
+                        DispatchQueue.main.async {
+                            watcher.setDictationActive(false)
+                        }
+                    }
+                }
+            }
         }
     }
 
-    let needsKeyComboConsumption = slots.contains { $0.isKeyCombo }
-    let watcher = ModifierHotkeyWatcher(slots: slots)
-    var eventMask: CGEventMask =
-        (CGEventMask(1) << CGEventType.flagsChanged.rawValue) |
-        (CGEventMask(1) << CGEventType.keyDown.rawValue)
-    if needsKeyComboConsumption {
+    let wantsActiveTap = slots.contains { $0.isKeyCombo } || watchEscape
+    var eventMask: CGEventMask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+    if !slots.isEmpty {
+        eventMask |= (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+    }
+    if wantsActiveTap {
         eventMask |= (CGEventMask(1) << CGEventType.keyUp.rawValue)
     }
     let userInfo = Unmanaged.passUnretained(watcher).toOpaque()
@@ -3648,7 +3718,7 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
 
     var createdTap: CFMachPort? = nil
     var backendName = "cgevent_tap"
-    if needsKeyComboConsumption {
+    if wantsActiveTap {
         if let activeTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -3684,9 +3754,13 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
         // Fallback when Accessibility permission is not yet granted: NSEvent global monitor
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        let matchMask: NSEvent.EventTypeMask = needsKeyComboConsumption
-            ? [.flagsChanged, .keyDown, .keyUp]
-            : [.flagsChanged, .keyDown]
+        var matchMask: NSEvent.EventTypeMask = [.keyDown]
+        if !slots.isEmpty {
+            matchMask.insert(.flagsChanged)
+        }
+        if wantsActiveTap {
+            matchMask.insert(.keyUp)
+        }
         NSEvent.addGlobalMonitorForEvents(matching: matchMask) { ev in
             if ev.type == .keyDown {
                 _ = watcher.handleKeyDown(
@@ -3993,17 +4067,33 @@ private let kNativeMeetingBundlePrefixes: [String] = [
 
 private let kBrowserBundleIDs: Set<String> = [
     "com.google.chrome",
+    "com.google.chrome.canary",
     "org.chromium.chromium",
     "com.apple.safari",
+    "com.apple.safaritechnologypreview",
     "com.kagi.kagimacos",
     "company.thebrowser.browser",
     "company.thebrowser.dia",
     "com.brave.browser",
+    "com.brave.browser.nightly",
     "com.microsoft.edgemac",
+    "com.microsoft.edgemac.dev",
+    "com.microsoft.edgemac.beta",
     "com.vivaldi.vivaldi",
     "com.operasoftware.opera",
     "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
+    "org.mozilla.librewolf",
     "app.zen-browser.zen"
+]
+
+private let kBrowserPWAPrefixes: [String] = [
+    "com.google.chrome.app.",
+    "com.microsoft.edgemac.app.",
+    "com.brave.browser.app.",
+    "com.apple.safari.webapp.",
+    "org.chromium.chromium.app."
 ]
 
 private func isNativeMeetingBundle(_ bundleID: String) -> Bool {
@@ -4012,7 +4102,33 @@ private func isNativeMeetingBundle(_ bundleID: String) -> Bool {
 }
 
 private func isBrowserBundle(_ bundleID: String) -> Bool {
-    return kBrowserBundleIDs.contains(bundleID.lowercased())
+    let b = bundleID.lowercased()
+    if kBrowserBundleIDs.contains(b) {
+        return true
+    }
+    return kBrowserPWAPrefixes.contains { b.hasPrefix($0) }
+}
+
+private func isMeetingURL(_ rawUrl: String) -> Bool {
+    let u = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !u.isEmpty else { return false }
+    let urlHints = [
+        "teams.microsoft",
+        "teams.live",
+        "teams.cloud.microsoft",
+        "meet.google.com/",
+        "zoom.us/j/",
+        "zoom.us/wc/",
+        "app.zoom.us",
+        "whereby.com",
+        "meet.jit.si",
+        "webex.com",
+        "app.slack.com",
+        "discord.com/channels",
+        "riverside.fm",
+        "gather.town"
+    ]
+    return urlHints.contains { u.contains($0) }
 }
 
 private func isMeetingBrowserWindowTitle(_ title: String) -> Bool {
@@ -4025,6 +4141,9 @@ private func isMeetingBrowserWindowTitle(_ title: String) -> Bool {
         "microsoft teams",
         "teams.microsoft.com",
         "teams.live.com",
+        "teams.cloud.microsoft",
+        "| teams",
+        "besprechung",
         "zoom meeting",
         "zoom workplace",
         "webex",
@@ -4074,7 +4193,10 @@ private func classifyMeetingMuteLabel(
     isBrowser: Bool,
     windowLooksLikeMeeting: Bool
 ) -> MeetingMuteState? {
-    let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let label = rawLabel
+        .replacingOccurrences(of: "\u{00a0}", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
     guard !label.isEmpty, label.count <= 110 else { return nil }
 
     let exclusions = [
@@ -4083,6 +4205,8 @@ private func classifyMeetingMuteLabel(
         "speaker", "lautsprecher", "output", "ausgabe", "notification", "benachrichtigung",
         "everyone", "all participants", "alle teilnehmer", "alle stummschalten", "mute all",
         "audio settings", "audioeinstellungen", "microphone settings", "mikrofoneinstellungen",
+        "microphone options", "mikrofonoptionen", "geräteeinstellungen", "device settings",
+        "open device settings", "audio device", "dropdown",
         "select a microphone", "mikrofon auswählen", "more options", "weitere optionen",
         "chat", "message", "nachricht", "volume", "lautstärke", "sound", "music", "musik"
     ]
@@ -4092,16 +4216,24 @@ private func classifyMeetingMuteLabel(
 
     let unmutePhrases = [
         "unmute",
+        "unmute mic",
+        "unmute microphone",
+        "unmute audio",
+        "unmute my audio",
         "turn on microphone",
         "turn on mic",
         "enable microphone",
         "enable mic",
         "stummschaltung aufheben",
+        "stummschaltung deaktivieren",
         "stumm aufheben",
+        "stumm deaktivieren",
+        "entstummen",
         "mikrofon aktivieren",
         "mikrofon einschalten",
         "audio aktivieren",
         "ton aktivieren",
+        "ton einschalten",
         "mikrofon an"
     ]
     if unmutePhrases.contains(where: { label.contains($0) }) {
@@ -4117,10 +4249,14 @@ private func classifyMeetingMuteLabel(
         "mute mic",
         "mute my audio",
         "mute audio",
+        "stumm schalten",
         "mikrofon deaktivieren",
         "mikrofon ausschalten",
         "mikrofon stummschalten",
         "audio stummschalten",
+        "ton stummschalten",
+        "ton ausschalten",
+        "ton aus",
         "mikrofon aus"
     ]
     let genericMutePhrases = [
@@ -4198,8 +4334,66 @@ private func findMenuBarMuteControl(appEl: AXUIElement) -> MeetingControlMatch? 
     return fallbackMuted
 }
 
-private func findWindowMuteControl(appEl: AXUIElement, isBrowser: Bool) -> MeetingControlMatch? {
-    // Enable Chromium/Electron accessibility tree so Google Meet, Teams, Slack, Discord expose controls
+private func collectWebAreas(in window: AXUIElement) -> [AXUIElement] {
+    var areas: [AXUIElement] = []
+    var queue: [(AXUIElement, Int)] = [(window, 0)]
+    var head = 0
+    var visited = 0
+    let maxNodes = 260
+    let maxDepth = 10
+    let skipRoles: Set<String> = [
+        "AXToolbar", "AXMenuBar", "AXMenu", "AXMenuItem",
+        "AXButton", "AXStaticText", "AXImage", "AXTextField",
+        "AXComboBox", "AXCheckBox", "AXPopUpButton"
+    ]
+
+    while head < queue.count && visited < maxNodes {
+        let (node, depth) = queue[head]
+        head += 1
+        visited += 1
+
+        let role = axStringAttr(node, kAXRoleAttribute) ?? ""
+        if role == "AXWebArea" {
+            areas.append(node)
+            continue
+        }
+        if skipRoles.contains(role) || depth >= maxDepth {
+            continue
+        }
+        let children = axElementArray(node, kAXChildrenAttribute)
+        for child in children.prefix(35) {
+            if queue.count >= maxNodes * 2 { break }
+            queue.append((child, depth + 1))
+        }
+    }
+    return areas
+}
+
+private func buttonFallbackChildLabels(_ node: AXUIElement) -> [String] {
+    var labels: [String] = []
+    for child in axElementArray(node, kAXChildrenAttribute).prefix(4) {
+        let role = axStringAttr(child, kAXRoleAttribute) ?? ""
+        if role == "AXStaticText" || role == "AXGroup" {
+            if let v = axStringAttr(child, kAXValueAttribute), !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                labels.append(v)
+            }
+            if let t = axStringAttr(child, kAXTitleAttribute), !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                labels.append(t)
+            }
+            if let d = axStringAttr(child, kAXDescriptionAttribute), !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                labels.append(d)
+            }
+        }
+    }
+    return labels
+}
+
+private func findWindowMuteControl(
+    appEl: AXUIElement,
+    isBrowser: Bool,
+    confirmedMeetingTitles: [String] = []
+) -> MeetingControlMatch? {
+    // Enable Chromium/Electron/WebKit accessibility tree so Google Meet, Teams, Slack, Discord expose controls
     _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
@@ -4208,28 +4402,87 @@ private func findWindowMuteControl(appEl: AXUIElement, isBrowser: Bool) -> Meeti
     if AXUIElementCopyAttributeValue(appEl, "AXFocusedWindow" as CFString, &focusedRef) == .success,
        let focusedWin = focusedRef {
         let winEl = focusedWin as! AXUIElement
-        windows.insert(winEl, at: 0)
+        if !windows.contains(where: { CFEqual($0, winEl) }) {
+            windows.insert(winEl, at: 0)
+        } else {
+            windows.removeAll(where: { CFEqual($0, winEl) })
+            windows.insert(winEl, at: 0)
+        }
     }
 
-    // Prioritize windows whose title matches a meeting when scanning browsers
-    let orderedWindows = windows.prefix(8).sorted { lhs, rhs in
+    let lowerHints = confirmedMeetingTitles
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+    let windowMatchesHint: (String) -> Bool = { title in
+        let t = title.lowercased()
+        if isMeetingBrowserWindowTitle(title) {
+            return true
+        }
+        return lowerHints.contains { t.contains($0) }
+    }
+
+    // Prioritize windows whose title or confirmed tab hint matches a meeting when scanning browsers
+    let orderedWindows = windows.prefix(10).sorted { lhs, rhs in
         let lt = axStringAttr(lhs, kAXTitleAttribute) ?? ""
         let rt = axStringAttr(rhs, kAXTitleAttribute) ?? ""
-        let lm = isMeetingBrowserWindowTitle(lt)
-        let rm = isMeetingBrowserWindowTitle(rt)
+        let lm = windowMatchesHint(lt)
+        let rm = windowMatchesHint(rt)
         return lm && !rm
     }
 
-    var fallbackMuted: MeetingControlMatch? = nil
-    for win in orderedWindows.prefix(4) {
-        let winTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
-        let windowLooksLikeMeeting = !isBrowser || isMeetingBrowserWindowTitle(winTitle)
+    // Cold browser accessibility trees (especially Chromium/Edge) may need a brief moment to populate AXWebArea children
+    if isBrowser && !orderedWindows.isEmpty {
+        for attempt in 0...2 {
+            let hasPopulatedWebArea = orderedWindows.prefix(2).contains { win in
+                let areas = collectWebAreas(in: win)
+                return areas.contains { !axElementArray($0, kAXChildrenAttribute).isEmpty }
+            }
+            if hasPopulatedWebArea {
+                break
+            }
+            if attempt < 2 {
+                Thread.sleep(forTimeInterval: 0.08)
+            }
+        }
+    }
 
-        var queue: [(AXUIElement, Int)] = [(win, 0)]
+    var fallbackMuted: MeetingControlMatch? = nil
+    let winScanLimit = isBrowser ? 6 : 4
+    for win in orderedWindows.prefix(winScanLimit) {
+        let winTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+        let titleMatched = windowMatchesHint(winTitle)
+        let webAreas = isBrowser ? collectWebAreas(in: win) : []
+        let urlMatched = webAreas.contains { area in
+            if let u = axStringAttr(area, "AXURL") {
+                return isMeetingURL(u)
+            }
+            return false
+        }
+        var windowLooksLikeMeeting = !isBrowser || titleMatched || urlMatched
+
+        var queue: [(AXUIElement, Int)] = []
+        let maxNodes: Int
+        let maxDepth: Int
+        let childCap: Int
+        if isBrowser && !webAreas.isEmpty {
+            queue = webAreas.map { ($0, 0) }
+            maxNodes = 2400
+            maxDepth = 28
+            childCap = 80
+        } else if isBrowser {
+            queue = [(win, 0)]
+            maxNodes = 1600
+            maxDepth = 24
+            childCap = 60
+        } else {
+            queue = [(win, 0)]
+            maxNodes = 800
+            maxDepth = 20
+            childCap = 50
+        }
+
         var head = 0
         var visited = 0
-        let maxNodes = 650
-        let maxDepth = 18
 
         while head < queue.count && visited < maxNodes {
             let (node, depth) = queue[head]
@@ -4237,13 +4490,22 @@ private func findWindowMuteControl(appEl: AXUIElement, isBrowser: Bool) -> Meeti
             visited += 1
 
             let role = axStringAttr(node, kAXRoleAttribute) ?? ""
+            if isBrowser && role == "AXWebArea" && !windowLooksLikeMeeting {
+                if let u = axStringAttr(node, "AXURL"), isMeetingURL(u) {
+                    windowLooksLikeMeeting = true
+                }
+            }
             if role == "AXButton" || role == "AXCheckBox" {
                 if axBoolAttr(node, "AXEnabled") != false {
-                    let candidates = [
+                    var candidates = [
                         axStringAttr(node, kAXDescriptionAttribute),
                         axStringAttr(node, kAXTitleAttribute),
                         axStringAttr(node, "AXHelp")
                     ].compactMap { $0 }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+                    if candidates.isEmpty {
+                        candidates = buttonFallbackChildLabels(node)
+                    }
 
                     let valInt = axIntAttr(node, kAXValueAttribute)
                     for label in candidates {
@@ -4266,9 +4528,9 @@ private func findWindowMuteControl(appEl: AXUIElement, isBrowser: Bool) -> Meeti
                 }
             }
 
-            if depth < maxDepth {
+            if depth < maxDepth && role != "AXStaticText" && role != "AXImage" {
                 let children = axElementArray(node, kAXChildrenAttribute)
-                for child in children.prefix(45) {
+                for child in children.prefix(childCap) {
                     if queue.count >= maxNodes * 2 { break }
                     queue.append((child, depth + 1))
                 }
@@ -4281,13 +4543,18 @@ private func findWindowMuteControl(appEl: AXUIElement, isBrowser: Bool) -> Meeti
 private func findMeetingMuteControl(
     pid: Int32,
     bundleID: String,
-    preferredMethod: String? = nil
+    preferredMethod: String? = nil,
+    confirmedMeetingTitles: [String] = []
 ) -> MeetingControlMatch? {
     let appEl = AXUIElementCreateApplication(pid)
     let isBrowser = isBrowserBundle(bundleID)
 
     if preferredMethod == "ax_window" {
-        if let m = findWindowMuteControl(appEl: appEl, isBrowser: isBrowser) {
+        if let m = findWindowMuteControl(
+            appEl: appEl,
+            isBrowser: isBrowser,
+            confirmedMeetingTitles: confirmedMeetingTitles
+        ) {
             return m
         }
         if !isBrowser {
@@ -4302,13 +4569,51 @@ private func findMeetingMuteControl(
             return m
         }
     }
-    return findWindowMuteControl(appEl: appEl, isBrowser: isBrowser)
+    return findWindowMuteControl(
+        appEl: appEl,
+        isBrowser: isBrowser,
+        confirmedMeetingTitles: confirmedMeetingTitles
+    )
 }
 
-private func resolveMeetingCandidateApps() -> [NSRunningApplication] {
+private func matchBrowserAppByHelperCommand(
+    commandLower: String,
+    browsers: [NSRunningApplication]
+) -> NSRunningApplication? {
+    let rules: [(token: String, prefixes: [String])] = [
+        ("microsoft edge", ["com.microsoft.edgemac"]),
+        ("edgemac", ["com.microsoft.edgemac"]),
+        ("google chrome", ["com.google.chrome"]),
+        ("brave browser", ["com.brave.browser"]),
+        ("vivaldi", ["com.vivaldi.vivaldi"]),
+        ("opera", ["com.operasoftware.opera"]),
+        ("librewolf", ["org.mozilla.librewolf"]),
+        ("firefox", ["org.mozilla.firefox"]),
+        ("plugin-container", ["org.mozilla.firefox", "org.mozilla.librewolf", "app.zen-browser.zen"]),
+        ("zen", ["app.zen-browser.zen"]),
+        ("arc", ["company.thebrowser.browser"]),
+        ("dia", ["company.thebrowser.dia"]),
+        ("orion", ["com.kagi.kagimacos"]),
+        ("chromium", ["org.chromium.chromium"])
+    ]
+    for rule in rules {
+        if commandLower.contains(rule.token) {
+            if let hit = browsers.first(where: { app in
+                let bid = (app.bundleIdentifier ?? "").lowercased()
+                return rule.prefixes.contains { bid.hasPrefix($0) }
+            }) {
+                return hit
+            }
+        }
+    }
+    return nil
+}
+
+private func resolveMeetingCandidateApps() -> (apps: [NSRunningApplication], browserMeetingHints: [Int32: [String]]) {
     let running = NSWorkspace.shared.runningApplications.filter {
         !$0.isTerminated && $0.activationPolicy == .regular
     }
+    let runningBrowsers = running.filter { isBrowserBundle($0.bundleIdentifier ?? "") }
     var pidMap: [Int32: (String, String)] = [:]
     for app in running {
         pidMap[app.processIdentifier] = (app.bundleIdentifier ?? "", app.localizedName ?? "")
@@ -4317,6 +4622,7 @@ private func resolveMeetingCandidateApps() -> [NSRunningApplication] {
     var seenPids: Set<Int32> = []
     var nativeMicApps: [NSRunningApplication] = []
     var browserMicApps: [NSRunningApplication] = []
+    var browserMeetingHints: [Int32: [String]] = [:]
 
     if let activeMics = activeExternalMicProcesses(pidMap: pidMap) {
         for proc in activeMics {
@@ -4332,7 +4638,9 @@ private func resolveMeetingCandidateApps() -> [NSRunningApplication] {
                 if cLow.contains("avconferenced") {
                     matchedApp = running.first { ($0.bundleIdentifier ?? "").lowercased() == "com.apple.facetime" }
                 } else if cLow.contains("webkit") {
-                    matchedApp = running.first { ($0.bundleIdentifier ?? "").lowercased() == "com.apple.safari" }
+                    matchedApp = running.first { ($0.bundleIdentifier ?? "").lowercased().hasPrefix("com.apple.safari") }
+                } else {
+                    matchedApp = matchBrowserAppByHelperCommand(commandLower: cLow, browsers: runningBrowsers)
                 }
             }
             if let app = matchedApp, seenPids.insert(app.processIdentifier).inserted {
@@ -4356,7 +4664,67 @@ private func resolveMeetingCandidateApps() -> [NSRunningApplication] {
         }
     }
 
-    return nativeMicApps + browserMicApps + fallbackNativeApps
+    // Fallback Pass 1 (0ms, no AppleScript): inspect window titles (and AXURL for Gecko browsers) on remaining browsers
+    var fallbackBrowserApps: [NSRunningApplication] = []
+    for app in runningBrowsers {
+        let pid = app.processIdentifier
+        if seenPids.contains(pid) { continue }
+        let appEl = AXUIElementCreateApplication(pid)
+        let wins = axElementArray(appEl, "AXWindows")
+        var matched = false
+        for win in wins.prefix(6) {
+            let winTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+            if isMeetingBrowserWindowTitle(winTitle) {
+                matched = true
+                browserMeetingHints[pid, default: []].append(winTitle)
+                break
+            }
+        }
+        if !matched {
+            let bidLower = (app.bundleIdentifier ?? "").lowercased()
+            if bidLower.contains("firefox") || bidLower.contains("librewolf") || bidLower.contains("zen") {
+                if let firstWin = wins.first {
+                    let areas = collectWebAreas(in: firstWin)
+                    if areas.contains(where: { axStringAttr($0, "AXURL").map(isMeetingURL) ?? false }) {
+                        matched = true
+                    }
+                }
+            }
+        }
+        if matched && seenPids.insert(pid).inserted {
+            fallbackBrowserApps.append(app)
+        }
+    }
+
+    // Fallback Pass 2 (only when neither mic-active browsers nor window-title fallbacks matched):
+    // inspect active Chromium/Safari browser tab URLs via fast AppleScript to catch Teams/Meet tabs with custom meeting names.
+    if browserMicApps.isEmpty && fallbackBrowserApps.isEmpty && !runningBrowsers.isEmpty {
+        let remainingBundleSet = Set(
+            runningBrowsers
+                .filter { !seenPids.contains($0.processIdentifier) }
+                .compactMap { $0.bundleIdentifier?.lowercased() }
+        )
+        if !remainingBundleSet.isEmpty {
+            let activeTabs = findActiveBrowserMeetingTabs(onlyBundles: remainingBundleSet)
+            for tab in activeTabs {
+                let tabBundleLower = tab.bundleID.lowercased()
+                if let app = runningBrowsers.first(where: { ($0.bundleIdentifier ?? "").lowercased() == tabBundleLower }) {
+                    let pid = app.processIdentifier
+                    if !tab.tabTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        browserMeetingHints[pid, default: []].append(tab.tabTitle)
+                    }
+                    if seenPids.insert(pid).inserted {
+                        fallbackBrowserApps.append(app)
+                    }
+                }
+            }
+        }
+    }
+
+    return (
+        apps: nativeMicApps + browserMicApps + fallbackNativeApps + fallbackBrowserApps,
+        browserMeetingHints: browserMeetingHints
+    )
 }
 
 func handleMeetingMute() {
@@ -4372,14 +4740,19 @@ func handleMeetingMute() {
         return
     }
 
-    let candidates = resolveMeetingCandidateApps()
+    let resolved = resolveMeetingCandidateApps()
     var firstAlreadyMuted: (Int32, String, String)? = nil
 
-    for app in candidates {
+    for app in resolved.apps {
         let pid = app.processIdentifier
         let bid = app.bundleIdentifier ?? ""
         let name = app.localizedName ?? bid
-        guard let match = findMeetingMuteControl(pid: pid, bundleID: bid) else {
+        let hints = resolved.browserMeetingHints[pid] ?? []
+        guard let match = findMeetingMuteControl(
+            pid: pid,
+            bundleID: bid,
+            confirmedMeetingTitles: hints
+        ) else {
             continue
         }
         switch match.state {
@@ -4564,7 +4937,8 @@ case "watch-hotkey":
         hoverSpec: argValue("--hover", defaultVal: "none"),
         voiceSpec: argValue("--voice", defaultVal: "none"),
         voiceContextSpec: argValue("--voice-context", defaultVal: "none"),
-        voiceMode: argValue("--voice-mode", defaultVal: "toggle")
+        voiceMode: argValue("--voice-mode", defaultVal: "toggle"),
+        watchEscape: args.contains("--watch-escape")
     )
 default:
     JSONOut.emit(["error": "Unknown subcommand: \(cmd)"])

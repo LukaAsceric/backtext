@@ -525,14 +525,14 @@ impl AppController {
     ) {
         if let Some(handle) = audio_duck_handle {
             if let Ok(Ok(Some(snap))) =
-                tokio::time::timeout(std::time::Duration::from_millis(600), handle).await
+                tokio::time::timeout(std::time::Duration::from_millis(900), handle).await
             {
                 let _ = self.sensors.restore_system_audio(&snap).await;
             }
         }
         if let Some(handle) = meeting_mute_handle {
             if let Ok(Ok(Some(snap))) =
-                tokio::time::timeout(std::time::Duration::from_millis(600), handle).await
+                tokio::time::timeout(std::time::Duration::from_millis(1500), handle).await
             {
                 if meeting_mute_mode == "during_dictation" {
                     let _ = self.sensors.unmute_active_meeting(&snap).await;

@@ -13,6 +13,10 @@ pub struct McpClientConfigSnippets {
     pub claude_desktop_json: String,
     pub cursor_mcp_json: String,
     pub claude_code_cli: String,
+    #[serde(default)]
+    pub codex_cli_toml: String,
+    #[serde(default)]
+    pub antigravity_cli_json: String,
 }
 
 #[derive(Clone)]
@@ -56,6 +60,19 @@ impl McpServer {
                 }
             }
         });
+        let antigravity = json!({
+            "mcpServers": {
+                "backtext": {
+                    "serverUrl": http_url,
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }
+            }
+        });
+        let codex_cli_toml = format!(
+            "[mcp_servers.backtext]\nurl = \"{http_url}\"\nhttp_headers = {{ Authorization = \"Bearer {token}\" }}"
+        );
 
         Ok(McpClientConfigSnippets {
             stdio_binary_path: bin_path.clone(),
@@ -65,6 +82,8 @@ impl McpServer {
             claude_code_cli: format!(
                 "claude mcp add --transport http --header \"Authorization: Bearer {token}\" backtext {http_url}"
             ),
+            codex_cli_toml,
+            antigravity_cli_json: serde_json::to_string_pretty(&antigravity)?,
         })
     }
 
@@ -313,6 +332,11 @@ impl McpServer {
                         "backtext MCP server is currently paused by user policy.".into(),
                     ));
                 }
+                let history_cutoff = if policy.max_history_days > 0 {
+                    Some(Utc::now() - chrono::Duration::days(policy.max_history_days as i64))
+                } else {
+                    None
+                };
                 let slug = if raw_name.starts_with('/') {
                     raw_name.to_string()
                 } else {
@@ -323,11 +347,103 @@ impl McpServer {
                     .into_iter()
                     .find(|r| r.slug.eq_ignore_ascii_case(&slug))
                     .ok_or_else(|| (-32602, format!("Recipe prompt '{slug}' not found")))?;
-                let text = if policy.allow_live_context {
+
+                let meeting_id_opt = params
+                    .pointer("/arguments/meeting_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                let mut text = rec.prompt_template;
+                if let Some(ref mid) = meeting_id_opt {
+                    let detail = self
+                        .storage
+                        .get_meeting_detail(mid)
+                        .map_err(internal)?
+                        .ok_or_else(|| (-32602, format!("Meeting '{mid}' not found")))?;
+                    if history_cutoff
+                        .map(|c| detail.meeting.started_at < c)
+                        .unwrap_or(false)
+                    {
+                        self.audit_event(
+                            client_name,
+                            transport,
+                            "prompts/get",
+                            false,
+                            0,
+                            format!("Blocked prompt '{slug}' meeting_id='{mid}' outside max_history_days"),
+                            start.elapsed(),
+                        );
+                        return Err((
+                            -32603,
+                            "Meeting falls outside MCP max_history_days policy window.".into(),
+                        ));
+                    }
+                    let m = &detail.meeting;
+                    let parts = m
+                        .participants
+                        .iter()
+                        .map(|p| {
+                            format!("{} ({})", p.display_name, p.identification_source.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let actions = m
+                        .action_items
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                "- [{}] **{}**: {} ({})",
+                                if a.completed { "x" } else { " " },
+                                a.owner,
+                                a.task,
+                                a.due_hint.as_deref().unwrap_or("offen")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    text.push_str(&format!(
+                        "\n\n---\n# Meeting-Kontext: {} (`{}`)\n- **Zeit:** {}\n- **App:** {}\n- **Teilnehmer:** {}\n\n## Executive Summary\n{}\n\n## Enhanced Notes\n{}\n\n## Eigene Notizen\n{}\n\n## Action Items\n{}",
+                        m.title,
+                        m.id,
+                        m.started_at.format("%Y-%m-%d %H:%M UTC"),
+                        m.detected_app,
+                        parts,
+                        m.executive_summary,
+                        m.enhanced_markdown,
+                        m.raw_user_notes,
+                        actions
+                    ));
+                    if policy.allow_raw_transcripts && !detail.transcript.is_empty() {
+                        let transcript_excerpt = detail
+                            .transcript
+                            .iter()
+                            .take(120)
+                            .map(|s| {
+                                format!(
+                                    "[{:02}:{:02} · {}] **{}**: {}",
+                                    s.start_ms / 60_000,
+                                    (s.start_ms % 60_000) / 1000,
+                                    s.channel.as_str(),
+                                    s.speaker_name,
+                                    s.text
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        text.push_str(&format!("\n\n## Transkript-Auszug\n{transcript_excerpt}"));
+                    }
+                }
+
+                if policy.allow_live_context {
                     let live_ctx = self.build_live_context_markdown(60).map_err(internal)?;
-                    format!("{}\n\n---\n{}", rec.prompt_template, live_ctx)
-                } else {
-                    rec.prompt_template
+                    text.push_str(&format!("\n\n---\n{live_ctx}"));
+                }
+
+                let audit_summary = match meeting_id_opt {
+                    Some(ref mid) => format!("slug='{slug}', meeting_id='{mid}'"),
+                    None => format!("slug='{slug}'"),
                 };
                 self.audit_event(
                     client_name,
@@ -335,7 +451,7 @@ impl McpServer {
                     "prompts/get",
                     true,
                     1,
-                    format!("slug='{slug}'"),
+                    audit_summary,
                     start.elapsed(),
                 );
                 Ok(json!({
@@ -459,13 +575,17 @@ impl McpServer {
                 let mut md = format!("# backtext Memory Search (`{query}` — {count} Treffer)\n\n");
                 for h in &hits {
                     md.push_str(&format!(
-                        "- **[{}] {}** (Score `{:.2}`, `{}`)\n  {}\n",
+                        "- **[{}] {}** (`doc_id`: `{}`, Score `{:.2}`, `{}`)\n  {}\n",
                         h.source_kind,
                         h.title,
+                        h.id,
                         h.score,
                         h.timestamp.format("%Y-%m-%d %H:%M UTC"),
                         h.snippet
                     ));
+                }
+                if count > 0 {
+                    md.push_str("\n> Volltext abrufen mit `get_memory_item(doc_id=\"...\")`.\n");
                 }
                 record_audit(true, count, format!("query='{query}'"));
                 Ok(Self::tool_text(md))
@@ -794,6 +914,252 @@ impl McpServer {
                     ep.title, ep.id
                 )))
             }
+            "get_memory_item" => {
+                let doc_id = args
+                    .get("doc_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if doc_id.is_empty() {
+                    record_audit(false, 0, "Rejected empty get_memory_item doc_id".into());
+                    return Ok(Self::tool_error("Parameter 'doc_id' must not be empty."));
+                }
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(12_000)
+                    .clamp(200, 50_000) as usize;
+                let Some(doc) = self.storage.get_memory_document(doc_id)? else {
+                    record_audit(true, 0, format!("doc_id='{doc_id}' (not found)"));
+                    return Ok(Self::tool_error(&format!(
+                        "Memory document '{doc_id}' not found."
+                    )));
+                };
+                if !is_source_allowed(&doc.source_kind) {
+                    record_audit(
+                        false,
+                        0,
+                        format!(
+                            "Blocked get_memory_item doc_id='{doc_id}' (source_kind={})",
+                            doc.source_kind
+                        ),
+                    );
+                    return Ok(Self::tool_error(&format!(
+                        "Source kind '{}' is restricted by backtext MCP Governance.",
+                        doc.source_kind
+                    )));
+                }
+                if history_cutoff.map(|c| doc.timestamp < c).unwrap_or(false) {
+                    record_audit(
+                        false,
+                        0,
+                        format!(
+                            "Blocked get_memory_item doc_id='{doc_id}' outside max_history_days"
+                        ),
+                    );
+                    return Ok(Self::tool_error(
+                        "Memory item falls outside MCP max_history_days policy window.",
+                    ));
+                }
+                let total_chars = doc.body.chars().count();
+                let body_display: String = if total_chars > max_chars {
+                    let prefix: String = doc.body.chars().take(max_chars).collect();
+                    format!("{prefix}\n\n[… gekürzt auf {max_chars} von {total_chars} Zeichen]")
+                } else {
+                    doc.body.clone()
+                };
+                let project_line = doc
+                    .project_tag
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| format!("- **Projekt:** `{p}`\n"))
+                    .unwrap_or_default();
+                let md = format!(
+                    "# {}\n- **doc_id:** `{}`\n- **Quelle:** `{}`\n- **Zeitstempel:** `{}`\n{}\n## Volltext\n{}",
+                    doc.title,
+                    doc.doc_id,
+                    doc.source_kind,
+                    doc.timestamp.format("%Y-%m-%d %H:%M UTC"),
+                    project_line,
+                    body_display
+                );
+                record_audit(true, 1, format!("doc_id='{doc_id}'"));
+                Ok(Self::tool_text(md))
+            }
+            "list_recent_snapshots" => {
+                if !policy.allow_live_context {
+                    record_audit(
+                        false,
+                        0,
+                        "Blocked list_recent_snapshots (allow_live_context=false)".into(),
+                    );
+                    return Ok(Self::tool_error(
+                        "Live screen context access is disabled in backtext MCP Governance.",
+                    ));
+                }
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10)
+                    .clamp(1, 50) as usize;
+                let lookback_mins = args
+                    .get("lookback_minutes")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(180)
+                    .clamp(1, 10_080);
+                let app_filter = args
+                    .get("app_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_lowercase());
+                let lookback_cutoff = Utc::now() - chrono::Duration::minutes(lookback_mins);
+                let effective_cutoff = match history_cutoff {
+                    Some(hc) if hc > lookback_cutoff => hc,
+                    _ => lookback_cutoff,
+                };
+                let fetch_cap = limit.saturating_mul(4).max(40);
+                let snapshots: Vec<ContextSnapshot> = self
+                    .storage
+                    .list_recent_snapshots(fetch_cap)?
+                    .into_iter()
+                    .filter(|s| s.captured_at >= effective_cutoff)
+                    .filter(|s| {
+                        app_filter
+                            .as_ref()
+                            .map(|f| s.app_name.to_lowercase().contains(f))
+                            .unwrap_or(true)
+                    })
+                    .take(limit)
+                    .collect();
+                let count = snapshots.len();
+                let mut md = format!("# Jüngste Kontext-Snapshots ({count} Einträge)\n\n");
+                for s in &snapshots {
+                    let excerpt: String = s.extracted_text.trim().chars().take(600).collect();
+                    let url_part = s
+                        .browser_url
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty())
+                        .map(|u| format!("\n  - *URL:* {u}"))
+                        .unwrap_or_default();
+                    md.push_str(&format!(
+                        "- **[{}]** `{}` (`{}`, `{}`, {} s, `{}`){}\n  {}\n",
+                        s.app_name,
+                        s.window_title,
+                        s.captured_at.format("%Y-%m-%d %H:%M UTC"),
+                        s.id,
+                        s.dwell_ms / 1000,
+                        s.extraction_method.as_str(),
+                        url_part,
+                        excerpt
+                    ));
+                }
+                record_audit(
+                    true,
+                    count,
+                    format!("limit={limit}, lookback_minutes={lookback_mins}"),
+                );
+                Ok(Self::tool_text(md))
+            }
+            "list_dictations" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15)
+                    .clamp(1, 50) as usize;
+                let entries: Vec<DictationEntry> = self
+                    .storage
+                    .list_dictation_history(limit.saturating_mul(2))?
+                    .into_iter()
+                    .filter(|d| history_cutoff.map(|c| d.created_at >= c).unwrap_or(true))
+                    .take(limit)
+                    .collect();
+                let count = entries.len();
+                let mut md = format!("# Letzte Diktate ({count} Einträge)\n\n");
+                for d in &entries {
+                    let cleaned = d.cleaned_text.trim();
+                    let raw = d.raw_text.trim();
+                    let text_block = if !raw.is_empty() && raw != cleaned {
+                        format!("*Bereinigt:* {cleaned}\n  - *Rohtext:* {raw}")
+                    } else {
+                        format!("*Text:* {cleaned}")
+                    };
+                    md.push_str(&format!(
+                        "- **`{}` · {}** (`{} ms`, {})\n  - {}\n",
+                        d.created_at.format("%Y-%m-%d %H:%M UTC"),
+                        d.target_app,
+                        d.duration_ms,
+                        if d.pasted {
+                            "eingefügt"
+                        } else {
+                            "nur Verlauf"
+                        },
+                        text_block
+                    ));
+                }
+                record_audit(true, count, format!("limit={limit}"));
+                Ok(Self::tool_text(md))
+            }
+            "list_action_items" => {
+                let status = args
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("open")
+                    .trim()
+                    .to_lowercase();
+                let owner_filter = args
+                    .get("owner")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_lowercase());
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 100) as usize;
+                let meetings = self.storage.list_meetings()?;
+                let mut rows: Vec<String> = Vec::new();
+                'outer: for m in meetings
+                    .into_iter()
+                    .filter(|m| history_cutoff.map(|c| m.started_at >= c).unwrap_or(true))
+                {
+                    for a in m.action_items {
+                        let status_match = match status.as_str() {
+                            "completed" => a.completed,
+                            "all" => true,
+                            _ => !a.completed,
+                        };
+                        if !status_match {
+                            continue;
+                        }
+                        if let Some(ref own) = owner_filter {
+                            if !a.owner.to_lowercase().contains(own) {
+                                continue;
+                            }
+                        }
+                        rows.push(format!(
+                            "- [{}] **{}**: {} *(Frist: {} · Meeting: `{}` — {})*",
+                            if a.completed { "x" } else { " " },
+                            a.owner,
+                            a.task,
+                            a.due_hint.as_deref().unwrap_or("offen"),
+                            m.id,
+                            m.title
+                        ));
+                        if rows.len() >= limit {
+                            break 'outer;
+                        }
+                    }
+                }
+                let count = rows.len();
+                let md = format!(
+                    "# Action Items (Filter: `{status}` — {count} Treffer)\n\n{}",
+                    rows.join("\n")
+                );
+                record_audit(true, count, format!("status='{status}', limit={limit}"));
+                Ok(Self::tool_text(md))
+            }
             _ => {
                 record_audit(false, 0, format!("Unknown tool '{tool_name}'"));
                 Ok(Self::tool_error(&format!("Unknown tool: {tool_name}")))
@@ -816,12 +1182,20 @@ impl McpServer {
             _ => lookback_cutoff,
         };
 
+        let mut seen_windows: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         let snapshots: Vec<ContextSnapshot> = self
             .storage
-            .list_recent_snapshots(16)?
+            .list_recent_snapshots(24)?
             .into_iter()
             .filter(|s| s.captured_at >= effective_cutoff)
-            .take(4)
+            .filter(|s| {
+                seen_windows.insert((
+                    s.app_name.trim().to_lowercase(),
+                    s.window_title.trim().to_lowercase(),
+                ))
+            })
+            .take(5)
             .collect();
         let episodes: Vec<ContextEpisode> = self
             .storage
@@ -838,6 +1212,7 @@ impl McpServer {
         );
 
         if let Some(front) = snapshots.first() {
+            let front_text: String = front.extracted_text.trim().chars().take(2500).collect();
             md.push_str(&format!(
                 "## Aktiver Fokus (Frontmost App)\n- **App & Fenster:** {} — `{}`\n",
                 front.app_name, front.window_title
@@ -845,10 +1220,29 @@ impl McpServer {
             if let Some(ref url) = front.browser_url {
                 md.push_str(&format!("- **Aktive URL:** {url}\n"));
             }
-            md.push_str(&format!(
-                "- **Sichtbarer Kontext:** {}\n\n",
-                front.extracted_text
-            ));
+            md.push_str(&format!("- **Sichtbarer Kontext:** {}\n\n", front_text));
+        }
+
+        if snapshots.len() > 1 {
+            md.push_str("## Vorherige aktive Fenster\n");
+            for snap in snapshots.iter().skip(1) {
+                let excerpt: String = snap.extracted_text.trim().chars().take(900).collect();
+                let url_suffix = snap
+                    .browser_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| format!(" · {u}"))
+                    .unwrap_or_default();
+                md.push_str(&format!(
+                    "- **{}** — `{}` ({}{}): {}\n",
+                    snap.app_name,
+                    snap.window_title,
+                    snap.captured_at.format("%H:%M UTC"),
+                    url_suffix,
+                    excerpt
+                ));
+            }
+            md.push('\n');
         }
 
         if !episodes.is_empty() {
@@ -912,10 +1306,23 @@ impl McpServer {
     }
 
     pub fn tool_definitions() -> Vec<Value> {
+        let readonly_ann = json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        });
+        let write_ann = json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        });
         vec![
             json!({
                 "name": "get_live_context",
-                "description": "Returns what the user is actively working on right now: frontmost window/tab, compacted recent work episodes, filtered clipboard snippets, and latest meeting summary.",
+                "description": "Returns what the user is actively working on right now: frontmost window plus previous distinct active windows, compacted recent work episodes, filtered clipboard snippets, and latest meeting summary.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -925,7 +1332,8 @@ impl McpServer {
             }),
             json!({
                 "name": "search_memory",
-                "description": "Hybrid BM25 full-text + semantic vector search across meetings, transcripts, screen-sharing OCR, work episodes, and clipboard.",
+                "description": "Hybrid BM25 full-text + semantic vector search across meetings, transcripts, screen-sharing OCR, work episodes, and clipboard. Returns snippets and doc_id handles for full retrieval via get_memory_item.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -938,8 +1346,59 @@ impl McpServer {
                 }
             }),
             json!({
+                "name": "get_memory_item",
+                "description": "Retrieves the full untruncated text body and metadata of a memory document returned by search_memory (by doc_id), enforcing backtext privacy governance.",
+                "annotations": readonly_ann.clone(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "doc_id": { "type": "string", "description": "Document ID (doc_id) returned by search_memory" },
+                        "max_chars": { "type": "integer", "description": "Optional max character cap (default: 12000, max: 50000)" }
+                    },
+                    "required": ["doc_id"]
+                }
+            }),
+            json!({
+                "name": "list_recent_snapshots",
+                "description": "Lists recent ambient window/tab context snapshots (app, window title, URL, extracted AX/OCR text) with optional app_name filter.",
+                "annotations": readonly_ann.clone(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "description": "Max snapshots to return (default: 10)" },
+                        "lookback_minutes": { "type": "integer", "description": "Lookback window in minutes (default: 180)" },
+                        "app_name": { "type": "string", "description": "Optional case-insensitive app name filter" }
+                    }
+                }
+            }),
+            json!({
+                "name": "list_dictations",
+                "description": "Lists recent voice dictations captured with backtext (target app, cleaned text, and raw transcript when polished).",
+                "annotations": readonly_ann.clone(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "description": "Max dictations to list (default: 15)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "list_action_items",
+                "description": "Lists action items extracted from meetings, filterable by completion status (open/completed/all) and owner.",
+                "annotations": readonly_ann.clone(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": "string", "description": "Filter: open (default) | completed | all" },
+                        "owner": { "type": "string", "description": "Optional case-insensitive owner filter" },
+                        "limit": { "type": "integer", "description": "Max action items to return (default: 30)" }
+                    }
+                }
+            }),
+            json!({
                 "name": "list_meetings",
                 "description": "Lists recent and upcoming meetings with attendees, executive summary, and action item count.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -950,6 +1409,7 @@ impl McpServer {
             json!({
                 "name": "get_meeting_context",
                 "description": "Retrieves structured Granola-style enhanced notes, user notes, identified participants, and action items for a meeting.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -961,6 +1421,7 @@ impl McpServer {
             json!({
                 "name": "get_meeting_transcript",
                 "description": "Retrieves the speaker-attributed transcript of a meeting (optional speaker filter).",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -973,6 +1434,7 @@ impl McpServer {
             json!({
                 "name": "get_meeting_screenshots",
                 "description": "Retrieves deduplicated screen-sharing slide titles and Apple Vision OCR text captured during a meeting.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -984,6 +1446,7 @@ impl McpServer {
             json!({
                 "name": "get_person_dossier",
                 "description": "Returns known context about a person: role, company, voiceprint status, and open commitments.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -995,6 +1458,7 @@ impl McpServer {
             json!({
                 "name": "get_project_context",
                 "description": "Bundles meetings, screen episodes, URLs, and notes associated with a project.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1006,6 +1470,7 @@ impl McpServer {
             json!({
                 "name": "get_user_profile",
                 "description": "Returns the user's role, preferred output language, writing style, custom vocabulary glossary, and learned working preferences.",
+                "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -1014,6 +1479,7 @@ impl McpServer {
             json!({
                 "name": "remember_agent_insight",
                 "description": "Writes an agent summary, finding, or follow-up back into backtext memory so future agents and meetings have it.",
+                "annotations": write_ann,
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1059,7 +1525,13 @@ mod tests {
                 "stdio",
             )
             .unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 10);
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 14);
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            let expected_ro = name != "remember_agent_insight";
+            assert_eq!(t["annotations"]["readOnlyHint"], json!(expected_ro));
+        }
 
         let live_resp = mcp
             .handle_jsonrpc(
@@ -1112,8 +1584,9 @@ mod tests {
         let store = StorageEngine::open_in_memory().unwrap();
         let mcp = McpServer::new(store.clone(), EventBus::default());
 
-        // Add an old snapshot & fresh snapshot to verify lookback_minutes filtering
+        // Add an old snapshot & multiple recent distinct windows to verify lookback + multi-window focus
         let old_ts = Utc::now() - chrono::Duration::hours(5);
+        let prev_ts = Utc::now() - chrono::Duration::minutes(12);
         let fresh_ts = Utc::now() - chrono::Duration::minutes(5);
         store
             .insert_context_snapshot(&ContextSnapshot {
@@ -1129,6 +1602,24 @@ mod tests {
                 extraction_method: ExtractionMethod::Accessibility,
                 relevance_score: 0.9,
                 project_tag: None,
+                redacted_secrets_count: 0,
+                episode_id: None,
+            })
+            .unwrap();
+        store
+            .insert_context_snapshot(&ContextSnapshot {
+                id: "snap_prev_work".into(),
+                captured_at: prev_ts,
+                app_bundle_id: "org.mozilla.firefox".into(),
+                app_name: "Firefox".into(),
+                window_title: "Architecture RFC #42".into(),
+                browser_url: Some("https://example.com/rfc-42".into()),
+                dwell_ms: 12000,
+                dhash_hex: "aaaabbbbccccdddd".into(),
+                extracted_text: "Spec details about deployment pipeline".into(),
+                extraction_method: ExtractionMethod::VisionOcr,
+                relevance_score: 0.95,
+                project_tag: Some("backtext".into()),
                 redacted_secrets_count: 0,
                 episode_id: None,
             })
@@ -1154,6 +1645,8 @@ mod tests {
 
         let live_md = mcp.build_live_context_markdown(30).unwrap();
         assert!(live_md.contains("FreshTerminalWindow"));
+        assert!(live_md.contains("Vorherige aktive Fenster"));
+        assert!(live_md.contains("Architecture RFC #42"));
         assert!(!live_md.contains("OldTerminalSecretWindow"));
 
         // remember_agent_insight scrubs secrets
@@ -1183,11 +1676,205 @@ mod tests {
             .unwrap();
         assert!(!saved.summary.contains("sk-ant-api03"));
 
-        // Disable live context & transcripts and confirm search_memory & resources/read enforce policy
+        // Index full memory document -> search_memory returns doc_id -> get_memory_item returns full untruncated body
+        let long_body = concat!(
+            "Vollständiges Architektur-Memorandum über die Canary Rollout Pipeline für macOS Releases.\n\n",
+            "In Phase 1 prüfen automatisierte Gatekeeper-Skripte Signatur, Notarisierung und Mikrofon-Entitlements auf dedizierten Runnern. ",
+            "Danach folgt ein gestufter Ring-Rollout über interne Alpha-Tester, bevor signierte Delta-Artefakte für allgemeine Updates freigegeben werden. ",
+            "Besonderes Augenmerk liegt auf konsistenter Telemetrie, sofortigem Rollback bei Startabbrüchen und sauberer Trennung von Sensor-Helfern und Hauptprozess.\n",
+            "Ende des Dokuments."
+        );
+        store
+            .index_memory_document(
+                "doc_full_test_1",
+                "meeting",
+                "Canary Rollout Pipeline Memo",
+                long_body,
+                "Kurzes Snippet",
+                Utc::now(),
+                Some("backtext"),
+                &json!({}),
+            )
+            .unwrap();
+
+        let search_resp = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_memory",
+                        "arguments": { "query": "Canary Rollout Pipeline" }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        let search_md = search_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            search_md.contains("doc_full_test_1"),
+            "search_md was:\n{search_md}"
+        );
+        assert!(
+            search_md.contains("get_memory_item"),
+            "search_md was:\n{search_md}"
+        );
+
+        let item_resp = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_memory_item",
+                        "arguments": { "doc_id": "doc_full_test_1" }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        assert_eq!(item_resp["result"]["isError"], false);
+        let item_md = item_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(item_md.contains("Ende des Dokuments."));
+
+        // prompts/get honors arguments.meeting_id and embeds seeded meeting context
+        let first_meeting_id = store.list_meetings().unwrap().first().unwrap().id.clone();
+        let first_recipe_slug = store
+            .list_recipes()
+            .unwrap()
+            .first()
+            .unwrap()
+            .slug
+            .trim_start_matches('/')
+            .to_string();
+        let prompt_with_mtg = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 103,
+                    "method": "prompts/get",
+                    "params": {
+                        "name": first_recipe_slug,
+                        "arguments": { "meeting_id": first_meeting_id }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        let prompt_text = prompt_with_mtg["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(prompt_text.contains("Meeting-Kontext:"));
+
+        // list_recent_snapshots, list_dictations, and list_action_items return formatted Markdown
+        let snaps_resp = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 104,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_recent_snapshots",
+                        "arguments": { "app_name": "Firefox", "limit": 5 }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        assert!(snaps_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Architecture RFC #42"));
+
+        store
+            .insert_dictation_entry(&DictationEntry {
+                id: "dict_mcp_test_1".into(),
+                raw_text: "äh hallo welt".into(),
+                cleaned_text: "Hallo Welt.".into(),
+                target_app: "Notes".into(),
+                duration_ms: 1400,
+                pasted: true,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        let dict_resp = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 105,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_dictations",
+                        "arguments": { "limit": 5 }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        let dict_md = dict_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(dict_md.contains("Hallo Welt."));
+        assert!(dict_md.contains("äh hallo welt"));
+
+        let actions_resp = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 106,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_action_items",
+                        "arguments": { "status": "open", "limit": 10 }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        assert_eq!(actions_resp["result"]["isError"], false);
+
+        // Disable live context & transcripts and confirm search_memory, get_memory_item & resources/read enforce policy
         let mut pol = store.get_mcp_policy().unwrap();
         pol.allow_live_context = false;
         pol.allow_raw_transcripts = false;
         store.save_mcp_policy(&pol).unwrap();
+
+        store
+            .index_memory_document(
+                "doc_blocked_tr",
+                "transcript",
+                "Private Transcript",
+                "Secret transcript text",
+                "Secret snippet",
+                Utc::now(),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+        let blocked_item = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 107,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_memory_item",
+                        "arguments": { "doc_id": "doc_blocked_tr" }
+                    }
+                }),
+                "test-agent",
+                "http",
+            )
+            .unwrap();
+        assert_eq!(blocked_item["result"]["isError"], true);
 
         let res_blocked = mcp
             .handle_jsonrpc(
@@ -1247,10 +1934,14 @@ mod tests {
             .unwrap();
         assert_eq!(unknown_method["error"]["code"], -32601);
 
-        // Client config snippets include Bearer Authorization token
+        // Client config snippets include Bearer Authorization token plus Codex TOML & Antigravity JSON
         let snippets = mcp.client_config_snippets(None).unwrap();
         assert!(snippets.cursor_mcp_json.contains("Authorization"));
         assert!(snippets.cursor_mcp_json.contains("Bearer "));
         assert!(snippets.claude_code_cli.contains("Authorization: Bearer "));
+        assert!(snippets.codex_cli_toml.contains("[mcp_servers.backtext]"));
+        assert!(snippets.codex_cli_toml.contains("Bearer "));
+        assert!(snippets.antigravity_cli_json.contains("\"serverUrl\""));
+        assert!(snippets.antigravity_cli_json.contains("Bearer "));
     }
 }

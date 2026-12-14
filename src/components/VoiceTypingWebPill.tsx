@@ -157,6 +157,18 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
           <CheckCircle2 size={13} className="dictation-hud-icon-done" />
         )}
         <span className="dictation-hud-minimal-label">{minimalLabel}</span>
+        {voiceTypingState.active && (
+          <button
+            type="button"
+            className="dictation-hud-minimal-cancel-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onCancel}
+            title={lang === 'de' ? 'Diktat abbrechen (Esc)' : 'Cancel dictation (Esc)'}
+            aria-label={lang === 'de' ? 'Diktat abbrechen' : 'Cancel dictation'}
+          >
+            <X size={11} />
+          </button>
+        )}
       </div>
     );
   }

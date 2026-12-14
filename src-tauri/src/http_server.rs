@@ -1,7 +1,7 @@
 use crate::controller::AppController;
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, FromRef, Path, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{
@@ -12,15 +12,67 @@ use axum::{
     Json, Router,
 };
 use futures_util::stream::Stream;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 const MAX_RPC_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MCP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_MCP_SESSION_TRACKING: usize = 256;
+
+#[derive(Default)]
+struct McpSessionStore {
+    active: VecDeque<String>,
+    terminated: VecDeque<String>,
+}
+
+impl McpSessionStore {
+    fn insert_active(&mut self, sid: String) {
+        if self.active.iter().any(|existing| existing == &sid) {
+            return;
+        }
+        while self.active.len() >= MAX_MCP_SESSION_TRACKING {
+            self.active.pop_front();
+        }
+        self.active.push_back(sid);
+    }
+
+    fn is_terminated(&self, sid: &str) -> bool {
+        self.terminated.iter().any(|existing| existing == sid)
+    }
+
+    fn terminate(&mut self, sid: &str) -> bool {
+        let Some(pos) = self.active.iter().position(|existing| existing == sid) else {
+            return false;
+        };
+        self.active.remove(pos);
+        if !self.terminated.iter().any(|existing| existing == sid) {
+            while self.terminated.len() >= MAX_MCP_SESSION_TRACKING {
+                self.terminated.pop_front();
+            }
+            self.terminated.push_back(sid.to_string());
+        }
+        true
+    }
+}
+
+#[derive(Clone)]
+struct HttpServerState {
+    controller: AppController,
+    mcp_sessions: Arc<Mutex<McpSessionStore>>,
+}
+
+impl FromRef<HttpServerState> for AppController {
+    fn from_ref(state: &HttpServerState) -> Self {
+        state.controller.clone()
+    }
+}
 
 #[derive(Deserialize, Default)]
 struct EventsQuery {
@@ -112,17 +164,30 @@ pub fn build_http_router(controller: AppController) -> Router {
         HeaderValue::from_static("http://tauri.localhost"),
         HeaderValue::from_static("https://tauri.localhost"),
     ];
+    let mcp_session_header = HeaderName::from_static("mcp-session-id");
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             HeaderName::from_static("x-mcp-client-name"),
-        ]);
+            mcp_session_header.clone(),
+        ])
+        .expose_headers([mcp_session_header]);
+
+    let state = HttpServerState {
+        controller: controller.clone(),
+        mcp_sessions: Arc::new(Mutex::new(McpSessionStore::default())),
+    };
 
     let mcp_routes = Router::new()
-        .route("/mcp", post(mcp_http_handler).get(mcp_info_handler))
+        .route(
+            "/mcp",
+            post(mcp_http_handler)
+                .get(mcp_info_handler)
+                .delete(mcp_delete_session_handler),
+        )
         .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(
             controller.clone(),
@@ -133,7 +198,7 @@ pub fn build_http_router(controller: AppController) -> Router {
         .route("/api/invoke/:cmd", post(rpc_invoke_handler))
         .layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(
-            controller.clone(),
+            controller,
             require_bearer_auth_middleware,
         ));
 
@@ -144,7 +209,7 @@ pub fn build_http_router(controller: AppController) -> Router {
         .merge(rpc_routes)
         .layer(middleware::from_fn(require_loopback_host_middleware))
         .layer(cors)
-        .with_state(controller)
+        .with_state(state)
 }
 
 pub async fn spawn_local_http_and_mcp_server(
@@ -175,7 +240,7 @@ async fn mcp_info_handler() -> Json<Value> {
         "name": "backtext",
         "protocol": "Model Context Protocol (Streamable HTTP)",
         "version": env!("CARGO_PKG_VERSION"),
-        "tools_count": 10
+        "tools_count": backtext_mcp::McpServer::tool_definitions().len()
     }))
 }
 
@@ -226,22 +291,94 @@ fn async_stream_from_broadcast(
 }
 
 async fn mcp_http_handler(
-    State(controller): State<AppController>,
+    State(state): State<HttpServerState>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
-) -> impl IntoResponse {
+) -> Response {
     let client_name = headers
         .get("x-mcp-client-name")
         .or_else(|| headers.get("user-agent"))
         .and_then(|h| h.to_str().ok())
         .unwrap_or("mcp-http-agent");
 
-    match controller
-        .mcp
-        .handle_jsonrpc(&payload, client_name, "streamable-http")
-    {
-        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        None => StatusCode::ACCEPTED.into_response(),
+    let incoming_sid = headers
+        .get("mcp-session-id")
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let is_initialize = payload.get("method").and_then(|m| m.as_str()) == Some("initialize");
+
+    if !is_initialize {
+        if let Some(ref sid) = incoming_sid {
+            if state.mcp_sessions.lock().is_terminated(sid) {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32001, "message": "MCP session terminated" }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let resp_sid = if is_initialize {
+        let sid = format!("bt_mcp_{}", uuid::Uuid::new_v4().simple());
+        state.mcp_sessions.lock().insert_active(sid.clone());
+        Some(sid)
+    } else {
+        incoming_sid
+    };
+
+    let mut response =
+        match state
+            .controller
+            .mcp
+            .handle_jsonrpc(&payload, client_name, "streamable-http")
+        {
+            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        };
+
+    if let Some(sid) = resp_sid {
+        if let Ok(hdr_val) = HeaderValue::from_str(&sid) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("mcp-session-id"), hdr_val);
+        }
+    }
+    response
+}
+
+async fn mcp_delete_session_handler(
+    State(state): State<HttpServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Missing MCP-Session-Id header" })),
+        )
+            .into_response();
+    };
+
+    if state.mcp_sessions.lock().terminate(sid) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Unknown or already closed MCP session" })),
+        )
+            .into_response()
     }
 }
 
@@ -322,6 +459,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok_rpc.status(), reqwest::StatusCode::OK);
 
+        // Stateless POST /mcp without MCP-Session-Id still succeeds
         let ok_mcp = client
             .post(format!("{base}/mcp"))
             .header("Authorization", format!("Bearer {token}"))
@@ -330,6 +468,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_mcp.status(), reqwest::StatusCode::OK);
+
+        // Stateful initialize -> session reuse -> DELETE teardown -> 404 on terminated session
+        let init_mcp = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_mcp.status(), reqwest::StatusCode::OK);
+        let sid = init_mcp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(sid.starts_with("bt_mcp_"));
+
+        let session_ping = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("MCP-Session-Id", &sid)
+            .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(session_ping.status(), reqwest::StatusCode::OK);
+
+        let del_resp = client
+            .delete(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("MCP-Session-Id", &sid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let reused_after_del = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("MCP-Session-Id", &sid)
+            .json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reused_after_del.status(), reqwest::StatusCode::NOT_FOUND);
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

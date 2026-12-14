@@ -1081,6 +1081,18 @@ pub struct MemorySearchHit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryDocumentDetail {
+    pub doc_id: String,
+    pub source_kind: String,
+    pub title: String,
+    pub snippet: String,
+    pub body: String,
+    pub timestamp: DateTime<Utc>,
+    pub project_tag: Option<String>,
+    pub metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalendarFeedConfig {
     pub id: String,
     pub name: String,

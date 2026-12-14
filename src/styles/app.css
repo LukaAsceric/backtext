@@ -2546,7 +2546,7 @@ html.hud-window #root {
   gap: 8px;
   min-height: 34px;
   max-width: 100%;
-  padding: 6px 14px;
+  padding: 6px 10px 6px 13px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(20px);
@@ -2557,7 +2557,7 @@ html.hud-window #root {
     0 8px 20px hsla(218, 24%, 10%, 0.16),
     0 1px 4px hsla(218, 20%, 10%, 0.08);
   font-family: var(--font-sans);
-  transition: border-color 180ms ease, box-shadow 180ms ease;
+  transition: border-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease;
 }
 
 [data-theme='dark'] .dictation-hud-pill-minimal {
@@ -2590,6 +2590,11 @@ html.hud-window #root {
   border-color: hsla(154, 48%, 32%, 0.46);
 }
 
+.dictation-hud-pill-minimal.cancelled {
+  border-color: hsla(5, 65%, 47%, 0.5);
+  opacity: 0.78;
+}
+
 .dictation-hud-pill-minimal.error {
   border-color: hsla(16, 62%, 48%, 0.52);
 }
@@ -2600,6 +2605,38 @@ html.hud-window #root {
   letter-spacing: -0.01em;
   color: var(--text-primary);
   white-space: nowrap;
+}
+
+.dictation-hud-minimal-cancel-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: hsla(218, 16%, 14%, 0.07);
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+[data-theme='dark'] .dictation-hud-minimal-cancel-btn {
+  background: hsla(40, 20%, 94%, 0.10);
+  color: var(--text-secondary);
+}
+
+.dictation-hud-minimal-cancel-btn:hover:not(:disabled) {
+  background: #c6362b;
+  color: #ffffff;
+  transform: scale(1.08);
+}
+
+[data-theme='dark'] .dictation-hud-minimal-cancel-btn:hover:not(:disabled) {
+  background: #e4584c;
+  color: #ffffff;
 }
 
 .dictation-hud-wave {
@@ -2768,6 +2805,14 @@ html.hud-window #root {
   border-color: var(--accent-sage);
 }
 
+.dictation-radial-confirm-ring.danger {
+  border-color: #c6362b;
+}
+
+[data-theme='dark'] .dictation-radial-confirm-ring.danger {
+  border-color: #e4584c;
+}
+
 .dictation-radial-slice {
   cursor: pointer;
   outline: none;
@@ -2929,11 +2974,11 @@ html.hud-window #root {
     inset 0 1px 0 rgba(255, 255, 255, 0.94);
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
-  gap: 2.5px;
-  padding: 6px;
-  cursor: pointer;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
   z-index: 6;
   transition:
     transform 220ms cubic-bezier(0.22, 1.3, 0.36, 1),
@@ -2976,8 +3021,89 @@ html.hud-window #root {
     inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
-.dictation-radial-center:hover:not(:disabled) {
-  transform: translate(-50%, -50%) scale(1.04);
+.dictation-radial-center.is-cancel-hovered {
+  border-color: hsla(5, 65%, 47%, 0.45);
+  box-shadow:
+    0 12px 28px hsla(5, 65%, 40%, 0.24),
+    0 0 0 3px hsla(5, 65%, 47%, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94);
+}
+
+[data-theme='dark'] .dictation-radial-center.is-cancel-hovered {
+  border-color: hsla(5, 74%, 60%, 0.52);
+  box-shadow:
+    0 16px 34px rgba(0, 0, 0, 0.58),
+    0 0 0 3px hsla(5, 74%, 60%, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.dictation-radial-center-top {
+  width: 100%;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 6px 4px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.dictation-radial-center-top:disabled {
+  cursor: default;
+}
+
+.dictation-radial-center.is-split .dictation-radial-center-top {
+  height: 64px;
+  flex: 0 0 64px;
+  padding: 5px 6px 2px;
+}
+
+.dictation-radial-center-top:hover:not(:disabled) .dictation-radial-center-label {
+  color: var(--accent-terracotta);
+}
+
+.dictation-radial-center-cancel-cap {
+  width: 100%;
+  height: 28px;
+  flex: 0 0 28px;
+  border: none;
+  border-top: 1px solid hsla(218, 16%, 14%, 0.12);
+  background: hsla(218, 16%, 14%, 0.045);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  padding: 0 0 2px;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+[data-theme='dark'] .dictation-radial-center-cancel-cap {
+  border-top-color: hsla(40, 20%, 94%, 0.14);
+  background: hsla(40, 20%, 94%, 0.06);
+  color: var(--text-secondary);
+}
+
+.dictation-radial-center-cancel-cap:hover:not(:disabled),
+.dictation-radial-center-cancel-cap.is-hovered:not(:disabled) {
+  background: #c6362b;
+  border-top-color: #c6362b;
+  color: #ffffff;
+}
+
+[data-theme='dark'] .dictation-radial-center-cancel-cap:hover:not(:disabled),
+[data-theme='dark'] .dictation-radial-center-cancel-cap.is-hovered:not(:disabled) {
+  background: #e4584c;
+  border-top-color: #e4584c;
+  color: #ffffff;
 }
 
 .dictation-radial-center.processing {
@@ -2995,8 +3121,8 @@ html.hud-window #root {
 }
 
 .dictation-radial-center.cancelled {
-  border-color: var(--border-strong);
-  box-shadow: 0 8px 18px hsla(218, 24%, 10%, 0.14);
+  border-color: #c6362b;
+  box-shadow: 0 8px 18px hsla(5, 65%, 45%, 0.22);
 }
 
 .dictation-radial-center-icon {
@@ -3108,35 +3234,6 @@ html.hud-window #root {
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   margin-left: 2px;
-}
-
-.dictation-radial-cancel-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  border: 1px solid hsla(218, 16%, 14%, 0.13);
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  color: var(--text-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  box-shadow: 0 6px 14px hsla(218, 24%, 10%, 0.14);
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
-}
-
-[data-theme='dark'] .dictation-radial-cancel-btn {
-  background: rgba(30, 34, 42, 0.94);
-  border-color: hsla(40, 20%, 94%, 0.14);
-}
-
-.dictation-radial-cancel-btn:hover:not(:disabled) {
-  background: var(--accent-terracotta);
-  border-color: var(--accent-terracotta);
-  color: #ffffff;
-  transform: scale(1.06);
 }
 
 .dictation-hud-context-chip {

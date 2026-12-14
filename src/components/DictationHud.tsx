@@ -401,6 +401,20 @@ export const DictationHud: React.FC = () => {
           <span className="dictation-hud-minimal-label" id="hud-dictation-status">
             {minimalStatusLabel}
           </span>
+          {state.active && (
+            <button
+              type="button"
+              id="hud-minimal-cancel-btn"
+              className="dictation-hud-minimal-cancel-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void handleCancel()}
+              disabled={busyAction}
+              title="Diktat abbrechen (Esc)"
+              aria-label="Diktat abbrechen"
+            >
+              <X size={11} />
+            </button>
+          )}
         </div>
       </div>
     );
