@@ -321,6 +321,63 @@ impl StorageEngine {
         Ok(body)
     }
 
+    pub fn get_memory_document(&self, doc_id: &str) -> Result<Option<MemoryDocumentDetail>> {
+        let conn = self.conn.lock();
+        let row_opt = conn
+            .prepare_cached(
+                "SELECT doc_id, source_kind, title, snippet, timestamp, project_tag, metadata_json, fts_rowid
+                 FROM memory_vectors WHERE doc_id = ?1",
+            )?
+            .query_row(params![doc_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            })
+            .optional()?;
+
+        let Some((id, source_kind, title, snippet, ts_str, project_tag, meta_json, fts_rowid)) =
+            row_opt
+        else {
+            return Ok(None);
+        };
+
+        let mut body_opt: Option<String> = None;
+        if let Some(rid) = fts_rowid {
+            body_opt = conn
+                .prepare_cached("SELECT body FROM memory_fts WHERE rowid = ?1")?
+                .query_row(params![rid], |r| r.get(0))
+                .optional()?;
+        }
+        if body_opt.is_none() {
+            body_opt = conn
+                .prepare_cached("SELECT body FROM memory_fts WHERE doc_id = ?1 LIMIT 1")?
+                .query_row(params![&id], |r| r.get(0))
+                .optional()?;
+        }
+
+        let body = body_opt
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| snippet.clone());
+
+        Ok(Some(MemoryDocumentDetail {
+            doc_id: id,
+            source_kind,
+            title,
+            snippet,
+            body,
+            timestamp: parse_dt(&ts_str),
+            project_tag,
+            metadata: serde_json::from_str(&meta_json).unwrap_or(serde_json::Value::Null),
+        }))
+    }
+
     pub fn search_hybrid(
         &self,
         query: &str,

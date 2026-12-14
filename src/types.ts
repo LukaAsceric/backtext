@@ -415,6 +415,8 @@ export interface McpClientConfigSnippets {
   claude_desktop_json: string;
   cursor_mcp_json: string;
   claude_code_cli: string;
+  codex_cli_toml?: string;
+  antigravity_cli_json?: string;
 }
 
 export interface McpAuditEntry {

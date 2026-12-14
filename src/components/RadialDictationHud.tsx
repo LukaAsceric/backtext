@@ -31,6 +31,16 @@ export const RADIAL_ARC_INNER_RADIUS = 57;
 export const RADIAL_OUTER_RADIUS = 132;
 export const RADIAL_COMPASS_RADIUS = 51;
 export const RADIAL_CORNER_RADIUS = 12;
+export const RADIAL_HUB_RADIUS = 46;
+export const RADIAL_CANCEL_CAP_Y_MIN = 18;
+
+/**
+ * Returns `true` when pointer delta `(dx, dy)` relative to ring center hits the bottom
+ * Split-Hub cancel cap ("Boden-Kalotte", lower ~28 px inside the 92 px center hub).
+ */
+export function isRadialCancelCapDelta(dx: number, dy: number): boolean {
+  return Math.hypot(dx, dy) <= RADIAL_HUB_RADIUS && dy >= RADIAL_CANCEL_CAP_Y_MIN;
+}
 
 const WHEEL_STEP_THRESHOLD = 36;
 const WHEEL_IDLE_RESET_MS = 220;
@@ -361,10 +371,14 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   onCancel,
 }) => {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [isCancelHovered, setIsCancelHovered] = useState<boolean>(false);
   const [currentPage, setCurrentPage] = useState<number>(0);
   const [pageBloomKey, setPageBloomKey] = useState<number>(0);
   const [visualPhase, setVisualPhase] = useState<VisualPhase>('active');
-  const [pulseState, setPulseState] = useState<{ key: number; tone: 'accent' | 'sage' } | null>(null);
+  const [pulseState, setPulseState] = useState<{
+    key: number;
+    tone: 'accent' | 'sage' | 'danger';
+  } | null>(null);
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -445,6 +459,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     if (justStarted) {
       setCurrentPage(0);
       setHoveredId(null);
+      setIsCancelHovered(false);
       setPulseState(null);
       wheelLockDeltaRef.current = null;
       lastPointerDeltaRef.current = null;
@@ -466,6 +481,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
       setVisualPhase((curr) => (curr === 'entering' ? curr : 'active'));
       return undefined;
     }
+    setIsCancelHovered(false);
     if (isProcessing) {
       setVisualPhase('processing');
       setPulseState((prev) => ({ key: (prev?.key ?? 0) + 1, tone: 'accent' }));
@@ -473,6 +489,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     }
     if (isCancelled) {
       setVisualPhase('exiting');
+      setPulseState((prev) => ({ key: (prev?.key ?? 0) + 1, tone: 'danger' }));
       return undefined;
     }
     if (isError) {
@@ -685,7 +702,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
 
   const applyPointerDelta = useCallback(
     (dx: number, dy: number) => {
-      if (!state.active || pageTemplates.length === 0) return;
+      if (!state.active) return;
 
       // Ignore micro trackpad jitter immediately after a single-page wheel selection
       if (wheelLockDeltaRef.current) {
@@ -701,6 +718,18 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
 
       lastPointerDeltaRef.current = { dx, dy };
 
+      const overCancel = isRadialCancelCapDelta(dx, dy);
+      setIsCancelHovered((prev) => (prev === overCancel ? prev : overCancel));
+      if (overCancel) {
+        setHoveredId((prev) => (prev === null ? prev : null));
+        if (triggerMode === 'hold' && selectedTemplateId !== null) {
+          onSelectTemplate(null, { source: 'pointer', page: safePage });
+        }
+        return;
+      }
+
+      if (pageTemplates.length === 0) return;
+
       const sliceIdx = getRadialSliceIndex(dx, dy, RADIAL_INNER_RADIUS, pageTemplates.length);
       const nextId = sliceIdx === null ? null : pageTemplates[sliceIdx].id;
 
@@ -715,15 +744,15 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   // Subscribe to native 60fps global cursor deltas so hover highlighting works immediately on macOS
   // even while the non-activating Radial HUD stays in the background without stealing focus.
   useEffect(() => {
-    if (!state.active || pageTemplates.length === 0) return undefined;
+    if (!state.active) return undefined;
     return subscribeRadialPointer(({ dx, dy }) => {
       lastNativePointerAtRef.current = performance.now();
       applyPointerDelta(dx, dy);
     });
-  }, [state.active, pageTemplates.length, applyPointerDelta]);
+  }, [state.active, applyPointerDelta]);
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!state.active || pageTemplates.length === 0) return;
+    if (!state.active) return;
     const svg = svgRef.current;
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
@@ -887,61 +916,91 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
         />
       </svg>
 
-      {/* Center Hub: Default "Rohtext / Standard" (or Screen-Context indicator) */}
-      <button
-        type="button"
+      {/* Center Hub: Split-Hub with top confirm zone & bottom Boden-Kalotte cancel cap (`Esc`) */}
+      <div
         id="hud-radial-center"
         role="radio"
         aria-checked={selectedTemplateId === null}
-        className={`dictation-radial-center ${stateClass} ${centerActiveHighlight ? 'is-center-active' : ''} ${selectedTemplateId === null ? 'is-raw' : 'is-polished'}`}
-        onMouseDown={(e) => e.preventDefault()}
-        onMouseEnter={() => {
-          if (!wheelLockDeltaRef.current) {
-            setHoveredId(null);
-            if (state.active && triggerMode === 'hold' && selectedTemplateId !== null) {
-              onSelectTemplate(null, { source: 'pointer', page: safePage });
-            }
-          }
-        }}
-        onClick={handleCenterClick}
-        disabled={busyAction || !state.active}
-        title={
-          selectedTemplate
-            ? `${selectedTemplate.name} anwenden & einfügen`
-            : 'Nur transkribieren & einfügen'
-        }
+        className={`dictation-radial-center ${stateClass} ${state.active ? 'is-split' : ''} ${centerActiveHighlight ? 'is-center-active' : ''} ${selectedTemplateId === null ? 'is-raw' : 'is-polished'} ${isCancelHovered ? 'is-cancel-hovered' : ''}`}
       >
-        <div className="dictation-radial-center-icon">
-          {state.active ? (
-            activeFocusTemplate ? (
-              renderTemplateIcon(pickTemplateIconKind(activeFocusTemplate), 15, 'dictation-radial-sparkle')
-            ) : withScreenContext ? (
-              <ScanEye size={15} className="dictation-radial-context-icon" />
+        <button
+          type="button"
+          id="hud-radial-confirm-btn"
+          className="dictation-radial-center-top"
+          onMouseDown={(e) => e.preventDefault()}
+          onMouseEnter={() => {
+            setIsCancelHovered(false);
+            if (!wheelLockDeltaRef.current) {
+              setHoveredId(null);
+              if (state.active && triggerMode === 'hold' && selectedTemplateId !== null) {
+                onSelectTemplate(null, { source: 'pointer', page: safePage });
+              }
+            }
+          }}
+          onClick={handleCenterClick}
+          disabled={busyAction || !state.active}
+          title={
+            selectedTemplate
+              ? `${selectedTemplate.name} anwenden & einfügen`
+              : 'Nur transkribieren & einfügen'
+          }
+        >
+          <div className="dictation-radial-center-icon">
+            {state.active ? (
+              activeFocusTemplate ? (
+                renderTemplateIcon(pickTemplateIconKind(activeFocusTemplate), 15, 'dictation-radial-sparkle')
+              ) : withScreenContext ? (
+                <ScanEye size={15} className="dictation-radial-context-icon" />
+              ) : (
+                <span className="dictation-hud-wave" aria-hidden="true">
+                  <span className="dictation-hud-wave-bar" />
+                  <span className="dictation-hud-wave-bar" />
+                  <span className="dictation-hud-wave-bar" />
+                  <span className="dictation-hud-wave-bar" />
+                </span>
+              )
+            ) : isProcessing ? (
+              <Loader2 size={17} className="dictation-hud-spin" />
+            ) : isCancelled ? (
+              <X size={17} className="dictation-hud-icon-muted" />
+            ) : isError ? (
+              <AlertCircle size={17} className="dictation-hud-icon-error" />
             ) : (
-              <span className="dictation-hud-wave" aria-hidden="true">
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
-              </span>
-            )
-          ) : isProcessing ? (
-            <Loader2 size={17} className="dictation-hud-spin" />
-          ) : isCancelled ? (
-            <X size={17} className="dictation-hud-icon-muted" />
-          ) : isError ? (
-            <AlertCircle size={17} className="dictation-hud-icon-error" />
-          ) : (
-            <CheckCircle2 size={17} className="dictation-hud-icon-done" />
-          )}
-        </div>
+              <CheckCircle2 size={17} className="dictation-hud-icon-done" />
+            )}
+          </div>
 
-        <span className="dictation-radial-center-label" id="hud-dictation-status">
-          {centerPrimaryLabel}
-        </span>
+          <span className="dictation-radial-center-label" id="hud-dictation-status">
+            {centerPrimaryLabel}
+          </span>
 
-        {centerSubLabel && <span className="dictation-radial-center-sub">{centerSubLabel}</span>}
-      </button>
+          {centerSubLabel && <span className="dictation-radial-center-sub">{centerSubLabel}</span>}
+        </button>
+
+        {state.active && (
+          <button
+            type="button"
+            id="hud-radial-cancel-btn"
+            className={`dictation-radial-center-cancel-cap ${isCancelHovered ? 'is-hovered' : ''}`}
+            onMouseDown={(e) => e.preventDefault()}
+            onMouseEnter={() => {
+              setHoveredId(null);
+              setIsCancelHovered(true);
+            }}
+            onMouseLeave={() => setIsCancelHovered(false)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCancel();
+            }}
+            disabled={busyAction}
+            title="Diktat abbrechen (Esc)"
+            aria-label="Diktat abbrechen"
+          >
+            <X size={10} />
+            <span>Esc</span>
+          </button>
+        )}
+      </div>
 
       {/* Subtle screen-context badge at top of ring when 2nd trigger is active */}
       {withScreenContext && state.active && (
@@ -955,45 +1014,28 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
         </span>
       )}
 
-      {/* Bottom dock: unified frosted pager (when > 6 templates) + cancel button (Toggle mode) */}
-      {state.active && (isPaginated || triggerMode === 'toggle') && (
+      {/* Bottom dock: unified frosted pager (only when > 6 templates) */}
+      {state.active && isPaginated && (
         <div className="dictation-radial-bottom-dock">
-          {isPaginated && (
-            <div
-              id="hud-radial-pager"
-              className="dictation-radial-pager"
-              title="Per Scrollrad zwischen Template-Seiten wechseln"
-            >
-              {Array.from({ length: totalPages }, (_, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className={`dictation-radial-page-dot ${idx === safePage ? 'active' : ''}`}
-                  aria-label={`Seite ${idx + 1} von ${totalPages}`}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => flipToPage(idx)}
-                />
-              ))}
-              <span className="dictation-radial-page-count">
-                {safePage + 1}/{totalPages}
-              </span>
-            </div>
-          )}
-
-          {triggerMode === 'toggle' && (
-            <button
-              type="button"
-              id="hud-radial-cancel-btn"
-              className="dictation-radial-cancel-btn"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={onCancel}
-              disabled={busyAction}
-              title="Diktat abbrechen (Esc)"
-              aria-label="Diktat abbrechen"
-            >
-              <X size={11} />
-            </button>
-          )}
+          <div
+            id="hud-radial-pager"
+            className="dictation-radial-pager"
+            title="Per Scrollrad zwischen Template-Seiten wechseln"
+          >
+            {Array.from({ length: totalPages }, (_, idx) => (
+              <button
+                key={idx}
+                type="button"
+                className={`dictation-radial-page-dot ${idx === safePage ? 'active' : ''}`}
+                aria-label={`Seite ${idx + 1} von ${totalPages}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => flipToPage(idx)}
+              />
+            ))}
+            <span className="dictation-radial-page-count">
+              {safePage + 1}/{totalPages}
+            </span>
+          </div>
         </div>
       )}
     </div>

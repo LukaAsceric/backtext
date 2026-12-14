@@ -221,6 +221,8 @@ struct ShortcutBindings {
     radial_origin: parking_lot::Mutex<Option<RadialHudOrigin>>,
     radial_pointer_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     modifier_watcher_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    modifier_watcher_dictation_tx:
+        parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
     recorder_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     last_ax_granted: parking_lot::Mutex<Option<bool>>,
 }
@@ -269,7 +271,7 @@ fn detect_macos_sensor_binary_for_hotkeys() -> Option<PathBuf> {
 
 /// Starts or stops the lightweight native `backtext-macos-sensor watch-hotkey` process whenever
 /// Hover, Voice Typing, or Screen-Context Voice Typing uses a modifier-only / double-tap trigger
-/// (`DoubleTap:Option`, `Modifier:Option`, `Modifier:Fn`, etc.).
+/// (`DoubleTap:Option`, `Modifier:Option`, `Modifier:Fn`, etc.) or when dictation Escape cancellation is enabled.
 fn sync_modifier_hotkey_watcher(
     app: &tauri::AppHandle,
     bindings: &ShortcutBindings,
@@ -277,15 +279,18 @@ fn sync_modifier_hotkey_watcher(
     vt_mod_spec: Option<&str>,
     vt_ctx_mod_spec: Option<&str>,
     vt_trigger_mode: &str,
+    vt_enabled: bool,
 ) {
+    *bindings.modifier_watcher_dictation_tx.lock() = None;
     if let Some(old) = bindings.modifier_watcher_task.lock().take() {
         old.abort();
     }
-    if hover_mod_spec.is_none() && vt_mod_spec.is_none() && vt_ctx_mod_spec.is_none() {
+    if hover_mod_spec.is_none() && vt_mod_spec.is_none() && vt_ctx_mod_spec.is_none() && !vt_enabled
+    {
         return;
     }
     let Some(sensor_bin) = detect_macos_sensor_binary_for_hotkeys() else {
-        tracing::warn!("Modifier hotkey requested, but backtext-macos-sensor binary not found");
+        tracing::warn!("Hotkey watcher requested, but backtext-macos-sensor binary not found");
         return;
     };
 
@@ -295,19 +300,33 @@ fn sync_modifier_hotkey_watcher(
     let mode_arg = normalize_voice_typing_trigger_mode(vt_trigger_mode).to_string();
     let app_handle = app.clone();
 
+    let (dict_tx, mut dict_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    if app
+        .try_state::<AppController>()
+        .map(|c| c.is_dictation_active())
+        .unwrap_or(false)
+    {
+        let _ = dict_tx.send(true);
+    }
+    *bindings.modifier_watcher_dictation_tx.lock() = Some(dict_tx);
+
     let handle = tauri::async_runtime::spawn(async move {
-        let mut child = match tokio::process::Command::new(&sensor_bin)
-            .args([
-                "watch-hotkey",
-                "--hover",
-                &hover_arg,
-                "--voice",
-                &voice_arg,
-                "--voice-context",
-                &voice_ctx_arg,
-                "--voice-mode",
-                &mode_arg,
-            ])
+        let mut cmd = tokio::process::Command::new(&sensor_bin);
+        cmd.args([
+            "watch-hotkey",
+            "--hover",
+            &hover_arg,
+            "--voice",
+            &voice_arg,
+            "--voice-context",
+            &voice_ctx_arg,
+            "--voice-mode",
+            &mode_arg,
+        ]);
+        if vt_enabled {
+            cmd.arg("--watch-escape");
+        }
+        let mut child = match cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -321,9 +340,27 @@ fn sync_modifier_hotkey_watcher(
             }
         };
 
-        // Hold stdin open until this task is aborted (closing stdin exits the Swift helper cleanly)
-        let _keep_stdin = child.stdin.take();
+        // Stream live dictation active state to stdin; dropping stdin exits the Swift helper cleanly.
+        let stdin_writer = child.stdin.take().map(|mut stdin| {
+            tauri::async_runtime::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                while let Some(active) = dict_rx.recv().await {
+                    let msg: &[u8] = if active {
+                        b"dictation_active=1\n"
+                    } else {
+                        b"dictation_active=0\n"
+                    };
+                    if stdin.write_all(msg).await.is_err() || stdin.flush().await.is_err() {
+                        break;
+                    }
+                }
+                drop(stdin);
+            })
+        });
         let Some(stdout) = child.stdout.take() else {
+            if let Some(writer) = stdin_writer {
+                writer.abort();
+            }
             let _ = child.kill().await;
             return;
         };
@@ -337,6 +374,17 @@ fn sync_modifier_hotkey_watcher(
             match ev {
                 "hover_toggle" => {
                     let _ = toggle_hover_overlay(app_handle.clone());
+                }
+                "dictation_escape" => {
+                    set_dictation_action_shortcuts(&app_handle, false);
+                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                        let ctrl = ctrl_state.inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = ctrl.cancel_dictation().await {
+                                tracing::warn!("Sensor Escape dictation cancel failed: {err}");
+                            }
+                        });
+                    }
                 }
                 "voice_toggle" => {
                     if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
@@ -398,6 +446,9 @@ fn sync_modifier_hotkey_watcher(
                 _ => {}
             }
         }
+        if let Some(writer) = stdin_writer {
+            writer.abort();
+        }
         let _ = child.kill().await;
     });
 
@@ -411,6 +462,9 @@ fn set_dictation_action_shortcuts(app: &tauri::AppHandle, enable: bool) {
     let Some(bindings) = app.try_state::<ShortcutBindings>() else {
         return;
     };
+    if let Some(tx) = bindings.modifier_watcher_dictation_tx.lock().as_ref() {
+        let _ = tx.send(enable);
+    }
     let gs = app.global_shortcut();
     if enable {
         let enter_sc = Shortcut::new(None, Code::Enter);
@@ -544,7 +598,9 @@ fn rebind_global_shortcuts(
     }
 
     *bindings.voice_typing_trigger_mode.lock() = mode_norm.to_string();
-    sync_modifier_hotkey_watcher(app, bindings, hover_mod, vt_mod, vt_ctx_mod, mode_norm);
+    sync_modifier_hotkey_watcher(
+        app, bindings, hover_mod, vt_mod, vt_ctx_mod, mode_norm, vt_enabled,
+    );
     Ok(())
 }
 
@@ -1202,7 +1258,7 @@ pub fn run() {
                                         let (logical_w, logical_h) = match hud_detail.as_str() {
                                             "detailed" => (504.0_f64, 172.0_f64),
                                             "radial" => (340.0_f64, 340.0_f64),
-                                            _ => (236.0_f64, 56.0_f64),
+                                            _ => (268.0_f64, 56.0_f64),
                                         };
                                         let _ = hud.set_content_protected(true);
                                         let _ = hud.set_focusable(false);

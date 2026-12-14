@@ -37,7 +37,9 @@ import {
   getNextWheelSelectionId,
   getRadialPageTemplates,
   getRadialSliceIndex,
+  isRadialCancelCapDelta,
   MAX_RADIAL_SLICES,
+  RADIAL_HUB_RADIUS,
   RADIAL_INNER_RADIUS,
   RADIAL_VIEWBOX_SIZE,
 } from '../components/RadialDictationHud';
@@ -737,6 +739,180 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
 
     act(() => root.unmount());
     container.remove();
+  });
+
+  it('renders always-visible Mini-X in Minimal HUD and VoiceTypingWebPill and triggers cancel without insert', async () => {
+    let eventHandler: ((ev: { event: string; payload: unknown }) => void) | null = null;
+    subscribeBacktextEventsMock.mockImplementation(
+      (cb: (ev: { event: string; payload: unknown }) => void) => {
+        eventHandler = cb;
+        return () => {};
+      },
+    );
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return { ...BASE_AI_SETTINGS, voice_typing_hud_detail: 'minimal' };
+      }
+      if (method === 'cancel_dictation') return { cancelled: true };
+      return null;
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    const cancelBtn = container.querySelector<HTMLButtonElement>('#hud-minimal-cancel-btn');
+    expect(cancelBtn).not.toBeNull();
+
+    await act(async () => {
+      cancelBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(callRpcMock).toHaveBeenCalledWith('cancel_dictation');
+
+    // Once inactive/cancelled, Mini-X disappears cleanly
+    act(() => {
+      eventHandler?.({
+        event: 'voice_typing_state_changed',
+        payload: {
+          active: false,
+          mode: 'system',
+          status: 'Abgebrochen',
+          text: null,
+          target_app: 'Notes',
+          with_screen_context: false,
+        },
+      });
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('#hud-minimal-cancel-btn')).toBeNull();
+
+    // VoiceTypingWebPill minimal mode renders Mini-X only while active and invokes onCancel
+    const onCancelMock = vi.fn();
+    act(() => {
+      root.render(
+        <VoiceTypingWebPill
+          lang="de"
+          voiceTypingState={{
+            active: true,
+            mode: 'system',
+            status: 'Diktat · Notes',
+            text: null,
+            target_app: 'Notes',
+          }}
+          aiSettings={{ ...BASE_AI_SETTINGS, voice_typing_hud_detail: 'minimal' }}
+          onCancel={onCancelMock}
+          onInsert={vi.fn()}
+          onSelectPolish={vi.fn(async () => {})}
+        />,
+      );
+    });
+    const webCancelBtn = container.querySelector<HTMLButtonElement>('.dictation-hud-minimal-cancel-btn');
+    expect(webCancelBtn).not.toBeNull();
+    act(() => {
+      webCancelBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onCancelMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <VoiceTypingWebPill
+          lang="de"
+          voiceTypingState={{
+            active: false,
+            mode: 'system',
+            status: 'Abgebrochen',
+            text: null,
+            target_app: 'Notes',
+          }}
+          aiSettings={{ ...BASE_AI_SETTINGS, voice_typing_hud_detail: 'minimal' }}
+          onCancel={onCancelMock}
+          onInsert={vi.fn()}
+          onSelectPolish={vi.fn(async () => {})}
+        />,
+      );
+    });
+    expect(container.querySelector('.dictation-hud-minimal-cancel-btn')).toBeNull();
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('renders Split-Hub Boden-Kalotte cancel cap in Hold and Toggle modes with pointer hover & cancel RPC', async () => {
+    expect(RADIAL_HUB_RADIUS).toBe(46);
+    expect(isRadialCancelCapDelta(0, 30)).toBe(true);
+    expect(isRadialCancelCapDelta(0, RADIAL_HUB_RADIUS)).toBe(true);
+    expect(isRadialCancelCapDelta(0, 0)).toBe(false);
+    expect(isRadialCancelCapDelta(0, 80)).toBe(false);
+
+    let pointerHandler: ((pos: { dx: number; dy: number }) => void) | null = null;
+    subscribeRadialPointerMock.mockImplementation((cb) => {
+      pointerHandler = cb;
+      return () => {};
+    });
+
+    for (const triggerMode of ['hold', 'toggle'] as const) {
+      callRpcMock.mockReset();
+      callRpcMock.mockImplementation(async (method: string) => {
+        if (method === 'get_daemon_telemetry') {
+          return { ...BASE_TELEMETRY, voice_typing_trigger_mode: triggerMode };
+        }
+        if (method === 'get_ai_settings') {
+          return {
+            ...BASE_AI_SETTINGS,
+            voice_typing_hud_detail: 'radial',
+            voice_typing_trigger_mode: triggerMode,
+          };
+        }
+        if (method === 'cancel_dictation') return { cancelled: true };
+        return { ok: true };
+      });
+
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      act(() => {
+        root.render(<DictationHud />);
+      });
+      await flushMicrotasks();
+
+      const centerHub = container.querySelector<HTMLDivElement>('#hud-radial-center');
+      const cancelCap = centerHub?.querySelector<HTMLButtonElement>('#hud-radial-cancel-btn');
+      expect(centerHub).not.toBeNull();
+      expect(cancelCap).not.toBeNull();
+      expect(cancelCap?.textContent).toContain('Esc');
+
+      // Native pointer delta over Boden-Kalotte sets hover classes without selecting a slice
+      act(() => {
+        pointerHandler?.({ dx: 0, dy: 30 });
+      });
+      expect(cancelCap?.classList.contains('is-hovered')).toBe(true);
+      expect(centerHub?.classList.contains('is-cancel-hovered')).toBe(true);
+
+      // Moving pointer back to upper hub clears Boden-Kalotte hover classes
+      act(() => {
+        pointerHandler?.({ dx: 0, dy: 0 });
+      });
+      expect(cancelCap?.classList.contains('is-hovered')).toBe(false);
+      expect(centerHub?.classList.contains('is-cancel-hovered')).toBe(false);
+
+      // Clicking Boden-Kalotte triggers cancel_dictation without triggering insert
+      await act(async () => {
+        cancelCap?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(callRpcMock).toHaveBeenCalledWith('cancel_dictation');
+      expect(callRpcMock).not.toHaveBeenCalledWith('toggle_voice_typing', expect.anything());
+      expect(callRpcMock).not.toHaveBeenCalledWith('stop_dictation');
+
+      act(() => root.unmount());
+      container.remove();
+    }
   });
 });
 
