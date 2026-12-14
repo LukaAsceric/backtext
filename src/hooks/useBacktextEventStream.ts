@@ -3,6 +3,7 @@ import type React from 'react';
 import type {
   BootstrapPayload,
   CaptureStatus,
+  ContextTask,
   GranolaImportProgressPayload,
   MeetingDetail,
   MeetingParticipant,
@@ -38,6 +39,7 @@ interface UseBacktextEventStreamOptions {
   setActiveNav: React.Dispatch<React.SetStateAction<GuideNavKey>>;
   setSettingsInitialTab: React.Dispatch<React.SetStateAction<SettingsTab | undefined>>;
   setUpdateInfo: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
+  onOpenContextTasks?: () => void;
 }
 
 export function useBacktextEventStream({
@@ -53,6 +55,7 @@ export function useBacktextEventStream({
   setActiveNav,
   setSettingsInitialTab,
   setUpdateInfo,
+  onOpenContextTasks,
 }: UseBacktextEventStreamOptions): void {
   const vtClearTimerRef = useRef<number | null>(null);
 
@@ -290,6 +293,20 @@ export function useBacktextEventStream({
           );
         }
         void refreshBootstrap(payload.meeting_id);
+      } else if (ev.event === 'context_task_updated') {
+        const updated = ev.payload as ContextTask;
+        setData((prev) => {
+          if (!prev) return prev;
+          const rest = (prev.context_tasks ?? []).filter((t) => t.id !== updated.id);
+          const next = updated.status === 'dismissed' ? rest : [updated, ...rest];
+          next.sort((a, b) => {
+            const rank = (s: string) => (s === 'suggested' ? 0 : s === 'accepted' ? 1 : 2);
+            const rd = rank(a.status) - rank(b.status);
+            if (rd !== 0) return rd;
+            return b.created_at.localeCompare(a.created_at);
+          });
+          return { ...prev, context_tasks: next };
+        });
       } else if (
         ev.event === 'calendar_synced' ||
         ev.event === 'context_episode_updated' ||
@@ -347,7 +364,10 @@ export function useBacktextEventStream({
         } catch {
           // ignore network errors
         }
+      } else if (route === 'today:context-tasks') {
+        setActiveNav('today');
+        onOpenContextTasks?.();
       }
     });
-  }, [isHoverStandalone, setActiveNav, setSettingsInitialTab, setUpdateInfo]);
+  }, [isHoverStandalone, onOpenContextTasks, setActiveNav, setSettingsInitialTab, setUpdateInfo]);
 }

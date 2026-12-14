@@ -1,0 +1,978 @@
+use backtext_core::{cosine_similarity, embed_text_local_256, ContextTask, UserProfile};
+use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSourceInput {
+    pub id: String,
+    pub source_kind_hint: Option<String>,
+    pub app_bundle_id: String,
+    pub app_name: String,
+    pub window_title: String,
+    pub browser_url: Option<String>,
+    pub text: String,
+    pub dwell_ms: u64,
+    pub captured_at: DateTime<Utc>,
+    pub project_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrequalifiedTaskContext {
+    pub input: TaskSourceInput,
+    pub source_kind: String,
+    pub cleaned_text: String,
+    pub signal_score: f32,
+    pub matched_signals: Vec<String>,
+    pub has_user_reference: bool,
+    pub has_self_commitment: bool,
+    pub has_due_hint: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawTaskProposal {
+    pub task: String,
+    pub direction: String,
+    pub evidence_quote: String,
+    pub requester: Option<String>,
+    pub due_hint: Option<String>,
+    pub project_tag: Option<String>,
+    pub raw_confidence: f32,
+    pub rationale: String,
+}
+
+pub fn classify_task_source_kind(
+    app_bundle_id: &str,
+    app_name: &str,
+    window_title: &str,
+    browser_url: Option<&str>,
+) -> &'static str {
+    let bid = app_bundle_id.trim().to_ascii_lowercase();
+    let app = app_name.trim().to_ascii_lowercase();
+    let title = window_title.trim().to_ascii_lowercase();
+    let url = browser_url.unwrap_or("").trim().to_ascii_lowercase();
+
+    // Native Mail clients or webmail
+    if matches!(
+        bid.as_str(),
+        "com.apple.mail"
+            | "com.microsoft.outlook"
+            | "com.readdle.smartemail-macos"
+            | "org.mozilla.thunderbird"
+            | "com.superhuman.electron"
+            | "com.mimestream.mimestream"
+            | "com.freron.mailmate"
+    ) || app.contains("outlook")
+        || app == "mail"
+        || app.contains("spark")
+        || app.contains("thunderbird")
+        || app.contains("mimestream")
+        || app.contains("superhuman")
+        || url.contains("mail.google.com")
+        || url.contains("outlook.office.com")
+        || url.contains("outlook.live.com")
+        || url.contains("fastmail.com")
+        || url.contains("app.hey.com")
+        || url.contains("proton.me/mail")
+        || title.contains("posteingang")
+        || title.contains("inbox - ")
+    {
+        return "email";
+    }
+
+    // Native Chat / Messenger or web messenger
+    if matches!(
+        bid.as_str(),
+        "com.tinyspeck.slackmacgap"
+            | "com.microsoft.teams"
+            | "com.microsoft.teams2"
+            | "com.apple.mobilesms"
+            | "net.whatsapp.whatsapp"
+            | "ru.keepcoder.telegram"
+            | "com.hnc.discord"
+            | "org.whispersystems.signal-desktop"
+    ) || app.contains("slack")
+        || app.contains("teams")
+        || app == "messages"
+        || app == "nachrichten"
+        || app.contains("whatsapp")
+        || app.contains("telegram")
+        || app.contains("discord")
+        || app.contains("signal")
+        || url.contains("app.slack.com")
+        || url.contains("teams.microsoft.com")
+        || url.contains("teams.live.com")
+        || url.contains("web.whatsapp.com")
+        || url.contains("discord.com")
+    {
+        return "chat";
+    }
+
+    // Issue trackers / code review / project tools
+    if url.contains("linear.app")
+        || url.contains("atlassian.net/browse")
+        || url.contains("atlassian.net/jira")
+        || url.contains("github.com")
+        || url.contains("gitlab.com")
+        || url.contains("trello.com")
+        || url.contains("app.asana.com")
+        || url.contains("app.clickup.com")
+        || app.contains("linear")
+        || app.contains("jira")
+    {
+        return "issue";
+    }
+
+    // Notes / Docs / Wikis
+    if matches!(
+        bid.as_str(),
+        "com.apple.notes"
+            | "notion.id"
+            | "md.obsidian"
+            | "net.shinyfrog.bear"
+            | "com.lukilabs.lukiapp"
+    ) || app == "notizen"
+        || app == "notes"
+        || app.contains("notion")
+        || app.contains("obsidian")
+        || app.contains("craft")
+        || app.contains("bear")
+        || url.contains("notion.so")
+        || url.contains("docs.google.com")
+        || url.contains("atlassian.net/wiki")
+        || url.contains("coda.io")
+    {
+        return "doc";
+    }
+
+    "other"
+}
+
+pub fn strip_email_quotes_and_signatures(text: &str) -> String {
+    static REPLY_HDR_RE: OnceLock<Regex> = OnceLock::new();
+    let reply_re = REPLY_HDR_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(am\s+.{3,60}\s+schrieb\s+.+:|on\s+.{3,60}\s+wrote:|-{4,}\s*(original message|ursprüngliche nachricht)\s*-{4,}|_{8,}|von:\s+.+\s*gesendet:\s+)")
+            .expect("valid reply header regex")
+    });
+
+    static SIG_START_RE: OnceLock<Regex> = OnceLock::new();
+    let sig_re = SIG_START_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(mit freundlichen grüßen|viele grüße|beste grüße|liebe grüße|best regards|kind regards|regards|sent from my iphone|von meinem iphone gesendet|gesendet von outlook)\b")
+            .expect("valid signature regex")
+    });
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+
+    for (idx, &raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('>') || trimmed.starts_with("|>") {
+            continue;
+        }
+        if reply_re.is_match(trimmed) {
+            break;
+        }
+        if raw_line == "-- " || trimmed == "--" {
+            break;
+        }
+        if sig_re.is_match(trimmed) && lines.len().saturating_sub(idx) <= 7 {
+            break;
+        }
+        kept.push(raw_line.trim_end());
+    }
+
+    kept.join("\n").trim().to_string()
+}
+
+fn user_identity_tokens(profile: &UserProfile) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let display = profile.display_name.trim().to_lowercase();
+    if display.chars().count() >= 2 && display != "du" && display != "ich" {
+        tokens.push(display.clone());
+        if let Some(first) = display.split_whitespace().next() {
+            if first.chars().count() >= 3 {
+                tokens.push(first.to_string());
+                tokens.push(format!("@{first}"));
+            }
+        }
+    }
+    if let Some(ref email) = profile.email {
+        if let Some(local) = email.trim().to_lowercase().split('@').next() {
+            if local.chars().count() >= 3 {
+                tokens.push(local.to_string());
+                tokens.push(format!("@{local}"));
+            }
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn contains_user_reference(lower_text: &str, user_tokens: &[String]) -> bool {
+    user_tokens.iter().any(|tok| {
+        if tok.starts_with('@') {
+            lower_text.contains(tok.as_str())
+        } else {
+            let pat = format!(r"\b{}\b", regex::escape(tok));
+            Regex::new(&pat)
+                .map(|re| re.is_match(lower_text))
+                .unwrap_or_else(|_| lower_text.contains(tok.as_str()))
+        }
+    })
+}
+
+fn has_self_commitment_phrase(lower_text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(ich\s+(schicke|sende|prüfe|schaue|schau|übernehme|kümmere\s+mich|mache|erstelle|antworte|melde\s+mich|kläre|update|aktualisiere|muss\s+noch)|erinnere\s+mich|ich\s+hab\s+das\s+auf\s+dem\s+schirm|i('ll|\s+will)\s+(send|check|review|handle|prepare|update|share|reply|follow\s+up|look\s+into|take\s+care)|i\s+need\s+to|remind\s+me\s+to)\b",
+        )
+        .expect("valid self commitment regex")
+    });
+    re.is_match(lower_text)
+}
+
+fn has_direct_request_phrase(lower_text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(kannst\s+du|könntest\s+du|magst\s+du|würdest\s+du|wärst\s+du\s+so\s+(lieb|gut)|bitte\s+(schick|send|prüf|gib|erstelle|ergänze|freigeben|schau|check)|schau\s+dir\s+(bitte|mal)|gib\s+mir\s+(bitte\s+)?bescheid|sag\s+mir\s+(bitte\s+)?bescheid|could\s+you|can\s+you(\s+please)?|would\s+you(\s+please)?|please\s+(send|review|check|update|share|prepare|approve|confirm)|need\s+you\s+to|mind\s+taking\s+a\s+look)\b",
+        )
+        .expect("valid direct request regex")
+    });
+    re.is_match(lower_text)
+}
+
+fn has_assignment_phrase(lower_text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(assigned\s+to|review\s+requested(\s+from)?|requested\s+your\s+review|zugewiesen\s+an|prüfer\s+angefragt|assignee:|^\s*-\s*\[\s\]|^\s*\[\s\]\s+|\btodo:\s+)",
+        )
+        .expect("valid assignment regex")
+    });
+    re.is_match(lower_text)
+}
+
+fn extract_due_hint(text: &str) -> Option<String> {
+    static DUE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = DUE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b((bis\s+(heute|morgen|übermorgen|eod|eow|montag|dienstag|mittwoch|donnerstag|freitag|nächste\s+woche|ende\s+der\s+woche|\d{1,2}\.\d{1,2}\.(?:\d{2,4})?|\d{4}-\d{2}-\d{2}))|(by\s+(today|tomorrow|eod|eow|cob|monday|tuesday|wednesday|thursday|friday|next\s+week|end\s+of\s+week|\d{4}-\d{2}-\d{2}))|(heute|morgen|übermorgen|today|tomorrow|eod|asap))\b",
+        )
+        .expect("valid due hint regex")
+    });
+    re.find(text).map(|m| m.as_str().trim().to_string())
+}
+
+pub fn prequalify_context_for_tasks(
+    input: &TaskSourceInput,
+    profile: &UserProfile,
+    allowed_sources: &[String],
+) -> Option<PrequalifiedTaskContext> {
+    if allowed_sources.is_empty() {
+        return None;
+    }
+    let source_kind = input
+        .source_kind_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            matches!(
+                *s,
+                "email" | "chat" | "issue" | "doc" | "dictation" | "episode"
+            )
+        })
+        .unwrap_or_else(|| {
+            classify_task_source_kind(
+                &input.app_bundle_id,
+                &input.app_name,
+                &input.window_title,
+                input.browser_url.as_deref(),
+            )
+        })
+        .to_string();
+
+    if !allowed_sources.iter().any(|s| s == &source_kind) {
+        return None;
+    }
+
+    if source_kind != "dictation" && input.dwell_ms < 8_000 {
+        return None;
+    }
+
+    let cleaned_text = if source_kind == "email" || source_kind == "chat" {
+        strip_email_quotes_and_signatures(&input.text)
+    } else {
+        input.text.trim().to_string()
+    };
+
+    let char_count = cleaned_text.chars().count();
+    let word_count = cleaned_text.split_whitespace().count();
+    if char_count < 16 || word_count < 3 {
+        return None;
+    }
+
+    let combined_lower = format!(
+        "{}\n{}\n{}",
+        input.window_title,
+        input.browser_url.as_deref().unwrap_or(""),
+        cleaned_text
+    )
+    .to_lowercase();
+
+    let user_tokens = user_identity_tokens(profile);
+    let has_user_reference = contains_user_reference(&combined_lower, &user_tokens);
+    let has_self_commitment = has_self_commitment_phrase(&combined_lower);
+    let has_direct_req = has_direct_request_phrase(&combined_lower);
+    let has_assignment = has_assignment_phrase(&combined_lower);
+    let has_due_hint = extract_due_hint(&combined_lower).is_some();
+
+    let mut signal_score: f32 = 0.0;
+    let mut matched_signals: Vec<String> = Vec::new();
+
+    if has_self_commitment {
+        signal_score += 0.45;
+        matched_signals.push("self_commitment".to_string());
+    }
+    if has_direct_req {
+        signal_score += 0.38;
+        matched_signals.push("direct_request".to_string());
+    }
+    if has_assignment {
+        signal_score += 0.42;
+        matched_signals.push("explicit_assignment".to_string());
+    }
+    if has_user_reference {
+        signal_score += 0.20;
+        matched_signals.push("user_reference".to_string());
+    }
+    if has_due_hint {
+        signal_score += 0.15;
+        matched_signals.push("due_hint".to_string());
+    }
+    if source_kind == "dictation" {
+        signal_score += 0.10;
+        matched_signals.push("user_dictation".to_string());
+    }
+
+    if signal_score < 0.35 {
+        return None;
+    }
+
+    Some(PrequalifiedTaskContext {
+        input: input.clone(),
+        source_kind,
+        cleaned_text,
+        signal_score: signal_score.clamp(0.0, 1.0),
+        matched_signals,
+        has_user_reference,
+        has_self_commitment,
+        has_due_hint,
+    })
+}
+
+fn is_completed_or_negative_sentence(lower_sentence: &str) -> bool {
+    static NEG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = NEG_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(habe\s+ich\s+(bereits|schon)|hab\s+ich\s+(bereits|schon)|bereits\s+(erledigt|geschickt|gesendet|geprüft|freigegeben)|schon\s+(erledigt|geschickt|gesendet|gemacht)|ist\s+(erledigt|abgeschlossen|fertig|gemerged)|already\s+(sent|done|completed|merged|reviewed|checked)|i\s+already|just\s+sent|vielen\s+dank\s+für\s+(die|das)|danke\s+für\s+die\s+rückmeldung|keine\s+aufgabe|no\s+action\s+needed|vielleicht\s+später|irgendwann\s+mal|someday|nice\s+to\s+have)\b",
+        )
+        .expect("valid negative task regex")
+    });
+    re.is_match(lower_sentence)
+}
+
+fn split_candidate_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Keep open markdown checklists intact as atomic candidates
+        if trimmed.starts_with("- [ ]")
+            || trimmed.starts_with("* [ ]")
+            || trimmed.starts_with("[ ]")
+        {
+            out.push(trimmed.to_string());
+            continue;
+        }
+        // Split prose lines cleanly on sentence boundaries
+        let mut start = 0;
+        let bytes = trimmed.as_bytes();
+        for (idx, ch) in trimmed.char_indices() {
+            if matches!(ch, '.' | '!' | '?') {
+                let next_is_space_or_end = idx + ch.len_utf8() >= bytes.len()
+                    || trimmed[idx + ch.len_utf8()..]
+                        .chars()
+                        .next()
+                        .map(|c| c.is_whitespace())
+                        .unwrap_or(true);
+                // Don't split German dates like "14.12." or "3." inside numbers
+                let prev_digit = idx > 0
+                    && trimmed[..idx]
+                        .chars()
+                        .next_back()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false);
+                if next_is_space_or_end && !(ch == '.' && prev_digit) {
+                    let seg = trimmed[start..idx + ch.len_utf8()].trim();
+                    if !seg.is_empty() {
+                        out.push(seg.to_string());
+                    }
+                    start = idx + ch.len_utf8();
+                }
+            }
+        }
+        if start < trimmed.len() {
+            let tail = trimmed[start..].trim();
+            if !tail.is_empty() {
+                out.push(tail.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn clean_offline_task_phrase(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_start_matches("- [ ]")
+        .trim_start_matches("* [ ]")
+        .trim_start_matches("[ ]")
+        .trim_start_matches('-')
+        .trim_start_matches('*')
+        .trim()
+        .to_string();
+
+    static LEAD_STRIP_RE: OnceLock<Regex> = OnceLock::new();
+    let strip_re = LEAD_STRIP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:hey|hi|hallo|moin)\s+[^,:\n]{1,32}[,:\s]+|^(?:erinnere\s+mich(?:\s+daran)?(?:\s+noch)?(?:\s*,?\s*dass\s+ich)?\s*|remind\s+me\s+to\s+|todo:\s*)",
+        )
+        .expect("valid lead strip regex")
+    });
+    s = strip_re.replace(&s, "").trim().to_string();
+    s = s.trim_end_matches(['.', '!', '?']).trim().to_string();
+    if let Some(first) = s.chars().next() {
+        let mut chars = s.chars();
+        chars.next();
+        s = format!("{}{}", first.to_uppercase(), chars.as_str());
+    }
+    s
+}
+
+pub fn extract_offline_high_confidence_tasks(
+    preq: &PrequalifiedTaskContext,
+    profile: &UserProfile,
+) -> Vec<RawTaskProposal> {
+    let user_tokens = user_identity_tokens(profile);
+    let is_high_signal_channel =
+        matches!(preq.source_kind.as_str(), "email" | "chat" | "dictation");
+    let due_global = extract_due_hint(&preq.cleaned_text);
+    let mut out = Vec::new();
+
+    for sentence in split_candidate_sentences(&preq.cleaned_text) {
+        let lower = sentence.to_lowercase();
+        let word_count = sentence.split_whitespace().count();
+        if word_count < 3 || sentence.chars().count() > 260 {
+            continue;
+        }
+        if is_completed_or_negative_sentence(&lower) {
+            continue;
+        }
+
+        let due_hint = extract_due_hint(&sentence).or_else(|| due_global.clone());
+        let has_user_in_sentence = contains_user_reference(&lower, &user_tokens);
+        let due_bonus: f32 = if due_hint.is_some() { 0.05 } else { 0.0 };
+
+        // 1. Open markdown checklist item (`- [ ] ...`) in docs/issues/dictation
+        if (sentence.starts_with("- [ ]")
+            || sentence.starts_with("* [ ]")
+            || sentence.starts_with("[ ]"))
+            && matches!(preq.source_kind.as_str(), "doc" | "issue" | "dictation")
+        {
+            // Ignore checklist items explicitly delegated to another `@person` unless mentioning user
+            if sentence.contains('@') && !has_user_in_sentence {
+                continue;
+            }
+            let task = clean_offline_task_phrase(&sentence);
+            if task.chars().count() >= 10 {
+                out.push(RawTaskProposal {
+                    task,
+                    direction: "explicit_checklist".to_string(),
+                    evidence_quote: sentence.clone(),
+                    requester: None,
+                    due_hint,
+                    project_tag: preq.input.project_tag.clone(),
+                    raw_confidence: (0.89 + due_bonus).min(0.95),
+                    rationale: format!("Offene Checkliste in {} erkannt.", preq.input.app_name),
+                });
+            }
+            continue;
+        }
+
+        // 2. Explicit ticket / PR assignment naming the user
+        if preq.source_kind == "issue"
+            && has_assignment_phrase(&lower)
+            && (has_user_in_sentence || user_tokens.is_empty() && lower.contains("your review"))
+        {
+            let task = if preq.input.window_title.trim().len() >= 8 {
+                format!("Prüfen: {}", preq.input.window_title.trim())
+            } else {
+                clean_offline_task_phrase(&sentence)
+            };
+            if task.chars().count() >= 10 {
+                out.push(RawTaskProposal {
+                    task,
+                    direction: "assigned_to_me".to_string(),
+                    evidence_quote: sentence.clone(),
+                    requester: None,
+                    due_hint,
+                    project_tag: preq.input.project_tag.clone(),
+                    raw_confidence: 0.90,
+                    rationale: format!(
+                        "Direkte Ticket-/Review-Zuweisung in {}.",
+                        preq.input.app_name
+                    ),
+                });
+            }
+            continue;
+        }
+
+        // 3. Explicit self-commitment (dictation, email reply, chat)
+        if has_self_commitment_phrase(&lower) && is_high_signal_channel {
+            let task = clean_offline_task_phrase(&sentence);
+            if task.chars().count() >= 10 {
+                let base = if preq.source_kind == "dictation" {
+                    0.91
+                } else {
+                    0.87
+                };
+                out.push(RawTaskProposal {
+                    task,
+                    direction: "self_commitment".to_string(),
+                    evidence_quote: sentence.clone(),
+                    requester: None,
+                    due_hint,
+                    project_tag: preq.input.project_tag.clone(),
+                    raw_confidence: (base + due_bonus).min(0.96),
+                    rationale: if preq.source_kind == "dictation" {
+                        "Selbstformulierte Aufgabe aus eigenem Diktat.".to_string()
+                    } else {
+                        format!("Eigene Zusage in {} erkannt.", preq.input.app_name)
+                    },
+                });
+            }
+            continue;
+        }
+
+        // 4. Direct request addressed clearly to the user
+        if has_direct_request_phrase(&lower)
+            && is_high_signal_channel
+            && (has_user_in_sentence || preq.has_user_reference)
+        {
+            let task = clean_offline_task_phrase(&sentence);
+            if task.chars().count() >= 10 {
+                let score = 0.86
+                    + due_bonus
+                    + if preq.input.dwell_ms >= 12_000 {
+                        0.03
+                    } else {
+                        0.0
+                    };
+                out.push(RawTaskProposal {
+                    task,
+                    direction: "direct_request_to_me".to_string(),
+                    evidence_quote: sentence.clone(),
+                    requester: None,
+                    due_hint,
+                    project_tag: preq.input.project_tag.clone(),
+                    raw_confidence: score.min(0.95),
+                    rationale: format!(
+                        "Direkte Anfrage an dich in {} erkannt.",
+                        preq.input.app_name
+                    ),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn normalize_for_grounding(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn is_evidence_grounded(evidence_quote: &str, source_text: &str) -> bool {
+    let norm_quote = normalize_for_grounding(evidence_quote);
+    let norm_source = normalize_for_grounding(source_text);
+    if norm_quote.len() < 8 || norm_source.is_empty() {
+        return false;
+    }
+    if norm_source.contains(&norm_quote) {
+        return true;
+    }
+    let quote_tokens: Vec<&str> = norm_quote
+        .split_whitespace()
+        .filter(|t| t.len() >= 2)
+        .take(24)
+        .collect();
+    if quote_tokens.len() < 3 {
+        return false;
+    }
+    let matched = quote_tokens
+        .iter()
+        .filter(|t| norm_source.contains(**t))
+        .count();
+    (matched as f32) / (quote_tokens.len() as f32) >= 0.75
+}
+
+pub fn compute_task_fingerprint(
+    source_kind: &str,
+    source_app: &str,
+    source_url: Option<&str>,
+    window_title: &str,
+    task_text: &str,
+) -> String {
+    let mut norm_tokens: Vec<String> = normalize_for_grounding(task_text)
+        .split_whitespace()
+        .filter(|t| t.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    norm_tokens.sort();
+    norm_tokens.dedup();
+    let url_host = source_url
+        .and_then(|u| u.split("://").nth(1))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or("");
+    let src_key = if !url_host.is_empty() {
+        url_host.to_lowercase()
+    } else {
+        format!(
+            "{}:{}",
+            source_app.trim().to_lowercase(),
+            normalize_for_grounding(window_title)
+        )
+    };
+    let canonical = format!("{source_kind}|{src_key}|{}", norm_tokens.join(" "));
+    let digest = Sha256::digest(canonical.as_bytes());
+    hex::encode(digest)
+}
+
+pub fn calibrate_and_validate_proposal(
+    proposal: &RawTaskProposal,
+    preq: &PrequalifiedTaskContext,
+    extraction_mode: &str,
+    profile: &UserProfile,
+    existing_open_task_texts: &[String],
+    min_confidence: f32,
+    auto_accept: bool,
+) -> Option<(ContextTask, Vec<f32>)> {
+    if !matches!(
+        proposal.direction.as_str(),
+        "self_commitment" | "direct_request_to_me" | "assigned_to_me" | "explicit_checklist"
+    ) {
+        return None;
+    }
+    let clean_task = proposal
+        .task
+        .trim()
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let task_chars = clean_task.chars().count();
+    if !(10..=180).contains(&task_chars) {
+        return None;
+    }
+    if !is_evidence_grounded(&proposal.evidence_quote, &preq.cleaned_text) {
+        return None;
+    }
+
+    let calibrated = if extraction_mode == "hybrid_llm" {
+        let llm_conf = proposal.raw_confidence.clamp(0.0, 1.0);
+        let det_strength = (preq.signal_score
+            + if proposal.due_hint.is_some() {
+                0.10
+            } else {
+                0.0
+            }
+            + if preq.has_user_reference { 0.08 } else { 0.0 })
+        .clamp(0.0, 1.0);
+        let mut score = 0.72 * llm_conf + 0.28 * det_strength;
+        if proposal.direction == "direct_request_to_me"
+            && !preq.has_user_reference
+            && !preq.has_self_commitment
+        {
+            score -= 0.12;
+        }
+        score.clamp(0.0, 0.99)
+    } else {
+        proposal.raw_confidence.clamp(0.0, 0.99)
+    };
+
+    if calibrated < min_confidence {
+        return None;
+    }
+
+    let task_emb = embed_text_local_256(&clean_task);
+    for existing in existing_open_task_texts {
+        let ex_emb = embed_text_local_256(existing);
+        if cosine_similarity(&task_emb, &ex_emb) >= 0.80 {
+            return None;
+        }
+    }
+
+    let now = Utc::now();
+    let status = if auto_accept && calibrated >= 0.94 {
+        "accepted".to_string()
+    } else {
+        "suggested".to_string()
+    };
+    let expires_at = if status == "suggested" {
+        Some(now + Duration::days(7))
+    } else {
+        None
+    };
+
+    let fingerprint_hash = compute_task_fingerprint(
+        &preq.source_kind,
+        &preq.input.app_name,
+        preq.input.browser_url.as_deref(),
+        &preq.input.window_title,
+        &clean_task,
+    );
+
+    let owner = if profile.display_name.trim().is_empty() {
+        "Ich".to_string()
+    } else {
+        profile.display_name.clone()
+    };
+
+    let task = ContextTask {
+        id: format!("ctx_task_{}", uuid::Uuid::new_v4().simple()),
+        task: clean_task,
+        owner,
+        requester: proposal
+            .requester
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        due_hint: proposal
+            .due_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        project_tag: proposal
+            .project_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| preq.input.project_tag.clone()),
+        status,
+        confidence: calibrated,
+        direction: proposal.direction.clone(),
+        extraction_mode: extraction_mode.to_string(),
+        rationale: proposal.rationale.trim().to_string(),
+        evidence_quote: proposal.evidence_quote.trim().to_string(),
+        source_kind: preq.source_kind.clone(),
+        source_app: preq.input.app_name.clone(),
+        source_window_title: preq.input.window_title.clone(),
+        source_url: preq.input.browser_url.clone(),
+        source_snapshot_id: if preq.source_kind == "dictation" {
+            None
+        } else {
+            Some(preq.input.id.clone())
+        },
+        source_episode_id: None,
+        fingerprint_hash,
+        notified_at: None,
+        created_at: now,
+        updated_at: now,
+        expires_at,
+    };
+
+    Some((task, task_emb))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_profile() -> UserProfile {
+        UserProfile {
+            display_name: "Luka Asceric".to_string(),
+            email: Some("luka@example.com".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn source_classifier_routes_mail_chat_issues_and_ignores_terminal() {
+        assert_eq!(
+            classify_task_source_kind("com.apple.Mail", "Mail", "Re: Vertrag", None),
+            "email"
+        );
+        assert_eq!(
+            classify_task_source_kind("com.tinyspeck.slackmacgap", "Slack", "#eng", None),
+            "chat"
+        );
+        assert_eq!(
+            classify_task_source_kind(
+                "org.mozilla.firefox",
+                "Firefox",
+                "PR #42",
+                Some("https://github.com/org/repo/pull/42")
+            ),
+            "issue"
+        );
+        assert_eq!(
+            classify_task_source_kind("com.apple.Terminal", "Terminal", "cargo test", None),
+            "other"
+        );
+    }
+
+    #[test]
+    fn quote_stripping_removes_quoted_replies_and_signatures() {
+        let raw = "Hallo Luka,\nkannst du mir bitte das Angebot bis Freitag schicken?\n\nMit freundlichen Grüßen\nAnna\n\nOn Mon, Dec 14 wrote:\n> Kann Anna das erledigen?";
+        let cleaned = strip_email_quotes_and_signatures(raw);
+        assert!(cleaned.contains("das Angebot bis Freitag schicken"));
+        assert!(!cleaned.contains("Mit freundlichen Grüßen"));
+        assert!(!cleaned.contains("Kann Anna das erledigen"));
+    }
+
+    #[test]
+    fn offline_extractor_captures_high_confidence_self_commitments_and_skips_completed() {
+        let profile = test_profile();
+        let allowed = vec![
+            "email".to_string(),
+            "chat".to_string(),
+            "dictation".to_string(),
+        ];
+
+        let completed_input = TaskSourceInput {
+            id: "snap_done".into(),
+            source_kind_hint: None,
+            app_bundle_id: "com.tinyspeck.slackmacgap".into(),
+            app_name: "Slack".into(),
+            window_title: "#ops".into(),
+            browser_url: None,
+            text: "Hey Luka, danke — den Bericht habe ich bereits geschickt, ist erledigt.".into(),
+            dwell_ms: 14_000,
+            captured_at: Utc::now(),
+            project_tag: None,
+        };
+        if let Some(preq) = prequalify_context_for_tasks(&completed_input, &profile, &allowed) {
+            assert!(extract_offline_high_confidence_tasks(&preq, &profile).is_empty());
+        }
+
+        let commit_input = TaskSourceInput {
+            id: "dict_1".into(),
+            source_kind_hint: Some("dictation".into()),
+            app_bundle_id: String::new(),
+            app_name: "Notizen".into(),
+            window_title: "Diktat".into(),
+            browser_url: None,
+            text: "Erinnere mich daran, dass ich das AOK-Angebot bis Freitag prüfen und verschicken muss.".into(),
+            dwell_ms: 0,
+            captured_at: Utc::now(),
+            project_tag: Some("AOK".into()),
+        };
+        let preq = prequalify_context_for_tasks(&commit_input, &profile, &allowed).unwrap();
+        let raw = extract_offline_high_confidence_tasks(&preq, &profile);
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].direction, "self_commitment");
+        let calibrated = calibrate_and_validate_proposal(
+            &raw[0],
+            &preq,
+            "offline_rule",
+            &profile,
+            &[],
+            0.88,
+            false,
+        )
+        .expect("dictation commitment should clear 0.88 threshold");
+        assert!(calibrated.0.confidence >= 0.88);
+        assert_eq!(calibrated.0.status, "suggested");
+    }
+
+    #[test]
+    fn evidence_grounding_rejects_fabricated_quotes_and_respects_dedup() {
+        let profile = test_profile();
+        let allowed = vec!["email".to_string()];
+        let input = TaskSourceInput {
+            id: "snap_mail".into(),
+            source_kind_hint: None,
+            app_bundle_id: "com.apple.Mail".into(),
+            app_name: "Mail".into(),
+            window_title: "AOK Enterprise".into(),
+            browser_url: None,
+            text: "Hallo Luka, kannst du mir die Q4-Zahlen bitte bis morgen schicken?".into(),
+            dwell_ms: 16_000,
+            captured_at: Utc::now(),
+            project_tag: None,
+        };
+        let preq = prequalify_context_for_tasks(&input, &profile, &allowed).unwrap();
+
+        let hallucinated = RawTaskProposal {
+            task: "Server-Migration durchführen".into(),
+            direction: "direct_request_to_me".into(),
+            evidence_quote: "Bitte migriere den Kubernetes-Cluster heute Nacht".into(),
+            requester: Some("Anna".into()),
+            due_hint: None,
+            project_tag: None,
+            raw_confidence: 0.96,
+            rationale: "Fake quote".into(),
+        };
+        assert!(calibrate_and_validate_proposal(
+            &hallucinated,
+            &preq,
+            "hybrid_llm",
+            &profile,
+            &[],
+            0.88,
+            true,
+        )
+        .is_none());
+
+        let valid = RawTaskProposal {
+            task: "Q4-Zahlen an Anna schicken".into(),
+            direction: "direct_request_to_me".into(),
+            evidence_quote: "kannst du mir die Q4-Zahlen bitte bis morgen schicken?".into(),
+            requester: Some("Anna".into()),
+            due_hint: Some("bis morgen".into()),
+            project_tag: None,
+            raw_confidence: 0.96,
+            rationale: "Direkte Mail-Bitte mit Frist.".into(),
+        };
+        assert!(calibrate_and_validate_proposal(
+            &valid,
+            &preq,
+            "hybrid_llm",
+            &profile,
+            &["Q4-Zahlen an Anna schicken".into()],
+            0.88,
+            false,
+        )
+        .is_none());
+        let accepted =
+            calibrate_and_validate_proposal(&valid, &preq, "hybrid_llm", &profile, &[], 0.88, true)
+                .expect("grounded high confidence proposal passes");
+        assert!(accepted.0.confidence >= 0.88);
+    }
+}

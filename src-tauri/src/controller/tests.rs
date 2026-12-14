@@ -1776,3 +1776,90 @@ async fn ambient_tick_enforces_privacy_gate_before_ocr_and_logs_sanitized_diagno
         .unwrap();
     assert!(ctrl.list_context_diagnostics().is_empty());
 }
+
+#[tokio::test]
+async fn pending_hold_release_and_context_task_scan_with_meeting_deferral_work() {
+    let tmp_dir = TempDirGuard::new("backtext_ctx_task_ctrl_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+
+    // 1. Key release arriving while dictation_starting is true records pending_hold_release
+    ctrl.dictation_starting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(ctrl.is_dictation_active_or_starting());
+    ctrl.finish_voice_typing_hold().await.unwrap();
+    assert!(ctrl
+        .pending_hold_release
+        .load(std::sync::atomic::Ordering::SeqCst));
+    ctrl.dictation_starting
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    ctrl.pending_hold_release
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(!ctrl.is_dictation_active_or_starting());
+
+    // 2. High-confidence snapshot scan persists a context task and defers notification during active meetings
+    let mut profile = ctrl.storage.get_user_profile().unwrap();
+    profile.display_name = "Luka Asceric".into();
+    profile.email = Some("luka@example.com".into());
+    ctrl.storage.save_user_profile(&profile).unwrap();
+
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.context_tasks_enabled = true;
+    ai.context_tasks_mode = "offline_only".into();
+    ai.context_tasks_strictness = "very_strict".into();
+    ai.context_tasks_notify = true;
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    *ctrl.capture_status.lock() = CaptureStatus::RecordingMeeting {
+        meeting_id: "mtg_live_defer".into(),
+        meeting_title: "Live Call".into(),
+        started_at: Utc::now(),
+    };
+
+    ctrl.storage
+        .insert_context_snapshot(&ContextSnapshot {
+            id: "snap_task_ctrl_1".into(),
+            episode_id: None,
+            app_bundle_id: "com.apple.mail".into(),
+            app_name: "Mail".into(),
+            window_title: "Re: Vertrag".into(),
+            browser_url: None,
+            extraction_method: ExtractionMethod::Accessibility,
+            captured_at: Utc::now(),
+            dwell_ms: 14_000,
+            relevance_score: 0.9,
+            project_tag: Some("Legal".into()),
+            extracted_text:
+                "Hallo Luka, kannst du mir bis morgen den Vertrag unterschrieben schicken?".into(),
+            dhash_hex: "0011223344556677".into(),
+            redacted_secrets_count: 0,
+        })
+        .unwrap();
+
+    let mut rx = ctrl.events.subscribe();
+    let created = ctrl.scan_recent_context_for_tasks_now().await.unwrap();
+    assert!(!created.is_empty());
+    assert!(created.iter().all(|t| t.notified_at.is_none()));
+
+    // No NativeNotificationRequested emitted while meeting recording is active
+    let mut emitted_notify_while_busy = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, BacktextEvent::NativeNotificationRequested { .. }) {
+            emitted_notify_while_busy = true;
+        }
+    }
+    assert!(!emitted_notify_while_busy);
+
+    // Returning to Active status flushes deferred task notification with open_route = today:context-tasks
+    *ctrl.capture_status.lock() = CaptureStatus::Active;
+    ctrl.maybe_dispatch_context_task_notifications(false);
+
+    let mut routes = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let BacktextEvent::NativeNotificationRequested { open_route, .. } = ev {
+            routes.push(open_route);
+        }
+    }
+    assert!(routes
+        .iter()
+        .any(|r| r.as_deref() == Some("today:context-tasks")));
+}

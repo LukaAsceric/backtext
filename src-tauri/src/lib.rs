@@ -221,8 +221,9 @@ struct ShortcutBindings {
     radial_origin: parking_lot::Mutex<Option<RadialHudOrigin>>,
     radial_pointer_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     modifier_watcher_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
-    modifier_watcher_dictation_tx:
-        parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+    modifier_watcher_active_tx: parking_lot::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    modifier_watcher_cmd_tx:
+        parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<&'static str>>>,
     recorder_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     last_ax_granted: parking_lot::Mutex<Option<bool>>,
 }
@@ -269,9 +270,10 @@ fn detect_macos_sensor_binary_for_hotkeys() -> Option<PathBuf> {
     None
 }
 
-/// Starts or stops the lightweight native `backtext-macos-sensor watch-hotkey` process whenever
+/// Starts or stops the lightweight native `backtext-macos-sensor watch-hotkey` supervisor whenever
 /// Hover, Voice Typing, or Screen-Context Voice Typing uses a modifier-only / double-tap trigger
 /// (`DoubleTap:Option`, `Modifier:Option`, `Modifier:Fn`, etc.) or when dictation Escape cancellation is enabled.
+/// Automatically restarts on unexpected exit or Accessibility permission upgrade with bounded backoff.
 fn sync_modifier_hotkey_watcher(
     app: &tauri::AppHandle,
     bindings: &ShortcutBindings,
@@ -281,7 +283,8 @@ fn sync_modifier_hotkey_watcher(
     vt_trigger_mode: &str,
     vt_enabled: bool,
 ) {
-    *bindings.modifier_watcher_dictation_tx.lock() = None;
+    *bindings.modifier_watcher_active_tx.lock() = None;
+    *bindings.modifier_watcher_cmd_tx.lock() = None;
     if let Some(old) = bindings.modifier_watcher_task.lock().take() {
         old.abort();
     }
@@ -300,179 +303,267 @@ fn sync_modifier_hotkey_watcher(
     let mode_arg = normalize_voice_typing_trigger_mode(vt_trigger_mode).to_string();
     let app_handle = app.clone();
 
-    let (dict_tx, mut dict_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-    if app
+    let initial_active = app
         .try_state::<AppController>()
         .map(|c| c.is_dictation_active())
-        .unwrap_or(false)
-    {
-        let _ = dict_tx.send(true);
-    }
-    *bindings.modifier_watcher_dictation_tx.lock() = Some(dict_tx);
+        .unwrap_or(false);
+    let (active_tx, active_rx) = tokio::sync::watch::channel(initial_active);
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    *bindings.modifier_watcher_active_tx.lock() = Some(active_tx);
+    *bindings.modifier_watcher_cmd_tx.lock() = Some(cmd_tx);
+    let shared_cmd_rx = Arc::new(tokio::sync::Mutex::new(cmd_rx));
 
     let handle = tauri::async_runtime::spawn(async move {
-        let mut cmd = tokio::process::Command::new(&sensor_bin);
-        cmd.args([
-            "watch-hotkey",
-            "--hover",
-            &hover_arg,
-            "--voice",
-            &voice_arg,
-            "--voice-context",
-            &voice_ctx_arg,
-            "--voice-mode",
-            &mode_arg,
-        ]);
-        if vt_enabled {
-            cmd.arg("--watch-escape");
-        }
-        let mut child = match cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(err) => {
-                tracing::warn!("Failed to spawn backtext-macos-sensor watch-hotkey: {err}");
-                return;
+        let mut backoff_ms: u64 = 500;
+        loop {
+            let mut cmd = tokio::process::Command::new(&sensor_bin);
+            cmd.args([
+                "watch-hotkey",
+                "--hover",
+                &hover_arg,
+                "--voice",
+                &voice_arg,
+                "--voice-context",
+                &voice_ctx_arg,
+                "--voice-mode",
+                &mode_arg,
+            ]);
+            if vt_enabled {
+                cmd.arg("--watch-escape");
             }
-        };
+            let mut child = match cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!("Failed to spawn backtext-macos-sensor watch-hotkey: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(5_000);
+                    continue;
+                }
+            };
 
-        // Stream live dictation active state to stdin; dropping stdin exits the Swift helper cleanly.
-        let stdin_writer = child.stdin.take().map(|mut stdin| {
-            tauri::async_runtime::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                while let Some(active) = dict_rx.recv().await {
-                    let msg: &[u8] = if active {
+            let mut child_active_rx = active_rx.clone();
+            let child_cmd_rx = shared_cmd_rx.clone();
+            let initial_state = *child_active_rx.borrow_and_update();
+
+            let stdin_writer = child.stdin.take().map(|mut stdin| {
+                tauri::async_runtime::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let init_msg: &[u8] = if initial_state {
                         b"dictation_active=1\n"
                     } else {
                         b"dictation_active=0\n"
                     };
-                    if stdin.write_all(msg).await.is_err() || stdin.flush().await.is_err() {
+                    if stdin.write_all(init_msg).await.is_err() || stdin.flush().await.is_err() {
+                        return;
+                    }
+                    loop {
+                        tokio::select! {
+                            res = child_active_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                let active = *child_active_rx.borrow();
+                                let msg: &[u8] = if active {
+                                    b"dictation_active=1\n"
+                                } else {
+                                    b"dictation_active=0\n"
+                                };
+                                if stdin.write_all(msg).await.is_err() || stdin.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            maybe_cmd = async {
+                                let mut guard = child_cmd_rx.lock().await;
+                                guard.recv().await
+                            } => {
+                                match maybe_cmd {
+                                    Some(line) => {
+                                        if stdin.write_all(line.as_bytes()).await.is_err()
+                                            || stdin.flush().await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                    drop(stdin);
+                })
+            });
+
+            let Some(stdout) = child.stdout.take() else {
+                if let Some(writer) = stdin_writer {
+                    writer.abort();
+                }
+                let _ = child.kill().await;
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(5_000);
+                continue;
+            };
+            let mut lines = BufReader::new(stdout).lines();
+            let mut fast_upgrade = false;
+            let mut stop_supervisor = false;
+
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let ev = v.get("event").and_then(|s| s.as_str()).unwrap_or("");
+                match ev {
+                    "ready" => {
+                        backoff_ms = 500;
+                    }
+                    "idle" => {
+                        stop_supervisor = true;
                         break;
                     }
+                    "upgrade_needed" => {
+                        fast_upgrade = true;
+                        backoff_ms = 500;
+                        break;
+                    }
+                    "hover_toggle" => {
+                        let _ = toggle_hover_overlay(app_handle.clone());
+                    }
+                    "dictation_escape" => {
+                        set_dictation_action_shortcuts(&app_handle, false);
+                        if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = ctrl.cancel_dictation().await {
+                                    tracing::warn!("Sensor Escape dictation cancel failed: {err}");
+                                }
+                            });
+                        }
+                    }
+                    "voice_toggle" => {
+                        if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = ctrl.toggle_voice_typing("system").await {
+                                    tracing::warn!("Modifier voice toggle failed: {err}");
+                                }
+                            });
+                        }
+                    }
+                    "voice_context_toggle" => {
+                        if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) =
+                                    ctrl.toggle_voice_typing_with_context("system", true).await
+                                {
+                                    tracing::warn!("Modifier context voice toggle failed: {err}");
+                                }
+                            });
+                        }
+                    }
+                    "voice_down" => {
+                        if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = ctrl.start_voice_typing_hold("system").await {
+                                    tracing::warn!("Modifier voice hold start failed: {err}");
+                                }
+                            });
+                        }
+                    }
+                    "voice_context_down" => {
+                        if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) = ctrl
+                                    .start_voice_typing_hold_with_context("system", true)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        "Modifier context voice hold start failed: {err}"
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    "voice_up" | "voice_context_up" => {
+                        if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
+                            let ctrl = ctrl_state.inner().clone();
+                            let app_for_cursor = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                resolve_radial_selection_at_cursor(&app_for_cursor, &ctrl);
+                                if let Err(err) = ctrl.finish_voice_typing_hold().await {
+                                    tracing::warn!("Modifier voice hold finish failed: {err}");
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
                 }
-                drop(stdin);
-            })
-        });
-        let Some(stdout) = child.stdout.take() else {
+            }
+
             if let Some(writer) = stdin_writer {
                 writer.abort();
             }
             let _ = child.kill().await;
-            return;
-        };
-        let mut lines = BufReader::new(stdout).lines();
-
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let ev = v.get("event").and_then(|s| s.as_str()).unwrap_or("");
-            match ev {
-                "hover_toggle" => {
-                    let _ = toggle_hover_overlay(app_handle.clone());
-                }
-                "dictation_escape" => {
-                    set_dictation_action_shortcuts(&app_handle, false);
-                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
-                        let ctrl = ctrl_state.inner().clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(err) = ctrl.cancel_dictation().await {
-                                tracing::warn!("Sensor Escape dictation cancel failed: {err}");
-                            }
-                        });
-                    }
-                }
-                "voice_toggle" => {
-                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
-                        let ctrl = ctrl_state.inner().clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(err) = ctrl.toggle_voice_typing("system").await {
-                                tracing::warn!("Modifier voice toggle failed: {err}");
-                            }
-                        });
-                    }
-                }
-                "voice_context_toggle" => {
-                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
-                        let ctrl = ctrl_state.inner().clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(err) =
-                                ctrl.toggle_voice_typing_with_context("system", true).await
-                            {
-                                tracing::warn!("Modifier context voice toggle failed: {err}");
-                            }
-                        });
-                    }
-                }
-                "voice_down" => {
-                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
-                        let ctrl = ctrl_state.inner().clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(err) = ctrl.start_voice_typing_hold("system").await {
-                                tracing::warn!("Modifier voice hold start failed: {err}");
-                            }
-                        });
-                    }
-                }
-                "voice_context_down" => {
-                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
-                        let ctrl = ctrl_state.inner().clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(err) = ctrl
-                                .start_voice_typing_hold_with_context("system", true)
-                                .await
-                            {
-                                tracing::warn!("Modifier context voice hold start failed: {err}");
-                            }
-                        });
-                    }
-                }
-                "voice_up" | "voice_context_up" => {
-                    if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
-                        let ctrl = ctrl_state.inner().clone();
-                        let app_for_cursor = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            resolve_radial_selection_at_cursor(&app_for_cursor, &ctrl);
-                            if let Err(err) = ctrl.finish_voice_typing_hold().await {
-                                tracing::warn!("Modifier voice hold finish failed: {err}");
-                            }
-                        });
-                    }
-                }
-                _ => {}
+            if stop_supervisor {
+                break;
             }
+            let wait_ms = if fast_upgrade {
+                300
+            } else {
+                let d = backoff_ms;
+                backoff_ms = (backoff_ms * 2).min(5_000);
+                d
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
         }
-        if let Some(writer) = stdin_writer {
-            writer.abort();
-        }
-        let _ = child.kill().await;
     });
 
     *bindings.modifier_watcher_task.lock() = Some(handle);
 }
 
-/// Temporarily binds global `Enter` (finish & paste) and `Escape` (cancel) ONLY while
+fn send_modifier_watcher_cancel(app: &tauri::AppHandle) {
+    if let Some(bindings) = app.try_state::<ShortcutBindings>() {
+        if let Some(tx) = bindings.modifier_watcher_cmd_tx.lock().as_ref() {
+            let _ = tx.send("dictation_cancel\n");
+        }
+    }
+}
+
+/// Temporarily binds global `Enter` (finish & paste in Toggle mode) and `Escape` (cancel) ONLY while
 /// system-wide Voice Typing is actively listening (because the floating HUD is non-activating
 /// so keyboard focus stays in Word/Safari/etc.). Immediately unregisters both when dictation stops.
 fn set_dictation_action_shortcuts(app: &tauri::AppHandle, enable: bool) {
     let Some(bindings) = app.try_state::<ShortcutBindings>() else {
         return;
     };
-    if let Some(tx) = bindings.modifier_watcher_dictation_tx.lock().as_ref() {
-        let _ = tx.send(enable);
+    if let Some(tx) = bindings.modifier_watcher_active_tx.lock().as_ref() {
+        tx.send_if_modified(|cur| {
+            if *cur != enable {
+                *cur = enable;
+                true
+            } else {
+                false
+            }
+        });
     }
+    let is_hold_mode = bindings.voice_typing_trigger_mode.lock().as_str() == "hold";
     let gs = app.global_shortcut();
     if enable {
-        let enter_sc = Shortcut::new(None, Code::Enter);
-        let esc_sc = Shortcut::new(None, Code::Escape);
-        let mut enter_guard = bindings.dictation_enter.lock();
-        if enter_guard.is_none() && gs.register(enter_sc).is_ok() {
-            *enter_guard = Some(enter_sc);
+        if !is_hold_mode {
+            let enter_sc = Shortcut::new(None, Code::Enter);
+            let mut enter_guard = bindings.dictation_enter.lock();
+            if enter_guard.is_none() && gs.register(enter_sc).is_ok() {
+                *enter_guard = Some(enter_sc);
+            }
         }
+        let esc_sc = Shortcut::new(None, Code::Escape);
         let mut esc_guard = bindings.dictation_escape.lock();
         if esc_guard.is_none() && gs.register(esc_sc).is_ok() {
             *esc_guard = Some(esc_sc);
@@ -550,27 +641,41 @@ fn rebind_global_shortcuts(
     *bindings.dictation_escape.lock() = None;
     let _ = gs.unregister_all();
 
+    let mut first_conflict: Option<String> = None;
+
     if let Some(hsc) = hover_sc {
-        gs.register(hsc).map_err(|e| {
-            format!(
-                "Shortcut '{hover_spec}' konnte nicht registriert werden (evtl. bereits durch macOS oder eine andere App belegt): {e}"
-            )
-        })?;
-        *bindings.hover.lock() = Some(hsc);
+        match gs.register(hsc) {
+            Ok(()) => {
+                *bindings.hover.lock() = Some(hsc);
+            }
+            Err(e) => {
+                *bindings.hover.lock() = None;
+                tracing::warn!("Could not register hover shortcut '{hover_spec}': {e}");
+                first_conflict = Some(format!(
+                    "Shortcut '{hover_spec}' konnte nicht registriert werden (evtl. bereits durch macOS oder eine andere App belegt): {e}"
+                ));
+            }
+        }
     } else {
         *bindings.hover.lock() = None;
     }
 
     if let Some(vt) = vt_sc {
         if Some(vt) != hover_sc {
-            if let Err(err) = gs.register(vt) {
-                tracing::warn!("Could not register voice typing shortcut '{vt_spec}': {err}");
-                *bindings.voice_typing.lock() = None;
-                return Err(format!(
-                    "Voice-Typing-Shortcut '{vt_spec}' konnte nicht registriert werden: {err}"
-                ));
+            match gs.register(vt) {
+                Ok(()) => {
+                    *bindings.voice_typing.lock() = Some(vt);
+                }
+                Err(err) => {
+                    tracing::warn!("Could not register voice typing shortcut '{vt_spec}': {err}");
+                    *bindings.voice_typing.lock() = None;
+                    if first_conflict.is_none() {
+                        first_conflict = Some(format!(
+                            "Voice-Typing-Shortcut '{vt_spec}' konnte nicht registriert werden: {err}"
+                        ));
+                    }
+                }
             }
-            *bindings.voice_typing.lock() = Some(vt);
         } else {
             *bindings.voice_typing.lock() = None;
         }
@@ -580,16 +685,22 @@ fn rebind_global_shortcuts(
 
     if let Some(vtc) = vt_ctx_sc {
         if Some(vtc) != hover_sc && Some(vtc) != vt_sc {
-            if let Err(err) = gs.register(vtc) {
-                tracing::warn!(
-                    "Could not register screen-context voice typing shortcut '{vt_ctx_spec}': {err}"
-                );
-                *bindings.voice_typing_context.lock() = None;
-                return Err(format!(
-                    "Kontext-Diktat-Shortcut '{vt_ctx_spec}' konnte nicht registriert werden: {err}"
-                ));
+            match gs.register(vtc) {
+                Ok(()) => {
+                    *bindings.voice_typing_context.lock() = Some(vtc);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Could not register screen-context voice typing shortcut '{vt_ctx_spec}': {err}"
+                    );
+                    *bindings.voice_typing_context.lock() = None;
+                    if first_conflict.is_none() {
+                        first_conflict = Some(format!(
+                            "Kontext-Diktat-Shortcut '{vt_ctx_spec}' konnte nicht registriert werden: {err}"
+                        ));
+                    }
+                }
             }
-            *bindings.voice_typing_context.lock() = Some(vtc);
         } else {
             *bindings.voice_typing_context.lock() = None;
         }
@@ -601,6 +712,9 @@ fn rebind_global_shortcuts(
     sync_modifier_hotkey_watcher(
         app, bindings, hover_mod, vt_mod, vt_ctx_mod, mode_norm, vt_enabled,
     );
+    if let Some(err) = first_conflict {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -814,6 +928,8 @@ fn start_shortcut_recording(
     if let Some(handle) = bindings.recorder_task.lock().take() {
         handle.abort();
     }
+    *bindings.modifier_watcher_active_tx.lock() = None;
+    *bindings.modifier_watcher_cmd_tx.lock() = None;
     if let Some(handle) = bindings.modifier_watcher_task.lock().take() {
         handle.abort();
     }
@@ -1216,6 +1332,7 @@ pub fn run() {
                                 ref title,
                                 ref body,
                                 ref meeting_id,
+                                ref open_route,
                             } = ev
                             {
                                 let mut builder = app_handle_for_events
@@ -1225,6 +1342,8 @@ pub fn run() {
                                     .body(body);
                                 if let Some(ref mid) = meeting_id {
                                     builder = builder.extra("meeting_id", mid.clone());
+                                } else if let Some(ref route) = open_route {
+                                    builder = builder.extra("open_route", route.clone());
                                 } else if title.starts_with("Update verfügbar") {
                                     builder = builder.extra("open_route", "settings:system");
                                 }
@@ -1241,7 +1360,23 @@ pub fn run() {
                             } = ev
                             {
                                 if mode == "system" {
-                                    set_dictation_action_shortcuts(&app_handle_for_events, active);
+                                    let still_active_or_starting = !active
+                                        && app_handle_for_events
+                                            .try_state::<AppController>()
+                                            .map(|c| c.is_dictation_active_or_starting())
+                                            .unwrap_or(false);
+                                    if active || !still_active_or_starting {
+                                        set_dictation_action_shortcuts(
+                                            &app_handle_for_events,
+                                            active,
+                                        );
+                                    }
+                                    if !active
+                                        && !still_active_or_starting
+                                        && status == "Abgebrochen"
+                                    {
+                                        send_modifier_watcher_cancel(&app_handle_for_events);
+                                    }
                                     let next_gen = hud_gen.fetch_add(1, Ordering::SeqCst) + 1;
                                     let is_fresh_open =
                                         active && !hud_session_open.swap(true, Ordering::SeqCst);
@@ -1450,7 +1585,7 @@ pub fn run() {
                                         #[cfg(not(target_os = "macos"))]
                                         let _ = hud.show();
                                     }
-                                    if !active {
+                                    if !active && !still_active_or_starting {
                                         if let Some(b) =
                                             app_handle_for_events.try_state::<ShortcutBindings>()
                                         {
@@ -1462,7 +1597,10 @@ pub fn run() {
                                         }
                                     }
                                     // Keep HUD visible while listening or transcribing; hide quickly on cancel or 1s after completion
-                                    if !active && !status.contains("Transkribiert & bereinigt") {
+                                    if !active
+                                        && !still_active_or_starting
+                                        && !status.contains("Transkribiert & bereinigt")
+                                    {
                                         hud_session_open.store(false, Ordering::SeqCst);
                                         if let Some(b) =
                                             app_handle_for_events.try_state::<ShortcutBindings>()

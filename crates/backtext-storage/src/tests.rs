@@ -1308,3 +1308,121 @@ fn independent_models_media_ducking_and_meeting_mute_settings_persist_and_normal
     assert_eq!(normalized.voice_typing_media_behavior, "duck");
     assert_eq!(normalized.voice_typing_meeting_mute, "during_dictation");
 }
+
+#[test]
+fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+
+    let mut t1 = ContextTask {
+        id: "ct_suggested_1".into(),
+        task: "Angebot an ACME bis Freitag senden".into(),
+        owner: "Luka".into(),
+        requester: Some("Clara".into()),
+        due_hint: Some("Freitag".into()),
+        project_tag: Some("ACME".into()),
+        status: "suggested".into(),
+        confidence: 0.91,
+        direction: "direct_request_to_me".into(),
+        extraction_mode: "hybrid_llm".into(),
+        rationale: "Direkte Anfrage".into(),
+        evidence_quote: "kannst du bis Freitag das Angebot an ACME schicken".into(),
+        source_kind: "email".into(),
+        source_app: "Mail".into(),
+        source_window_title: "Re: ACME".into(),
+        source_url: None,
+        source_snapshot_id: Some("snap_1".into()),
+        source_episode_id: None,
+        fingerprint_hash: "fp_acme_1".into(),
+        notified_at: None,
+        created_at: now,
+        updated_at: now,
+        expires_at: Some(now + chrono::Duration::days(7)),
+    };
+    let emb = embed_text_local_256(&t1.task);
+    store.upsert_context_task(&t1, &emb).unwrap();
+
+    // Unnotified lookup honors min_confidence and mark_context_tasks_notified sets notified_at
+    let unnotified = store.list_unnotified_context_tasks(0.88, 10).unwrap();
+    assert_eq!(unnotified.len(), 1);
+    assert!(store
+        .list_unnotified_context_tasks(0.95, 10)
+        .unwrap()
+        .is_empty());
+    store.mark_context_tasks_notified(&[t1.id.clone()]).unwrap();
+    assert!(store
+        .list_unnotified_context_tasks(0.88, 10)
+        .unwrap()
+        .is_empty());
+
+    // Dedup detects identical fingerprint and high semantic similarity
+    assert!(store
+        .find_duplicate_or_dismissed_context_task("fp_acme_1", &emb, 0.82, 0.78)
+        .unwrap()
+        .is_some());
+
+    // Transition to accepted preserves task across purge_recent_context
+    let accepted = store
+        .update_context_task_status(&t1.id, "accepted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.status, "accepted");
+    assert!(accepted.expires_at.is_none());
+
+    // Add a fresh suggested task (will be purged by purge_recent_context) and an expired one
+    let t_sug_recent = ContextTask {
+        id: "ct_suggested_recent".into(),
+        task: "Slides bis morgen aktualisieren".into(),
+        status: "suggested".into(),
+        fingerprint_hash: "fp_slides_2".into(),
+        created_at: now,
+        updated_at: now,
+        expires_at: Some(now + chrono::Duration::days(7)),
+        ..t1.clone()
+    };
+    store
+        .upsert_context_task(&t_sug_recent, &embed_text_local_256(&t_sug_recent.task))
+        .unwrap();
+
+    let t_expired = ContextTask {
+        id: "ct_suggested_expired".into(),
+        task: "Alte Aufgabe ignorieren".into(),
+        status: "suggested".into(),
+        fingerprint_hash: "fp_expired_3".into(),
+        expires_at: Some(now - chrono::Duration::hours(2)),
+        ..t1.clone()
+    };
+    store
+        .upsert_context_task(&t_expired, &embed_text_local_256(&t_expired.task))
+        .unwrap();
+
+    let purged_expired = store.purge_expired_context_tasks().unwrap();
+    assert_eq!(purged_expired, 1);
+
+    // purge_recent_context removes unaccepted recent suggestions while keeping accepted tasks
+    store.purge_recent_context(15).unwrap();
+    let remaining = store.list_context_tasks(None, 50).unwrap();
+    assert!(remaining
+        .iter()
+        .any(|t| t.id == "ct_suggested_1" && t.status == "accepted"));
+    assert!(!remaining.iter().any(|t| t.id == "ct_suggested_recent"));
+
+    // Dismissed task suppresses near-identical re-suggestions for 14 days
+    t1.id = "ct_dismissed_1".into();
+    t1.task = "Monatsbericht für Team X senden".into();
+    t1.status = "dismissed".into();
+    t1.fingerprint_hash = "fp_dismissed_1".into();
+    let d_emb = embed_text_local_256(&t1.task);
+    store.upsert_context_task(&t1, &d_emb).unwrap();
+    let dup = store
+        .find_duplicate_or_dismissed_context_task("fp_other", &d_emb, 0.82, 0.78)
+        .unwrap();
+    assert!(matches!(dup, Some((_, ref s, _)) if s == "dismissed"));
+
+    // Completing accepted task marks completed cleanly
+    let done = store
+        .update_context_task_status("ct_suggested_1", "completed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, "completed");
+}

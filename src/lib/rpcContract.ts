@@ -8,6 +8,7 @@ import type {
   ChatScope,
   ChatThreadSummary,
   ContextDiagnosticEntry,
+  ContextTask,
   DaemonTelemetry,
   DictationEntry,
   GranolaImportFile,
@@ -401,6 +402,26 @@ export interface RpcContract {
   invoke_mcp_inspector: {
     args: { toolName: string; arguments?: Record<string, unknown>; clientName?: string };
     result: { result: unknown; audit_logs: McpAuditEntry[] };
+  };
+  list_context_tasks: {
+    args: { status?: string; limit?: number };
+    result: ContextTask[];
+  };
+  update_context_task_status: {
+    args: { id: string; status: string };
+    result: ContextTask[];
+  };
+  delete_context_task: {
+    args: { id: string };
+    result: ContextTask[];
+  };
+  scan_context_tasks_now: {
+    args: EmptyRpcArgs;
+    result: { created: ContextTask[]; tasks: ContextTask[] };
+  };
+  purge_expired_context_tasks: {
+    args: EmptyRpcArgs;
+    result: { purged: number; tasks: ContextTask[] };
   };
 }
 

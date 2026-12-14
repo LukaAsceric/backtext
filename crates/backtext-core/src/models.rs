@@ -928,6 +928,18 @@ pub struct AiProviderSettings {
     pub groq_api_key_set: bool,
     #[serde(default)]
     pub notify_on_updates: bool,
+    #[serde(default = "default_context_tasks_enabled")]
+    pub context_tasks_enabled: bool,
+    #[serde(default = "default_context_tasks_mode")]
+    pub context_tasks_mode: String,
+    #[serde(default = "default_context_tasks_strictness")]
+    pub context_tasks_strictness: String,
+    #[serde(default)]
+    pub context_tasks_auto_accept: bool,
+    #[serde(default = "default_context_tasks_notify")]
+    pub context_tasks_notify: bool,
+    #[serde(default = "default_context_tasks_sources")]
+    pub context_tasks_sources: Vec<String>,
 }
 
 fn default_whisper_model_id() -> String {
@@ -1018,6 +1030,32 @@ fn default_voice_typing_polish_style() -> String {
     "clean".to_string()
 }
 
+fn default_context_tasks_enabled() -> bool {
+    true
+}
+
+fn default_context_tasks_mode() -> String {
+    "hybrid".to_string()
+}
+
+fn default_context_tasks_strictness() -> String {
+    "very_strict".to_string()
+}
+
+fn default_context_tasks_notify() -> bool {
+    true
+}
+
+pub fn default_context_tasks_sources() -> Vec<String> {
+    vec![
+        "email".to_string(),
+        "chat".to_string(),
+        "issue".to_string(),
+        "doc".to_string(),
+        "dictation".to_string(),
+    ]
+}
+
 impl Default for AiProviderSettings {
     fn default() -> Self {
         Self {
@@ -1064,8 +1102,45 @@ impl Default for AiProviderSettings {
             deepgram_api_key_set: false,
             groq_api_key_set: false,
             notify_on_updates: false,
+            context_tasks_enabled: default_context_tasks_enabled(),
+            context_tasks_mode: default_context_tasks_mode(),
+            context_tasks_strictness: default_context_tasks_strictness(),
+            context_tasks_auto_accept: false,
+            context_tasks_notify: default_context_tasks_notify(),
+            context_tasks_sources: default_context_tasks_sources(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextTask {
+    pub id: String,
+    pub task: String,
+    pub owner: String,
+    pub requester: Option<String>,
+    pub due_hint: Option<String>,
+    pub project_tag: Option<String>,
+    /// `"suggested"` | `"accepted"` | `"completed"` | `"dismissed"`
+    pub status: String,
+    pub confidence: f32,
+    /// `"self_commitment"` | `"direct_request_to_me"` | `"assigned_to_me"` | `"explicit_checklist"`
+    pub direction: String,
+    /// `"hybrid_llm"` | `"offline_rule"`
+    pub extraction_mode: String,
+    pub rationale: String,
+    pub evidence_quote: String,
+    /// `"email"` | `"chat"` | `"issue"` | `"doc"` | `"dictation"` | `"episode"`
+    pub source_kind: String,
+    pub source_app: String,
+    pub source_window_title: String,
+    pub source_url: Option<String>,
+    pub source_snapshot_id: Option<String>,
+    pub source_episode_id: Option<String>,
+    pub fingerprint_hash: String,
+    pub notified_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

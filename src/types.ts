@@ -481,6 +481,38 @@ export interface AiProviderSettings {
   deepgram_api_key_set: boolean;
   groq_api_key_set: boolean;
   notify_on_updates?: boolean;
+  context_tasks_enabled?: boolean;
+  context_tasks_mode?: 'hybrid' | 'offline_only' | string;
+  context_tasks_strictness?: 'very_strict' | 'balanced' | string;
+  context_tasks_auto_accept?: boolean;
+  context_tasks_notify?: boolean;
+  context_tasks_sources?: string[];
+}
+
+export interface ContextTask {
+  id: string;
+  task: string;
+  owner: string;
+  requester: string | null;
+  due_hint: string | null;
+  project_tag: string | null;
+  status: 'suggested' | 'accepted' | 'completed' | 'dismissed' | string;
+  confidence: number;
+  direction: string;
+  extraction_mode: string;
+  rationale: string;
+  evidence_quote: string;
+  source_kind: string;
+  source_app: string;
+  source_window_title: string;
+  source_url: string | null;
+  source_snapshot_id: string | null;
+  source_episode_id: string | null;
+  fingerprint_hash: string;
+  notified_at: string | null;
+  created_at: string;
+  updated_at: string;
+  expires_at: string | null;
 }
 
 export interface RecordingAudioLevel {
@@ -631,6 +663,7 @@ export interface BootstrapPayload {
   mcp_snippets: McpClientConfigSnippets;
   mcp_audit_logs: McpAuditEntry[];
   ai_settings: AiProviderSettings;
+  context_tasks?: ContextTask[];
   context_diagnostics?: ContextDiagnosticEntry[];
 }
 
@@ -641,6 +674,7 @@ export type BacktextRealtimeEvent =
     }
   | { event: 'daemon_telemetry_updated'; payload: DaemonTelemetry }
   | { event: 'context_diagnostic_logged'; payload: ContextDiagnosticEntry }
+  | { event: 'context_task_updated'; payload: ContextTask }
   | {
       event: 'model_download_progress';
       payload: { model_id: string; progress_pct: number; installed: boolean; error: string | null };

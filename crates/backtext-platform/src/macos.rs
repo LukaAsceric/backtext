@@ -1344,137 +1344,145 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
         // Fast path: reuse the pre-warmed persistent `dictation-daemon` (~20-45ms mic startup,
         // zero process spawn / dyld overhead, instant frontmost target_app without AX/AppleScript!).
-        let mut worker_guard = self.dictation_worker.clone().lock_owned().await;
-        let need_spawn = match worker_guard.as_mut() {
-            Some(w) => !w.is_alive(),
-            None => true,
-        };
-        if need_spawn {
-            *worker_guard = WarmDictationWorker::spawn(&bin).await.ok();
-        }
+        // Never block indefinitely if the previous dictation is still draining WAV on `dictation-daemon`:
+        // fall through promptly to the one-shot subprocess instead.
+        if let Ok(mut worker_guard) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            self.dictation_worker.clone().lock_owned(),
+        )
+        .await
+        {
+            let need_spawn = match worker_guard.as_mut() {
+                Some(w) => !w.is_alive(),
+                None => true,
+            };
+            if need_spawn {
+                *worker_guard = WarmDictationWorker::spawn(&bin).await.ok();
+            }
 
-        if let Some(worker) = worker_guard.as_mut() {
-            let start_cmd = format!(
-                "{}\n",
-                serde_json::json!({ "cmd": "start", "wav_path": wav_owned })
-            );
-            if worker.stdin.write_all(start_cmd.as_bytes()).await.is_ok()
-                && worker.stdin.flush().await.is_ok()
-            {
-                let mut target_app: Option<String> = None;
-                let mut target_pid: Option<i32> = None;
-                let started_ok =
-                    tokio::time::timeout(std::time::Duration::from_millis(600), async {
-                        while let Ok(Some(line)) = worker.lines.next_line().await {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                                if v["type"].as_str() == Some("started") {
-                                    target_app = v["target_app"]
-                                        .as_str()
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty());
-                                    target_pid = v["target_pid"]
-                                        .as_i64()
-                                        .and_then(|p| i32::try_from(p).ok())
-                                        .filter(|&p| p > 0);
-                                    return true;
+            if let Some(worker) = worker_guard.as_mut() {
+                let start_cmd = format!(
+                    "{}\n",
+                    serde_json::json!({ "cmd": "start", "wav_path": wav_owned })
+                );
+                if worker.stdin.write_all(start_cmd.as_bytes()).await.is_ok()
+                    && worker.stdin.flush().await.is_ok()
+                {
+                    let mut target_app: Option<String> = None;
+                    let mut target_pid: Option<i32> = None;
+                    let started_ok =
+                        tokio::time::timeout(std::time::Duration::from_millis(600), async {
+                            while let Ok(Some(line)) = worker.lines.next_line().await {
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(line.trim())
+                                {
+                                    if v["type"].as_str() == Some("started") {
+                                        target_app = v["target_app"]
+                                            .as_str()
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty());
+                                        target_pid = v["target_pid"]
+                                            .as_i64()
+                                            .and_then(|p| i32::try_from(p).ok())
+                                            .filter(|&p| p > 0);
+                                        return true;
+                                    }
                                 }
                             }
-                        }
-                        false
-                    })
-                    .await
-                    .unwrap_or(false);
+                            false
+                        })
+                        .await
+                        .unwrap_or(false);
 
-                if started_ok {
-                    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-                    let (done_tx, done_rx) =
-                        tokio::sync::oneshot::channel::<DictationCaptureResult>();
-                    let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
+                    if started_ok {
+                        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+                        let (done_tx, done_rx) =
+                            tokio::sync::oneshot::channel::<DictationCaptureResult>();
+                        let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
 
-                    tokio::spawn(async move {
-                        let started = std::time::Instant::now();
-                        let mut worker_healthy = true;
-                        let mut was_cancelled = false;
+                        tokio::spawn(async move {
+                            let started = std::time::Instant::now();
+                            let mut worker_healthy = true;
+                            let mut was_cancelled = false;
 
-                        if let Some(worker) = worker_guard.as_mut() {
-                            loop {
-                                tokio::select! {
-                                    stop_res = &mut stop_rx => {
-                                        let cmd = match stop_res {
-                                            Ok(()) => "{\"cmd\":\"stop\"}\n",
-                                            Err(_) => {
-                                                was_cancelled = true;
-                                                "{\"cmd\":\"cancel\"}\n"
+                            if let Some(worker) = worker_guard.as_mut() {
+                                loop {
+                                    tokio::select! {
+                                        stop_res = &mut stop_rx => {
+                                            let cmd = match stop_res {
+                                                Ok(()) => "{\"cmd\":\"stop\"}\n",
+                                                Err(_) => {
+                                                    was_cancelled = true;
+                                                    "{\"cmd\":\"cancel\"}\n"
+                                                }
+                                            };
+                                            if worker.stdin.write_all(cmd.as_bytes()).await.is_err()
+                                                || worker.stdin.flush().await.is_err()
+                                            {
+                                                worker_healthy = false;
                                             }
-                                        };
-                                        if worker.stdin.write_all(cmd.as_bytes()).await.is_err()
-                                            || worker.stdin.flush().await.is_err()
-                                        {
-                                            worker_healthy = false;
+                                            break;
                                         }
-                                        break;
-                                    }
-                                    line_res = worker.lines.next_line() => {
-                                        match line_res {
-                                            Ok(Some(line)) => {
-                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                                                    match v["type"].as_str() {
-                                                        Some("preview") => {
-                                                            if let Some(wp) = v["wav_path"].as_str() {
-                                                                let elapsed_ms = v["elapsed_ms"]
-                                                                    .as_u64()
-                                                                    .unwrap_or(started.elapsed().as_millis() as u64);
-                                                                let _ = preview_tx.send(
-                                                                    DictationPreviewEvent::AudioSnapshot {
-                                                                        wav_path: wp.to_string(),
-                                                                        elapsed_ms,
-                                                                    },
-                                                                );
+                                        line_res = worker.lines.next_line() => {
+                                            match line_res {
+                                                Ok(Some(line)) => {
+                                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                                                        match v["type"].as_str() {
+                                                            Some("preview") => {
+                                                                if let Some(wp) = v["wav_path"].as_str() {
+                                                                    let elapsed_ms = v["elapsed_ms"]
+                                                                        .as_u64()
+                                                                        .unwrap_or(started.elapsed().as_millis() as u64);
+                                                                    let _ = preview_tx.send(
+                                                                        DictationPreviewEvent::AudioSnapshot {
+                                                                            wav_path: wp.to_string(),
+                                                                            elapsed_ms,
+                                                                        },
+                                                                    );
+                                                                }
                                                             }
+                                                            Some("done") => {
+                                                                let ok = v["ok"].as_bool().unwrap_or(false);
+                                                                let res = DictationCaptureResult {
+                                                                    wav_path: if ok {
+                                                                        v["wav_path"].as_str().map(|s| s.to_string())
+                                                                    } else {
+                                                                        None
+                                                                    },
+                                                                    duration_ms: v["duration_ms"]
+                                                                        .as_u64()
+                                                                        .unwrap_or(started.elapsed().as_millis() as u64),
+                                                                    simulated_text: None,
+                                                                    error: v["error"].as_str().map(|s| s.to_string()),
+                                                                };
+                                                                drop(preview_tx);
+                                                                let _ = done_tx.send(res);
+                                                                return;
+                                                            }
+                                                            _ => {}
                                                         }
-                                                        Some("done") => {
-                                                            let ok = v["ok"].as_bool().unwrap_or(false);
-                                                            let res = DictationCaptureResult {
-                                                                wav_path: if ok {
-                                                                    v["wav_path"].as_str().map(|s| s.to_string())
-                                                                } else {
-                                                                    None
-                                                                },
-                                                                duration_ms: v["duration_ms"]
-                                                                    .as_u64()
-                                                                    .unwrap_or(started.elapsed().as_millis() as u64),
-                                                                simulated_text: None,
-                                                                error: v["error"].as_str().map(|s| s.to_string()),
-                                                            };
-                                                            drop(preview_tx);
-                                                            let _ = done_tx.send(res);
-                                                            return;
-                                                        }
-                                                        _ => {}
                                                     }
                                                 }
-                                            }
-                                            Ok(None) | Err(_) => {
-                                                worker_healthy = false;
-                                                break;
+                                                Ok(None) | Err(_) => {
+                                                    worker_healthy = false;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        drop(preview_tx);
-                        let mut final_res = DictationCaptureResult {
-                            wav_path: None,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            simulated_text: None,
-                            error: None,
-                        };
-                        if worker_healthy {
-                            if let Some(worker) = worker_guard.as_mut() {
-                                let got_done =
-                                    tokio::time::timeout(
+                            drop(preview_tx);
+                            let mut final_res = DictationCaptureResult {
+                                wav_path: None,
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                simulated_text: None,
+                                error: None,
+                            };
+                            if worker_healthy {
+                                if let Some(worker) = worker_guard.as_mut() {
+                                    let got_done = tokio::time::timeout(
                                         std::time::Duration::from_millis(3200),
                                         async {
                                             while let Ok(Some(line)) =
@@ -1510,31 +1518,32 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                     )
                                     .await
                                     .unwrap_or(false);
-                                if !got_done {
-                                    worker_healthy = false;
+                                    if !got_done {
+                                        worker_healthy = false;
+                                    }
                                 }
                             }
-                        }
-                        if !worker_healthy {
-                            if let Some(mut dead) = worker_guard.take() {
-                                let _ = dead.child.kill().await;
+                            if !worker_healthy {
+                                if let Some(mut dead) = worker_guard.take() {
+                                    let _ = dead.child.kill().await;
+                                }
                             }
-                        }
-                        let _ = done_tx.send(final_res);
-                    });
+                            let _ = done_tx.send(final_res);
+                        });
 
-                    return Ok(DictationCaptureSession::new(stop_tx, done_rx)
-                        .with_preview(preview_rx)
-                        .with_target_app(target_app)
-                        .with_target_pid(target_pid));
+                        return Ok(DictationCaptureSession::new(stop_tx, done_rx)
+                            .with_preview(preview_rx)
+                            .with_target_app(target_app)
+                            .with_target_pid(target_pid));
+                    }
+                }
+                // Reset broken worker before falling back to one-shot `record-dictation`
+                if let Some(mut dead) = worker_guard.take() {
+                    let _ = dead.child.kill().await;
                 }
             }
-            // Reset broken worker before falling back to one-shot `record-dictation`
-            if let Some(mut dead) = worker_guard.take() {
-                let _ = dead.child.kill().await;
-            }
+            drop(worker_guard);
         }
-        drop(worker_guard);
 
         // Fallback: one-shot `record-dictation` subprocess
         let mut child = Command::new(bin)

@@ -12,6 +12,7 @@ use backtext_platform::DictationPreviewEvent;
 use chrono::Utc;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 /// Maximum number of user-configured polish templates rendered per page around the Radial HUD ring.
 /// When more than 6 templates exist, the user can scroll through pages with the scroll wheel.
@@ -52,6 +53,14 @@ pub fn radial_slice_index_for_delta(
     Some(idx)
 }
 
+struct ResetFlagOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for ResetFlagOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl AppController {
     /// Starts continuous Voice Typing dictation (either system-wide paste or in-app chat mic)
     /// and streams live transcription previews to the Dictation HUD.
@@ -66,6 +75,14 @@ impl AppController {
         mode: &str,
         with_screen_context: bool,
     ) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+
+        if self.dictation_starting.swap(true, Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let starting_guard = ResetFlagOnDrop(&self.dictation_starting);
+        self.pending_hold_release.store(false, Ordering::SeqCst);
+
         let mode_clean = if mode == "chat" { "chat" } else { "system" }.to_string();
         let ai_settings = self.storage.get_ai_settings().unwrap_or_default();
         let initial_polish_override =
@@ -82,10 +99,24 @@ impl AppController {
             "backtext_dictation_{}.wav",
             uuid::Uuid::new_v4().simple()
         ));
-        let mut session = self
+        let mut session = match self
             .sensors
             .start_dictation_capture(&wav_path.display().to_string())
-            .await?;
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                self.events.publish(BacktextEvent::VoiceTypingStateChanged {
+                    active: false,
+                    mode: mode_clean,
+                    status: format!("Mikrofon-Start fehlgeschlagen: {err}"),
+                    text: None,
+                    target_app: None,
+                    with_screen_context,
+                });
+                return Err(err);
+            }
+        };
 
         let sensor_target_app = session
             .target_app()
@@ -303,6 +334,11 @@ impl AppController {
                 &old.meeting_mute_mode,
             )
             .await;
+        }
+        drop(starting_guard);
+        if self.pending_hold_release.swap(false, Ordering::SeqCst) {
+            let _ = self.cancel_dictation().await;
+            return Ok(false);
         }
 
         let status_prefix = if with_screen_context {
@@ -749,6 +785,29 @@ impl AppController {
         };
         if !entry.cleaned_text.is_empty() {
             self.storage.insert_dictation_entry(&entry)?;
+            let ctrl_tasks = self.clone();
+            let dict_input = backtext_context::TaskSourceInput {
+                id: entry.id.clone(),
+                source_kind_hint: Some("dictation".into()),
+                app_bundle_id: String::new(),
+                app_name: entry.target_app.clone(),
+                window_title: "Diktat".into(),
+                browser_url: None,
+                text: entry.cleaned_text.clone(),
+                dwell_ms: entry.duration_ms.max(8_000),
+                captured_at: entry.created_at,
+                project_tag: None,
+            };
+            tokio::spawn(async move {
+                if let Ok(saved) = ctrl_tasks
+                    .process_context_task_inputs(vec![dict_input], true)
+                    .await
+                {
+                    if !saved.is_empty() {
+                        ctrl_tasks.maybe_dispatch_context_task_notifications(false);
+                    }
+                }
+            });
         }
 
         let status_label = if cleaned_text.is_empty() {
@@ -823,9 +882,12 @@ impl AppController {
             .await
     }
 
-    /// Finishes Push-to-Talk dictation on key release (cancels silently if held < 160ms).
+    /// Finishes Push-to-Talk dictation on key release (cancels silently if held < 80ms).
     pub async fn finish_voice_typing_hold(&self) -> Result<()> {
         if !self.is_dictation_active() {
+            if self.dictation_starting.load(Ordering::SeqCst) {
+                self.pending_hold_release.store(true, Ordering::SeqCst);
+            }
             return Ok(());
         }
         let elapsed_ms = self
@@ -833,7 +895,7 @@ impl AppController {
             .lock()
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(500);
-        if elapsed_ms < 160 {
+        if elapsed_ms < 80 {
             let _ = self.cancel_dictation().await;
             return Ok(());
         }

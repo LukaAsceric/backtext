@@ -1118,6 +1118,10 @@ impl McpServer {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(30)
                     .clamp(1, 100) as usize;
+                let include_suggested = args
+                    .get("include_suggested")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let meetings = self.storage.list_meetings()?;
                 let mut rows: Vec<String> = Vec::new();
                 'outer: for m in meetings
@@ -1152,12 +1156,69 @@ impl McpServer {
                         }
                     }
                 }
+
+                if rows.len() < limit && policy.allow_live_context {
+                    if let Ok(ctx_tasks) = self.storage.list_context_tasks(None, limit) {
+                        for ct in ctx_tasks
+                            .into_iter()
+                            .filter(|t| history_cutoff.map(|c| t.created_at >= c).unwrap_or(true))
+                        {
+                            let status_match = match status.as_str() {
+                                "completed" => ct.status == "completed",
+                                "all" => {
+                                    ct.status == "accepted"
+                                        || ct.status == "completed"
+                                        || (include_suggested && ct.status == "suggested")
+                                }
+                                _ => {
+                                    ct.status == "accepted"
+                                        || (include_suggested && ct.status == "suggested")
+                                }
+                            };
+                            if !status_match {
+                                continue;
+                            }
+                            if let Some(ref own) = owner_filter {
+                                if !ct.owner.to_lowercase().contains(own) {
+                                    continue;
+                                }
+                            }
+                            let suggestion_badge = if ct.status == "suggested" {
+                                " `[Vorschlag]`"
+                            } else {
+                                ""
+                            };
+                            let conf_pct = (ct.confidence * 100.0).round() as u32;
+                            rows.push(format!(
+                                "- [{}] **{}**: {}{} *(Frist: {} · [Kontext · {} · {}%])* — „{}“",
+                                if ct.status == "completed" { "x" } else { " " },
+                                ct.owner,
+                                ct.task,
+                                suggestion_badge,
+                                ct.due_hint.as_deref().unwrap_or("offen"),
+                                ct.source_app,
+                                conf_pct,
+                                ct.evidence_quote
+                            ));
+                            if rows.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 let count = rows.len();
                 let md = format!(
                     "# Action Items (Filter: `{status}` — {count} Treffer)\n\n{}",
                     rows.join("\n")
                 );
-                record_audit(true, count, format!("status='{status}', limit={limit}"));
+                record_audit(
+                    true,
+                    count,
+                    format!(
+                        "status='{status}', include_suggested={include_suggested}, limit={limit}"
+                    ),
+                );
                 Ok(Self::tool_text(md))
             }
             _ => {
@@ -1384,13 +1445,14 @@ impl McpServer {
             }),
             json!({
                 "name": "list_action_items",
-                "description": "Lists action items extracted from meetings, filterable by completion status (open/completed/all) and owner.",
+                "description": "Lists action items extracted from meetings and approved context tasks, filterable by completion status (open/completed/all) and owner.",
                 "annotations": readonly_ann.clone(),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "status": { "type": "string", "description": "Filter: open (default) | completed | all" },
                         "owner": { "type": "string", "description": "Optional case-insensitive owner filter" },
+                        "include_suggested": { "type": "boolean", "description": "Also include unconfirmed high-confidence context task suggestions (default: false)" },
                         "limit": { "type": "integer", "description": "Max action items to return (default: 30)" }
                     }
                 }
@@ -1943,5 +2005,116 @@ mod tests {
         assert!(snippets.codex_cli_toml.contains("Bearer "));
         assert!(snippets.antigravity_cli_json.contains("\"serverUrl\""));
         assert!(snippets.antigravity_cli_json.contains("Bearer "));
+
+        // Reset policy and verify list_action_items exposes context tasks respectfully
+        pol.enabled = true;
+        pol.allow_live_context = true;
+        store.save_mcp_policy(&pol).unwrap();
+
+        let accepted_task = ContextTask {
+            id: "ctx_mcp_acc".into(),
+            task: "Q4 Budget an Finanzen schicken".into(),
+            owner: "Luka".into(),
+            requester: Some("Mia".into()),
+            due_hint: Some("Freitag".into()),
+            project_tag: None,
+            status: "accepted".into(),
+            confidence: 0.94,
+            direction: "direct_request_to_me".into(),
+            extraction_mode: "hybrid_llm".into(),
+            rationale: "Direkte Bitte".into(),
+            evidence_quote: "kannst du das Q4 Budget an Finanzen schicken".into(),
+            source_kind: "email".into(),
+            source_app: "Mail".into(),
+            source_window_title: "Q4 Budget".into(),
+            source_url: None,
+            source_snapshot_id: None,
+            source_episode_id: None,
+            fingerprint_hash: "fp_mcp_acc".into(),
+            notified_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            expires_at: None,
+        };
+        let suggested_task = ContextTask {
+            id: "ctx_mcp_sug".into(),
+            task: "API Token Rotation prüfen".into(),
+            status: "suggested".into(),
+            fingerprint_hash: "fp_mcp_sug".into(),
+            evidence_quote: "kannst du die API Token Rotation prüfen".into(),
+            expires_at: Some(Utc::now() + chrono::Duration::days(7)),
+            ..accepted_task.clone()
+        };
+        store
+            .upsert_context_task(&accepted_task, &vec![0.1_f32; 256])
+            .unwrap();
+        store
+            .upsert_context_task(&suggested_task, &vec![0.2_f32; 256])
+            .unwrap();
+
+        let actions_default = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_action_items",
+                        "arguments": { "status": "open" }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        let txt_default = actions_default["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(txt_default.contains("Q4 Budget an Finanzen schicken"));
+        assert!(!txt_default.contains("API Token Rotation prüfen"));
+
+        let actions_with_sug = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 16,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_action_items",
+                        "arguments": { "status": "open", "include_suggested": true }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        let txt_with_sug = actions_with_sug["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(txt_with_sug.contains("API Token Rotation prüfen"));
+        assert!(txt_with_sug.contains("[Vorschlag]"));
+
+        pol.allow_live_context = false;
+        store.save_mcp_policy(&pol).unwrap();
+        let actions_no_ctx = mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 17,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "list_action_items",
+                        "arguments": { "status": "open", "include_suggested": true }
+                    }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        let txt_no_ctx = actions_no_ctx["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(!txt_no_ctx.contains("Q4 Budget an Finanzen schicken"));
+        assert!(!txt_no_ctx.contains("API Token Rotation prüfen"));
     }
 }

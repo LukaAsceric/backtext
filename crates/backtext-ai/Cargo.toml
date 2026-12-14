@@ -18,4 +18,5 @@ base64.workspace = true
 sha2.workspace = true
 hex.workspace = true
 backtext-core.workspace = true
+backtext-context.workspace = true
 backtext-storage.workspace = true

@@ -133,6 +133,8 @@ pub struct BootstrapPayload {
     pub ai_settings: AiProviderSettings,
     #[serde(default)]
     pub context_diagnostics: Vec<ContextDiagnosticEntry>,
+    #[serde(default)]
+    pub context_tasks: Vec<ContextTask>,
 }
 
 pub(super) struct ActiveDictationState {
@@ -169,9 +171,13 @@ pub struct AppController {
     pub(super) active_recorders: Arc<Mutex<HashMap<String, ActiveRecorderHandle>>>,
     pub(super) active_dictation: Arc<Mutex<Option<ActiveDictationState>>>,
     pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
+    pub(super) dictation_starting: Arc<AtomicBool>,
+    pub(super) pending_hold_release: Arc<AtomicBool>,
     pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
     pub(super) context_diagnostics: Arc<Mutex<std::collections::VecDeque<ContextDiagnosticEntry>>>,
     pub(super) pending_manual_stop: Arc<Mutex<bool>>,
+    pub(super) last_task_notify_at: Arc<Mutex<Option<chrono::DateTime<Utc>>>>,
+    pub(super) daily_task_llm_calls: Arc<Mutex<(chrono::NaiveDate, u32)>>,
 }
 
 fn is_side_specific_or_fn_modifier_token(tok: &str) -> bool {
@@ -513,11 +519,15 @@ impl AppController {
             active_recorders: Arc::new(Mutex::new(HashMap::new())),
             active_dictation: Arc::new(Mutex::new(None)),
             dictation_started_at: Arc::new(Mutex::new(None)),
+            dictation_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_hold_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             telemetry: Arc::new(Mutex::new(initial_telemetry)),
             context_diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(
                 64,
             ))),
             pending_manual_stop: Arc::new(Mutex::new(false)),
+            last_task_notify_at: Arc::new(Mutex::new(None)),
+            daily_task_llm_calls: Arc::new(Mutex::new((Utc::now().date_naive(), 0))),
         })
     }
 
@@ -612,6 +622,7 @@ impl AppController {
             mcp_snippets: self.mcp.client_config_snippets(bin_hint.as_deref())?,
             mcp_audit_logs: self.storage.list_mcp_audit_logs(40)?,
             ai_settings,
+            context_tasks: self.storage.list_context_tasks(None, 50)?,
             context_diagnostics: self.list_context_diagnostics(),
         })
     }
@@ -926,6 +937,172 @@ impl AppController {
             &profile,
             &vocab,
         ))
+    }
+
+    pub fn is_dictation_active_or_starting(&self) -> bool {
+        self.is_dictation_active()
+            || self
+                .dictation_starting
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub async fn process_context_task_inputs(
+        &self,
+        inputs: Vec<backtext_context::TaskSourceInput>,
+        respect_daily_budget: bool,
+    ) -> Result<Vec<ContextTask>> {
+        let ai_settings = self.storage.get_ai_settings()?;
+        if !ai_settings.context_tasks_enabled || inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let profile = self.storage.get_user_profile()?;
+        let has_prequalified = inputs.iter().any(|inp| {
+            backtext_context::prequalify_context_for_tasks(
+                inp,
+                &profile,
+                &ai_settings.context_tasks_sources,
+            )
+            .is_some()
+        });
+        if !has_prequalified {
+            return Ok(Vec::new());
+        }
+
+        let allow_llm = if ai_settings.context_tasks_mode != "hybrid" {
+            false
+        } else if !respect_daily_budget {
+            true
+        } else {
+            let today = Utc::now().date_naive();
+            let mut guard = self.daily_task_llm_calls.lock();
+            if guard.0 != today {
+                *guard = (today, 0);
+            }
+            if guard.1 < 30 {
+                guard.1 += 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        let saved = self
+            .ai
+            .derive_context_tasks_hybrid(&self.storage, &inputs, allow_llm)
+            .await?;
+        for task in &saved {
+            self.events
+                .publish(BacktextEvent::ContextTaskUpdated(task.clone()));
+        }
+        Ok(saved)
+    }
+
+    pub fn maybe_dispatch_context_task_notifications(&self, force_bypass_cooldown: bool) {
+        let Ok(ai_settings) = self.storage.get_ai_settings() else {
+            return;
+        };
+        if !ai_settings.context_tasks_enabled || !ai_settings.context_tasks_notify {
+            return;
+        }
+        if matches!(
+            self.current_capture_status(),
+            CaptureStatus::RecordingMeeting { .. } | CaptureStatus::Paused { .. }
+        ) || self.is_dictation_active_or_starting()
+        {
+            return;
+        }
+
+        if !force_bypass_cooldown {
+            let guard = self.last_task_notify_at.lock();
+            if let Some(last) = *guard {
+                if Utc::now() - last < Duration::minutes(15) {
+                    return;
+                }
+            }
+        }
+
+        let min_conf = if ai_settings.context_tasks_strictness == "balanced" {
+            0.85
+        } else {
+            0.88
+        };
+        let Ok(tasks) = self.storage.list_unnotified_context_tasks(min_conf, 10) else {
+            return;
+        };
+        if tasks.is_empty() {
+            return;
+        }
+
+        let first = &tasks[0];
+        let (title, body) = if tasks.len() == 1 {
+            let title = format!("Neue Aufgabe erkannt ({})", first.source_app);
+            let body = first
+                .due_hint
+                .as_deref()
+                .map(|d| format!("{} · Frist: {d}", first.task))
+                .unwrap_or_else(|| first.task.clone());
+            (title, body)
+        } else {
+            let title = format!("{} neue Aufgaben erkannt", tasks.len());
+            let body = format!("{} (+{} weitere)", first.task, tasks.len() - 1);
+            (title, body)
+        };
+
+        self.events
+            .publish(BacktextEvent::NativeNotificationRequested {
+                title,
+                body,
+                meeting_id: None,
+                open_route: Some("today:context-tasks".into()),
+            });
+
+        let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+        let _ = self.storage.mark_context_tasks_notified(&ids);
+        *self.last_task_notify_at.lock() = Some(Utc::now());
+    }
+
+    pub async fn scan_recent_context_for_tasks_now(&self) -> Result<Vec<ContextTask>> {
+        let mut inputs: Vec<backtext_context::TaskSourceInput> = self
+            .storage
+            .list_recent_snapshots(15)?
+            .into_iter()
+            .map(|snap| backtext_context::TaskSourceInput {
+                id: snap.id,
+                source_kind_hint: None,
+                app_bundle_id: snap.app_bundle_id,
+                app_name: snap.app_name,
+                window_title: snap.window_title,
+                browser_url: snap.browser_url,
+                text: snap.extracted_text,
+                dwell_ms: snap.dwell_ms,
+                captured_at: snap.captured_at,
+                project_tag: snap.project_tag,
+            })
+            .collect();
+
+        for dict in self.storage.list_dictation_history(5)? {
+            if dict.cleaned_text.trim().is_empty() {
+                continue;
+            }
+            inputs.push(backtext_context::TaskSourceInput {
+                id: dict.id,
+                source_kind_hint: Some("dictation".into()),
+                app_bundle_id: String::new(),
+                app_name: dict.target_app,
+                window_title: "Diktat".into(),
+                browser_url: None,
+                text: dict.cleaned_text,
+                dwell_ms: dict.duration_ms.max(8_000),
+                captured_at: dict.created_at,
+                project_tag: None,
+            });
+        }
+
+        let saved = self.process_context_task_inputs(inputs, false).await?;
+        if !saved.is_empty() {
+            self.maybe_dispatch_context_task_notifications(true);
+        }
+        Ok(saved)
     }
 }
 

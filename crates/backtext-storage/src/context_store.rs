@@ -271,10 +271,15 @@ impl StorageEngine {
             "DELETE FROM dictation_history WHERE created_at >= ?1",
             params![cutoff],
         )?;
+        let c5 = tx.execute(
+            "DELETE FROM context_tasks
+             WHERE status IN ('suggested', 'dismissed') AND created_at >= ?1",
+            params![cutoff],
+        )?;
 
         delete_memory_docs_in_conn(&tx, &del_ids)?;
         tx.commit()?;
-        Ok(c1 + c2 + c3 + c4)
+        Ok(c1 + c2 + c3 + c4 + c5)
     }
 
     /// Enforces the user's configured `retention_days` policy on ambient context, dictations, and audit logs.
@@ -331,10 +336,15 @@ impl StorageEngine {
             "DELETE FROM mcp_audit_logs WHERE created_at < ?1",
             params![cutoff],
         )?;
+        let c6 = tx.execute(
+            "DELETE FROM context_tasks
+             WHERE status IN ('suggested', 'dismissed') AND created_at < ?1",
+            params![cutoff],
+        )?;
 
         delete_memory_docs_in_conn(&tx, &del_ids)?;
         tx.commit()?;
-        Ok(c1 + c2 + c3 + c4 + c5)
+        Ok(c1 + c2 + c3 + c4 + c5 + c6)
     }
 
     /// Returns distinct `(app_name, app_bundle_id)` pairs and distinct normalized website domains

@@ -7,7 +7,8 @@ import {
   isActionDueTodayOrUndated,
 } from '../lib/todayActions';
 import { UnifiedCommandDock } from '../components/UnifiedCommandDock';
-import type { Meeting } from '../types';
+import { TodayView } from '../views/TodayView';
+import type { ContextTask, Meeting } from '../types';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -217,5 +218,157 @@ describe('UnifiedCommandDock smooth enter/exit animation lifecycle', () => {
     act(() => root.unmount());
     container.remove();
     vi.useRealTimers();
+  });
+});
+
+describe('TodayView context tasks & suggestions', () => {
+  it('renders accepted tasks, shows suggestion inbox with verbatim quotes, and invokes accept/dismiss/complete', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onUpdateContextTaskStatus = vi.fn(async () => {});
+
+    const contextTasks: ContextTask[] = [
+      {
+        id: 'ct_acc_1',
+        task: 'Vertrag prüfen und zurücksenden',
+        owner: 'Luka',
+        requester: null,
+        due_hint: 'Heute',
+        project_tag: 'ACME',
+        status: 'accepted',
+        confidence: 0.95,
+        direction: 'self_commitment',
+        extraction_mode: 'hybrid_llm',
+        rationale: 'Eigene Zusage',
+        evidence_quote: 'Ich schicke den Vertrag heute noch raus.',
+        source_kind: 'email',
+        source_app: 'Mail',
+        source_window_title: 'Re: Vertrag',
+        source_url: null,
+        source_snapshot_id: null,
+        source_episode_id: null,
+        fingerprint_hash: 'fp_1',
+        notified_at: null,
+        created_at: '2026-12-14T09:00:00Z',
+        updated_at: '2026-12-14T09:00:00Z',
+        expires_at: null,
+      },
+      {
+        id: 'ct_sug_1',
+        task: 'API-Spec für Partner freigeben',
+        owner: 'Luka',
+        requester: 'Clara',
+        due_hint: 'bis Freitag',
+        project_tag: null,
+        status: 'suggested',
+        confidence: 0.91,
+        direction: 'direct_request_to_me',
+        extraction_mode: 'offline_rule',
+        rationale: 'Direkte Bitte in Slack',
+        evidence_quote: 'Luka, kannst du bitte bis Freitag die API-Spec freigeben?',
+        source_kind: 'chat',
+        source_app: 'Slack',
+        source_window_title: '#partner-api',
+        source_url: null,
+        source_snapshot_id: null,
+        source_episode_id: null,
+        fingerprint_hash: 'fp_2',
+        notified_at: null,
+        created_at: '2026-12-14T10:00:00Z',
+        updated_at: '2026-12-14T10:00:00Z',
+        expires_at: '2026-12-21T10:00:00Z',
+      },
+    ];
+
+    act(() => {
+      root.render(
+        <TodayView
+          lang="de"
+          currentUserName="Luka"
+          permissions={{
+            platform: 'macos',
+            accessibility_granted: true,
+            screen_capture_granted: true,
+            microphone_granted: true,
+            calendar_granted: true,
+            idle_seconds: 0,
+            screen_locked: false,
+          }}
+          telemetry={{
+            loop_running: true,
+            poll_interval_secs: 4,
+            ticks_processed: 10,
+            snapshots_accepted: 5,
+            snapshots_filtered: 2,
+            last_window_app: null,
+            last_window_title: null,
+            last_tick_at: null,
+            meeting_detector_phase: 'idle',
+            db_encrypted: true,
+            keychain_backend: 'macos-keychain',
+            autostart_enabled: false,
+            global_shortcut: '⌥ Space',
+            voice_typing_shortcut: 'Fn',
+            voice_typing_context_shortcut: '⌥⇧C',
+            voice_typing_trigger_mode: 'hold',
+            demo_data_present: false,
+            whisper_cli_detected: false,
+            whisper_server_detected: false,
+            crispasr_detected: true,
+            speakrs_detected: false,
+            neural_voiceprints_ready: false,
+            neural_voiceprint_backend: 'CPU',
+            persistent_signing_ready: true,
+            claude_cli_detected: false,
+            codex_cli_detected: false,
+            antigravity_cli_detected: false,
+            local_granola_cache_detected: false,
+          }}
+          meetings={[]}
+          episodes={[]}
+          contextTasks={contextTasks}
+          onStartAdhocMeeting={async () => {}}
+          onStartScheduledMeeting={async () => {}}
+          onOpenMeeting={() => {}}
+          onUpdateContextTaskStatus={onUpdateContextTaskStatus}
+          onRequestPermission={async () => {}}
+          onRefreshPermissions={async () => {}}
+          onClearDemoData={async () => {}}
+          onSyncCalendars={async () => {}}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('Vertrag prüfen und zurücksenden');
+    expect(container.textContent).toContain('API-Spec für Partner freigeben');
+    expect(container.textContent).toContain(
+      'Luka, kannst du bitte bis Freitag die API-Spec freigeben?',
+    );
+    expect(container.textContent).toContain('91%');
+
+    const suggestionCard = container.querySelector('[data-context-suggestion-id="ct_sug_1"]');
+    expect(suggestionCard).not.toBeNull();
+    const buttons = suggestionCard?.querySelectorAll('button') ?? [];
+    await act(async () => {
+      buttons[0]?.click();
+    });
+    expect(onUpdateContextTaskStatus).toHaveBeenCalledWith('ct_sug_1', 'accepted');
+
+    await act(async () => {
+      buttons[1]?.click();
+    });
+    expect(onUpdateContextTaskStatus).toHaveBeenCalledWith('ct_sug_1', 'dismissed');
+
+    const acceptedRowCheck = container.querySelector(
+      '[data-context-task-id="ct_acc_1"] .today-action-check',
+    ) as HTMLButtonElement | null;
+    await act(async () => {
+      acceptedRowCheck?.click();
+    });
+    expect(onUpdateContextTaskStatus).toHaveBeenCalledWith('ct_acc_1', 'completed');
+
+    act(() => root.unmount());
+    container.remove();
   });
 });
