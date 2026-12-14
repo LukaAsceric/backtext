@@ -66,8 +66,9 @@ impl StorageEngine {
             "INSERT INTO meetings (
                 id, title, calendar_event_id, detected_app, project_tag,
                 started_at, ended_at, status, template_id, prep_brief,
-                raw_user_notes, executive_summary, enhanced_markdown, action_items_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                raw_user_notes, executive_summary, enhanced_markdown, action_items_json,
+                calendar_description
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 detected_app = excluded.detected_app,
@@ -79,7 +80,8 @@ impl StorageEngine {
                 raw_user_notes = excluded.raw_user_notes,
                 executive_summary = excluded.executive_summary,
                 enhanced_markdown = excluded.enhanced_markdown,
-                action_items_json = excluded.action_items_json",
+                action_items_json = excluded.action_items_json,
+                calendar_description = COALESCE(excluded.calendar_description, meetings.calendar_description)",
             params![
                 meeting.id,
                 meeting.title,
@@ -95,6 +97,7 @@ impl StorageEngine {
                 meeting.executive_summary,
                 meeting.enhanced_markdown,
                 actions_json,
+                meeting.calendar_description,
             ],
         )?;
 
@@ -632,6 +635,21 @@ impl StorageEngine {
         Ok(())
     }
 
+    pub fn update_meeting_prep_brief(
+        &self,
+        meeting_id: &str,
+        prep_brief: &str,
+    ) -> Result<Option<MeetingDetail>> {
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "UPDATE meetings SET prep_brief = ?2 WHERE id = ?1",
+                params![meeting_id, prep_brief],
+            )?;
+        }
+        self.get_meeting_detail(meeting_id)
+    }
+
     pub fn delete_meeting(&self, meeting_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
@@ -994,7 +1012,8 @@ impl StorageEngine {
                     raw_user_notes, executive_summary, enhanced_markdown, action_items_json,
                     (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
                     (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id),
-                    (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
+                    (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
+                    calendar_description
              FROM meetings
              ORDER BY started_at DESC",
         )?;
@@ -1020,6 +1039,7 @@ impl StorageEngine {
                     status: MeetingStatus::from_str(&row.get::<_, String>(7)?),
                     template_id: row.get(8)?,
                     prep_brief: row.get(9)?,
+                    calendar_description: row.get(17)?,
                     raw_user_notes: row.get(10)?,
                     executive_summary: row.get(11)?,
                     enhanced_markdown: row.get(12)?,
@@ -1101,7 +1121,8 @@ impl StorageEngine {
                         raw_user_notes, executive_summary, enhanced_markdown, action_items_json,
                         (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
                         (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id),
-                        (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
+                        (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
+                        calendar_description
                  FROM meetings
                  WHERE id = ?1",
                 params![meeting_id],
@@ -1126,6 +1147,7 @@ impl StorageEngine {
                         status: MeetingStatus::from_str(&row.get::<_, String>(7)?),
                         template_id: row.get(8)?,
                         prep_brief: row.get(9)?,
+                        calendar_description: row.get(17)?,
                         raw_user_notes: row.get(10)?,
                         executive_summary: row.get(11)?,
                         enhanced_markdown: row.get(12)?,
@@ -1188,7 +1210,8 @@ impl StorageEngine {
                         raw_user_notes, executive_summary, enhanced_markdown, action_items_json,
                         (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
                         (SELECT COUNT(*) FROM screenshare_frames sf WHERE sf.meeting_id = meetings.id),
-                        (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
+                        (SELECT MAX(end_ms) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id),
+                        calendar_description
                  FROM meetings
                  WHERE id = ?1",
                 params![meeting_id],
@@ -1213,6 +1236,7 @@ impl StorageEngine {
                         status: MeetingStatus::from_str(&row.get::<_, String>(7)?),
                         template_id: row.get(8)?,
                         prep_brief: row.get(9)?,
+                        calendar_description: row.get(17)?,
                         raw_user_notes: row.get(10)?,
                         executive_summary: row.get(11)?,
                         enhanced_markdown: row.get(12)?,
@@ -1359,18 +1383,174 @@ impl StorageEngine {
         conference_app: &str,
         attendees: &[(String, String)],
     ) -> Result<bool> {
-        let already_exists: bool = {
+        let (created, _) = self.upsert_calendar_event_meeting_with_description(
+            event_id,
+            title,
+            starts_at,
+            ends_at,
+            conference_app,
+            attendees,
+            None,
+        )?;
+        Ok(created)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_calendar_event_meeting_with_description(
+        &self,
+        event_id: &str,
+        title: &str,
+        starts_at: DateTime<Utc>,
+        ends_at: Option<DateTime<Utc>>,
+        conference_app: &str,
+        attendees: &[(String, String)],
+        description: Option<&str>,
+    ) -> Result<(bool, String)> {
+        let clean_desc = description
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let existing: Option<(String, String, usize)> = {
             let conn = self.conn.lock();
             conn.query_row(
-                "SELECT 1 FROM meetings WHERE calendar_event_id = ?1 LIMIT 1",
+                "SELECT id, status,
+                        (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
+                 FROM meetings
+                 WHERE calendar_event_id = ?1
+                 LIMIT 1",
                 params![event_id],
-                |_| Ok(()),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as usize)),
             )
             .optional()?
-            .is_some()
         };
-        if already_exists {
-            return Ok(false);
+
+        if let Some((existing_id, status_str, transcript_count)) = existing {
+            if status_str == "scheduled" && transcript_count == 0 {
+                let ended_str = ends_at.map(|d| d.to_rfc3339());
+                let known_persons = self.list_persons()?;
+                let series_key = compute_series_key(title);
+                let conn = self.conn.lock();
+                conn.execute(
+                    "UPDATE meetings
+                     SET title = ?2,
+                         started_at = ?3,
+                         ended_at = ?4,
+                         detected_app = CASE WHEN ?5 != '' THEN ?5 ELSE detected_app END,
+                         calendar_description = COALESCE(?6, calendar_description)
+                     WHERE id = ?1 AND status = 'scheduled'",
+                    params![
+                        existing_id,
+                        title,
+                        starts_at.to_rfc3339(),
+                        ended_str,
+                        conference_app,
+                        clean_desc,
+                    ],
+                )?;
+
+                if let Some(skey) = series_key {
+                    let mut f_stmt =
+                        conn.prepare("SELECT id, auto_series_keys_json FROM meeting_folders")?;
+                    let folder_rules: Vec<(String, Vec<String>)> = f_stmt
+                        .query_map([], |r| {
+                            let id: String = r.get(0)?;
+                            let json_str: String = r.get(1)?;
+                            let keys: Vec<String> =
+                                serde_json::from_str(&json_str).unwrap_or_default();
+                            Ok((id, keys))
+                        })?
+                        .filter_map(|r| r.ok())
+                        .collect();
+                    let mut fl_stmt = conn.prepare_cached(
+                        "INSERT OR IGNORE INTO meeting_folder_links (meeting_id, folder_id) VALUES (?1, ?2)",
+                    )?;
+                    for (fid, keys) in folder_rules {
+                        if keys.iter().any(|k| k.eq_ignore_ascii_case(&skey)) {
+                            let _ = fl_stmt.execute(params![existing_id, fid]);
+                        }
+                    }
+                }
+
+                // Append any newly invited attendees without clobbering existing ones.
+                let mut existing_stmt = conn.prepare(
+                    "SELECT display_name, email, speaker_label FROM meeting_participants WHERE meeting_id = ?1",
+                )?;
+                let existing_rows: Vec<(String, Option<String>, String)> = existing_stmt
+                    .query_map(params![existing_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                let mut next_cal_idx = existing_rows
+                    .iter()
+                    .filter_map(|(_, _, lbl)| lbl.strip_prefix("CAL_"))
+                    .filter_map(|n| n.parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let mut ins_part = conn.prepare_cached(
+                    "INSERT OR IGNORE INTO meeting_participants (
+                        meeting_id, speaker_label, display_name, person_id, email,
+                        is_self, identification_source, confidence, talk_time_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 'calendar_prior', 0.95, 0)",
+                )?;
+                for (name, email) in attendees {
+                    let clean_name = name.trim();
+                    let clean_email = email.trim();
+                    if clean_name.is_empty() && clean_email.is_empty() {
+                        continue;
+                    }
+                    let already_present = existing_rows.iter().any(|(en, ee, _)| {
+                        (!clean_email.is_empty()
+                            && ee
+                                .as_deref()
+                                .map(|x| x.eq_ignore_ascii_case(clean_email))
+                                .unwrap_or(false))
+                            || (!clean_name.is_empty() && en.eq_ignore_ascii_case(clean_name))
+                    });
+                    if already_present {
+                        continue;
+                    }
+                    let matched = known_persons.iter().find(|p| {
+                        (!clean_email.is_empty()
+                            && p.email
+                                .as_deref()
+                                .map(|e| e.eq_ignore_ascii_case(clean_email))
+                                .unwrap_or(false))
+                            || (!clean_name.is_empty()
+                                && p.full_name.eq_ignore_ascii_case(clean_name))
+                    });
+                    let display = if clean_name.is_empty() {
+                        clean_email.to_string()
+                    } else {
+                        clean_name.to_string()
+                    };
+                    let email_opt = if clean_email.is_empty() {
+                        None
+                    } else {
+                        Some(clean_email.to_string())
+                    };
+                    let label = format!("CAL_{next_cal_idx}");
+                    next_cal_idx += 1;
+                    let _ = ins_part.execute(params![
+                        existing_id,
+                        label,
+                        display,
+                        matched.map(|p| p.id.clone()),
+                        email_opt,
+                    ]);
+                }
+            } else if let Some(desc) = clean_desc {
+                let conn = self.conn.lock();
+                conn.execute(
+                    "UPDATE meetings
+                     SET calendar_description = COALESCE(calendar_description, ?2)
+                     WHERE id = ?1",
+                    params![existing_id, desc],
+                )?;
+            }
+            return Ok((false, existing_id));
         }
 
         let profile = self.get_user_profile()?;
@@ -1391,14 +1571,35 @@ impl StorageEngine {
         let mut brief_lines =
             vec!["**Vorbereitungs-Briefing (aus Kalender & Gedächtnis):**".to_string()];
 
+        if let Some(ref desc) = clean_desc {
+            let preview: String = desc
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !preview.is_empty() {
+                brief_lines.push(format!("- **Kalender-Agenda:** {preview}"));
+            }
+        }
+
         for (idx, (name, email)) in attendees.iter().enumerate() {
-            let matched = known_persons.iter().find(|p| {
-                p.email
-                    .as_deref()
-                    .map(|e| e.eq_ignore_ascii_case(email))
-                    .unwrap_or(false)
-                    || p.full_name.eq_ignore_ascii_case(name)
-            });
+            let matched = (!email.trim().is_empty())
+                .then(|| {
+                    known_persons.iter().find(|p| {
+                        p.email
+                            .as_deref()
+                            .map(|e| e.eq_ignore_ascii_case(email.trim()))
+                            .unwrap_or(false)
+                    })
+                })
+                .flatten()
+                .or_else(|| {
+                    known_persons
+                        .iter()
+                        .find(|p| p.full_name.eq_ignore_ascii_case(name.trim()))
+                });
 
             if let Some(p) = matched {
                 if !p.open_commitments.is_empty() {
@@ -1443,8 +1644,9 @@ impl StorageEngine {
             ));
         }
 
+        let meeting_id = format!("mtg_cal_{}", uuid::Uuid::new_v4().simple());
         let meeting = Meeting {
-            id: format!("mtg_cal_{}", uuid::Uuid::new_v4().simple()),
+            id: meeting_id.clone(),
             title: title.to_string(),
             calendar_event_id: Some(event_id.to_string()),
             detected_app: conference_app.to_string(),
@@ -1454,6 +1656,7 @@ impl StorageEngine {
             status: MeetingStatus::Scheduled,
             template_id: "general".into(),
             prep_brief: Some(brief_lines.join("\n")),
+            calendar_description: clean_desc,
             raw_user_notes: String::new(),
             executive_summary: String::new(),
             enhanced_markdown: String::new(),
@@ -1466,7 +1669,7 @@ impl StorageEngine {
             duration_ms: compute_meeting_duration_ms(starts_at, ends_at, None),
         };
         self.save_meeting(&meeting)?;
-        Ok(true)
+        Ok((true, meeting_id))
     }
 
     /// Automatically removes past calendar-synced `Scheduled` meetings where no recording,

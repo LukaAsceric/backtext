@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.8`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.9`**).
 
 ---
 
@@ -18,13 +18,13 @@ Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, be
 | Crate / Pfad | Verantwortung |
 |---|---|
 | `crates/backtext-core` | Gemeinsame Domain-Modelle (`models.rs`), Realtime-Events (`events.rs`), Personalisierung & Vektor-Helfer |
-| `crates/backtext-storage` | SQLCipher-Persistenz, Schema-Migrationen (`migrations.rs`, aktuell `LATEST_SCHEMA_VERSION = 3`), FTS5 + Embedding-Suche (`search.rs`), `context_tasks.rs`, AES-GCM Secret-Vault (`secrets.rs`), Granola-Importer (`granola_import.rs`) |
+| `crates/backtext-storage` | SQLCipher-Persistenz, Schema-Migrationen (`migrations.rs`, aktuell `LATEST_SCHEMA_VERSION = 4`), FTS5 + Embedding-Suche (`search.rs`), `context_tasks.rs`, AES-GCM Secret-Vault (`secrets.rs`), Granola-Importer (`granola_import.rs`) |
 | `crates/backtext-context` | 3-Stufen-Kontextfilter (`lib.rs`: Privacy Gate → Scrubber → dHash-Dedup) & 3-Stufen-Pipeline für Kontext-Aufgaben (`tasks.rs`) |
 | `crates/backtext-platform` | OS-Abstraktionen (`traits.rs`), macOS Sensor-Bridge (`macos.rs`: `dictation-daemon` / `record-dictation` / Audio / AX / Screenshots), Kalender (`ics.rs`) |
 | `crates/backtext-meeting` | Bot-freier Meeting-Detektor (`lib.rs`, `meeting_end_and_calendar_tests.rs`), Pure-Rust Echo-DSP (`audio_dsp.rs`), WeSpeaker/CoreML-Voiceprints (`neural_embeddings.rs`) & Diarization (`diarizer.rs`) |
-| `crates/backtext-ai` | Multi-Provider LLM-Router (`lib.rs`), SSE-Streaming & isolierte Abo-CLIs (`providers.rs`), STT-Integration (`stt.rs`) & dynamischer Remote-/GGUF-Katalog (`stt_catalog.rs`, Fallback `stt-models.json`) |
+| `crates/backtext-ai` | Multi-Provider LLM-Router (`lib.rs`, Meeting-Prep-Dossier & Kontext-Aufgaben), Streaming/JSON-Adapter (`providers.rs` inkl. Abo-CLIs & beliebige `custom:<id>` Endpunkte für Chat Completions / Responses / Messages API), STT-Integration (`stt.rs`) & Katalog (`stt_catalog.rs`, `stt-models.json`) |
 | `crates/backtext-mcp` | MCP-Server (`stdio` via Binary `backtext-mcp` & HTTP-Adapter) mit 14 Tools, Governance (`McpGovernancePolicy`) & Audit-Log |
-| `src-tauri` | Desktop-Orchestrierung (`lib.rs`), `AppController` (`controller/{mod,dictation,recording,rpc}.rs`), Hintergrund-Daemon (`daemon_loop.rs`), lokaler HTTP/SSE-Server (`http_server.rs`), Privacy Shield Sync (`privacy_shield.rs`) & In-App-Updater (`updater.rs`) |
+| `src-tauri` | Desktop-Orchestrierung (`lib.rs`), deterministische Shortcut-Engine (`shortcut_engine.rs`), `AppController` (`controller/{mod,dictation,recording,rpc}.rs`), Hintergrund-Daemon (`daemon_loop.rs`), HTTP/SSE-Server (`http_server.rs`), Privacy Shield (`privacy_shield.rs`) & Updater (`updater.rs`) |
 
 ### Nativ / macOS & Scripts
 - `macos-sensor/Sources/main.swift`: Native Swift-Single-File-Binary (`backtext-macos-sensor`) für `ScreenCaptureKit`-Dual-Audio, Apple Vision OCR, `AXUIElement`/AppleScript-Browser-URLs, `EventKit`-Kalender sowie globalen `CGEventTap`-Hotkey-Watcher (`Fn`, Links/Rechts-Modifier, `DoubleTap`, Chords, `Esc`-Cancel).
@@ -34,7 +34,7 @@ Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, be
 ### Frontend (`src/`)
 - `src/App.tsx`: Haupt-Shell (`MainApp`), Bootstrap-Refresh, `window=dictation` (`DictationHud`) & `window=hover` (`HoverModal`) Standalone-Routing.
 - `src/views/`: `TodayView.tsx`, `MeetingWorkspace.tsx`, `ContextTimelineView.tsx`, `PeopleAndProjectsView.tsx`, `RecipesStudioView.tsx`, `PersonalizationView.tsx`, `SettingsView.tsx`, `PrivacyShieldView.tsx`, `McpAndPrivacyView.tsx`.
-- `src/components/`: `AppSidebar.tsx`, `UnifiedCommandDock.tsx`, `DictationHud.tsx`, `RadialDictationHud.tsx`, `VoiceTypingWebPill.tsx`, `ShortcutTriggerPicker.tsx`, `RichNotepad.tsx`, `ChatModelSwitcher.tsx`, `RecipeChatBar.tsx`, `SetupGuide.tsx`, u. a.
+- `src/components/`: `AppSidebar.tsx`, `UnifiedCommandDock.tsx`, `DictationHud.tsx`, `RadialDictationHud.tsx`, `VoiceTypingWebPill.tsx`, `ShortcutTriggerPicker.tsx`, `RichNotepad.tsx`, `ChatModelSwitcher.tsx`, `CustomLlmEndpointsSection.tsx`, `RecipeChatBar.tsx`, `SetupGuide.tsx`, u. a.
 - `src/hooks/useBacktextEventStream.ts`: Live EventBus-SSE/Tauri-Stream (`backtext://event`) & Notification-Deep-Links (`open_meeting`, `open_route`).
 - `src/lib/`: `rpcContract.ts` (typisierter RPC-Vertrag), `ipc.ts`, `i18n.ts`, `todayActions.ts`, `emailParser.ts`, `peopleMatching.ts`, `mediaSafety.ts`.
 - `src/styles/`: `tokens.css`, `app.css`.
@@ -70,6 +70,8 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ## 4. Harte Invarianten & bekannte Fallstricke
 
+0. **`AGENTS.md` immer aktuell halten (Pflichtregel):**
+   - Sobald sich Architektur, Dateistruktur, Schema-Versionen, RPC-Befehle, Build-/Test-Kommandos oder Produktverhalten im Repository ändern, **muss `AGENTS.md` im selben Durchgang mitaktualisiert werden**, sodass dieses Dokument stets den wahren Stand des Repos abbildet (`CLAUDE.md` verweist per `@AGENTS.md` darauf).
 1. **Typed RPC Contract Parity (`src/__tests__/rpc_contract.test.ts`):**
    - Jeder RPC-Befehl in `src-tauri/src/controller/rpc.rs` unter `match cmd {` **muss exakt 1:1** in `src/lib/rpcContract.ts` (`export interface RpcContract {`) deklariert sein.
    - Der Parser-Test prüft exakte Einrückung: **12 Leerzeichen** vor `"cmd" =>` in `rpc.rs` und **2 Leerzeichen** vor `cmd: {` in `rpcContract.ts`!
@@ -77,19 +79,21 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 2. **Einheitliche Versionierung & `CHANGELOG.md`:**
    - Die Version muss in `Cargo.toml` (`[workspace.package]`), `package.json` und `src-tauri/tauri.conf.json` identisch sein (danach `cargo check --workspace` zum Synchronisieren von `Cargo.lock`). Der CI-Job `prepare` bricht bei Abweichungen ab.
    - Für jedes Release muss oben in `CHANGELOG.md` ein Abschnitt `## vX.Y.Z — Titel` stehen — der Workflow extrahiert daraus automatisch Titel & Release Notes.
-3. **macOS Swift-Fallstricke (`macos-sensor/Sources/main.swift`):**
+3. **macOS Swift-Fallstricke & Shortcut-Engine (`macos-sensor/Sources/main.swift`, `src-tauri/src/shortcut_engine.rs`):**
    - `NSWorkspace.screensDidUnlockNotification` existiert **nicht** in AppKit! Für Unlock-Events immer `NSWorkspace.sessionDidBecomeActiveNotification` + `DistributedNotificationCenter.default()` (`com.apple.screenIsUnlocked`) nutzen.
    - Bei `.headInsertEventTap` liefert `CGEventSource.keyState(.combinedSessionState, kVKFunction)` beim Loslassen oft veraltete Werte: in `extractPhysMods` bei `flagsChanged` immer `rawFlags & maskSecondaryFn` autoritativ inkl. `trackedFnDown` verwenden und `eventKeyCode` vor `combinedSessionState` auswerten.
    - `setDictationActive(false)` darf **niemals** `cancelActiveHold()` aufrufen (schluckt sonst Folge-Drücke); für explizites Abbrechen existiert `dictation_cancel`.
+   - `shortcut_engine.rs` erzwingt deterministisches Konflikt-Scoping (`plan_shortcut_bindings`), sichere Carbon-Normalisierung (`Arrow*`-Tokens) ohne stilles Hover-Fallthrough, `watcher_generation`-Guards bei Rebinds und macOS Dead-Key-Auflösung via `e.code` in `ShortcutTriggerPicker.tsx`.
 4. **Diktat-Rennen & persistenter Audio-Worker:**
-   - `dictation_starting` / `pending_hold_release` (`src-tauri/src/controller/{mod,dictation}.rs`) synchronisieren ultraschnelles Drücken/Loslassen; `is_dictation_active_or_starting()` schützt das HUD vor verspäteten `!active`-Events.
+   - `dictation_starting` / `pending_hold_release` (`src-tauri/src/controller/{mod,dictation}.rs`) synchronisieren ultraschnelles Drücken/Loslassen (Minimum `80 ms` Hold vor Mic-Warmup-Abschluss); `is_dictation_active_or_starting()` schützt das HUD vor verspäteten `!active`-Events.
    - `crates/backtext-platform/src/macos.rs::start_dictation_capture` darf nicht unbegrenzt auf `dictation_worker` warten (`250 ms` Timeout → One-Shot `record-dictation`-Fallback).
-5. **Privacy Gate, Abo-CLI-Isolation & MCP:**
-   - Das Privacy Gate (`check_privacy_gate_with_shield`) läuft strikt **vor** Vision OCR und Persistenz (Fail-Closed).
+5. **Privacy Gate, Abo-CLI-Isolation, Custom-LLMs & MCP:**
+   - Das Privacy Gate (`check_privacy_gate_with_shield`) läuft strikt **vor** Vision OCR und Persistenz (Fail-Closed). Chromium-/PWA-Fenster (z. B. Outlook PWA) mit reinem Nav-Chrome-AX-Baum triggern auch `>= 120` Zeichen gezielt Vision OCR (`decide_vision_ocr`), und `MergedDuplicate` prüft ab `>= 8s` Dwell erneut auf neue Aufgaben (`daemon_loop.rs`).
    - Lokale Abo-CLIs (`claude_cli`, `codex_cli`, `antigravity_cli` in `crates/backtext-ai/src/providers.rs`) laufen in einem isolierten `0700`-Temp-Verzeichnis mit deaktivierten User-Hooks, Projekt-Instructions und externen MCP-Servern sowie getrenntem Thinking-Effort (`llm_reasoning_effort` vs. `voice_typing_reasoning_effort`).
+   - Beliebige HTTP-LLM-Endpunkte (`custom:<id>`) unterstützen `openai_chat_completions`, `openai_responses` und `anthropic_messages`; URLs werden via `resolve_custom_endpoint_urls` normalisiert und optionale API-Keys unter `custom_llm_api_key:<id>` im verschlüsselten `SecretVault` abgelegt (lokale Server ohne Key wie LM Studio sind explizit erlaubt).
    - Der lokale HTTP-Server (`127.0.0.1:39421` für MCP, `http_server.rs`) erfordert den Bearer-Token aus `~/.backtext-data/http.token`; `backtext-mcp` respektiert stets `McpGovernancePolicy` (`allow_live_context`, `max_history_days`, Blocklists).
 6. **SQLite-Migrationen & `context_tasks`:**
-   - Migrationen in `crates/backtext-storage/src/migrations.rs` müssen idempotent sein; neuere unbekannte Schema-Versionen schlagen fail-closed fehl.
+   - Migrationen in `crates/backtext-storage/src/migrations.rs` müssen idempotent sein (aktuell `LATEST_SCHEMA_VERSION = 4` mit `meetings.calendar_description`); neuere unbekannte Schema-Versionen schlagen fail-closed fehl.
    - `purge_recent_context` verwirft unbestätigte `suggested`/`dismissed` Kontext-Aufgaben, **behält aber** vom User übernommene (`accepted`) Aufgaben.
 
 ---
@@ -103,9 +107,15 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.8`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.9`)
 
-### Zuletzt in `v1.9.8` ausgeliefert
+### Zuletzt in `v1.9.9` ausgeliefert
+- **Shortcut-Zuverlässigkeit & Testabdeckung:** Deterministische State-Machine & Konfliktprüfung in `shortcut_engine.rs`, `watcher_generation`-Race-Guard, `Arrow*`-Normalisierung, Rollback bei Rebind-Fehlern, macOS Dead-Key-Handling in `ShortcutTriggerPicker.tsx` sowie breite Rust- und Vitest-Suites.
+- **Kontext-Aufgaben / Outlook-PWA-Fix:** AX-Depth/Node-Limits in `main.swift` erhöht, Chromium-/PWA-Chrome-only-Heuristik für Vision OCR (`decide_vision_ocr`), Dwell-Re-Check auf `MergedDuplicate` (`>= 8s`), formelle „Sie“-Anfragen & 1:1-E-Mail-Prior in `tasks.rs`.
+- **Automatisches Meeting-Prep:** Migration v4 (`calendar_description`), EventKit/ICS-Notizen & Ort, Bereinigung von HTML/Teams/Zoom-Boilerplate (`sanitize_calendar_description`), Dossier aus Ordnern/Personen/Vorterminen/Aufgaben/Memory Search, asynchrone LLM-Veredelung beim Kalender-Sync & manueller Refresh-Button in `MeetingWorkspace.tsx` (`refresh_meeting_prep_brief`).
+- **Beliebige Custom-LLM-Endpunkte:** Konfigurierbare Endpunkte (`CustomLlmEndpointsSection.tsx`) für OpenAI Chat Completions (`/chat/completions`), OpenAI Responses API (`/responses`) und Anthropic Messages API (`/messages`) inkl. LM-Studio-/Strata-Vorlagen, `/models`-Discovery, Verbindungstest, optionalem SecretVault-Key & Integration in Haupt-LLM, Chat-Model-Switcher und Diktat-Feinschliff.
+
+### Vorher in `v1.9.8` ausgeliefert
 - **Zuverlässigere Diktat-Shortcuts:** Fix über alle Tasten & Modi (`Fn`, Left/Right Modifier, Chords, `DoubleTap`, Key-Combos), 4s-`CGEventTap`-Watchdog, Sleep/Wake/Unlock-Reset, Auto-Restart-Supervisor, `pending_hold_release`-Race-Fix, `80 ms` Hold-Mindestdauer & `250 ms` Mic-Fallback.
 - **Hybride Kontext-Aufgaben:** SQLite-Migration v3 (`context_tasks`), Offline-Vorfilter + Hybrid-LLM/Offline-Fallback (30/Tag LLM-Budget) + wörtliches Zitat-Grounding (`evidence_quote`) + 14-Tage-Dismiss-Dedup, Background-Batching + Post-Diktat-Hook, störungsfreie macOS-Notifications (`today:context-tasks`), Vorschlags-Inbox in `TodayView`, Sidebar-Badge, Settings-Untertab *„Kontext-Aufgaben“* & MCP `list_action_items` (`include_suggested`).
 

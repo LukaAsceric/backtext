@@ -194,6 +194,40 @@ function mergeEffectiveTokens(
   return active;
 }
 
+function resetRawSnapshot(snap: RawModSnapshot): void {
+  snap.fn = false;
+  for (const fam of ['Control', 'Option', 'Shift', 'Command'] as const) {
+    snap[fam].left = false;
+    snap[fam].right = false;
+    snap[fam].generic = false;
+  }
+}
+
+function reconcileDomSnapOnNativeRelease(
+  prevNative: RawModSnapshot,
+  nextNative: RawModSnapshot,
+  domSnap: RawModSnapshot,
+): void {
+  if (prevNative.fn && !nextNative.fn) {
+    domSnap.fn = false;
+  }
+  for (const fam of ['Control', 'Option', 'Shift', 'Command'] as const) {
+    const prevFam = prevNative[fam];
+    const nextFam = nextNative[fam];
+    const domFam = domSnap[fam];
+    if (prevFam.left && !nextFam.left) domFam.left = false;
+    if (prevFam.right && !nextFam.right) domFam.right = false;
+    if (prevFam.generic && !nextFam.generic) domFam.generic = false;
+    const hadAnyPrev = prevFam.left || prevFam.right || prevFam.generic;
+    const hasAnyNext = nextFam.left || nextFam.right || nextFam.generic;
+    if (hadAnyPrev && !hasAnyNext) {
+      domFam.left = false;
+      domFam.right = false;
+      domFam.generic = false;
+    }
+  }
+}
+
 function orderTokens(tokens: Iterable<ModifierToken>): ModifierToken[] {
   const set = new Set(tokens);
   return MODIFIER_ORDER.filter((m) => set.has(m));
@@ -368,7 +402,6 @@ function keyEventToComboSpec(
   if (
     eventToModifierToken(e) !== null ||
     e.key === 'CapsLock' ||
-    e.key === 'Dead' ||
     e.key === 'Unidentified'
   ) {
     return null;
@@ -538,6 +571,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
     let disposed = false;
     let unlistenNative: (() => void) | null = null;
     let singleTapTimer: ReturnType<typeof setTimeout> | null = null;
+    let prevNativeSnap = emptyRawSnapshot();
     let nativeSnap = emptyRawSnapshot();
     const domSnap = emptyRawSnapshot();
     let prevEffective = new Set<ModifierToken>();
@@ -670,6 +704,18 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
       prevEffective = nextEffective;
     };
 
+    const onWindowBlur = () => {
+      clearSingleTapTimer();
+      resetRawSnapshot(domSnap);
+      resetRawSnapshot(prevNativeSnap);
+      resetRawSnapshot(nativeSnap);
+      nonModDownKeys.clear();
+      prevEffective = new Set();
+      gesture = null;
+      lastTap = null;
+      setLiveMods([]);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -679,7 +725,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
         return;
       }
 
-      if (e.key === 'Unidentified' || e.key === 'CapsLock' || e.key === 'Dead') {
+      if (e.key === 'Unidentified' || e.key === 'CapsLock') {
         return;
       }
 
@@ -688,6 +734,11 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
         if (e.repeat) return;
         setDomToken(domSnap, modTok, true);
         syncEffectiveModifiers();
+        return;
+      }
+
+      // Allow German/international dead keys (e.g. Option+E, Option+N) when physical e.code is mappable
+      if (e.key === 'Dead' && !normalizeKeyPart(e)) {
         return;
       }
 
@@ -709,7 +760,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Unidentified' || e.key === 'CapsLock' || e.key === 'Dead') {
+      if (e.key === 'Unidentified' || e.key === 'CapsLock') {
         return;
       }
 
@@ -728,25 +779,35 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
 
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onWindowBlur);
 
-    void startNativeShortcutRecording();
-    void subscribeShortcutRecorderModifiers((payload) => {
-      if (disposed || committedRef.current) return;
-      nativeSnap = nativePayloadToRaw(payload);
-      syncEffectiveModifiers();
-    }).then((unlisten) => {
-      if (disposed) {
-        unlisten();
-      } else {
+    void (async () => {
+      try {
+        const unlisten = await subscribeShortcutRecorderModifiers((payload) => {
+          if (disposed || committedRef.current) return;
+          const nextNative = nativePayloadToRaw(payload);
+          reconcileDomSnapOnNativeRelease(prevNativeSnap, nextNative, domSnap);
+          prevNativeSnap = nextNative;
+          nativeSnap = nextNative;
+          syncEffectiveModifiers();
+        });
+        if (disposed) {
+          unlisten();
+          return;
+        }
         unlistenNative = unlisten;
+        await startNativeShortcutRecording();
+      } catch {
+        // Ignore when running outside Tauri runtime or if backend recording failed to start
       }
-    });
+    })();
 
     return () => {
       disposed = true;
       clearSingleTapTimer();
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onWindowBlur);
       if (unlistenNative) {
         unlistenNative();
       }

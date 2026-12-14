@@ -24,6 +24,7 @@ pub(crate) struct AmbientTickState {
     pub active_window_privacy_blocked: Option<String>,
     pub pending_task_snapshots: Vec<ContextSnapshot>,
     pub last_task_batch_at: Option<chrono::DateTime<Utc>>,
+    pub last_task_checked_snapshot_id: Option<String>,
 }
 
 const APPLESCRIPT_BROWSER_BUNDLES: &[&str] = &[
@@ -94,6 +95,95 @@ pub(crate) fn is_known_browser(app_bundle_id: &str, app_name: &str) -> bool {
             | "zen browser"
             | "librewolf"
     )
+}
+
+pub fn is_chromium_or_pwa_app(app_bundle_id: &str, app_name: &str) -> bool {
+    let bid = app_bundle_id.trim().to_ascii_lowercase();
+    let name = app_name.trim().to_ascii_lowercase();
+    if bid.contains(".app.") || bid.starts_with("com.apple.safari.webapp") || name.contains("(pwa)")
+    {
+        return true;
+    }
+    is_known_browser(app_bundle_id, app_name)
+        || bid.starts_with("com.microsoft.edgemac")
+        || bid.starts_with("com.google.chrome")
+        || bid.starts_with("com.brave.browser")
+        || bid.starts_with("com.microsoft.teams")
+        || bid.starts_with("com.tinyspeck.slackmacgap")
+        || bid.starts_with("com.superhuman")
+        || bid.starts_with("com.hnc.discord")
+        || bid.starts_with("notion.id")
+        || bid.starts_with("com.linear")
+        || name.contains("outlook")
+        || name.contains("teams")
+        || name.contains("slack")
+        || name.contains("notion")
+}
+
+pub fn ax_text_looks_like_chrome_only(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count >= 450 {
+        return false;
+    }
+    let prose_segments = trimmed
+        .split(['\n', '·'])
+        .map(str::trim)
+        .filter(|seg| {
+            let wc = seg.split_whitespace().count();
+            wc >= 6 && (seg.chars().count() >= 35 || seg.ends_with(['.', '?', '!', ':']))
+        })
+        .count();
+    if prose_segments >= 2 {
+        return false;
+    }
+    if prose_segments == 1 && char_count >= 240 {
+        return false;
+    }
+    true
+}
+
+pub fn decide_vision_ocr(
+    is_recording_meeting: bool,
+    screen_capture_granted: bool,
+    app_bundle_id: &str,
+    app_name: &str,
+    ax_text: &str,
+    focus_dwell_ms: u64,
+) -> (bool, &'static str) {
+    if is_recording_meeting {
+        return (false, "skipped_meeting_recording");
+    }
+    if !screen_capture_granted {
+        return (false, "skipped_no_screen_permission");
+    }
+    let ax_char_count = ax_text.chars().count();
+    if ax_char_count < 120 {
+        return if focus_dwell_ms == 4_000 {
+            (true, "ran_4s_sparse_ax")
+        } else if focus_dwell_ms >= 24_000 && focus_dwell_ms.is_multiple_of(24_000) {
+            (true, "ran_24s_periodic_sparse_ax")
+        } else {
+            (false, "waiting_next_24s_interval")
+        };
+    }
+
+    if is_chromium_or_pwa_app(app_bundle_id, app_name)
+        && (ax_char_count < 320 || ax_text_looks_like_chrome_only(ax_text))
+    {
+        return if focus_dwell_ms == 4_000 {
+            (true, "ran_pwa_chrome_sparse_ax")
+        } else if focus_dwell_ms >= 16_000 && focus_dwell_ms.is_multiple_of(16_000) {
+            (true, "ran_16s_spa_refresh")
+        } else {
+            (false, "waiting_next_16s_interval")
+        };
+    }
+
+    (false, "skipped_ax_sufficient_gte_120")
 }
 
 fn sanitize_privacy_reason(reason: &str) -> String {
@@ -230,19 +320,15 @@ pub(crate) async fn process_ambient_window_tick(
     let mut extraction_method = obs.extraction_method;
     let mut dhash_u64 = obs.dhash_u64;
 
-    let (should_run_ocr, mut ocr_reason) = if is_recording_meeting {
-        (false, "skipped_meeting_recording".to_string())
-    } else if !perms.screen_capture_granted {
-        (false, "skipped_no_screen_permission".to_string())
-    } else if ax_char_count >= 120 {
-        (false, "skipped_ax_sufficient_gte_120".to_string())
-    } else if state.focus_dwell_ms == 4_000 {
-        (true, "ran_4s_sparse_ax".to_string())
-    } else if state.focus_dwell_ms >= 24_000 && state.focus_dwell_ms.is_multiple_of(24_000) {
-        (true, "ran_24s_periodic_sparse_ax".to_string())
-    } else {
-        (false, "waiting_next_24s_interval".to_string())
-    };
+    let (should_run_ocr, reason_code) = decide_vision_ocr(
+        is_recording_meeting,
+        perms.screen_capture_granted,
+        &obs.app_bundle_id,
+        &obs.app_name,
+        &obs.visible_text,
+        state.focus_dwell_ms,
+    );
+    let mut ocr_reason = reason_code.to_string();
 
     let mut ocr_triggered = false;
     if should_run_ocr {
@@ -253,7 +339,12 @@ pub(crate) async fn process_ambient_window_tick(
             .await
         {
             Ok(shot) if shot.ok && !shot.ocr_text.trim().is_empty() => {
-                visible_text = shot.ocr_text;
+                if !ax_text_looks_like_chrome_only(&shot.ocr_text)
+                    || ax_text_looks_like_chrome_only(&obs.visible_text)
+                    || shot.ocr_text.chars().count() > ax_char_count
+                {
+                    visible_text = shot.ocr_text;
+                }
                 dhash_u64 = shot.dhash_u64;
                 extraction_method = ExtractionMethod::VisionOcr;
             }
@@ -361,6 +452,7 @@ pub(crate) async fn process_ambient_window_tick(
                     )
                     .is_some()
                     {
+                        state.last_task_checked_snapshot_id = Some(snapshot.id.clone());
                         state.pending_task_snapshots.retain(|s| {
                             !(s.app_name == snapshot.app_name
                                 && s.window_title == snapshot.window_title)
@@ -444,6 +536,51 @@ pub(crate) async fn process_ambient_window_tick(
             let _ = controller
                 .storage
                 .update_snapshot_dwell(&previous_snapshot_id, clamped);
+            if state.focus_dwell_ms >= 8_000
+                && state.last_task_checked_snapshot_id.as_deref()
+                    != Some(previous_snapshot_id.as_str())
+            {
+                if let Some(mut snap_for_tasks) =
+                    prev_snap.clone().filter(|s| s.id == previous_snapshot_id)
+                {
+                    snap_for_tasks.dwell_ms = state.focus_dwell_ms;
+                    if let Ok(ai_cfg) = controller.storage.get_ai_settings() {
+                        if ai_cfg.context_tasks_enabled {
+                            let task_input = backtext_context::TaskSourceInput {
+                                id: snap_for_tasks.id.clone(),
+                                source_kind_hint: None,
+                                app_bundle_id: snap_for_tasks.app_bundle_id.clone(),
+                                app_name: snap_for_tasks.app_name.clone(),
+                                window_title: snap_for_tasks.window_title.clone(),
+                                browser_url: snap_for_tasks.browser_url.clone(),
+                                text: snap_for_tasks.extracted_text.clone(),
+                                dwell_ms: snap_for_tasks.dwell_ms,
+                                captured_at: snap_for_tasks.captured_at,
+                                project_tag: snap_for_tasks.project_tag.clone(),
+                            };
+                            if backtext_context::prequalify_context_for_tasks(
+                                &task_input,
+                                &profile,
+                                &ai_cfg.context_tasks_sources,
+                            )
+                            .is_some()
+                            {
+                                state.last_task_checked_snapshot_id =
+                                    Some(previous_snapshot_id.clone());
+                                state.pending_task_snapshots.retain(|s| {
+                                    !(s.app_name == snap_for_tasks.app_name
+                                        && s.window_title == snap_for_tasks.window_title)
+                                });
+                                state.pending_task_snapshots.push(snap_for_tasks);
+                                if state.pending_task_snapshots.len() > 12 {
+                                    let overflow = state.pending_task_snapshots.len() - 12;
+                                    state.pending_task_snapshots.drain(0..overflow);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             controller.update_telemetry(|t| {
                 t.last_window_app = Some(obs.app_name.clone());
                 t.last_window_title = safe_title.clone();
@@ -714,6 +851,8 @@ pub(crate) fn merge_scheduled_meetings_into_calendar_events(
                 ends_at,
                 conference_url: None,
                 attendees: vec![],
+                description: m.calendar_description,
+                location: None,
             });
         }
     }
@@ -1027,7 +1166,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                     && (ambient_state.pending_task_snapshots.len() >= 3
                         || ambient_state
                             .last_task_batch_at
-                            .map(|t| (Utc::now() - t).num_seconds() >= 180)
+                            .map(|t| (Utc::now() - t).num_seconds() >= 25)
                             .unwrap_or(true));
                 if should_process_batch {
                     let batch: Vec<backtext_context::TaskSourceInput> = ambient_state
@@ -1076,4 +1215,68 @@ pub fn spawn_background_daemon(controller: AppController) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pwa_chrome_only_ax_triggers_vision_ocr_even_above_120_chars() {
+        let outlook_pwa_bundle = "com.microsoft.edgemac.app.eoficlgicibekocmfdomjbfnjmehnhcd";
+        assert!(is_chromium_or_pwa_app(outlook_pwa_bundle, "Outlook (PWA)"));
+        // Simulated 204 chars of static Outlook PWA toolbar & sidebar labels
+        let chrome_ax = "Posteingang · Entwürfe · Gesendete Elemente · Gelöschte Elemente · Favoriten · Suchen · Filter · Neue E-Mail · Antworten · Allen antworten · Weiterleiten · Archivieren · Kategorisieren · Markieren";
+        assert!(chrome_ax.chars().count() >= 190);
+        assert!(ax_text_looks_like_chrome_only(chrome_ax));
+
+        assert_eq!(
+            decide_vision_ocr(
+                false,
+                true,
+                outlook_pwa_bundle,
+                "Outlook (PWA)",
+                chrome_ax,
+                4_000
+            ),
+            (true, "ran_pwa_chrome_sparse_ax")
+        );
+        assert_eq!(
+            decide_vision_ocr(
+                false,
+                true,
+                outlook_pwa_bundle,
+                "Outlook (PWA)",
+                chrome_ax,
+                8_000
+            ),
+            (false, "waiting_next_16s_interval")
+        );
+        assert_eq!(
+            decide_vision_ocr(
+                false,
+                true,
+                outlook_pwa_bundle,
+                "Outlook (PWA)",
+                chrome_ax,
+                16_000
+            ),
+            (true, "ran_16s_spa_refresh")
+        );
+
+        // Rich full email prose >= 450 chars avoids unnecessary OCR
+        let rich_ax = "Sehr geehrter Herr Asceric, wir möchten uns herzlich für das angenehme Gespräch gestern bedanken. Im Nachgang wurden wir um die Zusendung eines verbindlichen Angebots für 50 Enterprise-Lizenzen inklusive Support-Paket gebeten. Bitte senden Sie uns das Angebot bis spätestens Freitag um 14:00 Uhr als PDF zu, damit wir die Freigabe noch diese Woche abschließen können. Bei Rückfragen erreichen Sie mich jederzeit telefonisch oder per E-Mail.";
+        assert!(!ax_text_looks_like_chrome_only(rich_ax));
+        assert_eq!(
+            decide_vision_ocr(
+                false,
+                true,
+                outlook_pwa_bundle,
+                "Outlook (PWA)",
+                rich_ax,
+                4_000
+            ),
+            (false, "skipped_ax_sufficient_gte_120")
+        );
+    }
 }

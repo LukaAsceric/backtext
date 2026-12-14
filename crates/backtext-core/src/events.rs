@@ -84,6 +84,10 @@ pub enum BacktextEvent {
         meeting_id: String,
         enhanced_markdown: String,
     },
+    MeetingPrepUpdated {
+        meeting_id: String,
+        prep_brief: String,
+    },
     UpdateInstallProgress {
         stage: String,
         progress_pct: u8,

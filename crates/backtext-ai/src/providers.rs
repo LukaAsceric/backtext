@@ -1,10 +1,11 @@
 use anyhow::{bail, Result};
 use backtext_core::{
-    embed_text_local_256, l2_normalize, AiProviderSettings, BacktextEvent, EventBus, EMBEDDING_DIM,
+    embed_text_local_256, l2_normalize, normalize_custom_llm_api_format, AiProviderSettings,
+    BacktextEvent, CustomLlmEndpoint, EventBus, EMBEDDING_DIM,
 };
 use backtext_storage::secrets::{
-    SecretVault, KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_GROQ, KEY_OPENAI, KEY_OPENROUTER,
-    KEY_PRIMALABS,
+    custom_llm_secret_key, SecretVault, KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_GROQ,
+    KEY_OPENAI, KEY_OPENROUTER, KEY_PRIMALABS,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -402,7 +403,19 @@ pub fn should_omit_temperature(provider: &str, model: &str) -> bool {
         || low.contains("mimo-v2")
 }
 
-fn validate_http_url(raw: &str) -> Result<String> {
+pub fn custom_provider_id(endpoint_id: &str) -> String {
+    format!("custom:{}", endpoint_id.trim())
+}
+
+pub fn parse_custom_provider_id(provider: &str) -> Option<&str> {
+    provider
+        .trim()
+        .strip_prefix("custom:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn validate_http_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("URL darf nicht leer sein");
@@ -413,6 +426,41 @@ fn validate_http_url(raw: &str) -> Result<String> {
         "http" | "https" if parsed.host_str().is_some() => Ok(trimmed.to_string()),
         _ => bail!("Nur http:// oder https:// URLs sind erlaubt"),
     }
+}
+
+/// Resolves `(inference_url, models_url)` for arbitrary OpenAI Chat Completions,
+/// OpenAI Responses API, or Anthropic Messages API endpoints, whether the user enters
+/// a bare origin (`http://127.0.0.1:1234`), a versioned base (`.../v1`), or a full endpoint URL.
+pub fn resolve_custom_endpoint_urls(base_url: &str, api_format: &str) -> Result<(String, String)> {
+    let clean = validate_http_url(base_url)?;
+    let fmt = normalize_custom_llm_api_format(api_format);
+
+    for suffix in ["/chat/completions", "/responses", "/messages"] {
+        if let Some(prefix) = clean.strip_suffix(suffix) {
+            let root = prefix.trim_end_matches('/');
+            let inference = match fmt {
+                "openai_responses" => format!("{root}/responses"),
+                "anthropic_messages" => format!("{root}/messages"),
+                _ => format!("{root}/chat/completions"),
+            };
+            let models = format!("{root}/models");
+            return Ok((inference, models));
+        }
+    }
+
+    let parsed = reqwest::Url::parse(&clean)?;
+    let base_with_version = if parsed.path().is_empty() || parsed.path() == "/" {
+        format!("{clean}/v1")
+    } else {
+        clean
+    };
+    let inference = match fmt {
+        "openai_responses" => format!("{base_with_version}/responses"),
+        "anthropic_messages" => format!("{base_with_version}/messages"),
+        _ => format!("{base_with_version}/chat/completions"),
+    };
+    let models = format!("{base_with_version}/models");
+    Ok((inference, models))
 }
 
 fn sanitize_http_error_snippet(body: &str) -> String {
@@ -562,6 +610,69 @@ pub fn parse_openai_chat_models_json(v: &serde_json::Value) -> Vec<String> {
     ids
 }
 
+async fn list_custom_endpoint_models(
+    http: &reqwest::Client,
+    ep: &CustomLlmEndpoint,
+    vault: &SecretVault,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let default_m = ep.default_model.trim();
+    if !default_m.is_empty() {
+        ids.push(default_m.to_string());
+    }
+    let Ok((_, models_url)) = resolve_custom_endpoint_urls(&ep.base_url, &ep.api_format) else {
+        return ids;
+    };
+    let key = vault.get_secret(&custom_llm_secret_key(&ep.id));
+    let mut req = http.get(&models_url).timeout(Duration::from_secs(6));
+    if let Some(ref k) = key {
+        let k_trim = k.trim();
+        if !k_trim.is_empty() {
+            if ep.api_format == "anthropic_messages" {
+                req = req
+                    .header("x-api-key", k_trim)
+                    .header("anthropic-version", "2023-06-01");
+            } else {
+                req = req.bearer_auth(k_trim);
+            }
+        }
+    } else if ep.api_format == "anthropic_messages" {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+
+    if let Ok(resp) = req.send().await {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = v["data"].as_array() {
+                    for item in arr {
+                        if let Some(id) =
+                            item["id"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            if !ids.iter().any(|x| x == id) {
+                                ids.push(id.to_string());
+                            }
+                        }
+                    }
+                } else if let Some(arr) = v["models"].as_array() {
+                    for item in arr {
+                        if let Some(id) = item["id"]
+                            .as_str()
+                            .or_else(|| item["name"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !ids.iter().any(|x| x == id) {
+                                ids.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
 /// Lists live-fetched models for any configured LLM provider without artificial truncation or
 /// mixing unavailable hardcoded model IDs from unrelated providers.
 pub async fn list_provider_models(
@@ -570,6 +681,13 @@ pub async fn list_provider_models(
     settings: &AiProviderSettings,
     vault: &SecretVault,
 ) -> Vec<String> {
+    if let Some(ep_id) = parse_custom_provider_id(provider) {
+        if let Some(ep) = settings.custom_llm_endpoints.iter().find(|e| e.id == ep_id) {
+            return list_custom_endpoint_models(http, ep, vault).await;
+        }
+        return Vec::new();
+    }
+
     match provider {
         "ollama" | "local_ollama" => list_ollama_models(http, &settings.ollama_url).await,
         "primalabs" => {
@@ -729,7 +847,7 @@ pub async fn list_provider_models(
         "codex_cli" => list_codex_cli_models().await,
         "antigravity_cli" | "gemini_cli" => list_antigravity_cli_models().await,
         _ => {
-            // `hybrid_auto`: aggregate ONLY from providers that actually have configured API keys, detected CLIs, or local Ollama
+            // `hybrid_auto`: aggregate ONLY from providers that actually have configured API keys, detected CLIs, custom endpoints, or local Ollama
             let mut combined = Vec::new();
             for (key_name, prov) in [
                 (KEY_ANTHROPIC, "anthropic"),
@@ -757,6 +875,13 @@ pub async fn list_provider_models(
                         if !combined.contains(&id) {
                             combined.push(id);
                         }
+                    }
+                }
+            }
+            for ep in &settings.custom_llm_endpoints {
+                for id in list_custom_endpoint_models(http, ep, vault).await {
+                    if !combined.contains(&id) {
+                        combined.push(id);
                     }
                 }
             }
@@ -974,6 +1099,61 @@ pub async fn stream_completion_with_image(
 ) -> StreamCompletionOutcome {
     let valid_image = image_data_url.filter(|url| parse_image_data_url(url).is_some());
 
+    if let Some(ep_id) = parse_custom_provider_id(&settings.llm_provider) {
+        let Some(ep) = settings.custom_llm_endpoints.iter().find(|e| e.id == ep_id) else {
+            return StreamCompletionOutcome {
+                result: None,
+                last_error: Some(format!("Eigener Endpunkt `{ep_id}` wurde nicht gefunden.")),
+            };
+        };
+        let mut model = settings.llm_model.trim().to_string();
+        if model.is_empty() {
+            model = ep.default_model.trim().to_string();
+        }
+        if model.is_empty() {
+            model = list_custom_endpoint_models(http, ep, vault)
+                .await
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+        }
+        if model.is_empty() {
+            return StreamCompletionOutcome {
+                result: None,
+                last_error: Some(format!(
+                    "{}: Bitte ein Modell angeben oder vom Server laden.",
+                    ep.name
+                )),
+            };
+        }
+        let key = vault.get_secret(&custom_llm_secret_key(&ep.id));
+        return match stream_custom_endpoint(
+            http,
+            ep,
+            key.as_deref(),
+            &model,
+            system_prompt,
+            user_prompt,
+            valid_image,
+            stream_ctx,
+        )
+        .await
+        {
+            Ok(text) if !text.trim().is_empty() => StreamCompletionOutcome {
+                result: Some((text, format!("custom:{}:{model}", ep.id))),
+                last_error: None,
+            },
+            Ok(_) => StreamCompletionOutcome {
+                result: None,
+                last_error: Some(format!("{} lieferte eine leere Antwort.", ep.name)),
+            },
+            Err(e) => StreamCompletionOutcome {
+                result: None,
+                last_error: Some(format!("{} ({model}): {e}", ep.name)),
+            },
+        };
+    }
+
     let provider_order: Vec<&str> = match settings.llm_provider.as_str() {
         "anthropic" => vec!["anthropic"],
         "openrouter" => vec!["openrouter"],
@@ -993,6 +1173,7 @@ pub async fn stream_completion_with_image(
             "claude_cli",
             "codex_cli",
             "antigravity_cli",
+            "custom_all",
             "ollama",
         ], // hybrid_auto
     };
@@ -1056,7 +1237,7 @@ pub async fn stream_completion_with_image(
                     let mut attempt = stream_openai_compatible(
                         http,
                         &endpoint,
-                        &key,
+                        Some(&key),
                         model,
                         &headers,
                         omit_temp,
@@ -1070,7 +1251,7 @@ pub async fn stream_completion_with_image(
                         attempt = stream_openai_compatible(
                             http,
                             &endpoint,
-                            &key,
+                            Some(&key),
                             model,
                             &headers,
                             omit_temp,
@@ -1108,7 +1289,7 @@ pub async fn stream_completion_with_image(
                     let mut attempt = stream_openai_compatible(
                         http,
                         &endpoint,
-                        &key,
+                        Some(&key),
                         model,
                         &[],
                         omit_temp,
@@ -1122,7 +1303,7 @@ pub async fn stream_completion_with_image(
                         attempt = stream_openai_compatible(
                             http,
                             &endpoint,
-                            &key,
+                            Some(&key),
                             model,
                             &[],
                             omit_temp,
@@ -1157,7 +1338,7 @@ pub async fn stream_completion_with_image(
                     let mut attempt = stream_openai_compatible(
                         http,
                         "https://api.openai.com/v1/chat/completions",
-                        &key,
+                        Some(&key),
                         model,
                         &[],
                         omit_temp,
@@ -1171,7 +1352,7 @@ pub async fn stream_completion_with_image(
                         attempt = stream_openai_compatible(
                             http,
                             "https://api.openai.com/v1/chat/completions",
-                            &key,
+                            Some(&key),
                             model,
                             &[],
                             omit_temp,
@@ -1291,6 +1472,34 @@ pub async fn stream_completion_with_image(
                     None => {}
                 }
             }
+            "custom_all" => {
+                for ep in &settings.custom_llm_endpoints {
+                    let model = ep.default_model.trim();
+                    if model.is_empty() {
+                        continue;
+                    }
+                    let key = vault.get_secret(&custom_llm_secret_key(&ep.id));
+                    if let Ok(text) = stream_custom_endpoint(
+                        http,
+                        ep,
+                        key.as_deref(),
+                        model,
+                        system_prompt,
+                        user_prompt,
+                        valid_image,
+                        stream_ctx,
+                    )
+                    .await
+                    {
+                        if !text.trim().is_empty() {
+                            return StreamCompletionOutcome {
+                                result: Some((text, format!("custom:{}:{model}", ep.id))),
+                                last_error: None,
+                            };
+                        }
+                    }
+                }
+            }
             "ollama" => {
                 let model = select_model_for_provider("ollama", settings);
                 let mut attempt = stream_ollama(
@@ -1368,9 +1577,39 @@ async fn check_http_status(resp: reqwest::Response) -> Result<reqwest::Response>
     bail!("HTTP {status}: {snippet}");
 }
 
+fn extract_sse_data_json(line: &str) -> Option<&str> {
+    line.strip_prefix("data: ")
+        .or_else(|| line.strip_prefix("data:"))
+        .map(str::trim)
+}
+
 async fn stream_anthropic(
     http: &reqwest::Client,
     api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_data_url: Option<&str>,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> Result<String> {
+    stream_anthropic_endpoint(
+        http,
+        "https://api.anthropic.com/v1/messages",
+        Some(api_key),
+        model,
+        system_prompt,
+        user_prompt,
+        image_data_url,
+        stream_ctx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_anthropic_endpoint(
+    http: &reqwest::Client,
+    endpoint_url: &str,
+    api_key: Option<&str>,
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
@@ -1392,9 +1631,8 @@ async fn stream_anthropic(
     } else {
         serde_json::json!(user_prompt)
     };
-    let resp = http
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", api_key)
+    let mut req = http
+        .post(endpoint_url)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
         .timeout(Duration::from_secs(60))
@@ -1404,21 +1642,27 @@ async fn stream_anthropic(
             "stream": true,
             "system": system_prompt,
             "messages": [{ "role": "user", "content": user_content }]
-        }))
-        .send()
-        .await?;
-    let resp = check_http_status(resp).await?;
+        }));
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-api-key", k);
+    }
+    let resp = check_http_status(req.send().await?).await?;
 
     let mut full = String::new();
+    let mut raw_body = String::new();
     let mut buf = String::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        let text_chunk = String::from_utf8_lossy(&bytes);
+        if raw_body.len() < 128_000 {
+            raw_body.push_str(&text_chunk);
+        }
+        buf.push_str(&text_chunk);
         while let Some(pos) = buf.find('\n') {
             let line = buf[..pos].trim().to_string();
             buf = buf[pos + 1..].to_string();
-            if let Some(json_str) = line.strip_prefix("data: ") {
+            if let Some(json_str) = extract_sse_data_json(&line) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
                     if v["type"] == "content_block_delta" {
                         if let Some(delta) = v["delta"]["text"].as_str() {
@@ -1426,6 +1670,22 @@ async fn stream_anthropic(
                             emit_delta(stream_ctx, delta, false);
                         }
                     }
+                }
+            }
+        }
+    }
+    if full.is_empty() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body.trim()) {
+            if let Some(arr) = v["content"].as_array() {
+                for block in arr {
+                    if block["type"].as_str() == Some("text") || block["text"].is_string() {
+                        if let Some(t) = block["text"].as_str() {
+                            full.push_str(t);
+                        }
+                    }
+                }
+                if !full.is_empty() {
+                    emit_delta(stream_ctx, &full, false);
                 }
             }
         }
@@ -1438,7 +1698,7 @@ async fn stream_anthropic(
 async fn stream_openai_compatible(
     http: &reqwest::Client,
     endpoint_url: &str,
-    api_key: &str,
+    api_key: Option<&str>,
     model: &str,
     extra_headers: &[(&str, &str)],
     omit_temperature: bool,
@@ -1470,9 +1730,12 @@ async fn stream_openai_compatible(
 
     let mut req = http
         .post(endpoint_url)
-        .bearer_auth(api_key)
         .timeout(Duration::from_secs(75))
         .json(&body);
+
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(k);
+    }
 
     for (h_key, h_val) in extra_headers {
         req = req.header(*h_key, *h_val);
@@ -1481,15 +1744,20 @@ async fn stream_openai_compatible(
     let resp = check_http_status(req.send().await?).await?;
 
     let mut full = String::new();
+    let mut raw_body = String::new();
     let mut buf = String::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        let text_chunk = String::from_utf8_lossy(&bytes);
+        if raw_body.len() < 128_000 {
+            raw_body.push_str(&text_chunk);
+        }
+        buf.push_str(&text_chunk);
         while let Some(pos) = buf.find('\n') {
             let line = buf[..pos].trim().to_string();
             buf = buf[pos + 1..].to_string();
-            if let Some(json_str) = line.strip_prefix("data: ") {
+            if let Some(json_str) = extract_sse_data_json(&line) {
                 if json_str == "[DONE]" {
                     break;
                 }
@@ -1506,8 +1774,247 @@ async fn stream_openai_compatible(
             }
         }
     }
+    if full.is_empty() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body.trim()) {
+            if let Some(content) = v["choices"][0]["message"]["content"].as_str() {
+                if !content.is_empty() {
+                    full.push_str(content);
+                    emit_delta(stream_ctx, &full, false);
+                }
+            }
+        }
+    }
     emit_delta(stream_ctx, "", true);
     Ok(full)
+}
+
+fn extract_responses_completed_text(v: &serde_json::Value) -> String {
+    if let Some(txt) = v["output_text"].as_str() {
+        if !txt.trim().is_empty() {
+            return txt.to_string();
+        }
+    }
+    let mut collected = String::new();
+    let output_arr = v["output"]
+        .as_array()
+        .or_else(|| v["response"]["output"].as_array());
+    if let Some(items) = output_arr {
+        for item in items {
+            if let Some(contents) = item["content"].as_array() {
+                for part in contents {
+                    if let Some(t) = part["text"].as_str() {
+                        collected.push_str(t);
+                    }
+                }
+            } else if let Some(t) = item["text"].as_str() {
+                collected.push_str(t);
+            }
+        }
+    }
+    collected
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_openai_responses(
+    http: &reqwest::Client,
+    endpoint_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    omit_temperature: bool,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_data_url: Option<&str>,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> Result<String> {
+    let user_input = if let Some(url) = image_data_url.filter(|u| parse_image_data_url(u).is_some())
+    {
+        serde_json::json!([
+            {
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": user_prompt },
+                    { "type": "input_image", "image_url": url }
+                ]
+            }
+        ])
+    } else {
+        serde_json::json!([{ "role": "user", "content": user_prompt }])
+    };
+    let mut body = serde_json::json!({
+        "model": model,
+        "instructions": system_prompt,
+        "input": user_input,
+        "stream": true
+    });
+    if !omit_temperature {
+        body["temperature"] = serde_json::json!(0.25);
+    }
+
+    let mut req = http
+        .post(endpoint_url)
+        .timeout(Duration::from_secs(75))
+        .json(&body);
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(k);
+    }
+    let resp = check_http_status(req.send().await?).await?;
+
+    let mut full = String::new();
+    let mut raw_body = String::new();
+    let mut buf = String::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        let text_chunk = String::from_utf8_lossy(&bytes);
+        if raw_body.len() < 128_000 {
+            raw_body.push_str(&text_chunk);
+        }
+        buf.push_str(&text_chunk);
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim().to_string();
+            buf = buf[pos + 1..].to_string();
+            if let Some(json_str) = extract_sse_data_json(&line) {
+                if json_str == "[DONE]" {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                    let ev_type = v["type"].as_str().unwrap_or("");
+                    if ev_type == "response.output_text.delta" {
+                        if let Some(delta) = v["delta"].as_str() {
+                            if !delta.is_empty() {
+                                full.push_str(delta);
+                                emit_delta(stream_ctx, delta, false);
+                            }
+                        }
+                    } else if ev_type == "response.completed" && full.is_empty() {
+                        let fallback = extract_responses_completed_text(&v);
+                        if !fallback.is_empty() {
+                            full.push_str(&fallback);
+                            emit_delta(stream_ctx, &full, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if full.is_empty() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body.trim()) {
+            let parsed = extract_responses_completed_text(&v);
+            if !parsed.is_empty() {
+                full.push_str(&parsed);
+                emit_delta(stream_ctx, &full, false);
+            }
+        }
+    }
+    emit_delta(stream_ctx, "", true);
+    Ok(full)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_custom_endpoint(
+    http: &reqwest::Client,
+    ep: &CustomLlmEndpoint,
+    api_key: Option<&str>,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    valid_image: Option<&str>,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> Result<String> {
+    let (inference_url, _) = resolve_custom_endpoint_urls(&ep.base_url, &ep.api_format)?;
+    let fmt = normalize_custom_llm_api_format(&ep.api_format);
+    let omit_temp = should_omit_temperature("custom", model);
+    let mut attempt = match fmt {
+        "openai_responses" => {
+            stream_openai_responses(
+                http,
+                &inference_url,
+                api_key,
+                model,
+                omit_temp,
+                system_prompt,
+                user_prompt,
+                valid_image,
+                stream_ctx,
+            )
+            .await
+        }
+        "anthropic_messages" => {
+            stream_anthropic_endpoint(
+                http,
+                &inference_url,
+                api_key,
+                model,
+                system_prompt,
+                user_prompt,
+                valid_image,
+                stream_ctx,
+            )
+            .await
+        }
+        _ => {
+            stream_openai_compatible(
+                http,
+                &inference_url,
+                api_key,
+                model,
+                &[],
+                omit_temp,
+                system_prompt,
+                user_prompt,
+                valid_image,
+                stream_ctx,
+            )
+            .await
+        }
+    };
+    if attempt.is_err() && valid_image.is_some() {
+        attempt = match fmt {
+            "openai_responses" => {
+                stream_openai_responses(
+                    http,
+                    &inference_url,
+                    api_key,
+                    model,
+                    omit_temp,
+                    system_prompt,
+                    user_prompt,
+                    None,
+                    stream_ctx,
+                )
+                .await
+            }
+            "anthropic_messages" => {
+                stream_anthropic_endpoint(
+                    http,
+                    &inference_url,
+                    api_key,
+                    model,
+                    system_prompt,
+                    user_prompt,
+                    None,
+                    stream_ctx,
+                )
+                .await
+            }
+            _ => {
+                stream_openai_compatible(
+                    http,
+                    &inference_url,
+                    api_key,
+                    model,
+                    &[],
+                    omit_temp,
+                    system_prompt,
+                    user_prompt,
+                    None,
+                    stream_ctx,
+                )
+                .await
+            }
+        };
+    }
+    attempt
 }
 
 async fn stream_gemini(
@@ -2256,6 +2763,71 @@ pub async fn test_provider_connection(
                 }),
             None => Err(anyhow::anyhow!("Kein Groq API-Key gespeichert.")),
         },
+        p if parse_custom_provider_id(p).is_some() => {
+            let ep_id = parse_custom_provider_id(p).unwrap_or_default();
+            let Some(ep) = settings.custom_llm_endpoints.iter().find(|e| e.id == ep_id) else {
+                return ProviderTestResult {
+                    provider: provider.to_string(),
+                    ok: false,
+                    message: format!("Eigener Endpunkt `{ep_id}` nicht gefunden."),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                };
+            };
+            let (_, models_url) = match resolve_custom_endpoint_urls(&ep.base_url, &ep.api_format) {
+                Ok(urls) => urls,
+                Err(e) => {
+                    return ProviderTestResult {
+                        provider: provider.to_string(),
+                        ok: false,
+                        message: e.to_string(),
+                        latency_ms: start.elapsed().as_millis() as u64,
+                    };
+                }
+            };
+            let key = vault.get_secret(&custom_llm_secret_key(&ep.id));
+            let mut req = http.get(&models_url).timeout(Duration::from_secs(8));
+            if let Some(ref k) = key {
+                let k_trim = k.trim();
+                if !k_trim.is_empty() {
+                    if ep.api_format == "anthropic_messages" {
+                        req = req
+                            .header("x-api-key", k_trim)
+                            .header("anthropic-version", "2023-06-01");
+                    } else {
+                        req = req.bearer_auth(k_trim);
+                    }
+                }
+            } else if ep.api_format == "anthropic_messages" {
+                req = req.header("anthropic-version", "2023-06-01");
+            }
+            let fmt_label = match ep.api_format.as_str() {
+                "openai_responses" => "Responses API",
+                "anthropic_messages" => "Messages API",
+                _ => "Chat Completions",
+            };
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let v = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                    let count = v["data"]
+                        .as_array()
+                        .or_else(|| v["models"].as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    Ok(format!(
+                        "{} ({fmt_label}) erreichbar ({count} Modelle gemeldet).",
+                        ep.name
+                    ))
+                }
+                Ok(resp) if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 => {
+                    Ok(format!(
+                        "{} ({fmt_label}) erreichbar (Server ohne /models-Endpoint).",
+                        ep.name
+                    ))
+                }
+                Ok(resp) => Err(anyhow::anyhow!("HTTP {}", resp.status())),
+                Err(e) => Err(e.into()),
+            }
+        }
         _ => Err(anyhow::anyhow!("Unbekannter Provider: {provider}")),
     };
 
@@ -2677,5 +3249,265 @@ model = \"gpt-6-luna\"
         assert!(!should_retry_cli_without_strict_isolation(
             "Authentication failed: please run codex login"
         ));
+    }
+
+    #[test]
+    fn custom_endpoint_url_resolution_normalizes_all_protocols() {
+        let (inf, models) =
+            resolve_custom_endpoint_urls("http://127.0.0.1:1234/v1/", "openai_chat_completions")
+                .unwrap();
+        assert_eq!(inf, "http://127.0.0.1:1234/v1/chat/completions");
+        assert_eq!(models, "http://127.0.0.1:1234/v1/models");
+
+        let (inf2, models2) =
+            resolve_custom_endpoint_urls("http://localhost:1234", "openai_responses").unwrap();
+        assert_eq!(inf2, "http://localhost:1234/v1/responses");
+        assert_eq!(models2, "http://localhost:1234/v1/models");
+
+        let (inf3, models3) = resolve_custom_endpoint_urls(
+            "https://gateway.example/strata/v1/responses",
+            "openai_responses",
+        )
+        .unwrap();
+        assert_eq!(inf3, "https://gateway.example/strata/v1/responses");
+        assert_eq!(models3, "https://gateway.example/strata/v1/models");
+
+        let (inf4, models4) =
+            resolve_custom_endpoint_urls("https://proxy.example/anthropic", "anthropic_messages")
+                .unwrap();
+        assert_eq!(inf4, "https://proxy.example/anthropic/messages");
+        assert_eq!(models4, "https://proxy.example/anthropic/models");
+    }
+
+    #[tokio::test]
+    async fn custom_llm_endpoints_support_chat_completions_responses_and_messages_apis() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let server_task = tokio::spawn(async move {
+            // Serve up to 8 mock requests cleanly
+            for _ in 0..10 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let mut total = 0usize;
+                    let header_end = loop {
+                        let Ok(n) = socket.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        total += n;
+                        if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        if total == buf.len() {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let body_start = header_end + 4;
+                    while total.saturating_sub(body_start) < content_len && total < buf.len() {
+                        let Ok(n) = socket.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                    }
+                    let req_line = head.lines().next().unwrap_or("");
+                    let body_str = String::from_utf8_lossy(&buf[body_start..total]).to_string();
+                    let head_lower = head.to_ascii_lowercase();
+
+                    let (status, ctype, resp_body) = if req_line.starts_with("GET /v1/models") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"data":[{"id":"qwen2.5-coder"},{"id":"strata-sonnet"}]}"#
+                                .to_string(),
+                        )
+                    } else if req_line.starts_with("POST /v1/chat/completions") {
+                        if body_str.contains("plain-json-check") {
+                            (
+                                "200 OK",
+                                "application/json",
+                                r#"{"choices":[{"message":{"content":"Antwort via LM Studio JSON"}}]}"#
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                "text/event-stream",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Hallo \"}}]}\n\n\
+                                 data: {\"choices\":[{\"delta\":{\"content\":\"LM Studio!\"}}]}\n\n\
+                                 data: [DONE]\n\n"
+                                    .to_string(),
+                            )
+                        }
+                    } else if req_line.starts_with("POST /v1/responses") {
+                        assert!(head_lower.contains("authorization: bearer test-resp-key"));
+                        assert!(body_str.contains("\"instructions\""));
+                        assert!(body_str.contains("\"input\""));
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            "event: response.output_text.delta\n\
+                             data: {\"type\":\"response.output_text.delta\",\"delta\":\"Strata \"}\n\n\
+                             event: response.output_text.delta\n\
+                             data: {\"type\":\"response.output_text.delta\",\"delta\":\"Responses OK\"}\n\n\
+                             data: [DONE]\n\n"
+                                .to_string(),
+                        )
+                    } else if req_line.starts_with("POST /v1/messages") {
+                        assert!(head_lower.contains("x-api-key: test-msg-key"));
+                        assert!(head_lower.contains("anthropic-version: 2023-06-01"));
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Messages \"}}\n\n\
+                             data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"API OK\"}}\n\n"
+                                .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "application/json", "{}".to_string())
+                    };
+
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "backtext_custom_ep_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = SecretVault::open(&dir);
+        vault
+            .set_secret(&custom_llm_secret_key("ep_resp"), "test-resp-key")
+            .unwrap();
+        vault
+            .set_secret(&custom_llm_secret_key("ep_msg"), "test-msg-key")
+            .unwrap();
+
+        let http = reqwest::Client::new();
+        let mut settings = AiProviderSettings {
+            custom_llm_endpoints: vec![
+                CustomLlmEndpoint {
+                    id: "ep_chat".into(),
+                    name: "LM Studio Local".into(),
+                    base_url: base_url.clone(),
+                    api_format: "openai_chat_completions".into(),
+                    default_model: "qwen2.5-coder".into(),
+                    api_key_set: false,
+                },
+                CustomLlmEndpoint {
+                    id: "ep_resp".into(),
+                    name: "Strata Responses".into(),
+                    base_url: base_url.clone(),
+                    api_format: "openai_responses".into(),
+                    default_model: "gpt-4.1".into(),
+                    api_key_set: true,
+                },
+                CustomLlmEndpoint {
+                    id: "ep_msg".into(),
+                    name: "Anthropic Gateway".into(),
+                    base_url: base_url.clone(),
+                    api_format: "anthropic_messages".into(),
+                    default_model: "claude-sonnet-4-20250514".into(),
+                    api_key_set: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Model list + connection test
+        let models = list_provider_models(&http, "custom:ep_chat", &settings, &vault).await;
+        assert!(models.contains(&"qwen2.5-coder".to_string()));
+        assert!(models.contains(&"strata-sonnet".to_string()));
+
+        let probe = test_provider_connection(&http, "custom:ep_resp", &settings, &vault).await;
+        assert!(probe.ok, "probe failed: {}", probe.message);
+        assert!(probe.message.contains("Responses API"));
+
+        // 2. Chat Completions SSE (no API key) + JSON fallback
+        settings.llm_provider = "custom:ep_chat".into();
+        settings.llm_model = "qwen2.5-coder".into();
+        let out_chat =
+            stream_completion_with_image(&http, &settings, &vault, "sys", "hi", None, None).await;
+        assert_eq!(
+            out_chat.result,
+            Some((
+                "Hallo LM Studio!".into(),
+                "custom:ep_chat:qwen2.5-coder".into()
+            ))
+        );
+        let out_json = stream_completion_with_image(
+            &http,
+            &settings,
+            &vault,
+            "sys",
+            "plain-json-check",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_json.result.map(|(t, _)| t),
+            Some("Antwort via LM Studio JSON".into())
+        );
+
+        // 3. OpenAI Responses API SSE
+        settings.llm_provider = "custom:ep_resp".into();
+        settings.llm_model = "gpt-4.1".into();
+        let out_resp =
+            stream_completion_with_image(&http, &settings, &vault, "sys", "hi", None, None).await;
+        assert_eq!(
+            out_resp.result,
+            Some((
+                "Strata Responses OK".into(),
+                "custom:ep_resp:gpt-4.1".into()
+            ))
+        );
+
+        // 4. Anthropic Messages API SSE
+        settings.llm_provider = "custom:ep_msg".into();
+        settings.llm_model = "claude-sonnet-4-20250514".into();
+        let out_msg =
+            stream_completion_with_image(&http, &settings, &vault, "sys", "hi", None, None).await;
+        assert_eq!(
+            out_msg.result,
+            Some((
+                "Messages API OK".into(),
+                "custom:ep_msg:claude-sonnet-4-20250514".into()
+            ))
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

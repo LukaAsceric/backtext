@@ -730,6 +730,20 @@ impl StorageEngine {
         settings.primalabs_api_key_set = self.secrets.has_secret(secrets::KEY_PRIMALABS);
         settings.deepgram_api_key_set = self.secrets.has_secret(secrets::KEY_DEEPGRAM);
         settings.groq_api_key_set = self.secrets.has_secret(secrets::KEY_GROQ);
+        settings.custom_llm_endpoints.retain_mut(|ep| {
+            ep.id = ep.id.trim().to_string();
+            ep.name = ep.name.trim().to_string();
+            ep.base_url = ep.base_url.trim().trim_end_matches('/').to_string();
+            ep.api_format = normalize_custom_llm_api_format(&ep.api_format).to_string();
+            ep.default_model = ep.default_model.trim().to_string();
+            if ep.id.is_empty() || ep.base_url.is_empty() {
+                return false;
+            }
+            ep.api_key_set = self
+                .secrets
+                .has_secret(&secrets::custom_llm_secret_key(&ep.id));
+            true
+        });
         Ok(settings)
     }
 

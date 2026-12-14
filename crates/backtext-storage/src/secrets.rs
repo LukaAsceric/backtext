@@ -34,6 +34,10 @@ pub const KEY_DEEPGRAM: &str = "deepgram_api_key";
 pub const KEY_GROQ: &str = "groq_api_key";
 pub const KEY_HTTP_API_TOKEN: &str = "http_api_token";
 
+pub fn custom_llm_secret_key(endpoint_id: &str) -> String {
+    format!("custom_llm_api_key:{endpoint_id}")
+}
+
 const VAULT_V3_MAGIC: &[u8; 5] = b"BTKV3";
 const VAULT_V3_SALT_LEN: usize = 32;
 const VAULT_NONCE_LEN: usize = 12;

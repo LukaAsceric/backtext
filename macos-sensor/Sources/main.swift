@@ -407,7 +407,7 @@ func collectAXText(
     seenChars: inout Int,
     secureDetected: inout Bool
 ) {
-    if depth > maxDepth || seenChars > 4800 || visitedNodes >= 350 { return }
+    if depth > maxDepth || seenChars > 4800 || visitedNodes >= 550 { return }
     visitedNodes += 1
     let role = axStringAttr(el, kAXRoleAttribute) ?? ""
     if role == "AXSecureTextField" || axStringAttr(el, "AXSubrole") == "AXSecureTextField" {
@@ -452,8 +452,8 @@ func collectAXText(
     var childrenRef: AnyObject?
     if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
        let children = childrenRef as? [AXUIElement] {
-        for child in children.prefix(35) {
-            if seenChars > 4800 || visitedNodes >= 350 { break }
+        for child in children.prefix(50) {
+            if seenChars > 4800 || visitedNodes >= 550 { break }
             collectAXText(
                 child,
                 depth: depth + 1,
@@ -786,6 +786,30 @@ func handleRequestPermission(_ kind: String) {
     handlePermissions()
 }
 
+func isChromiumOrElectronApp(bundleID: String, appName: String) -> Bool {
+    let bid = bundleID.lowercased()
+    let name = appName.lowercased()
+    if bid.contains(".app.") || name.contains("(pwa)") {
+        return true
+    }
+    let prefixes = [
+        "com.microsoft.edgemac",
+        "com.google.chrome",
+        "com.brave.browser",
+        "company.thebrowser",
+        "org.chromium",
+        "com.vivaldi",
+        "com.operasoftware",
+        "com.microsoft.teams",
+        "com.tinyspeck.slackmacgap",
+        "com.superhuman",
+        "com.hnc.discord",
+        "notion.id",
+        "com.linear",
+    ]
+    return prefixes.contains { bid.hasPrefix($0) }
+}
+
 func handleActiveWindow() {
     guard let front = NSWorkspace.shared.frontmostApplication else {
         JSONOut.emit(["app_name": "macOS", "app_bundle_id": "unknown", "window_title": ""])
@@ -803,6 +827,9 @@ func handleActiveWindow() {
 
     if isAccessibilityGranted() {
         let appEl = AXUIElementCreateApplication(pid)
+        if isChromiumOrElectronApp(bundleID: bundleID, appName: appName) {
+            _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
         var focusedElRef: AnyObject?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedElRef) == .success,
            let focEl = focusedElRef {
@@ -827,7 +854,7 @@ func handleActiveWindow() {
             collectAXText(
                 win,
                 depth: 0,
-                maxDepth: 10,
+                maxDepth: 12,
                 visitedNodes: &visitedNodes,
                 buffer: &textChunks,
                 seenChars: &seenChars,
@@ -1651,7 +1678,9 @@ func handleCalendar() {
             "starts_at": iso.string(from: ev.startDate),
             "ends_at": iso.string(from: ev.endDate),
             "conference_url": jsonNullable(confURL),
-            "attendees": attendees
+            "attendees": attendees,
+            "description": jsonNullable(ev.notes),
+            "location": jsonNullable(ev.location)
         ]
     }
     JSONOut.emit(["authorized": true, "events": mapped])
@@ -3209,10 +3238,10 @@ func keyTokenToCGKeyCode(_ token: String) -> CGKeyCode? {
     case "F2": return 120
     case "PageDown": return 121
     case "F1": return 122
-    case "Left": return 123
-    case "Right": return 124
-    case "Down": return 125
-    case "Up": return 126
+    case "Left", "ArrowLeft": return 123
+    case "Right", "ArrowRight": return 124
+    case "Down", "ArrowDown": return 125
+    case "Up", "ArrowUp": return 126
     default:
         return nil
     }
@@ -3394,6 +3423,30 @@ final class ModifierTriggerSlot {
         return false
     }
 
+    var modifierRequirementCount: Int {
+        switch kind {
+        case .doubleTap: return 1
+        case .modifierChord(let reqs): return reqs.count
+        case .keyCombo(let reqs, _): return reqs.count
+        }
+    }
+
+    func isChordSatisfied(by activeMods: PhysMod) -> Bool {
+        guard case .modifierChord(let reqs) = kind else { return false }
+        let allOk = reqs.allSatisfy { $0.isSatisfied(by: activeMods) }
+        let noExtra = activeMods.subtracting(unionAllowed).isEmpty
+        return allOk && noExtra
+    }
+
+    func suppressPendingHoldForSuperset() {
+        if case .modifierChord = kind, !holdActive, (isDown || holdWorkItem != nil) {
+            contaminated = true
+            holdWorkItem?.cancel()
+            holdWorkItem = nil
+            touchStateChange()
+        }
+    }
+
     private func touchStateChange() {
         lastStateChangeAt = ProcessInfo.processInfo.systemUptime
     }
@@ -3561,7 +3614,7 @@ final class ModifierTriggerSlot {
                     JSONOut.emit(["event": "\(actionPrefix)_up"])
                 } else if isDown && !contaminated && !isHoldMode && !awaitingFullRelease {
                     let duration = ProcessInfo.processInfo.systemUptime - downAt
-                    if duration <= 0.90 {
+                    if duration <= 1.20 {
                         JSONOut.emit(["event": "\(actionPrefix)_toggle"])
                     }
                 }
@@ -3617,7 +3670,7 @@ final class ModifierTriggerSlot {
                     awaitingFullRelease = true
                     JSONOut.emit(["event": "\(actionPrefix)_up"])
                 } else if !contaminated && !isHoldMode && !awaitingFullRelease {
-                    if duration <= 0.90 {
+                    if duration <= 1.20 {
                         awaitingFullRelease = true
                         JSONOut.emit(["event": "\(actionPrefix)_toggle"])
                     }
@@ -3658,6 +3711,26 @@ final class ModifierTriggerSlot {
         lastStateChangeAt = 0
     }
 
+    func recoverStaleHoldIfReleased(now: TimeInterval) {
+        switch kind {
+        case .modifierChord, .doubleTap:
+            if holdActive && (now - holdStartedAt) >= 1.5 {
+                holdActive = false
+                holdWorkItem?.cancel()
+                holdWorkItem = nil
+                isDown = false
+                awaitingFullRelease = false
+                contaminated = false
+                consumedKeyDown = false
+                lastCleanTapReleaseAt = 0
+                lastStateChangeAt = 0
+                JSONOut.emit(["event": "\(actionPrefix)_up"])
+            }
+        case .keyCombo:
+            break
+        }
+    }
+
     func hasStuckState(now: TimeInterval, minStaleSecs: TimeInterval) -> Bool {
         if holdActive { return false }
         let dirty = isDown || awaitingFullRelease || contaminated || consumedKeyDown || lastCleanTapReleaseAt > 0
@@ -3693,7 +3766,9 @@ final class ModifierHotkeyWatcher {
     func resetAfterWakeOrUnlock() {
         trackedFnDown = false
         consumedEscapeKeyDown = false
+        let now = ProcessInfo.processInfo.systemUptime
         for slot in slots {
+            slot.recoverStaleHoldIfReleased(now: now + 10.0)
             slot.resetStuckModifierState()
         }
         if let tap = eventTap {
@@ -3703,8 +3778,11 @@ final class ModifierHotkeyWatcher {
 
     func resetStuckStatesIfIdle(minStaleSecs: TimeInterval) {
         let now = ProcessInfo.processInfo.systemUptime
-        for slot in slots where slot.hasStuckState(now: now, minStaleSecs: minStaleSecs) {
-            slot.resetStuckModifierState()
+        for slot in slots {
+            slot.recoverStaleHoldIfReleased(now: now)
+            if slot.hasStuckState(now: now, minStaleSecs: minStaleSecs) {
+                slot.resetStuckModifierState()
+            }
         }
         if !slots.contains(where: { $0.isActiveOrDown }) {
             trackedFnDown = false
@@ -3768,6 +3846,15 @@ final class ModifierHotkeyWatcher {
             isFlagsChanged: true,
             trackedFnDown: &trackedFnDown
         )
+        let maxSatisfiedChordLen = slots
+            .filter { $0.isChordSatisfied(by: active) }
+            .map { $0.modifierRequirementCount }
+            .max() ?? 0
+        if maxSatisfiedChordLen >= 2 {
+            for slot in slots where slot.modifierRequirementCount < maxSatisfiedChordLen {
+                slot.suppressPendingHoldForSuperset()
+            }
+        }
         for slot in slots {
             slot.onFlagsChanged(activeMods: active)
         }

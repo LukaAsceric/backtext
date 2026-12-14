@@ -239,6 +239,8 @@ fn merge_adds_only_unrecorded_scheduled_meetings_without_duplicates() {
         ends_at: now + Duration::minutes(30),
         conference_url: Some("https://teams.example/join".into()),
         attendees: vec![],
+        description: None,
+        location: None,
     };
     let mut events = vec![eventkit];
 

@@ -333,6 +333,8 @@ pub struct Meeting {
     pub status: MeetingStatus,
     pub template_id: String,
     pub prep_brief: Option<String>,
+    #[serde(default)]
+    pub calendar_description: Option<String>,
     pub raw_user_notes: String,
     pub executive_summary: String,
     pub enhanced_markdown: String,
@@ -940,6 +942,40 @@ pub struct AiProviderSettings {
     pub context_tasks_notify: bool,
     #[serde(default = "default_context_tasks_sources")]
     pub context_tasks_sources: Vec<String>,
+    #[serde(default)]
+    pub custom_llm_endpoints: Vec<CustomLlmEndpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomLlmEndpoint {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default = "default_custom_llm_api_format")]
+    pub api_format: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub api_key_set: bool,
+}
+
+fn default_custom_llm_api_format() -> String {
+    "openai_chat_completions".to_string()
+}
+
+pub fn normalize_custom_llm_api_format(raw: &str) -> &'static str {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean == "openai_responses" || clean == "responses" || clean == "responses_api" {
+        "openai_responses"
+    } else if clean == "anthropic_messages"
+        || clean == "anthropic"
+        || clean == "messages"
+        || clean == "messages_api"
+    {
+        "anthropic_messages"
+    } else {
+        "openai_chat_completions"
+    }
 }
 
 fn default_whisper_model_id() -> String {
@@ -1108,6 +1144,7 @@ impl Default for AiProviderSettings {
             context_tasks_auto_accept: false,
             context_tasks_notify: default_context_tasks_notify(),
             context_tasks_sources: default_context_tasks_sources(),
+            custom_llm_endpoints: Vec::new(),
         }
     }
 }

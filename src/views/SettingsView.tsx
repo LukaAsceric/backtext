@@ -50,6 +50,11 @@ import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { ShortcutTriggerPicker } from '../components/ShortcutTriggerPicker';
 import { DEFAULT_DICTATION_POLISH_TEMPLATES } from '../components/RadialDictationHud';
+import {
+  CustomLlmEndpointsSection,
+  type CustomLlmEndpointDraft,
+} from '../components/CustomLlmEndpointsSection';
+import { stopNativeShortcutRecording } from '../lib/ipc';
 
 export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'privacy' | 'mcp' | 'system';
 
@@ -77,6 +82,8 @@ interface SettingsViewProps {
   onSaveAiSettings: (settings: AiProviderSettings) => Promise<void>;
   onSetApiKey: (provider: string, apiKey: string) => Promise<void>;
   onDeleteApiKey: (provider: string) => Promise<void>;
+  onUpsertCustomLlmEndpoint?: (draft: CustomLlmEndpointDraft) => Promise<void>;
+  onDeleteCustomLlmEndpoint?: (id: string) => Promise<void>;
   onTestProvider: (provider: string) => Promise<ProviderTestResult>;
   onFetchProviderModels: (provider: string) => Promise<string[]>;
   onDownloadNemotronModel: (modelId: string) => Promise<void>;
@@ -280,6 +287,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSaveAiSettings,
   onSetApiKey,
   onDeleteApiKey,
+  onUpsertCustomLlmEndpoint,
+  onDeleteCustomLlmEndpoint,
   onTestProvider,
   onFetchProviderModels,
   onDownloadNemotronModel,
@@ -473,7 +482,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const selectedAddMeta =
     unconfiguredProviders.find((p) => p.id === selectedAddProvider) ?? unconfiguredProviders[0];
 
+  const customEndpoints = useMemo(
+    () => aiForm.custom_llm_endpoints ?? [],
+    [aiForm.custom_llm_endpoints],
+  );
+
   const hasKeyForSelectedProvider = useMemo(() => {
+    if (aiForm.llm_provider.startsWith('custom:')) {
+      const epId = aiForm.llm_provider.slice('custom:'.length);
+      return customEndpoints.some((ep) => ep.id === epId);
+    }
     switch (aiForm.llm_provider) {
       case 'openrouter':
       case 'local_ollama':
@@ -492,6 +510,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       case 'hybrid_auto':
         return (
           configuredProviders.length > 0 ||
+          customEndpoints.length > 0 ||
           ollamaModels.length > 0 ||
           Boolean(
             telemetry.claude_cli_detected ||
@@ -502,7 +521,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       default:
         return false;
     }
-  }, [aiForm, configuredProviders.length, ollamaModels.length, telemetry]);
+  }, [aiForm, configuredProviders.length, customEndpoints, ollamaModels.length, telemetry]);
 
   useEffect(() => {
     if (activeTab !== 'ai') return;
@@ -541,11 +560,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const modelSuggestions = useMemo(() => {
     if (isLiveModelList) return Array.from(new Set(fetchedModels));
+    if (aiForm.llm_provider.startsWith('custom:')) {
+      const epId = aiForm.llm_provider.slice('custom:'.length);
+      const ep = customEndpoints.find((e) => e.id === epId);
+      const epModels = ep?.default_model ? [ep.default_model] : [];
+      return Array.from(
+        new Set([...epModels, ...(aiForm.llm_model ? [aiForm.llm_model] : [])]),
+      );
+    }
     if (aiForm.llm_provider === 'local_ollama') return Array.from(new Set(ollamaModels));
     if (aiForm.llm_provider === 'hybrid_auto') {
       const activePresets = configuredProviders.flatMap((p) => PROVIDER_PRESET_MODELS[p.id] ?? []);
+      const customDefaults = customEndpoints.map((e) => e.default_model).filter(Boolean);
       return Array.from(
-        new Set([...activePresets, ...ollamaModels, ...(aiForm.llm_model ? [aiForm.llm_model] : [])]),
+        new Set([
+          ...activePresets,
+          ...customDefaults,
+          ...ollamaModels,
+          ...(aiForm.llm_model ? [aiForm.llm_model] : []),
+        ]),
       );
     }
     const providerOnlyPresets =
@@ -562,6 +595,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     aiForm.llm_model,
     ollamaModels,
     configuredProviders,
+    customEndpoints,
   ]);
 
   const saveAiPatch = async (patch: Partial<AiProviderSettings>) => {
@@ -586,9 +620,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleProviderChange = async (nextProvider: string) => {
-    const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
     setFetchedModels([]);
     setFetchedForProvider(null);
+    if (nextProvider.startsWith('custom:')) {
+      const epId = nextProvider.slice('custom:'.length);
+      const ep = customEndpoints.find((e) => e.id === epId);
+      await saveAiPatch({
+        llm_provider: nextProvider,
+        llm_model: ep?.default_model ?? '',
+      });
+      return;
+    }
+    const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
     await saveAiPatch({
       llm_provider: nextProvider,
       llm_model: nextProvider === 'primalabs' ? '' : defaultModel,
@@ -605,6 +648,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         msg: lang === 'de' ? `Aktiv: ${display}` : `Active: ${display}`,
       });
     } catch (err) {
+      void stopNativeShortcutRecording();
       setShortcutFeedback({
         ok: false,
         msg: err instanceof Error ? err.message : String(err),
@@ -622,6 +666,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         msg: lang === 'de' ? `Aktiv: ${display}` : `Active: ${display}`,
       });
     } catch (err) {
+      void stopNativeShortcutRecording();
       setVtFeedback({
         ok: false,
         msg: err instanceof Error ? err.message : String(err),
@@ -646,6 +691,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             : 'Context trigger disabled.',
       });
     } catch (err) {
+      void stopNativeShortcutRecording();
       setVtContextFeedback({
         ok: false,
         msg: err instanceof Error ? err.message : String(err),
@@ -910,6 +956,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (vtFetchedForProvider === vtEffectiveProvider && vtFetchedModels.length > 0) {
       return Array.from(new Set(vtFetchedModels));
     }
+    if (vtEffectiveProvider.startsWith('custom:')) {
+      const epId = vtEffectiveProvider.slice('custom:'.length);
+      const ep = customEndpoints.find((e) => e.id === epId);
+      const epModels = ep?.default_model ? [ep.default_model] : [];
+      return Array.from(
+        new Set([...epModels, ...(vtModelOverride ? [vtModelOverride] : [])]),
+      );
+    }
     if (vtEffectiveProvider === 'local_ollama') {
       return Array.from(
         new Set([...ollamaModels, ...(vtModelOverride ? [vtModelOverride] : [])]),
@@ -921,6 +975,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     vtFetchedForProvider,
     vtEffectiveProvider,
     vtFetchedModels,
+    customEndpoints,
     ollamaModels,
     vtModelOverride,
   ]);
@@ -932,6 +987,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await saveAiPatch({
         voice_typing_llm_provider: '',
         voice_typing_llm_model: '',
+      });
+      return;
+    }
+    if (nextProvider.startsWith('custom:')) {
+      const epId = nextProvider.slice('custom:'.length);
+      const ep = customEndpoints.find((e) => e.id === epId);
+      await saveAiPatch({
+        voice_typing_llm_provider: nextProvider,
+        voice_typing_llm_model: ep?.default_model ?? '',
       });
       return;
     }
@@ -1025,7 +1089,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={() => setAiSubTab('subscriptions')}
                 >
                   <Terminal size={13} />
-                  {lang === 'de' ? 'Abo-CLIs & Ollama' : 'CLI Subscriptions & Ollama'}
+                  {lang === 'de' ? 'Abo-CLIs, Ollama & Eigene APIs' : 'CLIs, Ollama & Custom APIs'}
                 </button>
               </div>
 
@@ -1071,6 +1135,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <option value="openai">OpenAI (API)</option>
                           <option value="gemini">Google Gemini (API)</option>
                         </optgroup>
+                        {customEndpoints.length > 0 && (
+                          <optgroup label={lang === 'de' ? 'Eigene Endpunkte' : 'Custom Endpoints'}>
+                            {customEndpoints.map((ep) => (
+                              <option key={ep.id} value={`custom:${ep.id}`}>
+                                {ep.name} ({ep.api_format === 'openai_responses' ? 'Responses' : ep.api_format === 'anthropic_messages' ? 'Messages' : 'Chat Completions'})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                         <optgroup label={lang === 'de' ? 'Lokal' : 'Local'}>
                           <option value="local_ollama">Lokal via Ollama</option>
                         </optgroup>
@@ -1598,6 +1671,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     )}
                   </section>
+
+                  {onUpsertCustomLlmEndpoint && onDeleteCustomLlmEndpoint && (
+                    <CustomLlmEndpointsSection
+                      lang={lang}
+                      endpoints={customEndpoints}
+                      activeProvider={aiForm.llm_provider}
+                      activeModel={aiForm.llm_model}
+                      testingProvider={testingProvider}
+                      testResults={testResults}
+                      onTestProvider={async (prov) => {
+                        setTestingProvider(prov);
+                        try {
+                          const res = await onTestProvider(prov);
+                          setTestResults((prev) => ({ ...prev, [prov]: res }));
+                          return res;
+                        } finally {
+                          setTestingProvider(null);
+                        }
+                      }}
+                      onActivateEndpoint={async (ep) => {
+                        setFetchedForProvider(null);
+                        await saveAiPatch({
+                          llm_provider: `custom:${ep.id}`,
+                          llm_model: ep.default_model || aiForm.llm_model,
+                        });
+                      }}
+                      onUpsertEndpoint={async (draft) => {
+                        await onUpsertCustomLlmEndpoint(draft);
+                        setFetchedForProvider(null);
+                      }}
+                      onDeleteEndpoint={async (id) => {
+                        await onDeleteCustomLlmEndpoint(id);
+                        setFetchedForProvider(null);
+                      }}
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -2778,6 +2887,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 <option value="openai">OpenAI (API)</option>
                                 <option value="gemini">Google Gemini (API)</option>
                               </optgroup>
+                              {customEndpoints.length > 0 && (
+                                <optgroup label={lang === 'de' ? 'Eigene Endpunkte' : 'Custom Endpoints'}>
+                                  {customEndpoints.map((ep) => (
+                                    <option key={ep.id} value={`custom:${ep.id}`}>
+                                      {ep.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
                               <optgroup label={lang === 'de' ? 'Lokal & Auto' : 'Local & Auto'}>
                                 <option value="local_ollama">Lokal via Ollama</option>
                                 <option value="hybrid_auto">Automatisch (Hybrid)</option>

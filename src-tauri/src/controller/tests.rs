@@ -61,6 +61,7 @@ fn recording_wide_diarization_splits_two_speaker_podcast_in_storage() {
         status: MeetingStatus::Live,
         template_id: "general".into(),
         prep_brief: None,
+        calendar_description: None,
         raw_user_notes: String::new(),
         executive_summary: String::new(),
         enhanced_markdown: String::new(),
@@ -288,6 +289,7 @@ fn post_recording_nemotron_rebuild_preserves_visual_hints_and_commits_refined_te
             status: MeetingStatus::Live,
             template_id: "general".into(),
             prep_brief: None,
+            calendar_description: None,
             raw_user_notes: String::new(),
             executive_summary: String::new(),
             enhanced_markdown: String::new(),
@@ -1862,4 +1864,338 @@ async fn pending_hold_release_and_context_task_scan_with_meeting_deferral_work()
     assert!(routes
         .iter()
         .any(|r| r.as_deref() == Some("today:context-tasks")));
+}
+
+#[tokio::test]
+async fn hold_and_toggle_dictation_triggers_handle_fast_slow_and_escape_cycles() {
+    use backtext_platform::{
+        ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent,
+        DualAudioCaptureChunk, DualAudioStreamSession, SafeClipboardObservation,
+        WindowScreenshotOcr,
+    };
+
+    struct DictationHoldMockSensors {
+        inner: Arc<dyn PlatformSensors>,
+        startup_delay_ms: Mutex<u64>,
+        pasted_texts: Arc<Mutex<Vec<String>>>,
+        simulated_text: Mutex<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformSensors for DictationHoldMockSensors {
+        async fn check_permissions(&self) -> PermissionStatus {
+            self.inner.check_permissions().await
+        }
+        async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+            self.inner.request_permission(kind).await
+        }
+        async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+            self.inner.open_permission_settings(kind).await
+        }
+        async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+            self.inner.observe_active_window().await
+        }
+        async fn capture_window_screenshot_ocr(
+            &self,
+            include_image: bool,
+        ) -> Result<WindowScreenshotOcr> {
+            self.inner
+                .capture_window_screenshot_ocr(include_image)
+                .await
+        }
+        async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+            self.inner.observe_audio_environment().await
+        }
+        async fn record_dual_audio_chunk(
+            &self,
+            out_dir: &str,
+            duration_secs: u64,
+        ) -> Result<DualAudioCaptureChunk> {
+            self.inner
+                .record_dual_audio_chunk(out_dir, duration_secs)
+                .await
+        }
+        async fn start_dual_audio_stream(
+            &self,
+            out_dir: &str,
+            chunk_secs: u64,
+        ) -> Result<DualAudioStreamSession> {
+            self.inner
+                .start_dual_audio_stream(out_dir, chunk_secs)
+                .await
+        }
+        async fn start_dictation_capture(
+            &self,
+            _out_wav_path: &str,
+        ) -> Result<DictationCaptureSession> {
+            let delay = *self.startup_delay_ms.lock();
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let text = self.simulated_text.lock().clone();
+            tokio::spawn(async move {
+                let _ = stop_rx.await;
+                let _ = done_tx.send(backtext_platform::DictationCaptureResult {
+                    wav_path: None,
+                    duration_ms: 450,
+                    simulated_text: Some(text),
+                    error: None,
+                });
+            });
+            Ok(DictationCaptureSession::new(stop_tx, done_rx)
+                .with_target_app(Some("Mail".to_string())))
+        }
+        async fn restore_app_focus(&self, _pid: i32) -> Result<bool> {
+            Ok(true)
+        }
+        async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
+            self.pasted_texts.lock().push(text.to_string());
+            Ok(true)
+        }
+        async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+            self.inner.record_mic_wav(out_path, duration_secs).await
+        }
+        async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+            self.inner.upcoming_calendar_events().await
+        }
+        async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+            self.inner.read_safe_clipboard().await
+        }
+        async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+            self.inner.run_vision_ocr_on_image_path(image_path).await
+        }
+        async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+            self.inner.send_native_notification(title, body).await
+        }
+    }
+
+    let tmp_dir = TempDirGuard::new("backtext_hold_toggle_ctrl_test");
+    let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.voice_typing_ai_polish = false;
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    let pasted_texts = Arc::new(Mutex::new(Vec::new()));
+    let sensors = Arc::new(DictationHoldMockSensors {
+        inner: ctrl.sensors.clone(),
+        startup_delay_ms: Mutex::new(0),
+        pasted_texts: pasted_texts.clone(),
+        simulated_text: Mutex::new("Hallo aus dem Test".into()),
+    });
+    ctrl.sensors = sensors.clone();
+
+    // 1. Accidental micro-tap (< 80ms) in Hold mode cancels silently and pastes nothing
+    assert!(ctrl.start_voice_typing_hold("system").await.unwrap());
+    assert!(ctrl.is_dictation_active());
+    ctrl.finish_voice_typing_hold().await.unwrap();
+    assert!(!ctrl.is_dictation_active());
+    assert!(pasted_texts.lock().is_empty());
+
+    // 2. Slow mic startup (120ms) where user releases after 95ms (>= 80ms) while still starting:
+    // MUST still transcribe & paste rather than silently cancelling!
+    *sensors.startup_delay_ms.lock() = 130;
+    *sensors.simulated_text.lock() = "Kurzes Hold Diktat".into();
+    let ctrl_start = ctrl.clone();
+    let start_task =
+        tokio::spawn(async move { ctrl_start.start_voice_typing_hold("system").await });
+    tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+    ctrl.finish_voice_typing_hold().await.unwrap();
+    let _ = start_task.await.unwrap().unwrap();
+    assert!(!ctrl.is_dictation_active());
+    assert_eq!(pasted_texts.lock().len(), 1);
+    assert_eq!(pasted_texts.lock()[0], "Kurzes Hold Diktat");
+
+    // 3. Toggle start + Escape cancel -> next Hold press immediately works and clears stale flags
+    *sensors.startup_delay_ms.lock() = 0;
+    *sensors.simulated_text.lock() = "Nach Abbruch wieder bereit".into();
+    let started = ctrl.toggle_voice_typing("system").await.unwrap();
+    assert_eq!(started["active"].as_bool(), Some(true));
+    assert!(ctrl.is_dictation_active());
+    assert!(ctrl.cancel_dictation().await.unwrap());
+    assert!(!ctrl.is_dictation_active());
+
+    assert!(ctrl.start_voice_typing_hold("system").await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+    ctrl.finish_voice_typing_hold().await.unwrap();
+    assert!(!ctrl.is_dictation_active());
+    assert_eq!(pasted_texts.lock().len(), 2);
+    assert_eq!(pasted_texts.lock()[1], "Nach Abbruch wieder bereit");
+}
+
+#[tokio::test]
+async fn outlook_pwa_chrome_only_ax_triggers_ocr_and_extracts_task_on_merged_dwell() {
+    use crate::daemon_loop::{process_ambient_window_tick, AmbientTickState};
+    use backtext_platform::{
+        ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent,
+        DualAudioCaptureChunk, DualAudioStreamSession, SafeClipboardObservation,
+        WindowScreenshotOcr,
+    };
+
+    struct OutlookPwaSensors {
+        inner: Arc<dyn PlatformSensors>,
+        obs: ActiveWindowObservation,
+        shot: WindowScreenshotOcr,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformSensors for OutlookPwaSensors {
+        async fn check_permissions(&self) -> PermissionStatus {
+            self.inner.check_permissions().await
+        }
+        async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+            self.inner.request_permission(kind).await
+        }
+        async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+            self.inner.open_permission_settings(kind).await
+        }
+        async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+            Ok(self.obs.clone())
+        }
+        async fn capture_window_screenshot_ocr(
+            &self,
+            _include_image: bool,
+        ) -> Result<WindowScreenshotOcr> {
+            Ok(self.shot.clone())
+        }
+        async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+            self.inner.observe_audio_environment().await
+        }
+        async fn record_dual_audio_chunk(
+            &self,
+            out_dir: &str,
+            duration_secs: u64,
+        ) -> Result<DualAudioCaptureChunk> {
+            self.inner
+                .record_dual_audio_chunk(out_dir, duration_secs)
+                .await
+        }
+        async fn start_dual_audio_stream(
+            &self,
+            out_dir: &str,
+            chunk_secs: u64,
+        ) -> Result<DualAudioStreamSession> {
+            self.inner
+                .start_dual_audio_stream(out_dir, chunk_secs)
+                .await
+        }
+        async fn start_dictation_capture(
+            &self,
+            out_wav_path: &str,
+        ) -> Result<DictationCaptureSession> {
+            self.inner.start_dictation_capture(out_wav_path).await
+        }
+        async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+            self.inner.restore_app_focus(pid).await
+        }
+        async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
+            self.inner.paste_text_at_cursor(text).await
+        }
+        async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+            self.inner.record_mic_wav(out_path, duration_secs).await
+        }
+        async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+            self.inner.upcoming_calendar_events().await
+        }
+        async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+            Ok(None)
+        }
+        async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+            self.inner.run_vision_ocr_on_image_path(image_path).await
+        }
+        async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+            self.inner.send_native_notification(title, body).await
+        }
+    }
+
+    let tmp_dir = TempDirGuard::new("backtext_outlook_pwa_test");
+    let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+
+    let mut profile = ctrl.storage.get_user_profile().unwrap();
+    profile.display_name = "Luka Asceric".into();
+    profile.email = Some("luka@example.com".into());
+    ctrl.storage.save_user_profile(&profile).unwrap();
+
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.context_tasks_enabled = true;
+    ai.context_tasks_mode = "offline_only".into();
+    ai.context_tasks_strictness = "very_strict".into();
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    let ax_chrome = "Posteingang · Entwürfe · Gesendete Elemente · Gelöschte Elemente · Archiv · Junk · Neue E-Mail · Antworten · Allen antworten · Weiterleiten · Kategorisieren · Favoriten · Ordner · Einstellungen · Kalender";
+    ctrl.sensors = Arc::new(OutlookPwaSensors {
+        inner: ctrl.sensors.clone(),
+        obs: ActiveWindowObservation {
+            window_id: 2026,
+            app_bundle_id: "com.microsoft.edgemac.app.eoficlgicibekocmfdomjbfnjmehnhcd".into(),
+            app_name: "Outlook (PWA)".into(),
+            window_title: "Outlook (PWA)".into(),
+            browser_url: None,
+            visible_text: ax_chrome.into(),
+            dhash_u64: 0x1122334455667788,
+            extraction_method: ExtractionMethod::Accessibility,
+            is_private_browsing: false,
+            is_secure_field_focused: false,
+            detected_screen_share_presenter: None,
+            detected_active_speaker_tile: None,
+        },
+        shot: WindowScreenshotOcr {
+            ok: true,
+            app_name: Some("Outlook (PWA)".into()),
+            window_title: Some("Outlook (PWA)".into()),
+            ocr_text: "Sehr geehrter Herr Asceric,\nkönnten Sie uns bitte bis Freitag ein Angebot für die Enterprise-Lizenzen zusenden?\nMit freundlichen Grüßen\nMax".into(),
+            dhash_hex: "1122334455667788".into(),
+            dhash_u64: 0x1122334455667788,
+            image_data_url: None,
+        },
+    });
+
+    let perms = PermissionStatus {
+        platform: "macos".into(),
+        accessibility_granted: true,
+        screen_capture_granted: true,
+        microphone_granted: true,
+        calendar_granted: true,
+        idle_seconds: 0,
+        screen_locked: false,
+    };
+    let mut state = AmbientTickState::default();
+
+    // Tick 1 (4s): chrome-only 204-char AX triggers Vision OCR; dwell is 4s so not yet queued for tasks
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    assert_eq!(state.focus_dwell_ms, 4_000);
+    assert!(state.pending_task_snapshots.is_empty());
+    let d1 = &ctrl.list_context_diagnostics()[0];
+    assert!(d1.ocr_triggered);
+    assert_eq!(d1.extraction_method, "vision_ocr");
+
+    // Tick 2 (8s): MergedDuplicate updates dwell to 8s and MUST enqueue the Vision OCR snapshot!
+    process_ambient_window_tick(&ctrl, &mut state, &perms, false).await;
+    assert_eq!(state.focus_dwell_ms, 8_000);
+    assert_eq!(state.pending_task_snapshots.len(), 1);
+
+    let batch: Vec<backtext_context::TaskSourceInput> = state
+        .pending_task_snapshots
+        .drain(..)
+        .map(|snap| backtext_context::TaskSourceInput {
+            id: snap.id,
+            source_kind_hint: None,
+            app_bundle_id: snap.app_bundle_id,
+            app_name: snap.app_name,
+            window_title: snap.window_title,
+            browser_url: snap.browser_url,
+            text: snap.extracted_text,
+            dwell_ms: snap.dwell_ms,
+            captured_at: snap.captured_at,
+            project_tag: snap.project_tag,
+        })
+        .collect();
+    let saved = ctrl
+        .process_context_task_inputs(batch, false)
+        .await
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].task.contains("Angebot"));
+    assert!(saved[0].confidence >= 0.88);
 }

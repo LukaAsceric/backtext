@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 pub(crate) const SCHEMA_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 struct Migration {
     version: u32,
@@ -25,6 +25,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "0003_context_tasks",
         apply: apply_v3_context_tasks,
+    },
+    Migration {
+        version: 4,
+        name: "0004_meeting_calendar_description",
+        apply: apply_v4_meeting_calendar_description,
     },
 ];
 
@@ -91,6 +96,14 @@ fn apply_v3_context_tasks(conn: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_context_tasks_status_created ON context_tasks(status, created_at DESC);
          CREATE INDEX IF NOT EXISTS idx_context_tasks_fingerprint ON context_tasks(fingerprint_hash);",
+    )?;
+    Ok(())
+}
+
+fn apply_v4_meeting_calendar_description(conn: &Connection) -> Result<()> {
+    exec_idempotent_alter(
+        conn,
+        "ALTER TABLE meetings ADD COLUMN calendar_description TEXT",
     )?;
     Ok(())
 }
@@ -292,6 +305,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(backfilled_rowid, Some(expected_fts_rowid));
+
+        // Migration v4 must add `calendar_description` cleanly to existing `meetings` table.
+        let has_cal_desc_col: bool = conn
+            .prepare("SELECT name FROM pragma_table_info('meetings') WHERE name = 'calendar_description'")
+            .unwrap()
+            .query_row([], |r| r.get::<_, String>(0))
+            .is_ok();
+        assert!(has_cal_desc_col);
     }
 
     #[test]

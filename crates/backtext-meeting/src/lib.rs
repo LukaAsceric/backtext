@@ -1539,6 +1539,8 @@ mod tests {
                 ends_at: now + Duration::minutes(start_offset_min + dur_min),
                 conference_url: None,
                 attendees: vec![],
+                description: None,
+                location: None,
             };
 
         // 1. Within [-10m, +15m] of start & still running -> MATCH
@@ -1999,6 +2001,7 @@ mod tests {
             status: MeetingStatus::Completed,
             template_id: "general".into(),
             prep_brief: None,
+            calendar_description: None,
             raw_user_notes: String::new(),
             executive_summary: String::new(),
             enhanced_markdown: String::new(),
@@ -2049,6 +2052,7 @@ mod tests {
             status: MeetingStatus::Live,
             template_id: "general".into(),
             prep_brief: None,
+            calendar_description: None,
             raw_user_notes: String::new(),
             executive_summary: String::new(),
             enhanced_markdown: String::new(),
@@ -2173,6 +2177,7 @@ mod tests {
             status: MeetingStatus::Live,
             template_id: "general".into(),
             prep_brief: None,
+            calendar_description: None,
             raw_user_notes: String::new(),
             executive_summary: String::new(),
             enhanced_markdown: String::new(),

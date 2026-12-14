@@ -746,10 +746,17 @@ pub fn resolve_chat_llm_settings(ai_settings: &AiProviderSettings) -> AiProvider
     let custom_model = ai_settings.chat_llm_model.trim();
     if !custom_provider.is_empty() && !custom_provider.eq_ignore_ascii_case("same") {
         resolved.llm_provider = custom_provider.to_string();
-        resolved.llm_model = if custom_model.is_empty() {
-            providers::default_model_for_provider(custom_provider).to_string()
-        } else {
+        resolved.llm_model = if !custom_model.is_empty() {
             custom_model.to_string()
+        } else if let Some(ep_id) = providers::parse_custom_provider_id(custom_provider) {
+            ai_settings
+                .custom_llm_endpoints
+                .iter()
+                .find(|ep| ep.id == ep_id)
+                .map(|ep| ep.default_model.clone())
+                .unwrap_or_default()
+        } else {
+            providers::default_model_for_provider(custom_provider).to_string()
         };
     } else if !custom_model.is_empty() {
         resolved.llm_model = custom_model.to_string();
@@ -780,10 +787,17 @@ pub fn resolve_dictation_llm_settings(
     let custom_model = ai_settings.voice_typing_llm_model.trim();
     if !custom_provider.is_empty() && !custom_provider.eq_ignore_ascii_case("same") {
         resolved.llm_provider = custom_provider.to_string();
-        resolved.llm_model = if custom_model.is_empty() {
-            providers::default_model_for_provider(custom_provider).to_string()
-        } else {
+        resolved.llm_model = if !custom_model.is_empty() {
             custom_model.to_string()
+        } else if let Some(ep_id) = providers::parse_custom_provider_id(custom_provider) {
+            ai_settings
+                .custom_llm_endpoints
+                .iter()
+                .find(|ep| ep.id == ep_id)
+                .map(|ep| ep.default_model.clone())
+                .unwrap_or_default()
+        } else {
+            providers::default_model_for_provider(custom_provider).to_string()
         };
     } else if !custom_model.is_empty() {
         resolved.llm_model = custom_model.to_string();
@@ -1670,7 +1684,7 @@ impl HybridAiEngine {
                  Regel: Precision over Recall! Erfinde NIEMALS Aufgaben. Gib [] zurück, wenn keine eindeutige persönliche Aufgabe vorliegt.\n\
                  Nur extrahieren, wenn eine der 4 Richtungen klar zutrifft:\n\
                  - \"self_commitment\": {user_name} hat etwas Konkretes zugesagt oder per Diktat notiert.\n\
-                 - \"direct_request_to_me\": Jemand bittet {user_name} direkt um eine konkrete Handlung.\n\
+                 - \"direct_request_to_me\": Jemand bittet {user_name} direkt (auch per „Sie“ oder in einer direkt gelesenen 1:1-E-Mail ohne Namensnennung, z. B. „Bitte senden Sie uns ein Angebot“) um eine konkrete Handlung.\n\
                  - \"assigned_to_me\": Ticket/PR/Review explizit {user_name} zugewiesen.\n\
                  - \"explicit_checklist\": Offene Checkbox (`- [ ]`) in eigenen Notizen/Docs.\n\
                  STRIKT IGNORIEREN: Erledigte Aufgaben (bereits geschickt/merged/closed), Aufgaben für Dritte, UI-Chrome, vage Ideen, Duplikate aus <existing_tasks>.\n\
@@ -1770,6 +1784,655 @@ impl HybridAiEngine {
 
         Ok(saved)
     }
+
+    /// Builds a grounded pre-meeting dossier and generates a concise prep brief for a scheduled
+    /// meeting, using the configured LLM when `use_llm` is true and falling back cleanly to the
+    /// deterministic brief offline or on error.
+    pub async fn generate_meeting_prep_brief(
+        &self,
+        storage: &StorageEngine,
+        meeting_id: &str,
+        use_llm: bool,
+    ) -> Result<String> {
+        let Some(dossier) = build_meeting_prep_dossier(storage, meeting_id)? else {
+            anyhow::bail!("Meeting nicht gefunden: {meeting_id}");
+        };
+        let profile = storage.get_user_profile()?;
+        let ai_settings = storage.get_ai_settings()?;
+        let det_brief = build_deterministic_meeting_prep_brief(
+            &dossier,
+            profile.preferred_output_language.as_code(),
+        );
+
+        let has_signal = dossier.sanitized_description.is_some()
+            || !dossier.matched_persons.is_empty()
+            || !dossier.previous_series_meetings.is_empty()
+            || !dossier.open_action_items.is_empty()
+            || !dossier.open_context_tasks.is_empty()
+            || !dossier.related_memory_hits.is_empty()
+            || !dossier.recent_episodes.is_empty();
+
+        let brief = if use_llm && has_signal {
+            let is_en = profile.preferred_output_language == Language::En;
+            let sys_prompt = if is_en {
+                "Create a very concise, high-signal Pre-Meeting Prep Brief in clean Markdown (max 140 words).\n\
+                 Include ONLY sections supported by the provided dossier (skip empty ones):\n\
+                 - **Agenda & Goal** (from calendar description/folder)\n\
+                 - **Open Points & Commitments** (attendee commitments, open action items & context tasks)\n\
+                 - **Relevant Context** (prior series summaries & workspace memory)\n\
+                 - **Suggested Focus** (1-2 brief bullet points)\n\
+                 Never invent facts, attendee promises, or metrics not in the dossier."
+            } else {
+                "Erstelle ein sehr prägnantes, direkt hilfreiches Vorbereitungs-Briefing in sauberem Markdown (max. 140 Wörter).\n\
+                 Nimm NUR Bereiche auf, für die im Dossier echte Fakten stehen (leere Punkte weglassen):\n\
+                 - **Ziel & Agenda** (aus Kalenderbeschreibung / Ordner)\n\
+                 - **Offene Punkte & Zusagen** (Teilnehmer-Zusagen, offene Action Items & Aufgaben)\n\
+                 - **Relevanter Kontext** (letzter Serien-Termin & passender Arbeitskontext)\n\
+                 - **Fokus / Fragen** (1–2 kurze Leitfragen)\n\
+                 Erfinde NIEMALS Fakten, Zusagen oder Kennzahlen, die nicht im Dossier stehen."
+            };
+            let dossier_text = format_meeting_prep_prompt_dossier(&dossier);
+            let outcome = providers::stream_completion_with_image(
+                &self.http,
+                &ai_settings,
+                storage.secrets(),
+                sys_prompt,
+                &dossier_text,
+                None,
+                None,
+            )
+            .await;
+            match outcome.result {
+                Some((reply, _)) if reply.trim().len() >= 24 => reply.trim().to_string(),
+                _ => det_brief,
+            }
+        } else {
+            det_brief
+        };
+
+        let _ = storage.update_meeting_prep_brief(meeting_id, &brief)?;
+        Ok(brief)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MeetingPrepContext {
+    pub meeting: Meeting,
+    pub sanitized_description: Option<String>,
+    pub folder_names: Vec<String>,
+    pub matched_persons: Vec<Person>,
+    pub previous_series_meetings: Vec<Meeting>,
+    pub open_action_items: Vec<(String, ActionItem)>,
+    pub open_context_tasks: Vec<ContextTask>,
+    pub related_memory_hits: Vec<MemorySearchHit>,
+    pub recent_episodes: Vec<ContextEpisode>,
+}
+
+/// Strips HTML markup and Teams/Zoom/Meet dial-in boilerplate from a calendar invite description.
+pub fn sanitize_calendar_description(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    // 1. Convert common block/break HTML tags into newlines before stripping remaining tags.
+    let mut pre = String::with_capacity(raw.len());
+    let lower_raw = raw.to_ascii_lowercase();
+    let bytes = raw.as_bytes();
+    let lbytes = lower_raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = raw[i..].find('>') {
+                let tag = &lower_raw[i..i + rel_end + 1];
+                if tag.starts_with("<br")
+                    || tag.starts_with("</p")
+                    || tag.starts_with("<p")
+                    || tag.starts_with("</div")
+                    || tag.starts_with("</li")
+                    || tag.starts_with("<li")
+                    || tag.starts_with("</tr")
+                {
+                    if !pre.ends_with('\n') {
+                        pre.push('\n');
+                    }
+                    if tag.starts_with("<li") {
+                        pre.push_str("- ");
+                    }
+                }
+                i += rel_end + 1;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        pre.push(ch);
+        i += clen;
+        let _ = lbytes;
+    }
+
+    let decoded = pre
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+
+    // 2. Drop dial-in / video conferencing boilerplate dividers & long tracking URLs.
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    for line in decoded.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = collapsed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_lowercase();
+        let is_divider = (trimmed.len() >= 10
+            && trimmed.chars().all(|c| c == '_' || c == '-' || c == '='))
+            || trimmed.contains("-::~:~::");
+        let is_boilerplate_cut = is_divider
+            || low.contains("microsoft teams need help")
+            || low.contains("microsoft teams-besprechung")
+            || low.contains("join microsoft teams")
+            || low.contains("join the meeting now")
+            || low.contains("jetzt an der besprechung teilnehmen")
+            || low.contains("learn more about teams")
+            || low.contains("dial in by phone")
+            || low.contains("telefonisch einwählen")
+            || low.contains("join zoom meeting")
+            || low.starts_with("meeting id:")
+            || low.starts_with("besprechungs-id:")
+            || low.starts_with("passcode:")
+            || low.starts_with("kennwort:")
+            || low.starts_with("one tap mobile");
+        if is_boilerplate_cut {
+            break;
+        }
+        // Filter standalone long video/tracking URL lines
+        let filtered_tokens: Vec<&str> = trimmed
+            .split_whitespace()
+            .filter(|tok| {
+                let tl = tok.to_lowercase();
+                !((tl.starts_with("http://") || tl.starts_with("https://")) && tok.len() > 90)
+            })
+            .collect();
+        let final_line = filtered_tokens.join(" ").trim().to_string();
+        if !final_line.is_empty() {
+            cleaned_lines.push(final_line);
+        }
+    }
+
+    let joined = cleaned_lines.join("\n");
+    if joined.chars().count() > 900 {
+        let truncated: String = joined.chars().take(897).collect();
+        format!("{}...", truncated.trim_end())
+    } else {
+        joined
+    }
+}
+
+pub fn build_meeting_prep_dossier(
+    storage: &StorageEngine,
+    meeting_id: &str,
+) -> Result<Option<MeetingPrepContext>> {
+    let Some(meeting) = storage.get_meeting_by_id(meeting_id)? else {
+        return Ok(None);
+    };
+
+    let sanitized_description = meeting
+        .calendar_description
+        .as_deref()
+        .map(sanitize_calendar_description)
+        .filter(|s| !s.is_empty());
+
+    let all_folders = storage.list_meeting_folders()?;
+    let mut matched_folder_ids = meeting.folder_ids.clone();
+    let mut folder_names: Vec<String> = Vec::new();
+    for f in &all_folders {
+        let linked = meeting.folder_ids.iter().any(|id| id == &f.id);
+        let auto_match = meeting
+            .series_key
+            .as_deref()
+            .map(|sk| {
+                !sk.trim().is_empty()
+                    && f.auto_series_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(sk))
+            })
+            .unwrap_or(false);
+        if linked || auto_match {
+            if !matched_folder_ids.iter().any(|id| id == &f.id) {
+                matched_folder_ids.push(f.id.clone());
+            }
+            if !folder_names.iter().any(|n| n == &f.name) {
+                folder_names.push(f.name.clone());
+            }
+        }
+    }
+
+    let all_persons = storage.list_persons()?;
+    let mut matched_persons: Vec<Person> = Vec::new();
+    for part in meeting.participants.iter().filter(|p| !p.is_self) {
+        let matched = part
+            .person_id
+            .as_deref()
+            .and_then(|pid| all_persons.iter().find(|p| p.id == pid))
+            .or_else(|| {
+                part.email.as_deref().and_then(|e| {
+                    all_persons.iter().find(|p| {
+                        p.email
+                            .as_deref()
+                            .map(|pe| pe.eq_ignore_ascii_case(e))
+                            .unwrap_or(false)
+                    })
+                })
+            })
+            .or_else(|| {
+                all_persons
+                    .iter()
+                    .find(|p| p.full_name.eq_ignore_ascii_case(&part.display_name))
+            });
+        if let Some(person) = matched {
+            if !matched_persons.iter().any(|mp| mp.id == person.id) {
+                matched_persons.push(person.clone());
+            }
+        }
+    }
+
+    let all_meetings = storage.list_meetings()?;
+    let mut previous_series_meetings: Vec<Meeting> = Vec::new();
+    for m in &all_meetings {
+        if m.id == meeting.id || m.status == MeetingStatus::Scheduled {
+            continue;
+        }
+        let has_content = !m.executive_summary.trim().is_empty()
+            || !m.enhanced_markdown.trim().is_empty()
+            || !m.action_items.is_empty()
+            || m.transcript_count > 0;
+        if !has_content {
+            continue;
+        }
+        let series_match = meeting
+            .series_key
+            .as_deref()
+            .zip(m.series_key.as_deref())
+            .map(|(a, b)| !a.trim().is_empty() && a.eq_ignore_ascii_case(b))
+            .unwrap_or(false);
+        let folder_overlap = !matched_folder_ids.is_empty()
+            && m.folder_ids
+                .iter()
+                .any(|fid| matched_folder_ids.iter().any(|mf| mf == fid));
+        let participant_overlap = meeting.participants.iter().filter(|p| !p.is_self).any(|p| {
+            m.participants.iter().filter(|mp| !mp.is_self).any(|mp| {
+                p.person_id
+                    .as_deref()
+                    .zip(mp.person_id.as_deref())
+                    .map(|(a, b)| a == b)
+                    .unwrap_or(false)
+                    || p.email
+                        .as_deref()
+                        .zip(mp.email.as_deref())
+                        .map(|(a, b)| a.eq_ignore_ascii_case(b))
+                        .unwrap_or(false)
+                    || (p.display_name.trim().len() >= 3
+                        && p.display_name.eq_ignore_ascii_case(&mp.display_name))
+            })
+        });
+        if series_match || folder_overlap || participant_overlap {
+            previous_series_meetings.push(m.clone());
+        }
+    }
+
+    let mut open_action_items: Vec<(String, ActionItem)> = Vec::new();
+    for m in previous_series_meetings.iter().take(5) {
+        for act in &m.action_items {
+            if !act.completed {
+                open_action_items.push((m.title.clone(), act.clone()));
+                if open_action_items.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        if open_action_items.len() >= 6 {
+            break;
+        }
+    }
+    previous_series_meetings.truncate(3);
+
+    // Match open context tasks against title keywords, folders, project tag, or attendee names.
+    let mut match_tokens: Vec<String> = Vec::new();
+    for raw in meeting.title.split(|c: char| !c.is_alphanumeric()).chain(
+        folder_names
+            .iter()
+            .flat_map(|f| f.split(|c: char| !c.is_alphanumeric())),
+    ) {
+        let low = raw.trim().to_lowercase();
+        if low.len() >= 4
+            && !matches!(
+                low.as_str(),
+                "meeting" | "sync" | "call" | "check" | "weekly" | "daily" | "with" | "termin"
+            )
+            && !match_tokens.contains(&low)
+        {
+            match_tokens.push(low);
+        }
+    }
+    for p in &matched_persons {
+        for part in p.full_name.split_whitespace() {
+            let low = part.to_lowercase();
+            if low.len() >= 3 && !match_tokens.contains(&low) {
+                match_tokens.push(low);
+            }
+        }
+    }
+    if let Some(ref ptag) = meeting.project_tag {
+        let low = ptag.trim().to_lowercase();
+        if low.len() >= 2 && !match_tokens.contains(&low) {
+            match_tokens.push(low);
+        }
+    }
+
+    let open_context_tasks: Vec<ContextTask> = storage
+        .list_context_tasks(None, 40)?
+        .into_iter()
+        .filter(|t| matches!(t.status.as_str(), "accepted" | "suggested"))
+        .filter(|t| {
+            let haystack = format!(
+                "{} {} {} {}",
+                t.task,
+                t.requester.as_deref().unwrap_or(""),
+                t.project_tag.as_deref().unwrap_or(""),
+                t.evidence_quote
+            )
+            .to_lowercase();
+            match_tokens.iter().any(|tok| haystack.contains(tok))
+        })
+        .take(5)
+        .collect();
+
+    let mut query_parts: Vec<String> = vec![meeting.title.clone()];
+    query_parts.extend(folder_names.iter().cloned());
+    if let Some(ref ptag) = meeting.project_tag {
+        query_parts.push(ptag.clone());
+    }
+    for p in meeting.participants.iter().filter(|p| !p.is_self).take(4) {
+        query_parts.push(p.display_name.clone());
+    }
+    if let Some(ref desc) = sanitized_description {
+        let head: String = desc.chars().take(160).collect();
+        query_parts.push(head);
+    }
+    let search_query = query_parts.join(" ");
+    let self_doc_id = format!("meeting:{}", meeting.id);
+    let related_memory_hits: Vec<MemorySearchHit> = if search_query.trim().is_empty() {
+        Vec::new()
+    } else {
+        storage
+            .search_hybrid(&search_query, 6, None, None, Some(30))?
+            .into_iter()
+            .filter(|hit| hit.id != self_doc_id && !hit.snippet.trim().is_empty())
+            .take(4)
+            .collect()
+    };
+
+    let recent_episodes = storage.list_context_episodes(3)?;
+
+    Ok(Some(MeetingPrepContext {
+        meeting,
+        sanitized_description,
+        folder_names,
+        matched_persons,
+        previous_series_meetings,
+        open_action_items,
+        open_context_tasks,
+        related_memory_hits,
+        recent_episodes,
+    }))
+}
+
+pub fn build_deterministic_meeting_prep_brief(ctx: &MeetingPrepContext, lang: &str) -> String {
+    let is_en = lang.trim().eq_ignore_ascii_case("en");
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(if is_en {
+        "**Meeting Prep**".to_string()
+    } else {
+        "**Meeting-Vorbereitung**".to_string()
+    });
+
+    if !ctx.folder_names.is_empty() || ctx.meeting.project_tag.is_some() {
+        let mut scope_parts = ctx.folder_names.clone();
+        if let Some(ref pt) = ctx.meeting.project_tag {
+            if !scope_parts.iter().any(|s| s.eq_ignore_ascii_case(pt)) {
+                scope_parts.push(pt.clone());
+            }
+        }
+        if !scope_parts.is_empty() {
+            lines.push(format!(
+                "- **{}:** {}",
+                if is_en {
+                    "Context / Folders"
+                } else {
+                    "Bereich / Ordner"
+                },
+                scope_parts.join(" · ")
+            ));
+        }
+    }
+
+    if let Some(ref desc) = ctx.sanitized_description {
+        let preview = desc
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !preview.is_empty() {
+            lines.push(format!(
+                "- **{}:** {}",
+                if is_en {
+                    "Agenda"
+                } else {
+                    "Agenda / Einladung"
+                },
+                preview
+            ));
+        }
+    }
+
+    for person in ctx.matched_persons.iter().take(4) {
+        if !person.open_commitments.is_empty() {
+            lines.push(format!(
+                "- **{} {}:** {}",
+                if is_en { "Open with" } else { "Offen mit" },
+                person.full_name,
+                person.open_commitments.join(" · ")
+            ));
+        } else if !person.role_notes.trim().is_empty() {
+            let role_snip: String = person.role_notes.trim().chars().take(110).collect();
+            lines.push(format!(
+                "- **{} {}:** {}",
+                if is_en { "Attendee" } else { "Teilnehmer" },
+                person.full_name,
+                role_snip
+            ));
+        }
+    }
+
+    for prev in ctx.previous_series_meetings.iter().take(2) {
+        let summary_src = if !prev.executive_summary.trim().is_empty() {
+            prev.executive_summary.trim()
+        } else {
+            prev.enhanced_markdown.trim()
+        };
+        let snip: String = summary_src
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(150)
+            .collect();
+        if !snip.is_empty() {
+            lines.push(format!(
+                "- **{} ({}):** {}",
+                if is_en { "Previous" } else { "Letzter Termin" },
+                prev.title,
+                snip
+            ));
+        }
+    }
+
+    for (src_title, act) in ctx.open_action_items.iter().take(4) {
+        lines.push(format!(
+            "- **{} ({}):** {}: {}",
+            if is_en { "Open Task" } else { "Offenes To-Do" },
+            src_title,
+            act.owner,
+            act.task
+        ));
+    }
+
+    for ct in ctx.open_context_tasks.iter().take(3) {
+        lines.push(format!(
+            "- **{}:** {}",
+            if is_en {
+                "Related Context Task"
+            } else {
+                "Verknüpfte Aufgabe"
+            },
+            ct.task
+        ));
+    }
+
+    let mut mem_added = 0usize;
+    for hit in &ctx.related_memory_hits {
+        if mem_added >= 2 {
+            break;
+        }
+        let already_in_prev = ctx
+            .previous_series_meetings
+            .iter()
+            .any(|pm| format!("meeting:{}", pm.id) == hit.id);
+        if already_in_prev {
+            continue;
+        }
+        let snip: String = hit.snippet.trim().chars().take(130).collect();
+        if !snip.is_empty() {
+            lines.push(format!(
+                "- **{} ({}):** {}",
+                if is_en { "Memory" } else { "Kontext" },
+                hit.title,
+                snip
+            ));
+            mem_added += 1;
+        }
+    }
+
+    if lines.len() == 1 {
+        if let Some(ep) = ctx.recent_episodes.first() {
+            lines.push(format!(
+                "- **{}:** *{}* ({})",
+                if is_en {
+                    "Recent Work Context"
+                } else {
+                    "Jüngster Arbeitskontext"
+                },
+                ep.title,
+                ep.primary_apps.join(", ")
+            ));
+        } else {
+            lines.push(if is_en {
+                "- No additional calendar notes or related workspace context yet.".to_string()
+            } else {
+                "- Noch keine weiteren Kalender- oder Kontext-Details vorhanden.".to_string()
+            });
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn format_meeting_prep_prompt_dossier(ctx: &MeetingPrepContext) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!(
+        "Meeting-Titel: {}\nStart: {}\nApp: {}",
+        ctx.meeting.title,
+        ctx.meeting.started_at.format("%Y-%m-%d %H:%M UTC"),
+        ctx.meeting.detected_app
+    ));
+    if let Some(ref pt) = ctx.meeting.project_tag {
+        parts.push(format!("Projekt: {pt}"));
+    }
+    if !ctx.folder_names.is_empty() {
+        parts.push(format!("Ordner: {}", ctx.folder_names.join(", ")));
+    }
+    if let Some(ref desc) = ctx.sanitized_description {
+        parts.push(format!("Kalenderbeschreibung:\n{desc}"));
+    }
+    if !ctx.matched_persons.is_empty() {
+        let mut p_lines = Vec::new();
+        for p in &ctx.matched_persons {
+            p_lines.push(format!(
+                "- {} ({}) | Rolle: {} | Offene Zusagen: {}",
+                p.full_name,
+                p.company.as_deref().unwrap_or("-"),
+                p.role_notes,
+                if p.open_commitments.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.open_commitments.join("; ")
+                }
+            ));
+        }
+        parts.push(format!("Teilnehmer-Dossiers:\n{}", p_lines.join("\n")));
+    }
+    if !ctx.previous_series_meetings.is_empty() {
+        let mut prev_lines = Vec::new();
+        for m in &ctx.previous_series_meetings {
+            let sum: String = m.executive_summary.chars().take(280).collect();
+            prev_lines.push(format!(
+                "- {} ({}): {}",
+                m.title,
+                m.started_at.format("%Y-%m-%d"),
+                sum
+            ));
+        }
+        parts.push(format!("Frühere Termine:\n{}", prev_lines.join("\n")));
+    }
+    if !ctx.open_action_items.is_empty() {
+        let acts: Vec<String> = ctx
+            .open_action_items
+            .iter()
+            .map(|(t, a)| format!("- [{t}] {}: {}", a.owner, a.task))
+            .collect();
+        parts.push(format!("Offene Action Items:\n{}", acts.join("\n")));
+    }
+    if !ctx.open_context_tasks.is_empty() {
+        let cts: Vec<String> = ctx
+            .open_context_tasks
+            .iter()
+            .map(|t| format!("- {}: {} (Quelle: {})", t.owner, t.task, t.source_app))
+            .collect();
+        parts.push(format!("Verknüpfte Kontext-Aufgaben:\n{}", cts.join("\n")));
+    }
+    if !ctx.related_memory_hits.is_empty() {
+        let hits: Vec<String> = ctx
+            .related_memory_hits
+            .iter()
+            .map(|h| {
+                format!(
+                    "- [{}] {}: {}",
+                    h.source_kind,
+                    h.title,
+                    h.snippet.chars().take(180).collect::<String>()
+                )
+            })
+            .collect();
+        parts.push(format!("Verwandter Arbeitskontext:\n{}", hits.join("\n")));
+    }
+    parts.join("\n\n")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2676,6 +3339,7 @@ mod tests {
             series_key: None,
             folder_ids: vec![],
             prep_brief: None,
+            calendar_description: None,
             raw_user_notes: String::new(),
             executive_summary: String::new(),
             enhanced_markdown: String::new(),
@@ -3076,5 +3740,180 @@ mod tests {
             false,
         )
         .is_none());
+    }
+
+    #[test]
+    fn sanitize_calendar_description_strips_html_and_teams_dial_in_boilerplate() {
+        let raw = r#"<p>Agenda:<br/>1. Q1 Enterprise Pricing &amp; SLA</p>
+        <p>2. Offen: Feedback zu MCP-Budget</p>
+        <div>________________________________________________________________________________</div>
+        <div>Microsoft Teams Need help?</div>
+        <div><a href="https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc">Join the meeting now</a></div>
+        <div>Meeting ID: 382 119 440 210</div>
+        <div>Passcode: xy99Zk</div>"#;
+
+        let clean = sanitize_calendar_description(raw);
+        assert!(clean.contains("Agenda:"));
+        assert!(clean.contains("Q1 Enterprise Pricing & SLA"));
+        assert!(clean.contains("Offen: Feedback zu MCP-Budget"));
+        assert!(!clean.contains("Microsoft Teams Need help"));
+        assert!(!clean.contains("382 119 440 210"));
+        assert!(!clean.contains("<p>"));
+    }
+
+    #[test]
+    fn build_meeting_prep_dossier_combines_calendar_persons_series_tasks_and_memory() {
+        let store = StorageEngine::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let person = Person {
+            id: "per_clara_prep".into(),
+            full_name: "Clara Novak".into(),
+            email: Some("clara@velox.ai".into()),
+            company: Some("Velox AI".into()),
+            role_notes: "VP Engineering".into(),
+            voiceprint_model: VOICEPRINT_MODEL_DSP.into(),
+            voiceprint_samples: 0,
+            voiceprint_confidence: 0.0,
+            meeting_count: 1,
+            open_commitments: vec!["API-Token-Budget bis Donnerstag freigeben".into()],
+            last_seen_at: Some(now - chrono::Duration::days(3)),
+        };
+        store.upsert_person(&person).unwrap();
+
+        let folder = MeetingFolder {
+            id: "fld_velox".into(),
+            name: "Velox Partnerschaft".into(),
+            color: "#2F6B53".into(),
+            description: "Kunden-Syncs".into(),
+            auto_series_keys: vec!["velox weekly".into()],
+            created_at: now - chrono::Duration::days(10),
+            meeting_count: 1,
+        };
+        store.upsert_meeting_folder(&folder).unwrap();
+
+        let prev_mtg = Meeting {
+            id: "mtg_velox_prev".into(),
+            title: "Velox Weekly #11".into(),
+            calendar_event_id: Some("cal_velox_11".into()),
+            detected_app: "Zoom".into(),
+            project_tag: Some("Velox".into()),
+            started_at: now - chrono::Duration::days(7),
+            ended_at: Some(now - chrono::Duration::days(7) + chrono::Duration::minutes(30)),
+            status: MeetingStatus::Completed,
+            template_id: "general".into(),
+            prep_brief: None,
+            calendar_description: None,
+            raw_user_notes: String::new(),
+            executive_summary: "Pilotphase mit 12 Entwicklern gestartet; Latenz unter 10ms.".into(),
+            enhanced_markdown: String::new(),
+            action_items: vec![ActionItem {
+                id: "act_v1".into(),
+                owner: "Clara Novak".into(),
+                task: "Test-Feedback zum Cursor MCP-Plugin schicken".into(),
+                due_hint: Some("Freitag".into()),
+                completed: false,
+            }],
+            participants: vec![MeetingParticipant {
+                speaker_label: "SPK_1".into(),
+                display_name: "Clara Novak".into(),
+                person_id: Some("per_clara_prep".into()),
+                email: Some("clara@velox.ai".into()),
+                is_self: false,
+                identification_source: IdentificationSource::CalendarPrior,
+                confidence: 0.95,
+                talk_time_ms: 10_000,
+            }],
+            transcript_count: 4,
+            screenshare_count: 0,
+            folder_ids: vec!["fld_velox".into()],
+            series_key: Some("velox weekly".into()),
+            duration_ms: Some(1_800_000),
+        };
+        store.save_meeting(&prev_mtg).unwrap();
+
+        // Ambient memory note referencing Velox
+        store
+            .index_memory_document(
+                "snapshot:velox_doc",
+                "snapshot",
+                "Velox Pricing Notiz",
+                "Enterprise-Angebot über 40 Seats wurde vorbereitet",
+                "Enterprise-Angebot über 40 Seats wurde vorbereitet",
+                now - chrono::Duration::hours(5),
+                Some("Velox"),
+                &serde_json::json!({}),
+            )
+            .unwrap();
+
+        let (_, sched_id) = store
+            .upsert_calendar_event_meeting_with_description(
+                "cal_velox_12",
+                "Velox Weekly",
+                now + chrono::Duration::minutes(45),
+                Some(now + chrono::Duration::minutes(75)),
+                "Zoom (Kalender)",
+                &[("Clara Novak".into(), "clara@velox.ai".into())],
+                Some("Agenda:<br/>1. 40 Seats Angebot finalisieren\n________________________________________\nMicrosoft Teams Need help?\nMeeting ID: 123 456"),
+            )
+            .unwrap();
+
+        let ct = ContextTask {
+            id: "ct_velox_1".into(),
+            task: "Angebot über 40 Seats an Clara senden".into(),
+            owner: "Ich".into(),
+            requester: Some("Clara Novak".into()),
+            due_hint: Some("heute".into()),
+            project_tag: Some("Velox".into()),
+            status: "suggested".into(),
+            confidence: 0.93,
+            direction: "direct_request_to_me".into(),
+            extraction_mode: "hybrid_llm".into(),
+            rationale: "Direkte Anfrage".into(),
+            evidence_quote: "Angebot über 40 Seats".into(),
+            source_kind: "email".into(),
+            source_app: "Outlook (PWA)".into(),
+            source_window_title: "Re: Velox".into(),
+            source_url: None,
+            source_snapshot_id: None,
+            source_episode_id: None,
+            fingerprint_hash: "fp_velox_40".into(),
+            notified_at: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+        store.upsert_context_task(&ct, &vec![0.1; 256]).unwrap();
+
+        let dossier = build_meeting_prep_dossier(&store, &sched_id)
+            .unwrap()
+            .expect("scheduled meeting dossier present");
+
+        assert!(dossier
+            .sanitized_description
+            .as_deref()
+            .unwrap()
+            .contains("40 Seats Angebot"));
+        assert!(!dossier
+            .sanitized_description
+            .as_deref()
+            .unwrap()
+            .contains("123 456"));
+        assert_eq!(
+            dossier.folder_names,
+            vec!["Velox Partnerschaft".to_string()]
+        );
+        assert_eq!(dossier.matched_persons.len(), 1);
+        assert_eq!(dossier.previous_series_meetings.len(), 1);
+        assert_eq!(dossier.open_action_items.len(), 1);
+        assert_eq!(dossier.open_context_tasks.len(), 1);
+        assert!(!dossier.related_memory_hits.is_empty());
+
+        let brief = build_deterministic_meeting_prep_brief(&dossier, "de");
+        assert!(brief.contains("Velox Partnerschaft"));
+        assert!(brief.contains("40 Seats Angebot finalisieren"));
+        assert!(brief.contains("API-Token-Budget bis Donnerstag freigeben"));
+        assert!(brief.contains("Test-Feedback zum Cursor MCP-Plugin schicken"));
+        assert!(brief.contains("Angebot über 40 Seats an Clara senden"));
     }
 }

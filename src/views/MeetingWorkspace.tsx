@@ -28,6 +28,7 @@ import {
   Maximize2,
   Minimize2,
   RotateCcw,
+  RefreshCw,
   Upload,
   Merge,
   Camera,
@@ -86,6 +87,7 @@ interface MeetingWorkspaceProps {
   onSaveEnhancedNotes: (meetingId: string, enhancedMarkdown: string) => Promise<void>;
   onRestoreNoteRevision: (meetingId: string, revisionId: string) => Promise<void>;
   onEnhanceMeeting: (meetingId: string) => Promise<void>;
+  onRefreshMeetingPrep?: (meetingId: string) => Promise<void>;
   onSetMeetingTemplate: (meetingId: string, templateId: string, regenerate: boolean) => Promise<void>;
   onSaveTemplate: (tpl: MeetingTemplateDraft) => Promise<void>;
   onDeleteTemplate: (id: string) => Promise<void>;
@@ -309,6 +311,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onSaveEnhancedNotes,
   onRestoreNoteRevision,
   onEnhanceMeeting,
+  onRefreshMeetingPrep,
   onSetMeetingTemplate,
   onSaveTemplate,
   onDeleteTemplate,
@@ -351,6 +354,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [draftTitle, setDraftTitle] = useState('');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [enhancedSaveState, setEnhancedSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [refreshingPrep, setRefreshingPrep] = useState(false);
   const [mergingSpeakerLabel, setMergingSpeakerLabel] = useState<string | null>(null);
   const [undoingMergeId, setUndoingMergeId] = useState<string | null>(null);
   const [capturingScreen, setCapturingScreen] = useState(false);
@@ -2122,19 +2126,75 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       }
                     />
                   ) : (
-                    <div className="granola-enhanced-sheet">
-                      <FormattedMarkdown
-                        text={
-                          previewRevision?.enhanced_markdown ||
-                          current.enhanced_markdown ||
-                          current.prep_brief ||
-                          (lang === 'de'
-                            ? 'Noch keine KI-Notizen generiert. Klicke oben auf **Beenden** oder **Mit KI verdichten**.'
-                            : 'No AI notes generated yet. Click **Finish** or **Enhance with AI** above.')
-                        }
-                        transcript={selectedDetail.transcript}
-                        onJumpToTranscript={handleJumpToTranscript}
-                      />
+                    <div>
+                      {(current.status === 'scheduled' || !current.enhanced_markdown.trim()) &&
+                        (current.prep_brief || current.calendar_description) && (
+                          <div
+                            id="meeting-prep-header"
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              marginBottom: 8,
+                              paddingBottom: 6,
+                              borderBottom: '1px solid var(--border-subtle)',
+                            }}
+                          >
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                fontSize: 12,
+                                fontWeight: 600,
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              <Sparkles size={13} style={{ color: 'var(--accent-ochre)' }} />
+                              {lang === 'de' ? 'Meeting-Vorbereitung' : 'Meeting Prep'}
+                            </span>
+                            {onRefreshMeetingPrep && (
+                              <button
+                                type="button"
+                                id="refresh-meeting-prep-btn"
+                                className="mini-btn"
+                                disabled={refreshingPrep || busy}
+                                onClick={async () => {
+                                  setRefreshingPrep(true);
+                                  try {
+                                    await onRefreshMeetingPrep(current.id);
+                                  } finally {
+                                    setRefreshingPrep(false);
+                                  }
+                                }}
+                              >
+                                <RefreshCw size={11} />
+                                {refreshingPrep
+                                  ? lang === 'de'
+                                    ? 'Aktualisiere…'
+                                    : 'Refreshing…'
+                                  : lang === 'de'
+                                    ? 'Aktualisieren'
+                                    : 'Refresh'}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      <div className="granola-enhanced-sheet">
+                        <FormattedMarkdown
+                          text={
+                            previewRevision?.enhanced_markdown ||
+                            current.enhanced_markdown ||
+                            current.prep_brief ||
+                            (lang === 'de'
+                              ? 'Noch keine KI-Notizen generiert. Klicke oben auf **Beenden** oder **Mit KI verdichten**.'
+                              : 'No AI notes generated yet. Click **Finish** or **Enhance with AI** above.')
+                          }
+                          transcript={selectedDetail.transcript}
+                          onJumpToTranscript={handleJumpToTranscript}
+                        />
+                      </div>
                     </div>
                   )}
 
