@@ -1,0 +1,124 @@
+# AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
+
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.8`**).
+
+---
+
+## 1. Projekt-Überblick & Produktprinzipien
+
+- **Ziel:** Local-first **macOS-Desktop-App** (Apple Silicon M1–M5, macOS 13+) auf Basis von **Tauri v2**, **Rust**, **nativem Swift** (`backtext-macos-sensor`) und **React 18 + TypeScript + Vite**. Verbindet bot-freie Meeting-Notizen (Granola-inspiriert) mit kontinuierlichem Desktop-Arbeitsgedächtnis, systemweitem Voice Typing und lokalem MCP-Server.
+- **Sprache & Design:** UI ist zweisprachig (**Deutsch** Standard, Englisch unterstützt via `src/lib/i18n.ts`). Farb-/Oberflächensystem nutzt Warm Linen (Hell) & Graphite Slate (Dunkel) in `src/styles/tokens.css` (keine Violett-/Neon-Töne).
+- **Security & Privacy First:** Fail-closed-Design bei Privacy Shield, SQLCipher-Datenbankverschlüsselung (`AES-256`), lokalem Secret-/PII-Scrubber, Bearer-Token-Auth für den lokalen HTTP-Server sowie strikter Isolation lokaler Abo-CLIs.
+
+---
+
+## 2. Repository-Struktur & Architektur
+
+### Rust Workspace (`Cargo.toml`)
+| Crate / Pfad | Verantwortung |
+|---|---|
+| `crates/backtext-core` | Gemeinsame Domain-Modelle (`models.rs`), Realtime-Events (`events.rs`), Personalisierung & Vektor-Helfer |
+| `crates/backtext-storage` | SQLCipher-Persistenz, Schema-Migrationen (`migrations.rs`, aktuell `LATEST_SCHEMA_VERSION = 3`), FTS5 + Embedding-Suche (`search.rs`), `context_tasks.rs`, AES-GCM Secret-Vault (`secrets.rs`), Granola-Importer (`granola_import.rs`) |
+| `crates/backtext-context` | 3-Stufen-Kontextfilter (`lib.rs`: Privacy Gate → Scrubber → dHash-Dedup) & 3-Stufen-Pipeline für Kontext-Aufgaben (`tasks.rs`) |
+| `crates/backtext-platform` | OS-Abstraktionen (`traits.rs`), macOS Sensor-Bridge (`macos.rs`: `dictation-daemon` / `record-dictation` / Audio / AX / Screenshots), Kalender (`ics.rs`) |
+| `crates/backtext-meeting` | Bot-freier Meeting-Detektor (`lib.rs`, `meeting_end_and_calendar_tests.rs`), Pure-Rust Echo-DSP (`audio_dsp.rs`), WeSpeaker/CoreML-Voiceprints (`neural_embeddings.rs`) & Diarization (`diarizer.rs`) |
+| `crates/backtext-ai` | Multi-Provider LLM-Router (`lib.rs`), SSE-Streaming & isolierte Abo-CLIs (`providers.rs`), STT-Integration (`stt.rs`) & dynamischer Remote-/GGUF-Katalog (`stt_catalog.rs`, Fallback `stt-models.json`) |
+| `crates/backtext-mcp` | MCP-Server (`stdio` via Binary `backtext-mcp` & HTTP-Adapter) mit 14 Tools, Governance (`McpGovernancePolicy`) & Audit-Log |
+| `src-tauri` | Desktop-Orchestrierung (`lib.rs`), `AppController` (`controller/{mod,dictation,recording,rpc}.rs`), Hintergrund-Daemon (`daemon_loop.rs`), lokaler HTTP/SSE-Server (`http_server.rs`), Privacy Shield Sync (`privacy_shield.rs`) & In-App-Updater (`updater.rs`) |
+
+### Nativ / macOS & Scripts
+- `macos-sensor/Sources/main.swift`: Native Swift-Single-File-Binary (`backtext-macos-sensor`) für `ScreenCaptureKit`-Dual-Audio, Apple Vision OCR, `AXUIElement`/AppleScript-Browser-URLs, `EventKit`-Kalender sowie globalen `CGEventTap`-Hotkey-Watcher (`Fn`, Links/Rechts-Modifier, `DoubleTap`, Chords, `Esc`-Cancel).
+- `scripts/build-sensor.sh` & `scripts/build-crispasr.sh`: Deterministische macOS-Build-Skripte für `backtext-macos-sensor` und die statisch gelinkte Metal-STT-Engine `crispasr` (gepinnter Commit-SHA + Verification).
+- `src-tauri/entitlements.plist` & `src-tauri/entitlements-sensor.plist`: Minimale Entitlements getrennt für Haupt-App und Sensor-Helper.
+
+### Frontend (`src/`)
+- `src/App.tsx`: Haupt-Shell (`MainApp`), Bootstrap-Refresh, `window=dictation` (`DictationHud`) & `window=hover` (`HoverModal`) Standalone-Routing.
+- `src/views/`: `TodayView.tsx`, `MeetingWorkspace.tsx`, `ContextTimelineView.tsx`, `PeopleAndProjectsView.tsx`, `RecipesStudioView.tsx`, `PersonalizationView.tsx`, `SettingsView.tsx`, `PrivacyShieldView.tsx`, `McpAndPrivacyView.tsx`.
+- `src/components/`: `AppSidebar.tsx`, `UnifiedCommandDock.tsx`, `DictationHud.tsx`, `RadialDictationHud.tsx`, `VoiceTypingWebPill.tsx`, `ShortcutTriggerPicker.tsx`, `RichNotepad.tsx`, `ChatModelSwitcher.tsx`, `RecipeChatBar.tsx`, `SetupGuide.tsx`, u. a.
+- `src/hooks/useBacktextEventStream.ts`: Live EventBus-SSE/Tauri-Stream (`backtext://event`) & Notification-Deep-Links (`open_meeting`, `open_route`).
+- `src/lib/`: `rpcContract.ts` (typisierter RPC-Vertrag), `ipc.ts`, `i18n.ts`, `todayActions.ts`, `emailParser.ts`, `peopleMatching.ts`, `mediaSafety.ts`.
+- `src/styles/`: `tokens.css`, `app.css`.
+
+---
+
+## 3. Build-, Lint- & Test-Befehle
+
+### Lokal auf Linux & macOS (vor jedem Commit / PR ausführen)
+```bash
+# Rust: Format, strenges Clippy und komplette Workspace-Testsuite
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Frontend (CI nutzt pnpm; lokal funktioniert npm run ... oder pnpm run ...)
+npm run lint          # eslint src --max-warnings 0
+npm test              # vitest run (inkl. rpc_contract.test.ts)
+npm run build         # tsc --noEmit && vite build
+
+# Hygiene
+git diff --check
+```
+
+### Nur auf macOS (Apple Silicon)
+```bash
+bash scripts/build-sensor.sh      # erfordert swiftc + Xcode macOS SDK
+bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
+```
+> **Hinweis für Linux-Agents:** `swiftc` existiert unter Linux nicht; Änderungen in `macos-sensor/Sources/main.swift` müssen dort besonders sorgfältig geprüft und beim PR im Job `Build Apple Silicon · PR Verify` verifiziert werden.
+
+---
+
+## 4. Harte Invarianten & bekannte Fallstricke
+
+1. **Typed RPC Contract Parity (`src/__tests__/rpc_contract.test.ts`):**
+   - Jeder RPC-Befehl in `src-tauri/src/controller/rpc.rs` unter `match cmd {` **muss exakt 1:1** in `src/lib/rpcContract.ts` (`export interface RpcContract {`) deklariert sein.
+   - Der Parser-Test prüft exakte Einrückung: **12 Leerzeichen** vor `"cmd" =>` in `rpc.rs` und **2 Leerzeichen** vor `cmd: {` in `rpcContract.ts`!
+   - Im Frontend außerhalb von `src/lib/ipc.ts` niemals `callRpc<...>(...)` mit expliziten Generics aufrufen.
+2. **Einheitliche Versionierung & `CHANGELOG.md`:**
+   - Die Version muss in `Cargo.toml` (`[workspace.package]`), `package.json` und `src-tauri/tauri.conf.json` identisch sein (danach `cargo check --workspace` zum Synchronisieren von `Cargo.lock`). Der CI-Job `prepare` bricht bei Abweichungen ab.
+   - Für jedes Release muss oben in `CHANGELOG.md` ein Abschnitt `## vX.Y.Z — Titel` stehen — der Workflow extrahiert daraus automatisch Titel & Release Notes.
+3. **macOS Swift-Fallstricke (`macos-sensor/Sources/main.swift`):**
+   - `NSWorkspace.screensDidUnlockNotification` existiert **nicht** in AppKit! Für Unlock-Events immer `NSWorkspace.sessionDidBecomeActiveNotification` + `DistributedNotificationCenter.default()` (`com.apple.screenIsUnlocked`) nutzen.
+   - Bei `.headInsertEventTap` liefert `CGEventSource.keyState(.combinedSessionState, kVKFunction)` beim Loslassen oft veraltete Werte: in `extractPhysMods` bei `flagsChanged` immer `rawFlags & maskSecondaryFn` autoritativ inkl. `trackedFnDown` verwenden und `eventKeyCode` vor `combinedSessionState` auswerten.
+   - `setDictationActive(false)` darf **niemals** `cancelActiveHold()` aufrufen (schluckt sonst Folge-Drücke); für explizites Abbrechen existiert `dictation_cancel`.
+4. **Diktat-Rennen & persistenter Audio-Worker:**
+   - `dictation_starting` / `pending_hold_release` (`src-tauri/src/controller/{mod,dictation}.rs`) synchronisieren ultraschnelles Drücken/Loslassen; `is_dictation_active_or_starting()` schützt das HUD vor verspäteten `!active`-Events.
+   - `crates/backtext-platform/src/macos.rs::start_dictation_capture` darf nicht unbegrenzt auf `dictation_worker` warten (`250 ms` Timeout → One-Shot `record-dictation`-Fallback).
+5. **Privacy Gate, Abo-CLI-Isolation & MCP:**
+   - Das Privacy Gate (`check_privacy_gate_with_shield`) läuft strikt **vor** Vision OCR und Persistenz (Fail-Closed).
+   - Lokale Abo-CLIs (`claude_cli`, `codex_cli`, `antigravity_cli` in `crates/backtext-ai/src/providers.rs`) laufen in einem isolierten `0700`-Temp-Verzeichnis mit deaktivierten User-Hooks, Projekt-Instructions und externen MCP-Servern sowie getrenntem Thinking-Effort (`llm_reasoning_effort` vs. `voice_typing_reasoning_effort`).
+   - Der lokale HTTP-Server (`127.0.0.1:39421` für MCP, `http_server.rs`) erfordert den Bearer-Token aus `~/.backtext-data/http.token`; `backtext-mcp` respektiert stets `McpGovernancePolicy` (`allow_live_context`, `max_history_days`, Blocklists).
+6. **SQLite-Migrationen & `context_tasks`:**
+   - Migrationen in `crates/backtext-storage/src/migrations.rs` müssen idempotent sein; neuere unbekannte Schema-Versionen schlagen fail-closed fehl.
+   - `purge_recent_context` verwirft unbestätigte `suggested`/`dismissed` Kontext-Aufgaben, **behält aber** vom User übernommene (`accepted`) Aufgaben.
+
+---
+
+## 5. CI-, Runner- & Release-Workflow (`.github/workflows/ci-and-macos-release.yml`)
+
+- **Branching:** Niemals direkt auf `main` pushen — immer über Feature-Branch → PR → CI-Prüfung → Squash-Merge (`gh pr merge <N> --squash --delete-branch`).
+- **Docs-only PRs:** Enthält ein PR ausschließlich `*.md`, `docs/**` oder `LICENSE`, setzt `prepare` automatisch `should_build_macos=false` und überspringt den macOS-Runner-Build.
+- **macOS Runner (`macos_runner`):** Standardmäßig `auto` (nutzt selbstgehostetes MacBook-Runner-Setup, falls online; sonst GitHub `macos-26`/`macos-15`).
+- **Release-Sicherheit (Fail-Closed):** Merges einer neuen Version auf `main` publizieren nur dann ein Release, wenn **Apple Developer ID Signatur (`SIGNING_MODE=developer_id`) + Apple-Notarisierung (`NOTARIZE_ENABLED=true`)** aktiv sind (`allow_unsigned_release` greift nur über expliziten manuellen `workflow_dispatch`). Tags werden mit `--target "$GITHUB_SHA"` exakt auf den gebauten Commit gesetzt; Assets erhalten Build-Provenance-Attestierung via `actions/attest-build-provenance`.
+
+---
+
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.8`)
+
+### Zuletzt in `v1.9.8` ausgeliefert
+- **Zuverlässigere Diktat-Shortcuts:** Fix über alle Tasten & Modi (`Fn`, Left/Right Modifier, Chords, `DoubleTap`, Key-Combos), 4s-`CGEventTap`-Watchdog, Sleep/Wake/Unlock-Reset, Auto-Restart-Supervisor, `pending_hold_release`-Race-Fix, `80 ms` Hold-Mindestdauer & `250 ms` Mic-Fallback.
+- **Hybride Kontext-Aufgaben:** SQLite-Migration v3 (`context_tasks`), Offline-Vorfilter + Hybrid-LLM/Offline-Fallback (30/Tag LLM-Budget) + wörtliches Zitat-Grounding (`evidence_quote`) + 14-Tage-Dismiss-Dedup, Background-Batching + Post-Diktat-Hook, störungsfreie macOS-Notifications (`today:context-tasks`), Vorschlags-Inbox in `TodayView`, Sidebar-Badge, Settings-Untertab *„Kontext-Aufgaben“* & MCP `list_action_items` (`include_suggested`).
+
+### Nächstes geparktes Großthema: **UI-Overhaul (UX-Vereinfachung)**
+Der User wünscht sich ein deutlich ruhigeres, intuitiveres UI: **weniger Text**, **einfachere Menüs**, **intuitivere Bedienelemente** und **sauberere Oberflächen**.
+Aktuelle Reibungspunkte im Bestand:
+- **Zu viele Menü-Ebenen:** `7` Haupttabs in `AppSidebar.tsx`, **`7` Settings-Kategorien mit insgesamt `16` Sub-Tabs** (`10` direkt in `SettingsView.tsx` [~192 KB], `3` in `PrivacyShieldView.tsx`, `3` in `McpAndPrivacyView.tsx`) sowie eine **Doppel-Sidebar** im aktiven Meeting-Workspace (`MeetingWorkspace.tsx` + `AppSidebar.tsx`).
+- **Hohe Textdichte & Box-in-Box-Chrome:** Viele Erklär-Absätze unter Schaltern/Karten statt kompakter `?`-Hinweise; teils inkonsistente Toggle-/Button-Stile.
+
+Dafür wurden 4 UX-Richtungen entworfen (warten noch auf Auswahl durch den User vor einer Umsetzung):
+1. **Calm Editorial** — `7 → 4` Menüs, offene Listen mit Haarlinien statt Box-in-Box, `?`-Tooltips, durchsuchbares Einspalten-Einstellungsblatt mit eingeklapptem „Erweitert“.
+2. **macOS Native Studio** — Transluzente Favoriten-Sidebar, kompakte macOS-Toolbar oben, echte iOS/macOS-Switches in Inset-Listen, Einstellungen als `⌘,`-Overlay-Sheet (4 Kategorien).
+3. **3-Hub Focus Flow** — Keine linke App-Sidebar mehr (löst Doppel-Sidebar), zentrierte 3-Tab-Kapsel oben (*Heute · Meetings · Einstellungen*), Settings mit **Einfach / Experte**-Toggle (Standard: 6 Kern-Schalter).
+4. **Command-First Workspace** — Schmale 56px Icon-Rail, zentrierte Smart-Leiste oben (`⌘K`, ersetzt unteres `UnifiedCommandDock`), optionaler Slide-In-Inspector rechts nur bei Bedarf.
+
+> **Wichtige Arbeitsregel:** Vor einer größeren UI-Umstellung zuerst beim User klären, welche der 4 Richtungen (oder Hybrid-Kombination, z. B. *Top-Kapsel + macOS-Switches*) umgesetzt werden soll. Beim Refactoring insbesondere `SettingsView.tsx` sauber in fokussierte Sub-Komponenten zerlegen und sicherstellen, dass bestehende Tests (`src/__tests__/*.test.tsx`) angepasst oder sauber weitergeführt werden.
