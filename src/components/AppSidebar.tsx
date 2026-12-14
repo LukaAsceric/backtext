@@ -28,6 +28,7 @@ interface AppSidebarProps {
     episodes: number;
     persons: number;
     recipesAndTemplates: number;
+    contextTaskSuggestions?: number;
   };
   updateVersion: string | null;
   onTitlebarMouseDown: (e: React.MouseEvent<HTMLElement>) => void;
@@ -186,6 +187,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
           <Calendar size={15} />
           <span className="nav-label-text">{t(lang, 'today')}</span>
         </span>
+        {(counts.contextTaskSuggestions ?? 0) > 0 && (
+          <span className="nav-badge nav-badge-accent">{counts.contextTaskSuggestions}</span>
+        )}
       </button>
 
       <button

@@ -2,6 +2,17 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.8 — Zuverlässigere Diktat-Shortcuts & Hybride Kontext-Aufgaben
+
+- **Zuverlässige Diktat-Shortcuts über alle Tasten & Modi (`Fn`, linke/rechte Modifier, Chords, DoubleTap, Key-Combos):**
+  - `extractPhysMods` in `backtext-macos-sensor` wertet `rawFlags & maskSecondaryFn` bei `flagsChanged` autoritativ inkl. `trackedFnDown` sowie `eventKeyCode` vor `combinedSessionState` aus; `ModifierTriggerSlot` verhindert Fehl-Kontamination durch fremde Tasten, vermeidet versehentliche Toggles bei `DoubleTap` im Hold-Modus, beendet Key-Combo-Holds sauber bei Modifier-Release, senkt die Hold-Schwelle (`80 ms`) und erweitert das Toggle-Tap-Fenster (`0.90s`).
+  - `ModifierHotkeyWatcher` schluckt keine Folge-Auslöser nach `dictation_active=0` mehr, unterstützt `dictation_cancel`, überwacht den `CGEventTap` alle 4 s per Watchdog (inkl. automatischem `upgrade_needed` nach Accessibility-Freigabe) und setzt hängende Tasten-Zustände nach Sleep/Wake/Unlock zurück.
+  - Rust-Supervisor (`sync_modifier_hotkey_watcher`) mit Auto-Restart, Start-/Release-Race-Synchronisation (`dictation_starting` / `pending_hold_release`), HUD-Active-Guard sowie `250 ms` Timeout-Fallback auf ein One-Shot `record-dictation`, falls der persistente Audio-Worker noch WAV-Daten finalisiert.
+- **Hybride Kontext-Aufgaben-Erkennung (High Confidence) & Smart-Benachrichtigungen:**
+  - Neue 3-Stufen-Precision-Pipeline in `backtext-context` / `backtext-ai`: lokaler Vorfilter (E-Mail-Quote-/Signatur-Stripping, ≥ 8 s Dwell bzw. Diktate, Rausch-/Erledigt-Filter) → Hybrid-LLM bzw. deterministischer Offline-Fallback (inkl. 30/Tag LLM-Budget) → wörtliches Zitat-Grounding (`evidence_quote`), Konfidenz-Kalibrierung (`≥ 88 %` bzw. `≥ 82 %`) und semantische Deduplizierung inkl. 14-Tage-Dismiss-Sperre.
+  - Persistenz via SQLite-Migration v3 (`context_tasks`), 3-Minuten-/3er-Batching im Hintergrund-Daemon sowie Post-Diktat-Hook.
+  - Störungsfreie macOS-Benachrichtigungen (mit 15-Minuten-Cooldown, automatischem Aufschub während laufender Meetings/Diktate und Deep-Link `today:context-tasks`), Vorschlags-Eingang & übernommene Aufgaben in der **Heute**-Ansicht, Sidebar-Zähler, Untertab **„Kontext-Aufgaben“** unter Einstellungen sowie Integration in das MCP-Tool `list_action_items` (`include_suggested`, geschützt durch `allow_live_context`).
+
 ## v1.9.7 — Diktat-Abbrechen (Split-Hub & Mini-×), Abo-CLI-Isolation, Browser-Teams Auto-Mute & MCP-Upgrades
 
 - **Diktat-Abbrechen im Radial-HUD, Minimal-HUD & global per `Esc`:** Das Radialmenü erhält die neue **Split-Hub Boden-Kalotte** (`× Esc` in der unteren Kalotte des Center-Hubs, aktiv im Hold- und Toggle-Modus inkl. Live-Hover-Highlighting und `danger`-Feedback). Das Minimal-HUD und die Web-Pill zeigen während aktiver Aufnahme ein immer sichtbares **Mini-×** (`#hud-minimal-cancel-btn`). Zusätzlich fängt `backtext-macos-sensor` (`--watch-escape`) die `Esc`-Taste während eines Diktats global ab — auch bei gedrückten Modifier-Tasten wie `Fn` oder rechter `Option`-Taste.

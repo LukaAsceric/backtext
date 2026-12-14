@@ -705,6 +705,24 @@ impl StorageEngine {
                 .map(|t| t.id.clone())
                 .unwrap_or_else(|| "clean".to_string());
         }
+        if !matches!(
+            settings.context_tasks_mode.as_str(),
+            "hybrid" | "offline_only"
+        ) {
+            settings.context_tasks_mode = "hybrid".to_string();
+        }
+        if !matches!(
+            settings.context_tasks_strictness.as_str(),
+            "very_strict" | "balanced"
+        ) {
+            settings.context_tasks_strictness = "very_strict".to_string();
+        }
+        settings
+            .context_tasks_sources
+            .retain(|s| matches!(s.as_str(), "email" | "chat" | "issue" | "doc" | "dictation"));
+        if settings.context_tasks_sources.is_empty() {
+            settings.context_tasks_sources = default_context_tasks_sources();
+        }
         settings.openai_api_key_set = self.secrets.has_secret(secrets::KEY_OPENAI);
         settings.anthropic_api_key_set = self.secrets.has_secret(secrets::KEY_ANTHROPIC);
         settings.gemini_api_key_set = self.secrets.has_secret(secrets::KEY_GEMINI);

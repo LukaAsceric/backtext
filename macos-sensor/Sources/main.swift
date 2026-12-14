@@ -3218,28 +3218,49 @@ func keyTokenToCGKeyCode(_ token: String) -> CGKeyCode? {
     }
 }
 
-func extractPhysMods(rawFlags: UInt64, eventKeyCode: CGKeyCode? = nil) -> PhysMod {
+func extractPhysMods(
+    rawFlags: UInt64,
+    eventKeyCode: CGKeyCode? = nil,
+    isFlagsChanged: Bool = false,
+    trackedFnDown: inout Bool
+) -> PhysMod {
     var mods: PhysMod = []
 
-    let isSpuriousFnKey = eventKeyCode.map { kSpuriousFnKeyCodes.contains($0) } ?? false
-    let physicalFnDown = CGEventSource.keyState(.combinedSessionState, key: kVKFunction)
-    if isSpuriousFnKey {
-        if physicalFnDown {
+    // On `.headInsertEventTap`, `CGEventSource.keyState(.combinedSessionState, key: kVKFunction)`
+    // can still read `true` when `Fn` is physically released because the event hasn't updated
+    // session state yet. Trust `rawFlags & maskSecondaryFn` authoritatively during `flagsChanged`.
+    if isFlagsChanged {
+        let fnNow = (rawFlags & CGEventFlags.maskSecondaryFn.rawValue) != 0
+        trackedFnDown = fnNow
+        if fnNow {
             mods.insert(.fn)
         }
-    } else if ((rawFlags & CGEventFlags.maskSecondaryFn.rawValue) != 0) || physicalFnDown {
-        mods.insert(.fn)
+    } else {
+        let isSpuriousFnKey = eventKeyCode.map { kSpuriousFnKeyCodes.contains($0) } ?? false
+        if isSpuriousFnKey {
+            if trackedFnDown {
+                mods.insert(.fn)
+            }
+        } else if (rawFlags & CGEventFlags.maskSecondaryFn.rawValue) != 0 {
+            mods.insert(.fn)
+        }
     }
 
     // Control
     if (rawFlags & kDeviceLControlMask) != 0 { mods.insert(.leftControl) }
     if (rawFlags & kDeviceRControlMask) != 0 { mods.insert(.rightControl) }
     if (rawFlags & CGEventFlags.maskControl.rawValue) != 0 && mods.intersection(.anyControl).isEmpty {
-        if CGEventSource.keyState(.combinedSessionState, key: kVKRightControl) {
+        if isFlagsChanged && eventKeyCode == kVKRightControl {
             mods.insert(.rightControl)
-        }
-        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftControl) || mods.intersection(.anyControl).isEmpty {
+        } else if isFlagsChanged && eventKeyCode == kVKLeftControl {
             mods.insert(.leftControl)
+        } else {
+            if CGEventSource.keyState(.combinedSessionState, key: kVKRightControl) {
+                mods.insert(.rightControl)
+            }
+            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftControl) || mods.intersection(.anyControl).isEmpty {
+                mods.insert(.leftControl)
+            }
         }
     }
 
@@ -3247,11 +3268,17 @@ func extractPhysMods(rawFlags: UInt64, eventKeyCode: CGKeyCode? = nil) -> PhysMo
     if (rawFlags & kDeviceLOptionMask) != 0 { mods.insert(.leftOption) }
     if (rawFlags & kDeviceROptionMask) != 0 { mods.insert(.rightOption) }
     if (rawFlags & CGEventFlags.maskAlternate.rawValue) != 0 && mods.intersection(.anyOption).isEmpty {
-        if CGEventSource.keyState(.combinedSessionState, key: kVKRightOption) {
+        if isFlagsChanged && eventKeyCode == kVKRightOption {
             mods.insert(.rightOption)
-        }
-        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftOption) || mods.intersection(.anyOption).isEmpty {
+        } else if isFlagsChanged && eventKeyCode == kVKLeftOption {
             mods.insert(.leftOption)
+        } else {
+            if CGEventSource.keyState(.combinedSessionState, key: kVKRightOption) {
+                mods.insert(.rightOption)
+            }
+            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftOption) || mods.intersection(.anyOption).isEmpty {
+                mods.insert(.leftOption)
+            }
         }
     }
 
@@ -3259,11 +3286,17 @@ func extractPhysMods(rawFlags: UInt64, eventKeyCode: CGKeyCode? = nil) -> PhysMo
     if (rawFlags & kDeviceLShiftMask) != 0 { mods.insert(.leftShift) }
     if (rawFlags & kDeviceRShiftMask) != 0 { mods.insert(.rightShift) }
     if (rawFlags & CGEventFlags.maskShift.rawValue) != 0 && mods.intersection(.anyShift).isEmpty {
-        if CGEventSource.keyState(.combinedSessionState, key: kVKRightShift) {
+        if isFlagsChanged && eventKeyCode == kVKRightShift {
             mods.insert(.rightShift)
-        }
-        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftShift) || mods.intersection(.anyShift).isEmpty {
+        } else if isFlagsChanged && eventKeyCode == kVKLeftShift {
             mods.insert(.leftShift)
+        } else {
+            if CGEventSource.keyState(.combinedSessionState, key: kVKRightShift) {
+                mods.insert(.rightShift)
+            }
+            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftShift) || mods.intersection(.anyShift).isEmpty {
+                mods.insert(.leftShift)
+            }
         }
     }
 
@@ -3271,11 +3304,17 @@ func extractPhysMods(rawFlags: UInt64, eventKeyCode: CGKeyCode? = nil) -> PhysMo
     if (rawFlags & kDeviceLCommandMask) != 0 { mods.insert(.leftCommand) }
     if (rawFlags & kDeviceRCommandMask) != 0 { mods.insert(.rightCommand) }
     if (rawFlags & CGEventFlags.maskCommand.rawValue) != 0 && mods.intersection(.anyCommand).isEmpty {
-        if CGEventSource.keyState(.combinedSessionState, key: kVKRightCommand) {
+        if isFlagsChanged && eventKeyCode == kVKRightCommand {
             mods.insert(.rightCommand)
-        }
-        if CGEventSource.keyState(.combinedSessionState, key: kVKLeftCommand) || mods.intersection(.anyCommand).isEmpty {
+        } else if isFlagsChanged && eventKeyCode == kVKLeftCommand {
             mods.insert(.leftCommand)
+        } else {
+            if CGEventSource.keyState(.combinedSessionState, key: kVKRightCommand) {
+                mods.insert(.rightCommand)
+            }
+            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftCommand) || mods.intersection(.anyCommand).isEmpty {
+                mods.insert(.leftCommand)
+            }
         }
     }
 
@@ -3300,6 +3339,8 @@ final class ModifierTriggerSlot {
     private var downAt: TimeInterval = 0
     private var lastCleanTapReleaseAt: TimeInterval = 0
     private var holdActive: Bool = false
+    private var holdStartedAt: TimeInterval = 0
+    private var lastStateChangeAt: TimeInterval = 0
     private var holdWorkItem: DispatchWorkItem?
     private var consumedKeyDown: Bool = false
 
@@ -3353,31 +3394,58 @@ final class ModifierTriggerSlot {
         return false
     }
 
+    private func touchStateChange() {
+        lastStateChangeAt = ProcessInfo.processInfo.systemUptime
+    }
+
     /// Returns `true` when this slot matched and wants the keyDown event consumed.
     func onKeyDown(keyCode: CGKeyCode, activeMods: PhysMod, isAutoRepeat: Bool) -> Bool {
         switch kind {
-        case .doubleTap, .modifierChord:
-            if (isDown || !activeMods.isEmpty) && !holdActive {
+        case .doubleTap(let req):
+            // Only contaminate when the target modifier itself is currently held or in-flight.
+            if (isDown || req.isSatisfied(by: activeMods)) && !holdActive {
                 contaminated = true
                 holdWorkItem?.cancel()
                 holdWorkItem = nil
+                touchStateChange()
+            }
+            lastCleanTapReleaseAt = 0
+            return false
+
+        case .modifierChord:
+            if (isDown || !activeMods.intersection(unionAllowed).isEmpty) && !holdActive {
+                contaminated = true
+                holdWorkItem?.cancel()
+                holdWorkItem = nil
+                touchStateChange()
             }
             lastCleanTapReleaseAt = 0
             return false
 
         case .keyCombo(let reqs, let targetKeyCode):
             guard keyCode == targetKeyCode else { return false }
-            let allSatisfied = reqs.allSatisfy { $0.isSatisfied(by: activeMods) }
-            let hasUnexpected = !activeMods.subtracting(unionAllowed).isEmpty
+            let now = ProcessInfo.processInfo.systemUptime
+            if holdActive && (now - holdStartedAt) > 180.0 {
+                holdActive = false
+                consumedKeyDown = false
+            }
+            var effectiveMods = activeMods
+            if kSpuriousFnKeyCodes.contains(targetKeyCode) && !unionAllowed.contains(.fn) {
+                effectiveMods.remove(.fn)
+            }
+            let allSatisfied = reqs.allSatisfy { $0.isSatisfied(by: effectiveMods) }
+            let hasUnexpected = !effectiveMods.subtracting(unionAllowed).isEmpty
             guard allSatisfied && !hasUnexpected else { return false }
 
             if isAutoRepeat {
                 return true
             }
             consumedKeyDown = true
+            touchStateChange()
             if isHoldMode {
                 if !holdActive {
                     holdActive = true
+                    holdStartedAt = now
                     JSONOut.emit(["event": "\(actionPrefix)_down"])
                 }
             } else {
@@ -3395,6 +3463,7 @@ final class ModifierTriggerSlot {
         var consumed = false
         if holdActive {
             holdActive = false
+            touchStateChange()
             JSONOut.emit(["event": "\(actionPrefix)_up"])
             consumed = true
         }
@@ -3407,7 +3476,14 @@ final class ModifierTriggerSlot {
 
     func onFlagsChanged(activeMods: PhysMod) {
         switch kind {
-        case .keyCombo:
+        case .keyCombo(let reqs, _):
+            // If user releases a required modifier before releasing the letter key in Hold mode,
+            // end the hold cleanly instead of leaving dictation stuck open.
+            if holdActive && !reqs.isEmpty && !reqs.allSatisfy({ $0.isSatisfied(by: activeMods) }) {
+                holdActive = false
+                touchStateChange()
+                JSONOut.emit(["event": "\(actionPrefix)_up"])
+            }
             return
 
         case .doubleTap(let req):
@@ -3418,18 +3494,21 @@ final class ModifierTriggerSlot {
                 isDown = true
                 downAt = ProcessInfo.processInfo.systemUptime
                 contaminated = otherDown
+                touchStateChange()
 
                 if !contaminated && isHoldMode && lastCleanTapReleaseAt > 0 && (downAt - lastCleanTapReleaseAt) <= 0.42 {
                     let item = DispatchWorkItem { [weak self] in
                         guard let self = self else { return }
                         if self.isDown && !self.contaminated && !self.holdActive {
                             self.holdActive = true
+                            self.holdStartedAt = ProcessInfo.processInfo.systemUptime
                             self.lastCleanTapReleaseAt = 0
+                            self.touchStateChange()
                             JSONOut.emit(["event": "\(self.actionPrefix)_down"])
                         }
                     }
                     holdWorkItem = item
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: item)
                 }
             } else if targetDown && isDown {
                 if otherDown && !holdActive {
@@ -3437,6 +3516,7 @@ final class ModifierTriggerSlot {
                     holdWorkItem?.cancel()
                     holdWorkItem = nil
                     lastCleanTapReleaseAt = 0
+                    touchStateChange()
                 }
             } else if !targetDown && isDown {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -3449,10 +3529,12 @@ final class ModifierTriggerSlot {
                     holdActive = false
                     JSONOut.emit(["event": "\(actionPrefix)_up"])
                 } else if !contaminated {
-                    if duration <= 0.38 {
+                    if duration <= 0.42 {
                         if lastCleanTapReleaseAt > 0 && (downAt - lastCleanTapReleaseAt) <= 0.42 {
                             lastCleanTapReleaseAt = 0
-                            JSONOut.emit(["event": "\(actionPrefix)_toggle"])
+                            if !isHoldMode {
+                                JSONOut.emit(["event": "\(actionPrefix)_toggle"])
+                            }
                         } else {
                             lastCleanTapReleaseAt = now
                         }
@@ -3463,10 +3545,12 @@ final class ModifierTriggerSlot {
                     lastCleanTapReleaseAt = 0
                 }
                 contaminated = false
+                touchStateChange()
             }
 
         case .modifierChord(let reqs):
             let allSatisfied = reqs.allSatisfy { $0.isSatisfied(by: activeMods) }
+            let hasRelevantDown = !activeMods.intersection(unionAllowed).isEmpty
             let hasUnexpected = !activeMods.subtracting(unionAllowed).isEmpty
 
             if activeMods.isEmpty {
@@ -3477,21 +3561,29 @@ final class ModifierTriggerSlot {
                     JSONOut.emit(["event": "\(actionPrefix)_up"])
                 } else if isDown && !contaminated && !isHoldMode && !awaitingFullRelease {
                     let duration = ProcessInfo.processInfo.systemUptime - downAt
-                    if duration <= 0.55 {
+                    if duration <= 0.90 {
                         JSONOut.emit(["event": "\(actionPrefix)_toggle"])
                     }
                 }
                 isDown = false
                 awaitingFullRelease = false
                 contaminated = false
+                lastStateChangeAt = 0
                 return
             }
 
+            if !hasRelevantDown && !holdActive {
+                isDown = false
+                awaitingFullRelease = false
+                contaminated = false
+            }
+
             if hasUnexpected {
-                if !holdActive {
+                if !holdActive && (isDown || hasRelevantDown) {
                     contaminated = true
                     holdWorkItem?.cancel()
                     holdWorkItem = nil
+                    touchStateChange()
                 }
                 return
             }
@@ -3499,12 +3591,15 @@ final class ModifierTriggerSlot {
             if allSatisfied && !isDown && !awaitingFullRelease {
                 isDown = true
                 downAt = ProcessInfo.processInfo.systemUptime
+                touchStateChange()
                 if !contaminated && isHoldMode {
-                    let delay: TimeInterval = reqs.count >= 2 ? 0.10 : 0.16
+                    let delay: TimeInterval = reqs.count >= 2 ? 0.08 : 0.10
                     let item = DispatchWorkItem { [weak self] in
                         guard let self = self else { return }
                         if self.isDown && !self.contaminated && !self.holdActive {
                             self.holdActive = true
+                            self.holdStartedAt = ProcessInfo.processInfo.systemUptime
+                            self.touchStateChange()
                             JSONOut.emit(["event": "\(self.actionPrefix)_down"])
                         }
                     }
@@ -3522,11 +3617,12 @@ final class ModifierTriggerSlot {
                     awaitingFullRelease = true
                     JSONOut.emit(["event": "\(actionPrefix)_up"])
                 } else if !contaminated && !isHoldMode && !awaitingFullRelease {
-                    if duration <= 0.55 {
+                    if duration <= 0.90 {
                         awaitingFullRelease = true
                         JSONOut.emit(["event": "\(actionPrefix)_toggle"])
                     }
                 }
+                touchStateChange()
             }
         }
     }
@@ -3543,6 +3639,29 @@ final class ModifierTriggerSlot {
         }
         consumedKeyDown = false
         lastCleanTapReleaseAt = 0
+        touchStateChange()
+    }
+
+    var isActiveOrDown: Bool {
+        holdActive || isDown
+    }
+
+    func resetStuckModifierState() {
+        if holdActive { return }
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        isDown = false
+        awaitingFullRelease = false
+        contaminated = false
+        consumedKeyDown = false
+        lastCleanTapReleaseAt = 0
+        lastStateChangeAt = 0
+    }
+
+    func hasStuckState(now: TimeInterval, minStaleSecs: TimeInterval) -> Bool {
+        if holdActive { return false }
+        let dirty = isDown || awaitingFullRelease || contaminated || consumedKeyDown || lastCleanTapReleaseAt > 0
+        return dirty && lastStateChangeAt > 0 && (now - lastStateChangeAt) >= minStaleSecs
     }
 }
 
@@ -3552,17 +3671,43 @@ final class ModifierHotkeyWatcher {
     var canConsumeEvents: Bool = false
     var dictationActive: Bool = false
     private var consumedEscapeKeyDown: Bool = false
+    private var trackedFnDown: Bool = false
 
     init(slots: [ModifierTriggerSlot]) {
         self.slots = slots
     }
 
     func setDictationActive(_ active: Bool) {
+        // Never call cancelActiveHold() on `dictation_active=0`: late `active=false` events
+        // after transcription finishes would otherwise swallow the user's very next shortcut press.
         dictationActive = active
-        if !active {
-            for slot in slots where slot.actionPrefix.hasPrefix("voice") {
-                slot.cancelActiveHold()
-            }
+    }
+
+    func cancelDictationSlots() {
+        dictationActive = false
+        for slot in slots where slot.actionPrefix.hasPrefix("voice") {
+            slot.cancelActiveHold()
+        }
+    }
+
+    func resetAfterWakeOrUnlock() {
+        trackedFnDown = false
+        consumedEscapeKeyDown = false
+        for slot in slots {
+            slot.resetStuckModifierState()
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+
+    func resetStuckStatesIfIdle(minStaleSecs: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
+        for slot in slots where slot.hasStuckState(now: now, minStaleSecs: minStaleSecs) {
+            slot.resetStuckModifierState()
+        }
+        if !slots.contains(where: { $0.isActiveOrDown }) {
+            trackedFnDown = false
         }
     }
 
@@ -3581,7 +3726,12 @@ final class ModifierHotkeyWatcher {
         if slots.isEmpty {
             return false
         }
-        let active = extractPhysMods(rawFlags: rawFlags, eventKeyCode: keyCode)
+        let active = extractPhysMods(
+            rawFlags: rawFlags,
+            eventKeyCode: keyCode,
+            isFlagsChanged: false,
+            trackedFnDown: &trackedFnDown
+        )
         var consumed = false
         for slot in slots {
             if slot.onKeyDown(keyCode: keyCode, activeMods: active, isAutoRepeat: isAutoRepeat) {
@@ -3608,11 +3758,16 @@ final class ModifierHotkeyWatcher {
         return consumed
     }
 
-    func handleFlagsChanged(rawFlags: UInt64) {
+    func handleFlagsChanged(keyCode: CGKeyCode, rawFlags: UInt64) {
         if slots.isEmpty {
             return
         }
-        let active = extractPhysMods(rawFlags: rawFlags, eventKeyCode: nil)
+        let active = extractPhysMods(
+            rawFlags: rawFlags,
+            eventKeyCode: keyCode,
+            isFlagsChanged: true,
+            trackedFnDown: &trackedFnDown
+        )
         for slot in slots {
             slot.onFlagsChanged(activeMods: active)
         }
@@ -3648,7 +3803,7 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
 
     let watcher = ModifierHotkeyWatcher(slots: slots)
 
-    // Listen for live `dictation_active=1|0` lines and exit automatically when parent closes stdin pipe
+    // Listen for live `dictation_active=1|0` and `dictation_cancel` lines; exit cleanly when parent closes stdin pipe
     DispatchQueue.global(qos: .utility).async {
         var lineBuffer = Data()
         while true {
@@ -3670,10 +3825,63 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
                         DispatchQueue.main.async {
                             watcher.setDictationActive(false)
                         }
+                    } else if trimmed == "dictation_cancel" {
+                        DispatchQueue.main.async {
+                            watcher.cancelDictationSlots()
+                        }
                     }
                 }
             }
         }
+    }
+
+    let allRelevantModMask: UInt64 =
+        CGEventFlags.maskShift.rawValue |
+        CGEventFlags.maskControl.rawValue |
+        CGEventFlags.maskAlternate.rawValue |
+        CGEventFlags.maskCommand.rawValue |
+        CGEventFlags.maskSecondaryFn.rawValue
+
+    let watchdogTimer = DispatchSource.makeTimerSource(queue: .main)
+    watchdogTimer.schedule(deadline: .now() + 4.0, repeating: 4.0)
+    watchdogTimer.setEventHandler {
+        if let tap = watcher.eventTap {
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                CGEvent.tapEnable(tap: tap, enable: true)
+                JSONOut.emit(["event": "tap_reenabled", "source": "watchdog"])
+            }
+        } else if AXIsProcessTrusted() {
+            // Accessibility permission was just granted while running on NSEvent fallback: upgrade to CGEventTap
+            JSONOut.emit(["event": "upgrade_needed"])
+            exit(0)
+        }
+        let sessionFlags = CGEventSource.flagsState(.combinedSessionState).rawValue
+        if (sessionFlags & allRelevantModMask) == 0 {
+            watcher.resetStuckStatesIfIdle(minStaleSecs: 3.0)
+        }
+    }
+    watchdogTimer.resume()
+
+    let wakeObs = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didWakeNotification,
+        object: nil,
+        queue: .main
+    ) { _ in
+        watcher.resetAfterWakeOrUnlock()
+    }
+    let sessionObs = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.sessionDidBecomeActiveNotification,
+        object: nil,
+        queue: .main
+    ) { _ in
+        watcher.resetAfterWakeOrUnlock()
+    }
+    let unlockObs = DistributedNotificationCenter.default().addObserver(
+        forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+        object: nil,
+        queue: .main
+    ) { _ in
+        watcher.resetAfterWakeOrUnlock()
     }
 
     let wantsActiveTap = slots.contains { $0.isKeyCombo } || watchEscape
@@ -3694,6 +3902,7 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = w.eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
+                JSONOut.emit(["event": "tap_reenabled", "source": "callback"])
             }
             return Unmanaged.passUnretained(event)
         }
@@ -3711,7 +3920,8 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
                 return nil
             }
         } else if type == .flagsChanged {
-            w.handleFlagsChanged(rawFlags: event.flags.rawValue)
+            let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode) & 0xFFFF)
+            w.handleFlagsChanged(keyCode: keyCode, rawFlags: event.flags.rawValue)
         }
         return Unmanaged.passUnretained(event)
     }
@@ -3771,12 +3981,17 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
             } else if ev.type == .keyUp {
                 _ = watcher.handleKeyUp(keyCode: CGKeyCode(ev.keyCode))
             } else if ev.type == .flagsChanged {
-                watcher.handleFlagsChanged(rawFlags: nsModifiersToCGMask(ev.modifierFlags))
+                watcher.handleFlagsChanged(
+                    keyCode: CGKeyCode(ev.keyCode),
+                    rawFlags: nsModifiersToCGMask(ev.modifierFlags)
+                )
             }
         }
         JSONOut.emit(["event": "ready", "backend": "nsevent_global"])
         app.run()
     }
+
+    _ = (watchdogTimer, wakeObs, sessionObs, unlockObs)
 }
 
 // ============================================================================

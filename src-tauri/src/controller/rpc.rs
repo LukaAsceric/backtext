@@ -1585,6 +1585,63 @@ impl AppController {
                     "audit_logs": audits
                 }))
             }
+            "list_context_tasks" => {
+                let status = args
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50)
+                    .clamp(1, 200) as usize;
+                Ok(serde_json::to_value(
+                    self.storage.list_context_tasks(status, limit)?,
+                )?)
+            }
+            "update_context_task_status" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
+                let status = args
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing status"))?;
+                if let Some(updated) = self.storage.update_context_task_status(id, status)? {
+                    self.events
+                        .publish(BacktextEvent::ContextTaskUpdated(updated));
+                }
+                Ok(serde_json::to_value(
+                    self.storage.list_context_tasks(None, 50)?,
+                )?)
+            }
+            "delete_context_task" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
+                self.storage.delete_context_task(id)?;
+                Ok(serde_json::to_value(
+                    self.storage.list_context_tasks(None, 50)?,
+                )?)
+            }
+            "scan_context_tasks_now" => {
+                let created = self.scan_recent_context_for_tasks_now().await?;
+                let tasks = self.storage.list_context_tasks(None, 50)?;
+                Ok(serde_json::json!({
+                    "created": created,
+                    "tasks": tasks
+                }))
+            }
+            "purge_expired_context_tasks" => {
+                let purged = self.storage.purge_expired_context_tasks()?;
+                let tasks = self.storage.list_context_tasks(None, 50)?;
+                Ok(serde_json::json!({
+                    "purged": purged,
+                    "tasks": tasks
+                }))
+            }
             _ => anyhow::bail!("Unknown RPC command: {cmd}"),
         }
     }

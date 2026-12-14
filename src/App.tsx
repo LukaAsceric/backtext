@@ -82,6 +82,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
   const [settingsInitialSubTab, setSettingsInitialSubTab] = useState<string | undefined>(undefined);
   const [settingsNavNonce, setSettingsNavNonce] = useState(0);
+  const [contextTasksHighlightNonce, setContextTasksHighlightNonce] = useState(0);
   const [granolaImportOpen, setGranolaImportOpen] = useState(false);
   const [granolaImportProgress, setGranolaImportProgress] =
     useState<GranolaImportProgressPayload | null>(null);
@@ -271,6 +272,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     setActiveNav,
     setSettingsInitialTab,
     setUpdateInfo,
+    onOpenContextTasks: () => setContextTasksHighlightNonce((n) => n + 1),
   });
 
   // In-window keyboard shortcut fallback (Alt+Space / Escape)
@@ -609,6 +611,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           episodes: data.episodes.length,
           persons: data.persons.length,
           recipesAndTemplates: data.recipes.length + (data.templates?.length ?? 0),
+          contextTaskSuggestions: (data.context_tasks ?? []).filter(
+            (t) => t.status === 'suggested',
+          ).length,
         }}
         updateVersion={updateInfo?.update_available ? updateInfo.latest_version : null}
         onTitlebarMouseDown={handleTitlebarMouseDown}
@@ -633,6 +638,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             telemetry={data.telemetry}
             meetings={data.meetings}
             episodes={data.episodes}
+            contextTasks={data.context_tasks ?? []}
+            highlightContextTasksNonce={contextTasksHighlightNonce}
             onStartAdhocMeeting={handleStartAdhocMeeting}
             onStartScheduledMeeting={handleStartScheduledMeeting}
             onOpenMeeting={async (id) => {
@@ -661,6 +668,21 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 setSelectedMeeting(detail);
               }
             }}
+            onUpdateContextTaskStatus={async (id, status) => {
+              const context_tasks = await callRpc('update_context_task_status', { id, status });
+              setData((prev) => (prev ? { ...prev, context_tasks } : prev));
+            }}
+            onDeleteContextTask={async (id) => {
+              const context_tasks = await callRpc('delete_context_task', { id });
+              setData((prev) => (prev ? { ...prev, context_tasks } : prev));
+            }}
+            onScanContextTasks={async () => {
+              const res = await callRpc('scan_context_tasks_now');
+              setData((prev) => (prev ? { ...prev, context_tasks: res.tasks } : prev));
+            }}
+            onOpenContextTaskSettings={() =>
+              handleGuideNavigate('settings', 'meetings', 'context_tasks')
+            }
             onOpenContext={() => setActiveNav('context')}
             onRequestPermission={async (kind) => {
               const updated = await callRpc('request_permission', { kind });
@@ -1383,6 +1405,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onSyncCalendars={async () => {
               await callRpc('sync_calendars');
               await refreshBootstrap();
+            }}
+            onScanContextTasks={async () => {
+              const res = await callRpc('scan_context_tasks_now');
+              setData((prev) => (prev ? { ...prev, context_tasks: res.tasks } : prev));
+              return res.created.length;
             }}
             onOpenGranolaImport={() => setGranolaImportOpen(true)}
             onOpenSetupGuide={() => setSetupGuideOpen(true)}

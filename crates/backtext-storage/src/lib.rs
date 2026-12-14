@@ -4,6 +4,7 @@ pub mod secrets;
 pub mod seed;
 
 mod context_store;
+mod context_tasks;
 mod meetings;
 mod persons;
 mod search;

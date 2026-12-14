@@ -1,3 +1,10 @@
+pub mod tasks;
+pub use tasks::{
+    calibrate_and_validate_proposal, classify_task_source_kind, compute_task_fingerprint,
+    extract_offline_high_confidence_tasks, is_evidence_grounded, prequalify_context_for_tasks,
+    strip_email_quotes_and_signatures, PrequalifiedTaskContext, RawTaskProposal, TaskSourceInput,
+};
+
 use backtext_core::{
     ClipboardItem, ContextEpisode, ContextSnapshot, ExtractionMethod, PrivacyRule,
     PrivacyShieldSettings, UserProfile, VocabularyEntry,

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 pub(crate) const SCHEMA_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 struct Migration {
     version: u32,
@@ -20,6 +20,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "0002_voiceprint_models_indexes_and_fts_rowid",
         apply: apply_v2_voiceprint_models_indexes_and_fts_rowid,
+    },
+    Migration {
+        version: 3,
+        name: "0003_context_tasks",
+        apply: apply_v3_context_tasks,
     },
 ];
 
@@ -53,6 +58,40 @@ fn apply_v2_voiceprint_models_indexes_and_fts_rowid(conn: &Connection) -> Result
          CREATE INDEX IF NOT EXISTS idx_clipboard_hash ON clipboard_items(content_hash);",
     )?;
     backfill_memory_fts_rowids(conn)?;
+    Ok(())
+}
+
+fn apply_v3_context_tasks(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS context_tasks (
+            id TEXT PRIMARY KEY,
+            task TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            requester TEXT,
+            due_hint TEXT,
+            project_tag TEXT,
+            status TEXT NOT NULL DEFAULT 'suggested',
+            confidence REAL NOT NULL DEFAULT 0.0,
+            direction TEXT NOT NULL,
+            extraction_mode TEXT NOT NULL,
+            rationale TEXT NOT NULL DEFAULT '',
+            evidence_quote TEXT NOT NULL DEFAULT '',
+            source_kind TEXT NOT NULL,
+            source_app TEXT NOT NULL,
+            source_window_title TEXT NOT NULL,
+            source_url TEXT,
+            source_snapshot_id TEXT,
+            source_episode_id TEXT,
+            fingerprint_hash TEXT NOT NULL,
+            embedding_blob BLOB NOT NULL,
+            notified_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            expires_at TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_context_tasks_status_created ON context_tasks(status, created_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_context_tasks_fingerprint ON context_tasks(fingerprint_hash);",
+    )?;
     Ok(())
 }
 

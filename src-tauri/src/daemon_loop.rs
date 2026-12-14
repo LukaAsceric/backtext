@@ -22,6 +22,8 @@ pub(crate) struct AmbientTickState {
     pub last_clip_diag_key: Option<u64>,
     pub last_clip_change_count: Option<i64>,
     pub active_window_privacy_blocked: Option<String>,
+    pub pending_task_snapshots: Vec<ContextSnapshot>,
+    pub last_task_batch_at: Option<chrono::DateTime<Utc>>,
 }
 
 const APPLESCRIPT_BROWSER_BUNDLES: &[&str] = &[
@@ -329,6 +331,47 @@ pub(crate) async fn process_ambient_window_tick(
                         app_name: snapshot.app_name.clone(),
                         window_title: snapshot.window_title.clone(),
                     });
+                let tasks_enabled = controller
+                    .storage
+                    .get_ai_settings()
+                    .map(|s| s.context_tasks_enabled)
+                    .unwrap_or(false);
+                if tasks_enabled {
+                    let allowed_sources = controller
+                        .storage
+                        .get_ai_settings()
+                        .map(|s| s.context_tasks_sources)
+                        .unwrap_or_default();
+                    let task_input = backtext_context::TaskSourceInput {
+                        id: snapshot.id.clone(),
+                        source_kind_hint: None,
+                        app_bundle_id: snapshot.app_bundle_id.clone(),
+                        app_name: snapshot.app_name.clone(),
+                        window_title: snapshot.window_title.clone(),
+                        browser_url: snapshot.browser_url.clone(),
+                        text: snapshot.extracted_text.clone(),
+                        dwell_ms: snapshot.dwell_ms,
+                        captured_at: snapshot.captured_at,
+                        project_tag: snapshot.project_tag.clone(),
+                    };
+                    if backtext_context::prequalify_context_for_tasks(
+                        &task_input,
+                        &profile,
+                        &allowed_sources,
+                    )
+                    .is_some()
+                    {
+                        state.pending_task_snapshots.retain(|s| {
+                            !(s.app_name == snapshot.app_name
+                                && s.window_title == snapshot.window_title)
+                        });
+                        state.pending_task_snapshots.push((*snapshot).clone());
+                        if state.pending_task_snapshots.len() > 12 {
+                            let overflow = state.pending_task_snapshots.len() - 12;
+                            state.pending_task_snapshots.drain(0..overflow);
+                        }
+                    }
+                }
                 let char_len = snapshot.extracted_text.chars().count();
                 controller.record_context_diagnostic(ContextDiagnosticEntry {
                     id: diag_id(),
@@ -751,6 +794,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                                     body: "Klicke hier, um die Änderungen anzusehen und das Update direkt zu installieren."
                                         .to_string(),
                                     meeting_id: None,
+                                    open_route: None,
                                 },
                             );
                         }
@@ -794,6 +838,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                                     body: "Dein Vorbereitungs-Briefing in backtext ist bereit."
                                         .to_string(),
                                     meeting_id: Some(m.id.clone()),
+                                    open_route: None,
                                 });
                         }
                     }
@@ -940,6 +985,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                                             body: "Bot-freie Aufnahme gestartet. Bitte denke an die Einwilligung der Teilnehmer."
                                                 .to_string(),
                                             meeting_id: Some(detail.meeting.id.clone()),
+                                            open_route: None,
                                         },
                                     );
                                 }
@@ -957,12 +1003,56 @@ pub fn spawn_background_daemon(controller: AppController) {
                                             "Aufzeichnung gestoppt — deine KI-Notizen sind fertig."
                                                 .to_string(),
                                         meeting_id: Some(meeting_id),
+                                        open_route: None,
                                     },
                                 );
                             }
+                            controller.maybe_dispatch_context_task_notifications(true);
                         }
                         _ => {}
                     }
+                }
+            }
+
+            if tick_count == 10 || tick_count.is_multiple_of(5_400) {
+                let _ = controller.storage.purge_expired_context_tasks();
+            }
+
+            if !matches!(
+                controller.current_capture_status(),
+                CaptureStatus::RecordingMeeting { .. } | CaptureStatus::Paused { .. }
+            ) && !controller.is_dictation_active_or_starting()
+            {
+                let should_process_batch = !ambient_state.pending_task_snapshots.is_empty()
+                    && (ambient_state.pending_task_snapshots.len() >= 3
+                        || ambient_state
+                            .last_task_batch_at
+                            .map(|t| (Utc::now() - t).num_seconds() >= 180)
+                            .unwrap_or(true));
+                if should_process_batch {
+                    let batch: Vec<backtext_context::TaskSourceInput> = ambient_state
+                        .pending_task_snapshots
+                        .drain(..)
+                        .map(|snap| backtext_context::TaskSourceInput {
+                            id: snap.id,
+                            source_kind_hint: None,
+                            app_bundle_id: snap.app_bundle_id,
+                            app_name: snap.app_name,
+                            window_title: snap.window_title,
+                            browser_url: snap.browser_url,
+                            text: snap.extracted_text,
+                            dwell_ms: snap.dwell_ms,
+                            captured_at: snap.captured_at,
+                            project_tag: snap.project_tag,
+                        })
+                        .collect();
+                    ambient_state.last_task_batch_at = Some(Utc::now());
+                    if let Err(err) = controller.process_context_task_inputs(batch, true).await {
+                        tracing::debug!("Background context task batch failed: {err}");
+                    }
+                    controller.maybe_dispatch_context_task_notifications(false);
+                } else if tick_count.is_multiple_of(15) {
+                    controller.maybe_dispatch_context_task_notifications(false);
                 }
             }
 

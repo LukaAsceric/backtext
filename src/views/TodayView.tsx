@@ -1,16 +1,21 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Mic,
   ArrowRight,
   Layers,
   Calendar,
+  Check,
   CheckSquare,
+  SlidersHorizontal,
+  Sparkles,
   Square,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   ContextEpisode,
+  ContextTask,
   DaemonTelemetry,
   Language,
   Meeting,
@@ -26,10 +31,19 @@ interface TodayViewProps {
   telemetry: DaemonTelemetry;
   meetings: Meeting[];
   episodes: ContextEpisode[];
+  contextTasks?: ContextTask[];
+  highlightContextTasksNonce?: number;
   onStartAdhocMeeting: () => Promise<void>;
   onStartScheduledMeeting: (meetingId: string) => Promise<void>;
   onOpenMeeting: (meetingId: string) => void;
   onToggleActionItem?: (meetingId: string, actionId: string) => Promise<void>;
+  onUpdateContextTaskStatus?: (
+    id: string,
+    status: 'accepted' | 'completed' | 'dismissed',
+  ) => Promise<void>;
+  onDeleteContextTask?: (id: string) => Promise<void>;
+  onScanContextTasks?: () => Promise<void>;
+  onOpenContextTaskSettings?: () => void;
   onOpenContext?: () => void;
   onRequestPermission: (kind: string) => Promise<void>;
   onRefreshPermissions: () => Promise<void>;
@@ -74,10 +88,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
   telemetry,
   meetings,
   episodes,
+  contextTasks = [],
+  highlightContextTasksNonce = 0,
   onStartAdhocMeeting,
   onStartScheduledMeeting,
   onOpenMeeting,
   onToggleActionItem,
+  onUpdateContextTaskStatus,
+  onDeleteContextTask,
+  onScanContextTasks,
+  onOpenContextTaskSettings,
   onOpenContext,
   onRequestPermission,
   onRefreshPermissions,
@@ -87,6 +107,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [syncingCal, setSyncingCal] = useState(false);
   const [checkingPerms, setCheckingPerms] = useState(false);
   const [togglingActionKey, setTogglingActionKey] = useState<string | null>(null);
+  const [updatingContextTaskId, setUpdatingContextTaskId] = useState<string | null>(null);
+  const [scanningTasks, setScanningTasks] = useState(false);
+  const [highlightPulse, setHighlightPulse] = useState(false);
+  const suggestionsRef = useRef<HTMLDivElement | null>(null);
+  const actionsCardRef = useRef<HTMLElement | null>(null);
 
   const missingPermissions =
     !permissions.screen_capture_granted ||
@@ -124,6 +149,27 @@ export const TodayView: React.FC<TodayViewProps> = ({
     () => filterTodayActionItems(meetings, currentUserName, new Date(), 8),
     [meetings, currentUserName],
   );
+
+  const acceptedContextTasks = useMemo(
+    () => contextTasks.filter((task) => task.status === 'accepted'),
+    [contextTasks],
+  );
+
+  const suggestedContextTasks = useMemo(
+    () => contextTasks.filter((task) => task.status === 'suggested'),
+    [contextTasks],
+  );
+
+  useEffect(() => {
+    if (highlightContextTasksNonce <= 0) return;
+    setHighlightPulse(true);
+    const target = suggestionsRef.current ?? actionsCardRef.current;
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    const timer = window.setTimeout(() => setHighlightPulse(false), 2400);
+    return () => window.clearTimeout(timer);
+  }, [highlightContextTasksNonce]);
 
   const todayEpisodesCount = useMemo(() => {
     const now = new Date();
@@ -362,16 +408,63 @@ export const TodayView: React.FC<TodayViewProps> = ({
           )}
         </section>
 
-        <section className="surface-sheet today-actions-card" id="today-actions-card">
+        <section
+          ref={actionsCardRef}
+          className={`surface-sheet today-actions-card ${highlightPulse && suggestedContextTasks.length === 0 ? 'today-highlight-pulse' : ''}`}
+          id="today-actions-card"
+        >
           <h2 className="section-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <CheckSquare size={15} />
               {lang === 'de' ? 'Meine Aufgaben' : 'My Tasks'}
             </span>
-            <span className="mono-ts">{openActionItems.length}</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              {onScanContextTasks && (
+                <button
+                  type="button"
+                  id="today-scan-context-tasks-btn"
+                  className="mini-btn"
+                  disabled={scanningTasks}
+                  title={
+                    lang === 'de'
+                      ? 'Aktuellen Kontext jetzt auf Aufgaben prüfen'
+                      : 'Scan recent context for tasks now'
+                  }
+                  onClick={async () => {
+                    setScanningTasks(true);
+                    try {
+                      await onScanContextTasks();
+                    } finally {
+                      setScanningTasks(false);
+                    }
+                  }}
+                >
+                  <RefreshCw size={11} className={scanningTasks ? 'spin-icon' : ''} />
+                  {lang === 'de' ? 'Jetzt prüfen' : 'Scan now'}
+                </button>
+              )}
+              {onOpenContextTaskSettings && (
+                <button
+                  type="button"
+                  id="today-context-task-settings-btn"
+                  className="mini-btn"
+                  title={
+                    lang === 'de'
+                      ? 'Einstellungen für Kontext-Aufgaben öffnen'
+                      : 'Open Context Tasks settings'
+                  }
+                  onClick={onOpenContextTaskSettings}
+                >
+                  <SlidersHorizontal size={11} />
+                </button>
+              )}
+              <span className="mono-ts">
+                {openActionItems.length + acceptedContextTasks.length}
+              </span>
+            </span>
           </h2>
 
-          {openActionItems.length === 0 ? (
+          {openActionItems.length === 0 && acceptedContextTasks.length === 0 ? (
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', padding: '6px 0' }}>
               {lang === 'de'
                 ? 'Alles erledigt – keine eigenen Aufgaben für heute.'
@@ -416,6 +509,162 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         </button>
                       </div>
                     </div>
+                  </div>
+                );
+              })}
+
+              {acceptedContextTasks.map((ct) => {
+                const busy = updatingContextTaskId === ct.id;
+                return (
+                  <div key={ct.id} className="today-action-row" data-context-task-id={ct.id}>
+                    <button
+                      type="button"
+                      className="today-action-check"
+                      disabled={busy || !onUpdateContextTaskStatus}
+                      title={lang === 'de' ? 'Als erledigt markieren' : 'Mark complete'}
+                      onClick={async () => {
+                        if (!onUpdateContextTaskStatus) return;
+                        setUpdatingContextTaskId(ct.id);
+                        try {
+                          await onUpdateContextTaskStatus(ct.id, 'completed');
+                        } finally {
+                          setUpdatingContextTaskId(null);
+                        }
+                      }}
+                    >
+                      <Square size={15} />
+                    </button>
+                    <div className="today-action-body">
+                      <div className="today-action-text">{ct.task}</div>
+                      <div className="today-action-meta">
+                        {ct.due_hint && <span className="pill pill-ochre">{ct.due_hint}</span>}
+                        <span className="pill">{ct.source_app}</span>
+                        {ct.evidence_quote && (
+                          <span className="mono-ts truncate" title={ct.evidence_quote}>
+                            „{ct.evidence_quote}“
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {onDeleteContextTask && (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={busy}
+                        title={lang === 'de' ? 'Aufgabe löschen' : 'Delete task'}
+                        onClick={async () => {
+                          setUpdatingContextTaskId(ct.id);
+                          try {
+                            await onDeleteContextTask(ct.id);
+                          } finally {
+                            setUpdatingContextTaskId(null);
+                          }
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {suggestedContextTasks.length > 0 && (
+            <div
+              id="today-context-suggestions"
+              ref={suggestionsRef}
+              className={`today-context-suggestions ${highlightPulse ? 'today-highlight-pulse' : ''}`}
+            >
+              <div className="today-context-suggestions-header">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Sparkles size={13} />
+                  {lang === 'de'
+                    ? 'Erkannte Vorschläge (Kontext)'
+                    : 'Detected Suggestions (Context)'}
+                </span>
+                <span className="mono-ts">{suggestedContextTasks.length}</span>
+              </div>
+
+              {suggestedContextTasks.map((ct) => {
+                const busy = updatingContextTaskId === ct.id;
+                const confPct = Math.round(ct.confidence * 100);
+                const directionLabel =
+                  ct.direction === 'self_commitment'
+                    ? lang === 'de'
+                      ? 'Eigene Zusage'
+                      : 'Self-commitment'
+                    : ct.direction === 'direct_request_to_me'
+                      ? lang === 'de'
+                        ? 'Direkte Anfrage'
+                        : 'Direct request'
+                      : ct.direction === 'assigned_to_me'
+                        ? lang === 'de'
+                          ? 'Zugewiesen'
+                          : 'Assigned'
+                        : lang === 'de'
+                          ? 'Checkliste'
+                          : 'Checklist';
+                return (
+                  <div
+                    key={ct.id}
+                    className="context-task-card"
+                    data-context-suggestion-id={ct.id}
+                  >
+                    <div className="context-task-card-header">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="today-action-text" style={{ fontWeight: 500 }}>
+                          {ct.task}
+                        </div>
+                        <div className="today-action-meta" style={{ marginTop: 4 }}>
+                          <span className="pill pill-sage">{confPct}%</span>
+                          <span className="pill">{directionLabel}</span>
+                          <span className="mono-ts">{ct.source_app}</span>
+                          {ct.due_hint && <span className="pill pill-ochre">{ct.due_hint}</span>}
+                        </div>
+                      </div>
+                      <div className="context-task-actions">
+                        <button
+                          type="button"
+                          className="mini-btn active-choice"
+                          disabled={busy || !onUpdateContextTaskStatus}
+                          onClick={async () => {
+                            if (!onUpdateContextTaskStatus) return;
+                            setUpdatingContextTaskId(ct.id);
+                            try {
+                              await onUpdateContextTaskStatus(ct.id, 'accepted');
+                            } finally {
+                              setUpdatingContextTaskId(null);
+                            }
+                          }}
+                        >
+                          <Check size={12} />
+                          {lang === 'de' ? 'Übernehmen' : 'Accept'}
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          disabled={busy || !onUpdateContextTaskStatus}
+                          onClick={async () => {
+                            if (!onUpdateContextTaskStatus) return;
+                            setUpdatingContextTaskId(ct.id);
+                            try {
+                              await onUpdateContextTaskStatus(ct.id, 'dismissed');
+                            } finally {
+                              setUpdatingContextTaskId(null);
+                            }
+                          }}
+                        >
+                          <X size={12} />
+                          {lang === 'de' ? 'Verwerfen' : 'Dismiss'}
+                        </button>
+                      </div>
+                    </div>
+                    {ct.evidence_quote && (
+                      <div className="context-task-quote" title={ct.rationale}>
+                        „{ct.evidence_quote}“
+                      </div>
+                    )}
                   </div>
                 );
               })}
