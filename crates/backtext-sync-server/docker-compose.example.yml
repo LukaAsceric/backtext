@@ -1,0 +1,41 @@
+# Beispiel-Setup für Stufe 1 (Self-Hosted Opt-In Always-On MCP Replica).
+# Starten aus dem Repository-Wurzelverzeichnis:
+#
+#   export BACKTEXT_SYNC_TOKEN="$(openssl rand -hex 32)"
+#   export BACKTEXT_MCP_TOKEN="$(openssl rand -hex 32)"
+#   docker compose -f crates/backtext-sync-server/docker-compose.example.yml up -d --build
+#
+# Empfehlung für Remote-Zugriff:
+# - Nur an 127.0.0.1:8787 binden (wie unten) und per Tailscale Serve oder Caddy (HTTPS) exposen:
+#     tailscale serve --bg http://127.0.0.1:8787
+# - Läuft Hermes Agent auf demselben Host, kann Hermes direkt http://127.0.0.1:8787/mcp nutzen
+#   (mit BACKTEXT_MCP_TOKEN in ~/.hermes/.env).
+# - Auf dem Mac in backtext unter Einstellungen → MCP Server → Remote-Sync die HTTPS-URL
+#   und ausschließlich BACKTEXT_SYNC_TOKEN eintragen.
+
+services:
+  backtext-sync-server:
+    build:
+      context: ../..
+      dockerfile: crates/backtext-sync-server/Dockerfile
+    container_name: backtext-sync-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      BACKTEXT_SYNC_BIND: "0.0.0.0:8787"
+      BACKTEXT_SYNC_DATA_DIR: "/data"
+      BACKTEXT_SYNC_TOKEN: "${BACKTEXT_SYNC_TOKEN:?BACKTEXT_SYNC_TOKEN setzen (min. 24 Zeichen)}"
+      BACKTEXT_MCP_TOKEN: "${BACKTEXT_MCP_TOKEN:?BACKTEXT_MCP_TOKEN setzen (min. 24 Zeichen, != SYNC)}"
+      # Optional: Kommagetrennte Hostnamen ohne Port (z. B. "sync.example.com,localhost,127.0.0.1")
+      BACKTEXT_SYNC_ALLOWED_HOSTS: "${BACKTEXT_SYNC_ALLOWED_HOSTS:-}"
+    volumes:
+      - backtext_replica_data:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  backtext_replica_data:

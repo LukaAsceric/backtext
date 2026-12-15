@@ -1157,12 +1157,19 @@ impl McpServer {
                     }
                 }
 
-                if rows.len() < limit && policy.allow_live_context {
+                let replica_allows_tasks = self
+                    .storage
+                    .get_cloud_sync_replica_meta()
+                    .ok()
+                    .flatten()
+                    .map(|m| m.policy.include_tasks)
+                    .unwrap_or(false);
+                if rows.len() < limit && (policy.allow_live_context || replica_allows_tasks) {
                     if let Ok(ctx_tasks) = self.storage.list_context_tasks(None, limit) {
-                        for ct in ctx_tasks
-                            .into_iter()
-                            .filter(|t| history_cutoff.map(|c| t.created_at >= c).unwrap_or(true))
-                        {
+                        for ct in ctx_tasks.into_iter().filter(|t| {
+                            (replica_allows_tasks && t.status == "accepted")
+                                || history_cutoff.map(|c| t.created_at >= c).unwrap_or(true)
+                        }) {
                             let status_match = match status.as_str() {
                                 "completed" => ct.status == "completed",
                                 "all" => {
@@ -1271,6 +1278,24 @@ impl McpServer {
             "# backtext Live Context (Nutzer: {}, Rolle: {})\n\n",
             profile.display_name, profile.role
         );
+
+        if let Ok(Some(meta)) = self.storage.get_cloud_sync_replica_meta() {
+            let age_secs = (Utc::now() - meta.last_synced_at).num_seconds().max(0);
+            let age_label = if age_secs < 60 {
+                format!("vor {age_secs} Sek.")
+            } else if age_secs < 3_600 {
+                format!("vor {} Min.", age_secs / 60)
+            } else if age_secs < 86_400 {
+                format!("vor {} Std.", age_secs / 3_600)
+            } else {
+                format!("vor {} Tagen", age_secs / 86_400)
+            };
+            md.push_str(&format!(
+                "> **Remote-Replica-Hinweis:** Letzter Sync am `{}` ({age_label}, Gerät: `{}`). Daten entsprechen dem letzten Push und können älter sein, falls das Quellgerät offline ist.\n\n",
+                meta.last_synced_at.format("%Y-%m-%d %H:%M UTC"),
+                meta.device_name,
+            ));
+        }
 
         if let Some(front) = snapshots.first() {
             let front_text: String = front.extracted_text.trim().chars().take(2500).collect();
@@ -2116,5 +2141,129 @@ mod tests {
             .unwrap();
         assert!(!txt_no_ctx.contains("Q4 Budget an Finanzen schicken"));
         assert!(!txt_no_ctx.contains("API Token Rotation prüfen"));
+    }
+
+    #[test]
+    fn replica_metadata_adds_staleness_banner_and_allows_synced_tasks() {
+        let local_store = StorageEngine::open_in_memory().unwrap();
+        let local_mcp = McpServer::new(local_store.clone(), EventBus::default());
+        let local_live = local_mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "get_live_context", "arguments": {} }
+                }),
+                "test-agent",
+                "stdio",
+            )
+            .unwrap();
+        let local_txt = local_live["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!local_txt.contains("Remote-Replica-Hinweis"));
+
+        let now = Utc::now();
+        local_store
+            .set_cloud_sync_replica_meta(&CloudSyncReplicaMeta {
+                last_synced_at: now - chrono::Duration::minutes(12),
+                last_checked_at: now,
+                device_name: "Studio Mac".to_string(),
+                app_version: "1.9.10".to_string(),
+                content_hash: "a".repeat(64),
+                counts: CloudSyncCounts::default(),
+                policy: CloudSyncPolicyProjection {
+                    include_tasks: true,
+                    include_context_snapshots: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let replica_live = local_mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "get_live_context", "arguments": {} }
+                }),
+                "hermes-agent",
+                "remote-streamable-http",
+            )
+            .unwrap();
+        let replica_txt = replica_live["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(replica_txt.contains("Remote-Replica-Hinweis"));
+        assert!(replica_txt.contains("Studio Mac"));
+        assert!(replica_txt.contains("vor 12 Min."));
+
+        // With live context disabled on a replica but include_tasks enabled, accepted tasks stay visible.
+        let replica = StorageEngine::open_in_memory_replica().unwrap();
+        let mut pol = replica.get_mcp_policy().unwrap();
+        pol.allow_live_context = false;
+        replica.save_mcp_policy(&pol).unwrap();
+        replica
+            .set_cloud_sync_replica_meta(&CloudSyncReplicaMeta {
+                last_synced_at: now,
+                last_checked_at: now,
+                device_name: "Studio Mac".to_string(),
+                app_version: "1.9.10".to_string(),
+                content_hash: "b".repeat(64),
+                counts: CloudSyncCounts::default(),
+                policy: CloudSyncPolicyProjection {
+                    include_tasks: true,
+                    include_context_snapshots: false,
+                    max_history_days: 30,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        replica
+            .upsert_context_task(
+                &ContextTask {
+                    id: "ct_rep_1".into(),
+                    task: "Angebot an Kunde senden".into(),
+                    owner: "Me".into(),
+                    requester: Some("Kunde".into()),
+                    due_hint: None,
+                    project_tag: None,
+                    status: "accepted".into(),
+                    confidence: 0.95,
+                    direction: "inbound_request".into(),
+                    extraction_mode: "offline_rule".into(),
+                    rationale: "test".into(),
+                    evidence_quote: "Bitte Angebot senden".into(),
+                    source_kind: "email".into(),
+                    source_app: "Mail".into(),
+                    source_window_title: "Inbox".into(),
+                    source_url: None,
+                    source_snapshot_id: None,
+                    source_episode_id: None,
+                    fingerprint_hash: "fp_rep_1".into(),
+                    notified_at: None,
+                    created_at: now - chrono::Duration::days(120),
+                    updated_at: now,
+                    expires_at: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let replica_mcp = McpServer::new(replica, EventBus::default());
+        let tasks_resp = replica_mcp
+            .handle_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "list_action_items", "arguments": { "status": "open" } }
+                }),
+                "hermes-agent",
+                "remote-streamable-http",
+            )
+            .unwrap();
+        assert!(tasks_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Angebot an Kunde senden"));
     }
 }

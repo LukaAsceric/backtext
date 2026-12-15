@@ -1484,6 +1484,47 @@ impl AppController {
                 self.storage.save_mcp_policy(&pol)?;
                 Ok(serde_json::to_value(self.storage.get_mcp_policy()?)?)
             }
+            "get_cloud_sync_state" => Ok(serde_json::to_value(self.get_cloud_sync_state().await?)?),
+            "save_cloud_sync_settings" => {
+                let settings: CloudSyncSettings =
+                    serde_json::from_value(args.get("settings").cloned().unwrap_or_default())?;
+                let sync_token = args
+                    .get("syncToken")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let clear_sync_token = args
+                    .get("clearSyncToken")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(serde_json::to_value(
+                    self.save_cloud_sync_settings(settings, sync_token, clear_sync_token)
+                        .await?,
+                )?)
+            }
+            "test_cloud_sync_connection" => {
+                let server_url = args
+                    .get("serverUrl")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let allow_insecure_http = args.get("allowInsecureHttp").and_then(|v| v.as_bool());
+                let sync_token = args
+                    .get("syncToken")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                Ok(serde_json::to_value(
+                    self.test_cloud_sync_connection(server_url, allow_insecure_http, sync_token)
+                        .await?,
+                )?)
+            }
+            "trigger_cloud_sync_now" => {
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                Ok(serde_json::to_value(
+                    self.trigger_cloud_sync(force, false).await?,
+                )?)
+            }
+            "purge_cloud_sync_remote" => {
+                Ok(serde_json::to_value(self.purge_cloud_sync_remote().await?)?)
+            }
             "save_ai_settings" => {
                 let prev = self.storage.get_ai_settings().ok();
                 let mut settings: AiProviderSettings =

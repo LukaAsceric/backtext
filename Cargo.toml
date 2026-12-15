@@ -8,11 +8,12 @@ members = [
     "crates/backtext-meeting",
     "crates/backtext-ai",
     "crates/backtext-mcp",
+    "crates/backtext-sync-server",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "1.9.10"
+version = "1.9.11"
 edition = "2021"
 license = "MIT"
 
@@ -33,6 +34,7 @@ hex = "0.4"
 base64 = "0.22"
 rand = "0.8"
 aes-gcm = "0.10"
+flate2 = "1"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
 axum = { version = "0.7", features = ["macros"] }

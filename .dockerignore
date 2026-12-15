@@ -1,0 +1,10 @@
+target/
+node_modules/
+dist/
+.git/
+.github/
+macos-sensor/
+docs/
+src/
+*.md
+*.log
