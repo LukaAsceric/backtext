@@ -672,4 +672,155 @@ describe('ShortcutTriggerPicker', () => {
     });
     expect(onPreset).toHaveBeenCalledWith('DoubleTap:Fn');
   });
+
+  it('keeps right-side modifier single-sided when DOM misreports left side before or after native poll', async () => {
+    vi.useFakeTimers();
+    const cases: Array<{
+      key: string;
+      wrongCode: string;
+      flag: Partial<KeyboardEventInit>;
+      nativeDown: NativeModifierPayload;
+      expected: string;
+    }> = [
+      {
+        key: 'Shift',
+        wrongCode: 'ShiftLeft',
+        flag: { shiftKey: true },
+        nativeDown: { ...ALL_MODS_UP, shift: true, right_shift: true },
+        expected: 'Modifier:RightShift',
+      },
+      {
+        key: 'Alt',
+        wrongCode: 'AltLeft',
+        flag: { altKey: true },
+        nativeDown: { ...ALL_MODS_UP, option: true, right_option: true },
+        expected: 'Modifier:RightOption',
+      },
+      {
+        key: 'Meta',
+        wrongCode: 'MetaLeft',
+        flag: { metaKey: true },
+        nativeDown: { ...ALL_MODS_UP, command: true, right_command: true },
+        expected: 'Modifier:RightCommand',
+      },
+      {
+        key: 'Control',
+        wrongCode: 'ControlLeft',
+        flag: { ctrlKey: true },
+        nativeDown: { ...ALL_MODS_UP, control: true, right_control: true },
+        expected: 'Modifier:RightControl',
+      },
+    ];
+
+    for (const tc of cases) {
+      // Order 1: DOM fires wrong *Left BEFORE the 12 ms native poll arrives
+      const onApplyDomFirst = vi.fn();
+      mountPicker(onApplyDomFirst);
+      await startRecording();
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: tc.key, code: tc.wrongCode, ...tc.flag }),
+        );
+        nativeListener!({ payload: tc.nativeDown });
+        nativeListener!({ payload: ALL_MODS_UP });
+        window.dispatchEvent(new KeyboardEvent('keyup', { key: tc.key, code: tc.wrongCode }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(420);
+      });
+      expect(onApplyDomFirst).toHaveBeenCalledTimes(1);
+      expect(onApplyDomFirst).toHaveBeenCalledWith(tc.expected);
+
+      // Order 2: native poll fires first, then DOM fires wrong *Left
+      const onApplyNativeFirst = vi.fn();
+      mountPicker(onApplyNativeFirst);
+      await startRecording();
+      act(() => {
+        nativeListener!({ payload: tc.nativeDown });
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: tc.key, code: tc.wrongCode, ...tc.flag }),
+        );
+        window.dispatchEvent(new KeyboardEvent('keyup', { key: tc.key, code: tc.wrongCode }));
+        nativeListener!({ payload: ALL_MODS_UP });
+      });
+      act(() => {
+        vi.advanceTimersByTime(420);
+      });
+      expect(onApplyNativeFirst).toHaveBeenCalledTimes(1);
+      expect(onApplyNativeFirst).toHaveBeenCalledWith(tc.expected);
+    }
+  });
+
+  it('preserves intentional LeftShift+RightShift, hybrid Fn+DOM RightOption, DoubleTap recovery, and e.location', async () => {
+    vi.useFakeTimers();
+
+    // Intentional simultaneous LeftShift + RightShift from native (even with staggered release)
+    const onApplyBoth = vi.fn();
+    mountPicker(onApplyBoth);
+    await startRecording();
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Shift', code: 'ShiftLeft', shiftKey: true }),
+      );
+      nativeListener!({ payload: { ...ALL_MODS_UP, shift: true, left_shift: true } });
+      nativeListener!({
+        payload: { ...ALL_MODS_UP, shift: true, left_shift: true, right_shift: true },
+      });
+      nativeListener!({ payload: { ...ALL_MODS_UP, shift: true, right_shift: true } });
+      nativeListener!({ payload: ALL_MODS_UP });
+    });
+    expect(onApplyBoth).toHaveBeenCalledTimes(1);
+    expect(onApplyBoth).toHaveBeenCalledWith('Modifier:LeftShift+RightShift');
+
+    // Hybrid: native reports only Fn while DOM provides AltRight (option family inactive natively)
+    const onApplyHybrid = vi.fn();
+    mountPicker(onApplyHybrid);
+    await startRecording();
+    act(() => {
+      nativeListener!({ payload: { ...ALL_MODS_UP, fn_key: true } });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltRight', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltRight' }));
+      nativeListener!({ payload: ALL_MODS_UP });
+    });
+    expect(onApplyHybrid).toHaveBeenCalledTimes(1);
+    expect(onApplyHybrid).toHaveBeenCalledWith('Modifier:Fn+RightOption');
+
+    // DoubleTap RightShift survives speculative ShiftLeft arriving before native on both taps
+    const onApplyDouble = vi.fn();
+    mountPicker(onApplyDouble);
+    await startRecording();
+    for (let i = 0; i < 2; i += 1) {
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Shift', code: 'ShiftLeft', shiftKey: true }),
+        );
+        nativeListener!({ payload: { ...ALL_MODS_UP, shift: true, right_shift: true } });
+        nativeListener!({ payload: ALL_MODS_UP });
+        window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', code: 'ShiftLeft' }));
+      });
+      if (i === 0) {
+        act(() => {
+          vi.advanceTimersByTime(140);
+        });
+      }
+    }
+    expect(onApplyDouble).toHaveBeenCalledTimes(1);
+    expect(onApplyDouble).toHaveBeenCalledWith('DoubleTap:RightShift');
+
+    // DOM-only mode prefers KeyboardEvent.location === 2 when e.code is wrong or empty
+    const onApplyLoc = vi.fn();
+    mountPicker(onApplyLoc);
+    await startRecording();
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Shift', code: 'ShiftLeft', location: 2, shiftKey: true }),
+      );
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', code: '', location: 2 }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(420);
+    });
+    expect(onApplyLoc).toHaveBeenCalledTimes(1);
+    expect(onApplyLoc).toHaveBeenCalledWith('Modifier:RightShift');
+  });
 });

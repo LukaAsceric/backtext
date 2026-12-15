@@ -3283,13 +3283,12 @@ func extractPhysMods(
             mods.insert(.rightControl)
         } else if isFlagsChanged && eventKeyCode == kVKLeftControl {
             mods.insert(.leftControl)
+        } else if CGEventSource.keyState(.combinedSessionState, key: kVKRightControl) {
+            // Check right-side keycode exclusively before defaulting to left: legacy base
+            // keycodes (55/56/58/59) can report true alongside right-side modifier presses.
+            mods.insert(.rightControl)
         } else {
-            if CGEventSource.keyState(.combinedSessionState, key: kVKRightControl) {
-                mods.insert(.rightControl)
-            }
-            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftControl) || mods.intersection(.anyControl).isEmpty {
-                mods.insert(.leftControl)
-            }
+            mods.insert(.leftControl)
         }
     }
 
@@ -3301,13 +3300,10 @@ func extractPhysMods(
             mods.insert(.rightOption)
         } else if isFlagsChanged && eventKeyCode == kVKLeftOption {
             mods.insert(.leftOption)
+        } else if CGEventSource.keyState(.combinedSessionState, key: kVKRightOption) {
+            mods.insert(.rightOption)
         } else {
-            if CGEventSource.keyState(.combinedSessionState, key: kVKRightOption) {
-                mods.insert(.rightOption)
-            }
-            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftOption) || mods.intersection(.anyOption).isEmpty {
-                mods.insert(.leftOption)
-            }
+            mods.insert(.leftOption)
         }
     }
 
@@ -3319,13 +3315,10 @@ func extractPhysMods(
             mods.insert(.rightShift)
         } else if isFlagsChanged && eventKeyCode == kVKLeftShift {
             mods.insert(.leftShift)
+        } else if CGEventSource.keyState(.combinedSessionState, key: kVKRightShift) {
+            mods.insert(.rightShift)
         } else {
-            if CGEventSource.keyState(.combinedSessionState, key: kVKRightShift) {
-                mods.insert(.rightShift)
-            }
-            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftShift) || mods.intersection(.anyShift).isEmpty {
-                mods.insert(.leftShift)
-            }
+            mods.insert(.leftShift)
         }
     }
 
@@ -3337,13 +3330,10 @@ func extractPhysMods(
             mods.insert(.rightCommand)
         } else if isFlagsChanged && eventKeyCode == kVKLeftCommand {
             mods.insert(.leftCommand)
+        } else if CGEventSource.keyState(.combinedSessionState, key: kVKRightCommand) {
+            mods.insert(.rightCommand)
         } else {
-            if CGEventSource.keyState(.combinedSessionState, key: kVKRightCommand) {
-                mods.insert(.rightCommand)
-            }
-            if CGEventSource.keyState(.combinedSessionState, key: kVKLeftCommand) || mods.intersection(.anyCommand).isEmpty {
-                mods.insert(.leftCommand)
-            }
+            mods.insert(.leftCommand)
         }
     }
 

@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.9`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.10`**).
 
 ---
 
@@ -82,6 +82,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 3. **macOS Swift-Fallstricke & Shortcut-Engine (`macos-sensor/Sources/main.swift`, `src-tauri/src/shortcut_engine.rs`):**
    - `NSWorkspace.screensDidUnlockNotification` existiert **nicht** in AppKit! Für Unlock-Events immer `NSWorkspace.sessionDidBecomeActiveNotification` + `DistributedNotificationCenter.default()` (`com.apple.screenIsUnlocked`) nutzen.
    - Bei `.headInsertEventTap` liefert `CGEventSource.keyState(.combinedSessionState, kVKFunction)` beim Loslassen oft veraltete Werte: in `extractPhysMods` bei `flagsChanged` immer `rawFlags & maskSecondaryFn` autoritativ inkl. `trackedFnDown` verwenden und `eventKeyCode` vor `combinedSessionState` auswerten.
+   - `CGEventSourceKeyState` kann für die Legacy-Basiskeycodes (`kVK_Command`/`55`, `kVK_Shift`/`56`, `kVK_Option`/`58`, `kVK_Control`/`59`) bei gedrückter rechter Modifier-Taste ebenfalls `true` liefern: `build_modifier_snapshot` (genutzt von `macos_modifier_poll::poll_flags` in `src-tauri/src/lib.rs`) und `extractPhysMods` in `main.swift` werten deshalb `NX_DEVICE*`-Bits autoritativ aus und prüfen `kVK_Right*` nur im Fallback exklusiv per `else` vor links; `ShortcutTriggerPicker.tsx` priorisiert explizite native Seiten pro Familie vor spekulativen DOM-Events (inkl. `e.location`).
    - `setDictationActive(false)` darf **niemals** `cancelActiveHold()` aufrufen (schluckt sonst Folge-Drücke); für explizites Abbrechen existiert `dictation_cancel`.
    - `shortcut_engine.rs` erzwingt deterministisches Konflikt-Scoping (`plan_shortcut_bindings`), sichere Carbon-Normalisierung (`Arrow*`-Tokens) ohne stilles Hover-Fallthrough, `watcher_generation`-Guards bei Rebinds und macOS Dead-Key-Auflösung via `e.code` in `ShortcutTriggerPicker.tsx`.
 4. **Diktat-Rennen & persistenter Audio-Worker:**
@@ -107,9 +108,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.9`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.10`)
 
-### Zuletzt in `v1.9.9` ausgeliefert
+### Zuletzt in `v1.9.10` ausgeliefert
+- **Fix für rechte Modifier-Tasten (`⇧`, `⌥`, `⌘`, `⌃`):** `build_modifier_snapshot` / `resolve_polled_modifier_family` in `shortcut_engine.rs` (genutzt von `macos_modifier_poll::poll_flags` in `src-tauri/src/lib.rs`) werten `NX_DEVICEL*`/`NX_DEVICER*`-Bits autoritativ aus und fragen `CGEventSourceKeyState` nur noch im exklusiven Fallback (rechts vor links) ab, wenn die Familien-Maske ohne Device-Bit gesetzt ist. `extractPhysMods` in `main.swift` nutzt denselben exklusiven Fallback; `ShortcutTriggerPicker.tsx` priorisiert explizite native Seiten pro Familie vor DOM-Events (inkl. `nativeConfirmed`-Bereinigung, `DoubleTap`-Schutz und `KeyboardEvent.location`), abgesichert durch neue Rust- und Vitest-Tests.
+
+### Vorher in `v1.9.9` ausgeliefert
 - **Shortcut-Zuverlässigkeit & Testabdeckung:** Deterministische State-Machine & Konfliktprüfung in `shortcut_engine.rs`, `watcher_generation`-Race-Guard, `Arrow*`-Normalisierung, Rollback bei Rebind-Fehlern, macOS Dead-Key-Handling in `ShortcutTriggerPicker.tsx` sowie breite Rust- und Vitest-Suites.
 - **Kontext-Aufgaben / Outlook-PWA-Fix:** AX-Depth/Node-Limits in `main.swift` erhöht, Chromium-/PWA-Chrome-only-Heuristik für Vision OCR (`decide_vision_ocr`), Dwell-Re-Check auf `MergedDuplicate` (`>= 8s`), formelle „Sie“-Anfragen & 1:1-E-Mail-Prior in `tasks.rs`.
 - **Automatisches Meeting-Prep:** Migration v4 (`calendar_description`), EventKit/ICS-Notizen & Ort, Bereinigung von HTML/Teams/Zoom-Boilerplate (`sanitize_calendar_description`), Dossier aus Ordnern/Personen/Vorterminen/Aufgaben/Memory Search, asynchrone LLM-Veredelung beim Kalender-Sync & manueller Refresh-Button in `MeetingWorkspace.tsx` (`refresh_meeting_prep_brief`).

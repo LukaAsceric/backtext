@@ -2,6 +2,13 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.10 — Fix für rechte Modifier-Tasten bei Shortcut-Aufzeichnung & -Auslösung
+
+- **Seitengetreue Erkennung rechter Modifier-Tasten (`⇧`, `⌥`, `⌘`, `⌃`):** Im macOS-Shortcut-Recorder wertet `build_modifier_snapshot` (genutzt von `macos_modifier_poll::poll_flags`) die gerätespezifischen `NX_DEVICEL*`/`NX_DEVICER*`-Bits aus `CGEventSourceFlagsState` jetzt autoritativ aus, statt sie bedingungslos mit `CGEventSourceKeyState` zu verodern (wo Legacy-Basiskeycodes `55`/`56`/`58`/`59` bei gedrückter rechter Taste ebenfalls `true` melden können). Nur ohne gesetztes Device-Bit greift der exklusive Fallback (`VK_RIGHT_*` vor `VK_LEFT_*`, sonst generisch). Bewusstes gleichzeitiges Drücken beider Seiten (z. B. `Linke ⇧ + Rechte ⇧`) bleibt erhalten.
+- **Robuster Native-/DOM-Abgleich im Shortcut-Picker:** `ShortcutTriggerPicker.tsx` priorisiert eine explizite native Seite pro Modifier-Familie vor DOM-Events (`mergeEffectiveTokens` & `reconcileDomSnapWithNative`), bereinigt spekulative, nicht nativ bestätigte Gegenseiten aus `peakMods` bei einem vor dem 12-ms-Poll eintreffenden `*Left`-DOM-Event (inkl. `DoubleTap`-Stabilität) und berücksichtigt zusätzlich `KeyboardEvent.location` (`1` = links, `2` = rechts) vor `e.code`.
+- **Exklusiver Runtime-Fallback in `backtext-macos-sensor`:** `extractPhysMods` (und der Rust-Spiegel `extract_phys_mods_with_key_state` in `shortcut_engine.rs`) prüft `kVKRight*` im Fallback ohne `kDevice*`-Bits per `else` statt in zwei getrennten `if`-Blöcken, sodass Key-Combos wie `RightShift+D` nicht mehr fälschlich beide Seiten erhalten.
+- **Regressionstests:** Neue Rust- und Vitest-Suites decken alle vier Modifier-Familien (Rechts/Links, beide Seiten, Fallback-Aliasing, Release, DOM-vor/nach-Native-Reihenfolge, Hybrid `Fn + AltRight`, `DoubleTap` und `KeyboardEvent.location`) ab.
+
 ## v1.9.9 — Shortcut-Engine & Tests, Outlook-PWA Kontext-Aufgaben, Automatisches Meeting-Prep & Eigene LLM-Endpunkte
 
 - **Deterministische Shortcut-Engine & Testsuite:** Neue Slot-basierte State-Machine in `shortcut_engine.rs` (`plan_shortcut_bindings`, Alias-/Slot-Konfliktprüfung, `Arrow*`-Normalisierung, kein stilles Hover-Fallthrough), `watcher_generation`-Guards & Rollback in `rebind_global_shortcuts`, `press_started_at` vor Mic-Warmup (`≥ 80 ms`), Superset-Chord-Arbitrierung & `recoverStaleHoldIfReleased` in `backtext-macos-sensor`, Dead-Key-Handling (`e.code`) & Subscribe-before-Start in `ShortcutTriggerPicker.tsx` sowie breite Rust- & Vitest-Suites.
