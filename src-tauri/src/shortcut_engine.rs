@@ -517,11 +517,151 @@ impl ModRequirement {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ModifierSnapshot {
+    pub fn_key: bool,
+    pub option: bool,
+    pub command: bool,
+    pub control: bool,
+    pub shift: bool,
+    pub left_option: bool,
+    pub right_option: bool,
+    pub left_command: bool,
+    pub right_command: bool,
+    pub left_control: bool,
+    pub right_control: bool,
+    pub left_shift: bool,
+    pub right_shift: bool,
+}
+
+/// Resolves a single modifier family `(any, left, right)` from `CGEventSourceFlagsState` bits,
+/// lazily consulting `CGEventSourceKeyState` only when the family flag is active and neither
+/// device-dependent side bit (`NX_DEVICEL*` / `NX_DEVICER*`) is set.
+///
+/// On macOS, the legacy base virtual keycodes (`kVK_Command` = 55, `kVK_Shift` = 56,
+/// `kVK_Option` = 58, `kVK_Control` = 59) can report `true` alongside the right-side keycode
+/// when only the right modifier is pressed, so OR-ing `keyState` unconditionally turns a single
+/// right-side press into both sides (`Left* + Right*`).
+pub fn resolve_polled_modifier_family(
+    family_mask_set: bool,
+    dev_left: bool,
+    dev_right: bool,
+    vk_left: u16,
+    vk_right: u16,
+    key_down: &mut impl FnMut(u16) -> bool,
+) -> (bool, bool, bool) {
+    if !family_mask_set {
+        return (false, false, false);
+    }
+    if dev_left || dev_right {
+        return (true, dev_left, dev_right);
+    }
+    if key_down(vk_right) {
+        (true, false, true)
+    } else if key_down(vk_left) {
+        (true, true, false)
+    } else {
+        (true, false, false)
+    }
+}
+
+/// Builds the serializable `ModifierSnapshot` payload emitted during macOS shortcut recording.
+pub fn build_modifier_snapshot(
+    flags: u64,
+    mut key_down: impl FnMut(u16) -> bool,
+) -> ModifierSnapshot {
+    let fn_key = ((flags & MASK_SECONDARY_FN) != 0) || key_down(VK_FUNCTION);
+    let (option, left_option, right_option) = resolve_polled_modifier_family(
+        (flags & MASK_OPTION) != 0,
+        (flags & DEVICE_LOPT_MASK) != 0,
+        (flags & DEVICE_ROPT_MASK) != 0,
+        VK_LEFT_OPTION,
+        VK_RIGHT_OPTION,
+        &mut key_down,
+    );
+    let (command, left_command, right_command) = resolve_polled_modifier_family(
+        (flags & MASK_COMMAND) != 0,
+        (flags & DEVICE_LCMD_MASK) != 0,
+        (flags & DEVICE_RCMD_MASK) != 0,
+        VK_LEFT_COMMAND,
+        VK_RIGHT_COMMAND,
+        &mut key_down,
+    );
+    let (control, left_control, right_control) = resolve_polled_modifier_family(
+        (flags & MASK_CONTROL) != 0,
+        (flags & DEVICE_LCTL_MASK) != 0,
+        (flags & DEVICE_RCTL_MASK) != 0,
+        VK_LEFT_CONTROL,
+        VK_RIGHT_CONTROL,
+        &mut key_down,
+    );
+    let (shift, left_shift, right_shift) = resolve_polled_modifier_family(
+        (flags & MASK_SHIFT) != 0,
+        (flags & DEVICE_LSHIFT_MASK) != 0,
+        (flags & DEVICE_RSHIFT_MASK) != 0,
+        VK_LEFT_SHIFT,
+        VK_RIGHT_SHIFT,
+        &mut key_down,
+    );
+
+    ModifierSnapshot {
+        fn_key,
+        option,
+        command,
+        control,
+        shift,
+        left_option,
+        right_option,
+        left_command,
+        right_command,
+        left_control,
+        right_control,
+        left_shift,
+        right_shift,
+    }
+}
+
+fn resolve_fallback_modifier_side(
+    event_keycode: Option<u16>,
+    is_flags_changed: bool,
+    vk_left: u16,
+    vk_right: u16,
+    left_bit: u16,
+    right_bit: u16,
+    key_state: &mut impl FnMut(u16) -> bool,
+) -> u16 {
+    if is_flags_changed && event_keycode == Some(vk_right) {
+        right_bit
+    } else if is_flags_changed && event_keycode == Some(vk_left) {
+        left_bit
+    } else if key_state(vk_right) {
+        right_bit
+    } else {
+        left_bit
+    }
+}
+
 pub fn extract_phys_mods(
     raw_flags: u64,
     event_keycode: Option<u16>,
     is_flags_changed: bool,
     tracked_fn_down: &mut bool,
+) -> u16 {
+    extract_phys_mods_with_key_state(
+        raw_flags,
+        event_keycode,
+        is_flags_changed,
+        tracked_fn_down,
+        |_| false,
+    )
+}
+
+pub fn extract_phys_mods_with_key_state(
+    raw_flags: u64,
+    event_keycode: Option<u16>,
+    is_flags_changed: bool,
+    tracked_fn_down: &mut bool,
+    mut key_state: impl FnMut(u16) -> bool,
 ) -> u16 {
     let mut mods: u16 = 0;
 
@@ -550,11 +690,15 @@ pub fn extract_phys_mods(
         mods |= phys_mod::RIGHT_CONTROL;
     }
     if (raw_flags & MASK_CONTROL) != 0 && (mods & phys_mod::ANY_CONTROL) == 0 {
-        if is_flags_changed && event_keycode == Some(VK_RIGHT_CONTROL) {
-            mods |= phys_mod::RIGHT_CONTROL;
-        } else {
-            mods |= phys_mod::LEFT_CONTROL;
-        }
+        mods |= resolve_fallback_modifier_side(
+            event_keycode,
+            is_flags_changed,
+            VK_LEFT_CONTROL,
+            VK_RIGHT_CONTROL,
+            phys_mod::LEFT_CONTROL,
+            phys_mod::RIGHT_CONTROL,
+            &mut key_state,
+        );
     }
 
     // Option
@@ -565,11 +709,15 @@ pub fn extract_phys_mods(
         mods |= phys_mod::RIGHT_OPTION;
     }
     if (raw_flags & MASK_OPTION) != 0 && (mods & phys_mod::ANY_OPTION) == 0 {
-        if is_flags_changed && event_keycode == Some(VK_RIGHT_OPTION) {
-            mods |= phys_mod::RIGHT_OPTION;
-        } else {
-            mods |= phys_mod::LEFT_OPTION;
-        }
+        mods |= resolve_fallback_modifier_side(
+            event_keycode,
+            is_flags_changed,
+            VK_LEFT_OPTION,
+            VK_RIGHT_OPTION,
+            phys_mod::LEFT_OPTION,
+            phys_mod::RIGHT_OPTION,
+            &mut key_state,
+        );
     }
 
     // Shift
@@ -580,11 +728,15 @@ pub fn extract_phys_mods(
         mods |= phys_mod::RIGHT_SHIFT;
     }
     if (raw_flags & MASK_SHIFT) != 0 && (mods & phys_mod::ANY_SHIFT) == 0 {
-        if is_flags_changed && event_keycode == Some(VK_RIGHT_SHIFT) {
-            mods |= phys_mod::RIGHT_SHIFT;
-        } else {
-            mods |= phys_mod::LEFT_SHIFT;
-        }
+        mods |= resolve_fallback_modifier_side(
+            event_keycode,
+            is_flags_changed,
+            VK_LEFT_SHIFT,
+            VK_RIGHT_SHIFT,
+            phys_mod::LEFT_SHIFT,
+            phys_mod::RIGHT_SHIFT,
+            &mut key_state,
+        );
     }
 
     // Command
@@ -595,11 +747,15 @@ pub fn extract_phys_mods(
         mods |= phys_mod::RIGHT_COMMAND;
     }
     if (raw_flags & MASK_COMMAND) != 0 && (mods & phys_mod::ANY_COMMAND) == 0 {
-        if is_flags_changed && event_keycode == Some(VK_RIGHT_COMMAND) {
-            mods |= phys_mod::RIGHT_COMMAND;
-        } else {
-            mods |= phys_mod::LEFT_COMMAND;
-        }
+        mods |= resolve_fallback_modifier_side(
+            event_keycode,
+            is_flags_changed,
+            VK_LEFT_COMMAND,
+            VK_RIGHT_COMMAND,
+            phys_mod::LEFT_COMMAND,
+            phys_mod::RIGHT_COMMAND,
+            &mut key_state,
+        );
     }
 
     mods
@@ -1675,5 +1831,199 @@ mod tests {
         // Next press after recovery works immediately
         eng.handle_flags_changed(VK_FUNCTION, MASK_SECONDARY_FN, 4.00);
         assert_eq!(eng.tick_timers(4.10), vec!["voice_down"]);
+    }
+
+    #[test]
+    fn polled_modifier_snapshot_trusts_device_masks_and_ignores_aliased_left_keystate() {
+        struct FamilyCase {
+            name: &'static str,
+            fam_mask: u64,
+            dev_l: u64,
+            dev_r: u64,
+            vk_l: u16,
+            vk_r: u16,
+            pick: fn(&ModifierSnapshot) -> (bool, bool, bool),
+        }
+        let families = [
+            FamilyCase {
+                name: "Shift",
+                fam_mask: MASK_SHIFT,
+                dev_l: DEVICE_LSHIFT_MASK,
+                dev_r: DEVICE_RSHIFT_MASK,
+                vk_l: VK_LEFT_SHIFT,
+                vk_r: VK_RIGHT_SHIFT,
+                pick: |s| (s.shift, s.left_shift, s.right_shift),
+            },
+            FamilyCase {
+                name: "Option",
+                fam_mask: MASK_OPTION,
+                dev_l: DEVICE_LOPT_MASK,
+                dev_r: DEVICE_ROPT_MASK,
+                vk_l: VK_LEFT_OPTION,
+                vk_r: VK_RIGHT_OPTION,
+                pick: |s| (s.option, s.left_option, s.right_option),
+            },
+            FamilyCase {
+                name: "Command",
+                fam_mask: MASK_COMMAND,
+                dev_l: DEVICE_LCMD_MASK,
+                dev_r: DEVICE_RCMD_MASK,
+                vk_l: VK_LEFT_COMMAND,
+                vk_r: VK_RIGHT_COMMAND,
+                pick: |s| (s.command, s.left_command, s.right_command),
+            },
+            FamilyCase {
+                name: "Control",
+                fam_mask: MASK_CONTROL,
+                dev_l: DEVICE_LCTL_MASK,
+                dev_r: DEVICE_RCTL_MASK,
+                vk_l: VK_LEFT_CONTROL,
+                vk_r: VK_RIGHT_CONTROL,
+                pick: |s| (s.control, s.left_control, s.right_control),
+            },
+        ];
+
+        for FamilyCase {
+            name,
+            fam_mask,
+            dev_l,
+            dev_r,
+            vk_l,
+            vk_r,
+            pick,
+        } in families
+        {
+            // Right modifier pressed: device mask is right-only, legacy base vk_l aliases true.
+            let mut queried = Vec::new();
+            let right_only = build_modifier_snapshot(fam_mask | dev_r, |vk| {
+                queried.push(vk);
+                vk == vk_l || vk == vk_r
+            });
+            assert_eq!(pick(&right_only), (true, false, true), "{name} right-only");
+            assert!(
+                !queried.contains(&vk_l) && !queried.contains(&vk_r),
+                "{name} should not poll keyState when device mask is set"
+            );
+
+            // Right modifier pressed with only vk_l returning true and vk_r false still stays right-only.
+            let right_only_stale_l = build_modifier_snapshot(fam_mask | dev_r, |vk| vk == vk_l);
+            assert_eq!(
+                pick(&right_only_stale_l),
+                (true, false, true),
+                "{name} right-only with stale left"
+            );
+
+            // Left modifier pressed: device mask is left-only.
+            let left_only =
+                build_modifier_snapshot(fam_mask | dev_l, |vk| vk == vk_l || vk == vk_r);
+            assert_eq!(pick(&left_only), (true, true, false), "{name} left-only");
+
+            // Both physical modifiers pressed simultaneously: both device masks set.
+            let both = build_modifier_snapshot(fam_mask | dev_l | dev_r, |_| false);
+            assert_eq!(pick(&both), (true, true, true), "{name} both sides");
+
+            // Fallback (family mask without device bits) prefers vk_r exclusively when both return true.
+            let fallback_right = build_modifier_snapshot(fam_mask, |vk| vk == vk_l || vk == vk_r);
+            assert_eq!(
+                pick(&fallback_right),
+                (true, false, true),
+                "{name} fallback prefers right when aliased"
+            );
+
+            // Fallback when only vk_l is down returns left-only.
+            let fallback_left = build_modifier_snapshot(fam_mask, |vk| vk == vk_l);
+            assert_eq!(
+                pick(&fallback_left),
+                (true, true, false),
+                "{name} fallback left"
+            );
+
+            // Fallback when neither keyState returns true stays generic (any=true, left=false, right=false).
+            let fallback_generic = build_modifier_snapshot(fam_mask, |_| false);
+            assert_eq!(
+                pick(&fallback_generic),
+                (true, false, false),
+                "{name} fallback generic"
+            );
+
+            // Released (family mask cleared): stale keyState or stale device bits never leak through.
+            let released = build_modifier_snapshot(dev_l | dev_r, |vk| vk == vk_l || vk == vk_r);
+            assert_eq!(pick(&released), (false, false, false), "{name} released");
+        }
+    }
+
+    #[test]
+    fn extract_phys_mods_fallback_does_not_alias_left_alongside_right() {
+        let mut tracked_fn = false;
+        let d_keycode = Some(2u16);
+        let cases = [
+            (
+                MASK_SHIFT,
+                VK_LEFT_SHIFT,
+                VK_RIGHT_SHIFT,
+                phys_mod::LEFT_SHIFT,
+                phys_mod::RIGHT_SHIFT,
+            ),
+            (
+                MASK_OPTION,
+                VK_LEFT_OPTION,
+                VK_RIGHT_OPTION,
+                phys_mod::LEFT_OPTION,
+                phys_mod::RIGHT_OPTION,
+            ),
+            (
+                MASK_COMMAND,
+                VK_LEFT_COMMAND,
+                VK_RIGHT_COMMAND,
+                phys_mod::LEFT_COMMAND,
+                phys_mod::RIGHT_COMMAND,
+            ),
+            (
+                MASK_CONTROL,
+                VK_LEFT_CONTROL,
+                VK_RIGHT_CONTROL,
+                phys_mod::LEFT_CONTROL,
+                phys_mod::RIGHT_CONTROL,
+            ),
+        ];
+
+        for (fam_mask, vk_l, vk_r, left_bit, right_bit) in cases {
+            let mods = extract_phys_mods_with_key_state(
+                fam_mask,
+                d_keycode,
+                false,
+                &mut tracked_fn,
+                |vk| vk == vk_l || vk == vk_r,
+            );
+            assert_eq!(mods, right_bit);
+
+            let mods_left_only = extract_phys_mods_with_key_state(
+                fam_mask,
+                d_keycode,
+                false,
+                &mut tracked_fn,
+                |vk| vk == vk_l,
+            );
+            assert_eq!(mods_left_only, left_bit);
+
+            let mods_default = extract_phys_mods_with_key_state(
+                fam_mask,
+                d_keycode,
+                false,
+                &mut tracked_fn,
+                |_| false,
+            );
+            assert_eq!(mods_default, left_bit);
+        }
+
+        // Intentional simultaneous Left+Right Shift via device masks stays both.
+        let both = extract_phys_mods_with_key_state(
+            MASK_SHIFT | DEVICE_LSHIFT_MASK | DEVICE_RSHIFT_MASK,
+            d_keycode,
+            false,
+            &mut tracked_fn,
+            |_| false,
+        );
+        assert_eq!(both, phys_mod::LEFT_SHIFT | phys_mod::RIGHT_SHIFT);
     }
 }

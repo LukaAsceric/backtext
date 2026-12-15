@@ -171,6 +171,26 @@ function nativePayloadToRaw(payload: ShortcutRecorderModifierState): RawModSnaps
   };
 }
 
+const FAMILIES: readonly FamilyName[] = ['Control', 'Option', 'Shift', 'Command'];
+const DOM_KEY_LOCATION_LEFT = 1;
+const DOM_KEY_LOCATION_RIGHT = 2;
+
+function modifierFamily(tok: ModifierToken): FamilyName | null {
+  if (tok === 'Fn') return null;
+  if (tok.startsWith('Left')) return tok.slice(4) as FamilyName;
+  if (tok.startsWith('Right')) return tok.slice(5) as FamilyName;
+  return tok as FamilyName;
+}
+
+function isTokenInRawSnapshot(tok: ModifierToken, snap: RawModSnapshot): boolean {
+  if (tok === 'Fn') return snap.fn;
+  const fam = modifierFamily(tok);
+  if (!fam) return false;
+  if (tok.startsWith('Left')) return snap[fam].left;
+  if (tok.startsWith('Right')) return snap[fam].right;
+  return snap[fam].generic || snap[fam].left || snap[fam].right;
+}
+
 function mergeEffectiveTokens(
   nativeSnap: RawModSnapshot,
   domSnap: RawModSnapshot,
@@ -180,11 +200,15 @@ function mergeEffectiveTokens(
     active.add('Fn');
   }
 
-  const families: readonly FamilyName[] = ['Control', 'Option', 'Shift', 'Command'];
-  for (const fam of families) {
-    const left = nativeSnap[fam].left || domSnap[fam].left;
-    const right = nativeSnap[fam].right || domSnap[fam].right;
-    const generic = nativeSnap[fam].generic || domSnap[fam].generic;
+  for (const fam of FAMILIES) {
+    const nativeFam = nativeSnap[fam];
+    const domFam = domSnap[fam];
+    // Treat an explicit native left/right side as authoritative so a misreported WKWebView
+    // event (e.g. ShiftLeft for a physical Right Shift) cannot merge both sides together.
+    const nativeHasSide = nativeFam.left || nativeFam.right;
+    const left = nativeHasSide ? nativeFam.left : domFam.left;
+    const right = nativeHasSide ? nativeFam.right : domFam.right;
+    const generic = nativeFam.generic || domFam.generic;
 
     if (left) active.add(`Left${fam}` as ModifierToken);
     if (right) active.add(`Right${fam}` as ModifierToken);
@@ -196,14 +220,14 @@ function mergeEffectiveTokens(
 
 function resetRawSnapshot(snap: RawModSnapshot): void {
   snap.fn = false;
-  for (const fam of ['Control', 'Option', 'Shift', 'Command'] as const) {
+  for (const fam of FAMILIES) {
     snap[fam].left = false;
     snap[fam].right = false;
     snap[fam].generic = false;
   }
 }
 
-function reconcileDomSnapOnNativeRelease(
+function reconcileDomSnapWithNative(
   prevNative: RawModSnapshot,
   nextNative: RawModSnapshot,
   domSnap: RawModSnapshot,
@@ -211,13 +235,17 @@ function reconcileDomSnapOnNativeRelease(
   if (prevNative.fn && !nextNative.fn) {
     domSnap.fn = false;
   }
-  for (const fam of ['Control', 'Option', 'Shift', 'Command'] as const) {
+  for (const fam of FAMILIES) {
     const prevFam = prevNative[fam];
     const nextFam = nextNative[fam];
     const domFam = domSnap[fam];
     if (prevFam.left && !nextFam.left) domFam.left = false;
     if (prevFam.right && !nextFam.right) domFam.right = false;
     if (prevFam.generic && !nextFam.generic) domFam.generic = false;
+    if (nextFam.left || nextFam.right) {
+      if (!nextFam.left) domFam.left = false;
+      if (!nextFam.right) domFam.right = false;
+    }
     const hadAnyPrev = prevFam.left || prevFam.right || prevFam.generic;
     const hasAnyNext = nextFam.left || nextFam.right || nextFam.generic;
     if (hadAnyPrev && !hasAnyNext) {
@@ -234,23 +262,49 @@ function orderTokens(tokens: Iterable<ModifierToken>): ModifierToken[] {
 }
 
 function eventToModifierToken(e: KeyboardEvent): ModifierToken | null {
+  const sideFromLocation =
+    e.location === DOM_KEY_LOCATION_LEFT
+      ? 'Left'
+      : e.location === DOM_KEY_LOCATION_RIGHT
+        ? 'Right'
+        : null;
+
+  let family: FamilyName | null = null;
+  let sideFromCode: 'Left' | 'Right' | null = null;
+
   switch (e.code) {
     case 'AltLeft':
-      return 'LeftOption';
+      family = 'Option';
+      sideFromCode = 'Left';
+      break;
     case 'AltRight':
-      return 'RightOption';
+      family = 'Option';
+      sideFromCode = 'Right';
+      break;
     case 'MetaLeft':
-      return 'LeftCommand';
+      family = 'Command';
+      sideFromCode = 'Left';
+      break;
     case 'MetaRight':
-      return 'RightCommand';
+      family = 'Command';
+      sideFromCode = 'Right';
+      break;
     case 'ControlLeft':
-      return 'LeftControl';
+      family = 'Control';
+      sideFromCode = 'Left';
+      break;
     case 'ControlRight':
-      return 'RightControl';
+      family = 'Control';
+      sideFromCode = 'Right';
+      break;
     case 'ShiftLeft':
-      return 'LeftShift';
+      family = 'Shift';
+      sideFromCode = 'Left';
+      break;
     case 'ShiftRight':
-      return 'RightShift';
+      family = 'Shift';
+      sideFromCode = 'Right';
+      break;
     case 'Fn':
     case 'Function':
       return 'Fn';
@@ -258,22 +312,31 @@ function eventToModifierToken(e: KeyboardEvent): ModifierToken | null {
       break;
   }
 
-  switch (e.key) {
-    case 'Alt':
-    case 'Option':
-      return 'Option';
-    case 'Meta':
-      return 'Command';
-    case 'Control':
-      return 'Control';
-    case 'Shift':
-      return 'Shift';
-    case 'Fn':
-    case 'Function':
-      return 'Fn';
-    default:
-      return null;
+  if (!family) {
+    switch (e.key) {
+      case 'Alt':
+      case 'Option':
+        family = 'Option';
+        break;
+      case 'Meta':
+        family = 'Command';
+        break;
+      case 'Control':
+        family = 'Control';
+        break;
+      case 'Shift':
+        family = 'Shift';
+        break;
+      case 'Fn':
+      case 'Function':
+        return 'Fn';
+      default:
+        return null;
+    }
   }
+
+  const side = sideFromLocation ?? sideFromCode;
+  return side ? (`${side}${family}` as ModifierToken) : family;
 }
 
 function setDomToken(domSnap: RawModSnapshot, tok: ModifierToken, down: boolean): void {
@@ -577,6 +640,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
     let prevEffective = new Set<ModifierToken>();
     let gesture: {
       peakMods: Set<ModifierToken>;
+      nativeConfirmed: Set<ModifierToken>;
       downAt: number;
       contaminated: boolean;
     } | null = null;
@@ -617,7 +681,17 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
               now - lastNonModActivityAt < SPURIOUS_FN_WINDOW_MS);
 
           clearSingleTapTimer();
-          if (lastTap && (lastTap.mod !== tok || nextEffective.size > 1 || likelySpuriousFn)) {
+          const isSpeculativeSameFamilyDom =
+            lastTap !== null &&
+            modifierFamily(tok) !== null &&
+            modifierFamily(tok) === modifierFamily(lastTap.mod) &&
+            !isTokenInRawSnapshot(tok, nativeSnap);
+          if (
+            lastTap &&
+            (nextEffective.size > 1 ||
+              likelySpuriousFn ||
+              (lastTap.mod !== tok && !isSpeculativeSameFamilyDom))
+          ) {
             lastTap = null;
           }
 
@@ -629,17 +703,36 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
           if (gesture === null) {
             gesture = {
               peakMods: new Set<ModifierToken>([tok]),
+              nativeConfirmed: new Set<ModifierToken>(),
               downAt: now,
               contaminated: nonModDownKeys.size > 0,
             };
           } else {
             // If generic family token was previously recorded and exact side arrives, replace generic with exact side
-            for (const fam of ['Option', 'Command', 'Control', 'Shift'] as const) {
-              if (tok === `Left${fam}` || tok === `Right${fam}`) {
-                gesture.peakMods.delete(fam);
-              }
+            const fam = modifierFamily(tok);
+            if (fam && tok !== fam) {
+              gesture.peakMods.delete(fam);
             }
             gesture.peakMods.add(tok);
+          }
+        }
+      }
+
+      if (gesture !== null) {
+        if (nativeSnap.fn) {
+          gesture.nativeConfirmed.add('Fn');
+        }
+        for (const fam of FAMILIES) {
+          const nativeFam = nativeSnap[fam];
+          const leftTok = `Left${fam}` as ModifierToken;
+          const rightTok = `Right${fam}` as ModifierToken;
+          if (nativeFam.left) gesture.nativeConfirmed.add(leftTok);
+          if (nativeFam.right) gesture.nativeConfirmed.add(rightTok);
+          if (nativeFam.right && !nativeFam.left && !gesture.nativeConfirmed.has(leftTok)) {
+            gesture.peakMods.delete(leftTok);
+          }
+          if (nativeFam.left && !nativeFam.right && !gesture.nativeConfirmed.has(rightTok)) {
+            gesture.peakMods.delete(rightTok);
           }
         }
       }
@@ -786,7 +879,7 @@ export const ShortcutTriggerPicker: React.FC<ShortcutTriggerPickerProps> = ({
         const unlisten = await subscribeShortcutRecorderModifiers((payload) => {
           if (disposed || committedRef.current) return;
           const nextNative = nativePayloadToRaw(payload);
-          reconcileDomSnapOnNativeRelease(prevNativeSnap, nextNative, domSnap);
+          reconcileDomSnapWithNative(prevNativeSnap, nextNative, domSnap);
           prevNativeSnap = nextNative;
           nativeSnap = nextNative;
           syncEffectiveModifiers();
