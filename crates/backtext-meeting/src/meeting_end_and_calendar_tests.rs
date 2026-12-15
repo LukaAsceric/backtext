@@ -21,6 +21,8 @@ fn event(id: &str, title: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> Cal
         ends_at: end,
         conference_url: None,
         attendees: vec![],
+        description: None,
+        location: None,
     }
 }
 

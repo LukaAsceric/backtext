@@ -180,6 +180,37 @@ fn unescape_ics_text(val: &str) -> String {
     out
 }
 
+fn unescape_ics_multiline(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek() {
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some(',') => {
+                    chars.next();
+                    out.push(',');
+                }
+                Some(';') => {
+                    chars.next();
+                    out.push(';');
+                }
+                Some('n') | Some('N') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                _ => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Parses RFC 5545 `VEVENT` blocks into `CalendarMeetingEvent` items within `[-1h, +48h]`.
 pub fn parse_ics_events(raw_ics: &str, now: DateTime<Utc>) -> Vec<CalendarMeetingEvent> {
     // Unfold RFC 5545 continuation lines (CRLF + space/tab)
@@ -217,7 +248,20 @@ pub fn parse_ics_events(raw_ics: &str, now: DateTime<Utc>) -> Vec<CalendarMeetin
             if let Some(start) = dtstart {
                 let end = dtend.unwrap_or_else(|| start + Duration::minutes(45));
                 if end >= now - Duration::hours(1) && start <= now + Duration::hours(48) {
-                    let conf_url = extract_conference_link(&format!("{location} {description}"));
+                    let clean_location = unescape_ics_text(&location);
+                    let clean_location_opt = if clean_location.trim().is_empty() {
+                        None
+                    } else {
+                        Some(clean_location.trim().to_string())
+                    };
+                    let clean_desc = unescape_ics_multiline(&description);
+                    let clean_desc_opt = if clean_desc.trim().is_empty() {
+                        None
+                    } else {
+                        Some(clean_desc.trim().to_string())
+                    };
+                    let conf_url =
+                        extract_conference_link(&format!("{clean_location} {clean_desc}"));
                     events.push(CalendarMeetingEvent {
                         event_id: if uid.is_empty() {
                             format!("ics_{}_{}", summary, start.timestamp())
@@ -233,6 +277,8 @@ pub fn parse_ics_events(raw_ics: &str, now: DateTime<Utc>) -> Vec<CalendarMeetin
                         ends_at: end,
                         conference_url: conf_url,
                         attendees: attendees.clone(),
+                        description: clean_desc_opt,
+                        location: clean_location_opt,
                     });
                 }
             }
@@ -328,6 +374,27 @@ mod tests {
             Some("https://meet.google.com/abc-defg-hij")
         );
         assert_eq!(events[0].attendees[0].name, "Anna Weber");
+        assert_eq!(
+            events[0].location.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+    }
+
+    #[test]
+    fn parses_ics_multiline_description_and_location() {
+        let now = Utc::now();
+        let start_str = (now + Duration::minutes(30)).format("%Y%m%dT%H%M%SZ");
+        let end_str = (now + Duration::minutes(60)).format("%Y%m%dT%H%M%SZ");
+        let sample = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-desc-1\r\nSUMMARY:Roadmap Sync\r\nDTSTART:{start_str}\r\nDTEND:{end_str}\r\nLOCATION:Raum 3B\\, Berlin\r\nDESCRIPTION:Agenda:\\n1. Q1 Ziele\\n2. Risiken\\\\Blocker\r\nEND:VEVENT\r\nEND:VCALENDAR"
+        );
+        let events = parse_ics_events(&sample, now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].location.as_deref(), Some("Raum 3B, Berlin"));
+        assert_eq!(
+            events[0].description.as_deref(),
+            Some("Agenda:\n1. Q1 Ziele\n2. Risiken\\Blocker")
+        );
     }
 
     #[test]

@@ -2,6 +2,14 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.9 — Shortcut-Engine & Tests, Outlook-PWA Kontext-Aufgaben, Automatisches Meeting-Prep & Eigene LLM-Endpunkte
+
+- **Deterministische Shortcut-Engine & Testsuite:** Neue Slot-basierte State-Machine in `shortcut_engine.rs` (`plan_shortcut_bindings`, Alias-/Slot-Konfliktprüfung, `Arrow*`-Normalisierung, kein stilles Hover-Fallthrough), `watcher_generation`-Guards & Rollback in `rebind_global_shortcuts`, `press_started_at` vor Mic-Warmup (`≥ 80 ms`), Superset-Chord-Arbitrierung & `recoverStaleHoldIfReleased` in `backtext-macos-sensor`, Dead-Key-Handling (`e.code`) & Subscribe-before-Start in `ShortcutTriggerPicker.tsx` sowie breite Rust- & Vitest-Suites.
+- **Kontext-Aufgaben-Fix für Outlook PWA & formelle E-Mails:** Höhere AX-Limits (`550` Nodes, Tiefe `12`) & `AXManualAccessibility` für Chromium/PWA/Electron, Chrome-only-Heuristik (`decide_vision_ocr`) triggert Vision OCR auch bei `>= 120` AX-Zeichen, `MergedDuplicate`-Dwell-Re-Check ab `>= 8s`, verkürzter Idle-Batch-Flush (`25s`), formelle „Sie“-Anfragen (z. B. Angebotsanfragen) & 1:1-E-Mail-Prior.
+- **Automatisches Meeting-Prep für geplante Termine:** SQLite-Migration v4 (`meetings.calendar_description`), EventKit- & mehrzeilige `.ics`-Notizen/Orte, Bereinigung von HTML & Teams-/Zoom-/Meet-Einwahlblöcken (`sanitize_calendar_description`), Dossier aus Teilnehmern (`person_id` → `email` → `full_name`), Ordnern/`series_key`, Vorterminen, offenen `context_tasks` & Hybrid-Suche, deterministisches Sofort-Briefing + asynchrone LLM-Veredelung (`MeetingPrepUpdated`) & manueller Refresh-Button (`refresh_meeting_prep_brief`).
+- **Beliebige Custom-LLM-Endpunkte (`custom:<id>`):** Unterstützung für OpenAI Chat Completions (`/chat/completions`), OpenAI Responses API (`/responses`) und Anthropic Messages API (`/messages`) inkl. URL-Normalisierung, `/models`-Discovery, Verbindungstest, optionalem API-Key im verschlüsselten `SecretVault` (lokale Server wie LM Studio ohne Key erlaubt), Vorlagen (LM Studio, Strata, Responses, Messages) sowie Auswahl im Haupt-LLM, Chat-Model-Switcher und Diktat-Feinschliff.
+- **Dokumentations-Pflichtregel:** `AGENTS.md` Hard Invariant #0 verpflichtet künftig zur synchronen Aktualisierung bei Code-/Architekturänderungen.
+
 ## v1.9.8 — Zuverlässigere Diktat-Shortcuts & Hybride Kontext-Aufgaben
 
 - **Zuverlässige Diktat-Shortcuts über alle Tasten & Modi (`Fn`, linke/rechte Modifier, Chords, DoubleTap, Key-Combos):**

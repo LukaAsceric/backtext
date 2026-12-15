@@ -82,6 +82,8 @@ impl AppController {
         }
         let starting_guard = ResetFlagOnDrop(&self.dictation_starting);
         self.pending_hold_release.store(false, Ordering::SeqCst);
+        let press_started_at = std::time::Instant::now();
+        *self.dictation_started_at.lock() = Some(press_started_at);
 
         let mode_clean = if mode == "chat" { "chat" } else { "system" }.to_string();
         let ai_settings = self.storage.get_ai_settings().unwrap_or_default();
@@ -106,6 +108,8 @@ impl AppController {
         {
             Ok(s) => s,
             Err(err) => {
+                *self.dictation_started_at.lock() = None;
+                self.pending_hold_release.store(false, Ordering::SeqCst);
                 self.events.publish(BacktextEvent::VoiceTypingStateChanged {
                     active: false,
                     mode: mode_clean,
@@ -318,7 +322,7 @@ impl AppController {
                 session,
                 preview_handle: None,
             });
-            *self.dictation_started_at.lock() = Some(std::time::Instant::now());
+            *self.dictation_started_at.lock() = Some(press_started_at);
             old
         };
         if let Some(old) = displaced {
@@ -337,7 +341,11 @@ impl AppController {
         }
         drop(starting_guard);
         if self.pending_hold_release.swap(false, Ordering::SeqCst) {
-            let _ = self.cancel_dictation().await;
+            if press_started_at.elapsed().as_millis() < 80 {
+                let _ = self.cancel_dictation().await;
+            } else {
+                let _ = self.stop_dictation().await;
+            }
             return Ok(false);
         }
 
@@ -579,6 +587,7 @@ impl AppController {
 
     /// Cancels an active Voice Typing session without transcribing or pasting anything.
     pub async fn cancel_dictation(&self) -> Result<bool> {
+        self.pending_hold_release.store(false, Ordering::SeqCst);
         let taken = {
             *self.dictation_started_at.lock() = None;
             self.active_dictation.lock().take()
@@ -634,6 +643,7 @@ impl AppController {
     /// Stops active Voice Typing, transcribes + polishes with custom vocabulary (and optional
     /// Radial template override + screen context), pastes at cursor in `system` mode, and stores a `DictationEntry`.
     pub async fn stop_dictation(&self) -> Result<DictationEntry> {
+        self.pending_hold_release.store(false, Ordering::SeqCst);
         let taken = {
             *self.dictation_started_at.lock() = None;
             self.active_dictation.lock().take()

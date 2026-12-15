@@ -124,6 +124,10 @@ pub struct CalendarMeetingEvent {
     pub ends_at: DateTime<Utc>,
     pub conference_url: Option<String>,
     pub attendees: Vec<CalendarAttendee>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

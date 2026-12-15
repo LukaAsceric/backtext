@@ -172,6 +172,9 @@ pub fn strip_email_quotes_and_signatures(text: &str) -> String {
             continue;
         }
         if reply_re.is_match(trimmed) {
+            if kept.is_empty() {
+                continue;
+            }
             break;
         }
         if raw_line == "-- " || trimmed == "--" {
@@ -191,10 +194,18 @@ fn user_identity_tokens(profile: &UserProfile) -> Vec<String> {
     let display = profile.display_name.trim().to_lowercase();
     if display.chars().count() >= 2 && display != "du" && display != "ich" {
         tokens.push(display.clone());
-        if let Some(first) = display.split_whitespace().next() {
+        let parts: Vec<&str> = display.split_whitespace().collect();
+        if let Some(first) = parts.first() {
             if first.chars().count() >= 3 {
-                tokens.push(first.to_string());
+                tokens.push((*first).to_string());
                 tokens.push(format!("@{first}"));
+            }
+        }
+        if parts.len() > 1 {
+            if let Some(last) = parts.last() {
+                if last.chars().count() >= 3 && *last != "du" && *last != "ich" {
+                    tokens.push((*last).to_string());
+                }
             }
         }
     }
@@ -203,6 +214,11 @@ fn user_identity_tokens(profile: &UserProfile) -> Vec<String> {
             if local.chars().count() >= 3 {
                 tokens.push(local.to_string());
                 tokens.push(format!("@{local}"));
+                for seg in local.split(['.', '_', '-']) {
+                    if seg.chars().count() >= 3 {
+                        tokens.push(seg.to_string());
+                    }
+                }
             }
         }
     }
@@ -228,7 +244,7 @@ fn has_self_commitment_phrase(lower_text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(ich\s+(schicke|sende|prüfe|schaue|schau|übernehme|kümmere\s+mich|mache|erstelle|antworte|melde\s+mich|kläre|update|aktualisiere|muss\s+noch)|erinnere\s+mich|ich\s+hab\s+das\s+auf\s+dem\s+schirm|i('ll|\s+will)\s+(send|check|review|handle|prepare|update|share|reply|follow\s+up|look\s+into|take\s+care)|i\s+need\s+to|remind\s+me\s+to)\b",
+            r"(?i)\b(ich\s+(schicke|sende|prüfe|schaue|schau|übernehme|kümmere\s+mich|mache|erstelle|antworte|melde\s+mich|kläre|update|aktualisiere|übermittle|fertige|werde|muss\s+noch)|erinnere\s+mich|ich\s+hab\s+das\s+auf\s+dem\s+schirm|i('ll|\s+will)\s+(send|check|review|handle|prepare|update|share|reply|follow\s+up|look\s+into|take\s+care)|i\s+need\s+to|remind\s+me\s+to)\b",
         )
         .expect("valid self commitment regex")
     });
@@ -239,7 +255,7 @@ fn has_direct_request_phrase(lower_text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(kannst\s+du|könntest\s+du|magst\s+du|würdest\s+du|wärst\s+du\s+so\s+(lieb|gut)|bitte\s+(schick|send|prüf|gib|erstelle|ergänze|freigeben|schau|check)|schau\s+dir\s+(bitte|mal)|gib\s+mir\s+(bitte\s+)?bescheid|sag\s+mir\s+(bitte\s+)?bescheid|could\s+you|can\s+you(\s+please)?|would\s+you(\s+please)?|please\s+(send|review|check|update|share|prepare|approve|confirm)|need\s+you\s+to|mind\s+taking\s+a\s+look)\b",
+            r"(?i)\b(kannst\s+du(\s+mir|\s+uns)?|könntest\s+du(\s+mir|\s+uns)?|magst\s+du|würdest\s+du|wärst\s+du\s+so\s+(lieb|gut)|können\s+sie(\s+mir|\s+uns)?|könnten\s+sie(\s+mir|\s+uns)?|würden\s+sie(\s+mir|\s+uns)?|wären\s+sie\s+so\s+(freundlich|nett|gut)|darf\s+ich\s+(sie|dich)\s+bitten|ich\s+möchte\s+(sie|dich)\s+bitten|wäre\s+(es\s+möglich|super|toll|hilfreich),?\s+wenn\s+(du|sie)|bitte\s+(schick|send|prüf|gib|erstelle|ergänze|freigeben|schau|check)|bitte\s+(senden|schicken|prüfen|geben|erstellen|ergänzen|freigeben|schauen|bestätigen|übermitteln|aktualisieren)\s+sie|(senden|schicken|lassen|übermitteln|erstellen)\s+sie\s+(mir|uns)(\s+bitte)?|(ich|wir)\s+(bitte|bitten)(\s+sie|\s+dich)?\s+um|bitte\s+um\s+(?:die\s+)?(zusendung|übersendung|rückmeldung|prüfung|freigabe|bestätigung|kurze\s+info|ein\s+angebot|angebote)|um\s+(?:die\s+)?(zusendung|übersendung|erstellung|prüfung)\s+[^\n]{1,50}\s+(gebeten|bitten|bitte)|schau\s+dir\s+(bitte|mal)|gib\s+mir\s+(bitte\s+)?bescheid|sag\s+mir\s+(bitte\s+)?bescheid|could\s+you|can\s+you(\s+please)?|would\s+you(\s+please|mind|\s+be\s+able\s+to)?|please\s+(send|share|provide|prepare|review|check|update|approve|confirm|forward|submit)|kindly\s+(send|share|provide|review|confirm)|we\s+(kindly\s+)?ask\s+you\s+to|need\s+you\s+to|mind\s+taking\s+a\s+look)\b",
         )
         .expect("valid direct request regex")
     });
@@ -571,14 +587,22 @@ pub fn extract_offline_high_confidence_tasks(
             continue;
         }
 
-        // 4. Direct request addressed clearly to the user
+        // 4. Direct request addressed clearly to the user (or 1:1 email request addressed to reader)
+        let delegated_to_third_party =
+            sentence.contains('@') && !has_user_in_sentence && !preq.has_user_reference;
+        let email_direct_to_reader = preq.source_kind == "email" && !delegated_to_third_party;
         if has_direct_request_phrase(&lower)
             && is_high_signal_channel
-            && (has_user_in_sentence || preq.has_user_reference)
+            && (has_user_in_sentence || preq.has_user_reference || email_direct_to_reader)
         {
             let task = clean_offline_task_phrase(&sentence);
             if task.chars().count() >= 10 {
-                let score = 0.86
+                let base = if has_user_in_sentence || preq.has_user_reference {
+                    0.89
+                } else {
+                    0.88
+                };
+                let score = base
                     + due_bonus
                     + if preq.input.dwell_ms >= 12_000 {
                         0.03
@@ -703,7 +727,16 @@ pub fn calibrate_and_validate_proposal(
 
     let calibrated = if extraction_mode == "hybrid_llm" {
         let llm_conf = proposal.raw_confidence.clamp(0.0, 1.0);
+        let email_direct_prior = if preq.source_kind == "email"
+            && proposal.direction == "direct_request_to_me"
+            && preq.signal_score >= 0.35
+        {
+            0.48
+        } else {
+            0.0
+        };
         let det_strength = (preq.signal_score
+            + email_direct_prior
             + if proposal.due_hint.is_some() {
                 0.10
             } else {
@@ -713,6 +746,7 @@ pub fn calibrate_and_validate_proposal(
         .clamp(0.0, 1.0);
         let mut score = 0.72 * llm_conf + 0.28 * det_strength;
         if proposal.direction == "direct_request_to_me"
+            && preq.source_kind != "email"
             && !preq.has_user_reference
             && !preq.has_self_commitment
         {
@@ -974,5 +1008,111 @@ mod tests {
             calibrate_and_validate_proposal(&valid, &preq, "hybrid_llm", &profile, &[], 0.88, true)
                 .expect("grounded high confidence proposal passes");
         assert!(accepted.0.confidence >= 0.88);
+    }
+
+    #[test]
+    fn formal_german_outlook_pwa_quote_request_clears_very_strict_with_or_without_name() {
+        let profile = UserProfile {
+            display_name: "Luka Asceric".to_string(),
+            email: Some("luka.asceric@example.com".to_string()),
+            ..Default::default()
+        };
+        let allowed = vec!["email".to_string(), "chat".to_string()];
+
+        // 1. Surname greeting + Outlook PWA bundle ID + top Von/Gesendet header + formal German offer request
+        let pwa_input = TaskSourceInput {
+            id: "snap_outlook_pwa_1".into(),
+            source_kind_hint: None,
+            app_bundle_id: "com.microsoft.edgemac.app.eoficlgicibekocmfdomjbfnjmehnhcd".into(),
+            app_name: "Outlook (PWA)".into(),
+            window_title: "Outlook (PWA)".into(),
+            browser_url: None,
+            text: "Von: Max Mustermann <max@kunde.de> Gesendet: Montag, 14. Dezember 2026\nSehr geehrter Herr Asceric,\n\nwir wurden intern um die Zusendung eines Angebots für 50 Enterprise-Lizenzen gebeten. Bitte senden Sie uns das Angebot bis Freitag zu.\n\nMit freundlichen Grüßen\nMax Mustermann".into(),
+            dwell_ms: 12_000,
+            captured_at: Utc::now(),
+            project_tag: None,
+        };
+        let preq = prequalify_context_for_tasks(&pwa_input, &profile, &allowed)
+            .expect("Outlook PWA formal request must prequalify");
+        assert!(preq.has_user_reference, "Surname Asceric must match");
+        let raw = extract_offline_high_confidence_tasks(&preq, &profile);
+        assert!(
+            !raw.is_empty(),
+            "Expected formal quote request task from Outlook PWA email"
+        );
+        let calibrated = calibrate_and_validate_proposal(
+            &raw[0],
+            &preq,
+            "offline_rule",
+            &profile,
+            &[],
+            0.88,
+            false,
+        )
+        .expect("Formal German email request must clear very_strict 0.88");
+        assert!(calibrated.0.confidence >= 0.88);
+
+        // 2. Formal 1:1 email where greeting scrolled out of view + default user profile
+        let anonymous_profile = UserProfile::default();
+        let no_name_input = TaskSourceInput {
+            id: "snap_outlook_pwa_2".into(),
+            source_kind_hint: None,
+            app_bundle_id: "com.microsoft.edgemac.app.eoficlgicibekocmfdomjbfnjmehnhcd".into(),
+            app_name: "Outlook (PWA)".into(),
+            window_title: "Outlook (PWA)".into(),
+            browser_url: None,
+            text: "Könnten Sie uns bitte ein aktualisiertes Angebot für das Q1-Projekt zukommen lassen? Vielen Dank vorab.".into(),
+            dwell_ms: 12_000,
+            captured_at: Utc::now(),
+            project_tag: None,
+        };
+        let preq2 = prequalify_context_for_tasks(&no_name_input, &anonymous_profile, &allowed)
+            .expect("Formal email request must prequalify even without user name in snippet");
+        let raw2 = extract_offline_high_confidence_tasks(&preq2, &anonymous_profile);
+        assert_eq!(raw2.len(), 1);
+        let calibrated2 = calibrate_and_validate_proposal(
+            &raw2[0],
+            &preq2,
+            "hybrid_llm",
+            &anonymous_profile,
+            &[],
+            0.88,
+            false,
+        )
+        .expect("1:1 email direct request clears very_strict even under hybrid_llm");
+        assert!(calibrated2.0.confidence >= 0.88);
+
+        // 3. Newsletter / completed email / third-party delegation stays rejected
+        let newsletter = TaskSourceInput {
+            id: "snap_newsletter".into(),
+            source_kind_hint: None,
+            app_bundle_id: "com.microsoft.edgemac.app.eoficlgicibekocmfdomjbfnjmehnhcd".into(),
+            app_name: "Outlook (PWA)".into(),
+            window_title: "Newsletter".into(),
+            browser_url: None,
+            text: "Hallo Herr Asceric, vielen Dank für die Rückmeldung — das Angebot haben wir bereits erhalten und abgeschlossen.".into(),
+            dwell_ms: 16_000,
+            captured_at: Utc::now(),
+            project_tag: None,
+        };
+        if let Some(pq_news) = prequalify_context_for_tasks(&newsletter, &profile, &allowed) {
+            assert!(extract_offline_high_confidence_tasks(&pq_news, &profile).is_empty());
+        }
+
+        let delegated = TaskSourceInput {
+            id: "snap_delegated".into(),
+            source_kind_hint: None,
+            app_bundle_id: "com.apple.Mail".into(),
+            app_name: "Mail".into(),
+            window_title: "Team Sync".into(),
+            browser_url: None,
+            text: "@thomas Bitte senden Sie das Angebot bis Freitag an den Kunden.".into(),
+            dwell_ms: 16_000,
+            captured_at: Utc::now(),
+            project_tag: None,
+        };
+        if let Some(pq_del) = prequalify_context_for_tasks(&delegated, &profile, &allowed) {
+            assert!(extract_offline_high_confidence_tasks(&pq_del, &profile).is_empty());
+        }
     }
 }

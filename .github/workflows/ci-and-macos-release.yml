@@ -238,7 +238,7 @@ jobs:
       - name: Configure macOS Runner Environment & Preflight (GitHub + Self-Hosted)
         timeout-minutes: 2
         run: |
-          for p in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin "$HOME/.cargo/bin"; do
+          for p in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin /Applications/CMake.app/Contents/bin "$HOME/.cargo/bin"; do
             if [ -d "$p" ]; then
               echo "$p" >> "$GITHUB_PATH"
               export PATH="$p:$PATH"
@@ -250,13 +250,13 @@ jobs:
             exit 1
           fi
           MISSING_TOOLS=""
-          for tool in swiftc xcrun codesign jq cmake git curl; do
+          for tool in swiftc xcrun codesign jq git curl; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               MISSING_TOOLS="$MISSING_TOOLS $tool"
             fi
           done
           if [ -n "$MISSING_TOOLS" ]; then
-            echo "::error::Missing required build tools on macOS runner:${MISSING_TOOLS}. Install via Xcode CLT + 'brew install cmake jq'."
+            echo "::error::Missing required build tools on macOS runner:${MISSING_TOOLS}. Install via Xcode CLT + 'brew install jq'."
             exit 1
           fi
 
@@ -311,7 +311,12 @@ jobs:
       - name: Build Self-Contained Apple Silicon Metal crispasr (Pinned Commit, Static, Embedded Metal)
         if: steps.cache-crispasr.outputs.cache-hit != 'true'
         timeout-minutes: 20
-        run: ./scripts/build-crispasr.sh
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            echo "::error::Missing required build tool 'cmake' to build crispasr on cache miss. Install via 'brew install cmake'."
+            exit 1
+          fi
+          ./scripts/build-crispasr.sh
 
       - name: Verify Bundled Metal crispasr binary (arm64, zero non-system dylibs)
         timeout-minutes: 5

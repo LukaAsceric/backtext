@@ -214,6 +214,7 @@ export interface Meeting {
   status: 'scheduled' | 'candidate' | 'live' | 'completed';
   template_id: string;
   prep_brief: string | null;
+  calendar_description?: string | null;
   raw_user_notes: string;
   executive_summary: string;
   enhanced_markdown: string;
@@ -487,6 +488,21 @@ export interface AiProviderSettings {
   context_tasks_auto_accept?: boolean;
   context_tasks_notify?: boolean;
   context_tasks_sources?: string[];
+  custom_llm_endpoints?: CustomLlmEndpoint[];
+}
+
+export type CustomLlmApiFormat =
+  | 'openai_chat_completions'
+  | 'openai_responses'
+  | 'anthropic_messages';
+
+export interface CustomLlmEndpoint {
+  id: string;
+  name: string;
+  base_url: string;
+  api_format: CustomLlmApiFormat | string;
+  default_model: string;
+  api_key_set: boolean;
 }
 
 export interface ContextTask {

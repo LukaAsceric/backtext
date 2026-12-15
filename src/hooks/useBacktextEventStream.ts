@@ -196,6 +196,26 @@ export function useBacktextEventStream({
             }
           })
           .catch(() => {});
+      } else if (ev.event === 'meeting_prep_updated') {
+        const p = ev.payload as { meeting_id: string; prep_brief: string };
+        setSelectedMeeting((prev) =>
+          prev && prev.meeting.id === p.meeting_id
+            ? {
+                ...prev,
+                meeting: { ...prev.meeting, prep_brief: p.prep_brief },
+              }
+            : prev,
+        );
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                meetings: prev.meetings.map((m) =>
+                  m.id === p.meeting_id ? { ...m, prep_brief: p.prep_brief } : m,
+                ),
+              }
+            : prev,
+        );
       } else if (ev.event === 'voice_typing_state_changed') {
         const p = ev.payload as VoiceTypingStatePayload;
         setVoiceTypingState(p);

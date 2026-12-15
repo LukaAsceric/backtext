@@ -53,7 +53,20 @@ interface TodayViewProps {
 
 function stripMarkdownToLine(raw: string | null | undefined): string {
   if (!raw) return '';
-  return raw
+  const cleanedLines = raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => {
+      if (!line) return false;
+      const normalized = line.replace(/[*_`#:]+/g, '').trim().toLowerCase();
+      return !(
+        normalized === 'meeting-vorbereitung' ||
+        normalized === 'meeting prep' ||
+        normalized.startsWith('vorbereitungs-briefing')
+      );
+    });
+  return cleanedLines
+    .join(' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
     .replace(/[#*_`>~]+/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')

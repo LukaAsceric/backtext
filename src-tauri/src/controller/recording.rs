@@ -213,6 +213,7 @@ impl AppController {
                 status: MeetingStatus::Live,
                 template_id: default_template_id,
                 prep_brief: Some("Bot-freie Dual-Channel-Aufnahme aktiv (Kanal 0: Eigenes Mikrofon · Kanal 1: ScreenCaptureKit System-Audio).".into()),
+                calendar_description: None,
                 raw_user_notes: String::new(),
                 executive_summary: String::new(),
                 enhanced_markdown: String::new(),

@@ -1836,6 +1836,17 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                 })
                 .unwrap_or_default();
 
+            let description = ev["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let location = ev["location"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
             out.push(CalendarMeetingEvent {
                 event_id: ev["event_id"].as_str().unwrap_or("").to_string(),
                 title: ev["title"].as_str().unwrap_or("Meeting").to_string(),
@@ -1843,6 +1854,8 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                 ends_at: ends_at.with_timezone(&Utc),
                 conference_url: ev["conference_url"].as_str().map(|s| s.to_string()),
                 attendees,
+                description,
+                location,
             });
         }
         Ok(out)

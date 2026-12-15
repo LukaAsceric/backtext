@@ -419,6 +419,26 @@ export interface RpcContract {
     args: EmptyRpcArgs;
     result: { created: ContextTask[]; tasks: ContextTask[] };
   };
+  refresh_meeting_prep_brief: {
+    args: { meetingId: string };
+    result: MeetingDetail | null;
+  };
+  upsert_custom_llm_endpoint: {
+    args: {
+      id?: string;
+      name: string;
+      baseUrl: string;
+      apiFormat: string;
+      defaultModel?: string;
+      apiKey?: string;
+      clearApiKey?: boolean;
+    };
+    result: AiProviderSettings;
+  };
+  delete_custom_llm_endpoint: {
+    args: { id: string };
+    result: AiProviderSettings;
+  };
   purge_expired_context_tasks: {
     args: EmptyRpcArgs;
     result: { purged: number; tasks: ContextTask[] };

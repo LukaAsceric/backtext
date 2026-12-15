@@ -1642,6 +1642,123 @@ impl AppController {
                     "tasks": tasks
                 }))
             }
+            "refresh_meeting_prep_brief" => {
+                let meeting_id = args
+                    .get("meetingId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing meetingId"))?;
+                let _ = self
+                    .ai
+                    .generate_meeting_prep_brief(&self.storage, meeting_id, true)
+                    .await?;
+                Ok(serde_json::to_value(
+                    self.storage.get_meeting_detail(meeting_id)?,
+                )?)
+            }
+            "upsert_custom_llm_endpoint" => {
+                let raw_id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Name für den Endpunkt fehlt"))?
+                    .to_string();
+                let base_url_raw = args
+                    .get("baseUrl")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Base-URL fehlt"))?;
+                let api_format_raw = args
+                    .get("apiFormat")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("openai_chat_completions");
+                let api_format = normalize_custom_llm_api_format(api_format_raw).to_string();
+                let _ = backtext_ai::providers::resolve_custom_endpoint_urls(
+                    base_url_raw,
+                    &api_format,
+                )?;
+                let base_url = backtext_ai::providers::validate_http_url(base_url_raw)?;
+                let default_model = args
+                    .get("defaultModel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let api_key = args
+                    .get("apiKey")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let clear_api_key = args
+                    .get("clearApiKey")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let ep_id = raw_id.map(str::to_string).unwrap_or_else(|| {
+                    format!("ep_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+                });
+                let secret_key = backtext_storage::secrets::custom_llm_secret_key(&ep_id);
+                if clear_api_key {
+                    self.storage.secrets().delete_secret(&secret_key)?;
+                } else if let Some(ref k) = api_key {
+                    self.storage.secrets().set_secret(&secret_key, k)?;
+                }
+
+                let mut settings = self.storage.get_ai_settings()?;
+                let new_ep = CustomLlmEndpoint {
+                    id: ep_id.clone(),
+                    name,
+                    base_url,
+                    api_format,
+                    default_model,
+                    api_key_set: self.storage.secrets().has_secret(&secret_key),
+                };
+                if let Some(pos) = settings
+                    .custom_llm_endpoints
+                    .iter()
+                    .position(|e| e.id == ep_id)
+                {
+                    settings.custom_llm_endpoints[pos] = new_ep;
+                } else {
+                    settings.custom_llm_endpoints.push(new_ep);
+                }
+                self.storage.save_ai_settings(&settings)?;
+                Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
+            }
+            "delete_custom_llm_endpoint" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
+                let secret_key = backtext_storage::secrets::custom_llm_secret_key(id);
+                let _ = self.storage.secrets().delete_secret(&secret_key);
+
+                let provider_tag = backtext_ai::providers::custom_provider_id(id);
+                let mut settings = self.storage.get_ai_settings()?;
+                settings.custom_llm_endpoints.retain(|e| e.id != id);
+                if settings.llm_provider == provider_tag {
+                    settings.llm_provider = "hybrid_auto".to_string();
+                    settings.llm_model =
+                        backtext_ai::providers::default_model_for_provider("anthropic").to_string();
+                }
+                if settings.chat_llm_provider == provider_tag {
+                    settings.chat_llm_provider.clear();
+                    settings.chat_llm_model.clear();
+                }
+                if settings.voice_typing_llm_provider == provider_tag {
+                    settings.voice_typing_llm_provider.clear();
+                    settings.voice_typing_llm_model.clear();
+                }
+                self.storage.save_ai_settings(&settings)?;
+                Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
+            }
             _ => anyhow::bail!("Unknown RPC command: {cmd}"),
         }
     }

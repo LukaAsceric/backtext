@@ -237,6 +237,10 @@ fn is_valid_extended_key_token(tok: &str) -> bool {
             | "Down"
             | "Left"
             | "Right"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
             | "Home"
             | "End"
             | "PageUp"
@@ -679,7 +683,11 @@ impl AppController {
         }
         let _ = self.storage.save_calendar_feeds(&feeds);
 
+        let now = Utc::now();
+        let profile = self.storage.get_user_profile()?;
         let mut imported = 0_usize;
+        let mut llm_prep_queue: Vec<String> = Vec::new();
+
         for ev in all_events {
             let app_label = match ev.conference_url.as_deref() {
                 Some(u) if u.contains("zoom.us") => "Zoom (Kalender)",
@@ -692,18 +700,96 @@ impl AppController {
                 .into_iter()
                 .map(|a| (a.name, a.email))
                 .collect();
-            if self.storage.upsert_calendar_event_meeting(
-                &ev.event_id,
-                &ev.title,
-                ev.starts_at,
-                Some(ev.ends_at),
-                app_label,
-                &attendees,
-            )? {
+
+            // Combine calendar notes with non-URL room/location if present
+            let raw_desc = match (
+                ev.description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                ev.location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with("http")),
+            ) {
+                (Some(d), Some(loc)) if !d.to_lowercase().contains(&loc.to_lowercase()) => {
+                    Some(format!("Ort: {loc}\n{d}"))
+                }
+                (Some(d), _) => Some(d.to_string()),
+                (None, Some(loc)) => Some(format!("Ort: {loc}")),
+                (None, None) => None,
+            };
+
+            let (created, meeting_id) = self
+                .storage
+                .upsert_calendar_event_meeting_with_description(
+                    &ev.event_id,
+                    &ev.title,
+                    ev.starts_at,
+                    Some(ev.ends_at),
+                    app_label,
+                    &attendees,
+                    raw_desc.as_deref(),
+                )?;
+
+            if created {
                 imported += 1;
+            }
+
+            let needs_det_refresh = created
+                || self
+                    .storage
+                    .get_meeting_by_id(&meeting_id)
+                    .ok()
+                    .flatten()
+                    .map(|m| {
+                        m.status == MeetingStatus::Scheduled
+                            && (m
+                                .prep_brief
+                                .as_deref()
+                                .map(|b| b.trim().is_empty())
+                                .unwrap_or(true)
+                                || (m.calendar_description.is_some()
+                                    && !m.prep_brief.as_deref().unwrap_or("").contains("**Agenda")))
+                    })
+                    .unwrap_or(false);
+
+            if needs_det_refresh {
+                if let Ok(Some(dossier)) =
+                    backtext_ai::build_meeting_prep_dossier(&self.storage, &meeting_id)
+                {
+                    let det = backtext_ai::build_deterministic_meeting_prep_brief(
+                        &dossier,
+                        profile.preferred_output_language.as_code(),
+                    );
+                    let _ = self.storage.update_meeting_prep_brief(&meeting_id, &det);
+                }
+            }
+
+            if created
+                && ev.starts_at >= now - Duration::minutes(15)
+                && ev.starts_at <= now + Duration::hours(24)
+                && llm_prep_queue.len() < 3
+            {
+                llm_prep_queue.push(meeting_id);
             }
         }
         let _ = self.storage.prune_expired_unrecorded_calendar_meetings(15);
+
+        for mid in llm_prep_queue {
+            let storage = self.storage.clone();
+            let ai = self.ai.clone();
+            let events = self.events.clone();
+            tokio::spawn(async move {
+                if let Ok(brief) = ai.generate_meeting_prep_brief(&storage, &mid, true).await {
+                    events.publish(BacktextEvent::MeetingPrepUpdated {
+                        meeting_id: mid,
+                        prep_brief: brief,
+                    });
+                }
+            });
+        }
+
         Ok(imported)
     }
 

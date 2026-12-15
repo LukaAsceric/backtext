@@ -703,6 +703,7 @@ impl StorageEngine {
                 status: MeetingStatus::Completed,
                 template_id: "general".to_string(),
                 prep_brief: None,
+                calendar_description: None,
                 raw_user_notes: item.raw_user_notes.clone(),
                 executive_summary: exec_summary.clone(),
                 enhanced_markdown: item.enhanced_markdown.clone(),

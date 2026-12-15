@@ -856,6 +856,24 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 setBusy(false);
               }
             }}
+            onRefreshMeetingPrep={async (meetingId) => {
+              const detail = await callRpc('refresh_meeting_prep_brief', {
+                meetingId,
+              });
+              if (detail) {
+                setSelectedMeeting(detail);
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        meetings: prev.meetings.map((m) =>
+                          m.id === meetingId ? detail.meeting : m,
+                        ),
+                      }
+                    : prev,
+                );
+              }
+            }}
             onEnhanceMeeting={async (meetingId) => {
               setBusy(true);
               try {
@@ -1267,6 +1285,14 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onDeleteApiKey={async (provider) => {
               const ai_settings = await callRpc('delete_api_key', { provider });
+              setData((prev) => (prev ? { ...prev, ai_settings } : prev));
+            }}
+            onUpsertCustomLlmEndpoint={async (endpoint) => {
+              const ai_settings = await callRpc('upsert_custom_llm_endpoint', endpoint);
+              setData((prev) => (prev ? { ...prev, ai_settings } : prev));
+            }}
+            onDeleteCustomLlmEndpoint={async (id) => {
+              const ai_settings = await callRpc('delete_custom_llm_endpoint', { id });
               setData((prev) => (prev ? { ...prev, ai_settings } : prev));
             }}
             onTestProvider={(provider) =>

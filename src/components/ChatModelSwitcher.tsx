@@ -69,10 +69,23 @@ const PROVIDER_SHORT_LABELS: Record<string, string> = {
   local_ollama: 'Ollama',
 };
 
-function shortenModelBadge(provider: string, model: string): string {
+function resolveProviderLabel(provider: string, aiSettings: AiProviderSettings): string {
+  if (provider.startsWith('custom:')) {
+    const id = provider.slice('custom:'.length);
+    const ep = (aiSettings.custom_llm_endpoints ?? []).find((e) => e.id === id);
+    if (ep?.name) return ep.name;
+  }
+  return PROVIDER_SHORT_LABELS[provider] || provider || 'Auto';
+}
+
+function shortenModelBadge(
+  provider: string,
+  model: string,
+  aiSettings: AiProviderSettings,
+): string {
   const m = model.trim();
   if (!m || m === 'default') {
-    const provLabel = PROVIDER_SHORT_LABELS[provider] || provider || 'Auto';
+    const provLabel = resolveProviderLabel(provider, aiSettings);
     return m === 'default' ? `${provLabel} · Std` : provLabel;
   }
   const tail = m.includes('/') ? m.slice(m.lastIndexOf('/') + 1) : m;
@@ -109,6 +122,10 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
   const [loading, setLoading] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
+  const customEndpoints = useMemo(
+    () => aiSettings.custom_llm_endpoints ?? [],
+    [aiSettings.custom_llm_endpoints],
+  );
   const chatProviderOverride = (aiSettings.chat_llm_provider ?? '').trim();
   const chatModelOverride = (aiSettings.chat_llm_model ?? '').trim();
   const hasCustomOverride = Boolean(chatProviderOverride || chatModelOverride);
@@ -116,7 +133,7 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
   const effectiveProvider = chatProviderOverride || aiSettings.llm_provider || 'hybrid_auto';
   const effectiveModel = chatModelOverride || aiSettings.llm_model || '';
 
-  const badgeText = shortenModelBadge(effectiveProvider, effectiveModel);
+  const badgeText = shortenModelBadge(effectiveProvider, effectiveModel, aiSettings);
 
   useEffect(() => {
     if (!open) return;
@@ -169,12 +186,25 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
     if (fetchedForProvider === effectiveProvider && fetchedModels.length > 0) {
       return Array.from(new Set(fetchedModels));
     }
+    if (effectiveProvider.startsWith('custom:')) {
+      const id = effectiveProvider.slice('custom:'.length);
+      const ep = customEndpoints.find((e) => e.id === id);
+      const defaults = ep?.default_model ? [ep.default_model] : [];
+      return Array.from(new Set([...defaults, ...(effectiveModel ? [effectiveModel] : [])]));
+    }
     if (effectiveProvider === 'local_ollama') {
       return Array.from(new Set([...ollamaModels, ...(effectiveModel ? [effectiveModel] : [])]));
     }
     const presets = LLM_PROVIDER_PRESET_MODELS[effectiveProvider] ?? [];
     return Array.from(new Set([...presets, ...(effectiveModel ? [effectiveModel] : [])]));
-  }, [fetchedForProvider, effectiveProvider, fetchedModels, ollamaModels, effectiveModel]);
+  }, [
+    fetchedForProvider,
+    effectiveProvider,
+    fetchedModels,
+    customEndpoints,
+    ollamaModels,
+    effectiveModel,
+  ]);
 
   const handleProviderChange = async (nextProvider: string) => {
     setFetchedForProvider(null);
@@ -184,6 +214,16 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
         ...aiSettings,
         chat_llm_provider: '',
         chat_llm_model: '',
+      });
+      return;
+    }
+    if (nextProvider.startsWith('custom:')) {
+      const id = nextProvider.slice('custom:'.length);
+      const ep = customEndpoints.find((e) => e.id === id);
+      await onSaveAiSettings({
+        ...aiSettings,
+        chat_llm_provider: nextProvider,
+        chat_llm_model: ep?.default_model ?? '',
       });
       return;
     }
@@ -270,8 +310,8 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
             >
               <option value="">
                 {lang === 'de'
-                  ? `Wie Haupt-LLM (${PROVIDER_SHORT_LABELS[aiSettings.llm_provider] || aiSettings.llm_provider})`
-                  : `Same as Main LLM (${PROVIDER_SHORT_LABELS[aiSettings.llm_provider] || aiSettings.llm_provider})`}
+                  ? `Wie Haupt-LLM (${resolveProviderLabel(aiSettings.llm_provider, aiSettings)})`
+                  : `Same as Main LLM (${resolveProviderLabel(aiSettings.llm_provider, aiSettings)})`}
               </option>
               <optgroup label={lang === 'de' ? 'Abo-CLIs' : 'Subscriptions'}>
                 <option value="claude_cli">Claude Abo (claude CLI)</option>
@@ -285,6 +325,15 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
                 <option value="openai">OpenAI (API)</option>
                 <option value="gemini">Google Gemini (API)</option>
               </optgroup>
+              {customEndpoints.length > 0 && (
+                <optgroup label={lang === 'de' ? 'Eigene Endpunkte' : 'Custom Endpoints'}>
+                  {customEndpoints.map((ep) => (
+                    <option key={ep.id} value={`custom:${ep.id}`}>
+                      {ep.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
               <optgroup label={lang === 'de' ? 'Lokal & Auto' : 'Local & Auto'}>
                 <option value="local_ollama">Lokal via Ollama</option>
                 <option value="hybrid_auto">Automatisch (Hybrid)</option>

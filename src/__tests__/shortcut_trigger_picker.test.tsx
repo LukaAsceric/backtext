@@ -421,4 +421,255 @@ describe('ShortcutTriggerPicker', () => {
     expect(nativeUnlistenSpy).toHaveBeenCalledTimes(1);
     expect(container?.querySelector('#vt-shortcut-picker-record-btn')).not.toBeNull();
   });
+
+  it('subscribes to native modifier listener BEFORE invoking start_shortcut_recording', async () => {
+    const order: string[] = [];
+    listenMock.mockImplementation(
+      async (_eventName: string, handler: (event: { payload: NativeModifierPayload }) => void) => {
+        order.push('listen');
+        nativeListener = handler;
+        return nativeUnlistenSpy;
+      },
+    );
+    invokeMock.mockImplementation(async (cmd: string) => {
+      order.push(`invoke:${cmd}`);
+      return undefined;
+    });
+
+    mountPicker(vi.fn());
+    await startRecording();
+
+    expect(order).toEqual(['listen', 'invoke:start_shortcut_recording']);
+  });
+
+  it('distinguishes Left/Right Control, Shift, and Command modifiers cleanly', async () => {
+    vi.useFakeTimers();
+    const cases: Array<{ key: string; code: string; flag: Partial<KeyboardEventInit>; expected: string }> = [
+      { key: 'Control', code: 'ControlLeft', flag: { ctrlKey: true }, expected: 'Modifier:LeftControl' },
+      { key: 'Control', code: 'ControlRight', flag: { ctrlKey: true }, expected: 'Modifier:RightControl' },
+      { key: 'Shift', code: 'ShiftLeft', flag: { shiftKey: true }, expected: 'Modifier:LeftShift' },
+      { key: 'Shift', code: 'ShiftRight', flag: { shiftKey: true }, expected: 'Modifier:RightShift' },
+      { key: 'Meta', code: 'MetaLeft', flag: { metaKey: true }, expected: 'Modifier:LeftCommand' },
+      { key: 'Meta', code: 'MetaRight', flag: { metaKey: true }, expected: 'Modifier:RightCommand' },
+    ];
+
+    for (const tc of cases) {
+      const onApply = vi.fn();
+      mountPicker(onApply);
+      await startRecording();
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: tc.key, code: tc.code, ...tc.flag }));
+        window.dispatchEvent(new KeyboardEvent('keyup', { key: tc.key, code: tc.code }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(420);
+      });
+      expect(onApply).toHaveBeenCalledWith(tc.expected);
+    }
+  });
+
+  it('commits held single modifier immediately upon release after >450ms without double-tap delay', async () => {
+    vi.useFakeTimers();
+    const onApply = vi.fn();
+    mountPicker(onApply);
+    await startRecording();
+
+    act(() => {
+      nativeListener!({ payload: { ...ALL_MODS_UP, fn_key: true } });
+    });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    act(() => {
+      nativeListener!({ payload: ALL_MODS_UP });
+    });
+
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith('Modifier:Fn');
+  });
+
+  it('captures multi-modifier chord regardless of release order (e.g. RightControl + LeftOption)', async () => {
+    const onApply = vi.fn();
+    mountPicker(onApply);
+    await startRecording();
+
+    act(() => {
+      nativeListener!({
+        payload: { ...ALL_MODS_UP, control: true, right_control: true },
+      });
+      nativeListener!({
+        payload: {
+          ...ALL_MODS_UP,
+          control: true,
+          right_control: true,
+          option: true,
+          left_option: true,
+        },
+      });
+      // Release RightControl FIRST, then LeftOption
+      nativeListener!({
+        payload: { ...ALL_MODS_UP, option: true, left_option: true },
+      });
+      nativeListener!({ payload: ALL_MODS_UP });
+    });
+
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith('Modifier:RightControl+LeftOption');
+  });
+
+  it('captures German macOS dead-key combinations (Option+E, RightOption+N) using physical e.code', async () => {
+    const onApplyOptE = vi.fn();
+    mountPicker(onApplyOptE);
+    await startRecording();
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Dead', code: 'KeyE', altKey: true }));
+    });
+    expect(onApplyOptE).toHaveBeenCalledWith('Alt+E');
+
+    const onApplyRightN = vi.fn();
+    mountPicker(onApplyRightN);
+    await startRecording();
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltRight', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Dead', code: 'KeyN', altKey: true }));
+    });
+    expect(onApplyRightN).toHaveBeenCalledWith('RightOption+N');
+  });
+
+  it('captures punctuation, navigation, and CommandOrControl combos cleanly', async () => {
+    const onApplyMinus = vi.fn();
+    mountPicker(onApplyMinus);
+    await startRecording();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '–', code: 'Minus', altKey: true }));
+    });
+    expect(onApplyMinus).toHaveBeenCalledWith('Alt+Minus');
+
+    const onApplyUp = vi.fn();
+    mountPicker(onApplyUp);
+    await startRecording();
+    act(() => {
+      nativeListener!({ payload: { ...ALL_MODS_UP, fn_key: true } });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', code: 'ArrowUp' }));
+    });
+    // Spurious Fn on ArrowUp must be ignored rather than creating Fn+Up
+    expect(onApplyUp).not.toHaveBeenCalled();
+
+    const onApplyCmdK = vi.fn();
+    mountPicker(onApplyCmdK);
+    await startRecording();
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Meta', code: 'MetaLeft', metaKey: true }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'k',
+          code: 'KeyK',
+          metaKey: true,
+          shiftKey: true,
+        }),
+      );
+    });
+    expect(onApplyCmdK).toHaveBeenCalledWith('CommandOrControl+Shift+K');
+  });
+
+  it('reconciles dropped DOM keyup when native polling reports modifier release and clears state on blur', async () => {
+    vi.useFakeTimers();
+    const onApply = vi.fn();
+    mountPicker(onApply);
+    await startRecording();
+
+    // WKWebView swallows Command keyup, but native CGEventSourceFlagsState reports press + release
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Meta', code: 'MetaLeft', metaKey: true }),
+      );
+      nativeListener!({
+        payload: { ...ALL_MODS_UP, command: true, left_command: true },
+      });
+      // Release arrives ONLY via native, no DOM keyup!
+      nativeListener!({ payload: ALL_MODS_UP });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(420);
+    });
+
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith('Modifier:LeftCommand');
+
+    // Window blur during partial tap must wipe uncommitted state
+    const onBlurApply = vi.fn();
+    mountPicker(onBlurApply);
+    await startRecording();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }));
+      window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft' }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(450);
+    });
+    expect(onBlurApply).not.toHaveBeenCalled();
+  });
+
+  it('calls stop_shortcut_recording when onApply rejects and generalizes DoubleTap & combos', async () => {
+    const failingApply = vi.fn().mockRejectedValue(new Error('Konflikt'));
+    mountPicker(failingApply);
+    await startRecording();
+
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, shiftKey: true }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(failingApply).toHaveBeenCalledWith('Alt+Shift+K');
+    expect(invokeMock).toHaveBeenCalledWith('stop_shortcut_recording');
+
+    // DoubleTap:RightOption -> generalize -> DoubleTap:Option
+    const onGenDouble = vi.fn();
+    const genDoubleEl = mountPicker(onGenDouble, {
+      value: 'DoubleTap:RightOption',
+      displayLabel: '2× Rechte ⌥',
+    });
+    act(() => {
+      genDoubleEl.querySelector<HTMLButtonElement>('#vt-shortcut-picker-any-side-btn')!.click();
+    });
+    expect(onGenDouble).toHaveBeenCalledWith('DoubleTap:Option');
+
+    // RightCommand+D -> generalize -> CommandOrControl+D
+    const onGenCombo = vi.fn();
+    const genComboEl = mountPicker(onGenCombo, {
+      value: 'RightCommand+D',
+      displayLabel: 'Rechte ⌘ + D',
+    });
+    act(() => {
+      genComboEl.querySelector<HTMLButtonElement>('#vt-shortcut-picker-any-side-btn')!.click();
+    });
+    expect(onGenCombo).toHaveBeenCalledWith('CommandOrControl+D');
+
+    // Presets render active-choice and invoke onApply
+    const onPreset = vi.fn();
+    const presetEl = mountPicker(onPreset, {
+      value: 'Alt+Space',
+      displayLabel: '⌥ Space',
+      presets: [
+        { value: 'Alt+Space', label: '⌥ Space' },
+        { value: 'DoubleTap:Fn', label: '2× Fn' },
+      ],
+    });
+    const dtBtn = presetEl.querySelector<HTMLButtonElement>('#vt-shortcut-picker-preset-DoubleTap_Fn');
+    expect(dtBtn).not.toBeNull();
+    act(() => {
+      dtBtn!.click();
+    });
+    expect(onPreset).toHaveBeenCalledWith('DoubleTap:Fn');
+  });
 });

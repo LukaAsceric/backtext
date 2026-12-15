@@ -288,6 +288,10 @@ impl PlatformSensors for SimulatorPlatformSensors {
                 name: "Clara Novak".into(),
                 email: "clara.novak@velox-ai.com".into(),
             }],
+            description: Some(
+                "Agenda:\n1. MCP get_live_context Demo\n2. Token-Budget & Latenz-Feedback".into(),
+            ),
+            location: Some("Zoom".into()),
         }])
     }
 
