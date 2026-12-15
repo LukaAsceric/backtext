@@ -866,6 +866,7 @@ pub fn spawn_background_daemon(controller: AppController) {
         let mut ambient_state = AmbientTickState::default();
         let mut notified_meeting_ids: HashSet<String> = HashSet::new();
         let mut last_notified_update_version: Option<String> = None;
+        let mut last_cloud_sync_check: Option<std::time::Instant> = None;
         let mut tick_count: u64 = 0;
 
         controller.update_telemetry(|t| {
@@ -949,6 +950,32 @@ pub fn spawn_background_daemon(controller: AppController) {
                         .purge_older_than_days(profile.retention_days)
                     {
                         tracing::warn!("Retention cleanup failed: {err}");
+                    }
+                }
+            }
+
+            // Opt-in periodic remote MCP replica sync (Stage 1, spawned non-blocking)
+            if tick_count >= 4 {
+                if let Ok(sync_cfg) = controller.storage.get_cloud_sync_settings() {
+                    if sync_cfg.enabled {
+                        let now_inst = std::time::Instant::now();
+                        let due = last_cloud_sync_check
+                            .map(|prev| {
+                                now_inst.duration_since(prev)
+                                    >= Duration::from_secs(sync_cfg.sync_interval_secs)
+                            })
+                            .unwrap_or(true);
+                        if due {
+                            last_cloud_sync_check = Some(now_inst);
+                            let sync_ctrl = controller.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = sync_ctrl.trigger_cloud_sync(false, true).await {
+                                    tracing::warn!("Background remote sync failed: {err}");
+                                }
+                            });
+                        }
+                    } else {
+                        last_cloud_sync_check = None;
                     }
                 }
             }

@@ -1,3 +1,4 @@
+mod cloud_sync;
 mod dictation;
 mod recording;
 mod rpc;
@@ -178,6 +179,7 @@ pub struct AppController {
     pub(super) pending_manual_stop: Arc<Mutex<bool>>,
     pub(super) last_task_notify_at: Arc<Mutex<Option<chrono::DateTime<Utc>>>>,
     pub(super) daily_task_llm_calls: Arc<Mutex<(chrono::NaiveDate, u32)>>,
+    pub(super) cloud_sync_in_flight: Arc<AtomicBool>,
 }
 
 fn is_side_specific_or_fn_modifier_token(tok: &str) -> bool {
@@ -532,6 +534,7 @@ impl AppController {
             pending_manual_stop: Arc::new(Mutex::new(false)),
             last_task_notify_at: Arc::new(Mutex::new(None)),
             daily_task_llm_calls: Arc::new(Mutex::new((Utc::now().date_naive(), 0))),
+            cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 

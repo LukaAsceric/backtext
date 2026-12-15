@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-ai"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "anyhow",
  "backtext-context",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-context"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "backtext-core",
  "chrono",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-core"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "chrono",
  "serde",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-desktop"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -418,6 +418,7 @@ dependencies = [
  "backtext-platform",
  "backtext-storage",
  "chrono",
+ "flate2",
  "futures-util",
  "objc2",
  "parking_lot",
@@ -438,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-mcp"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "anyhow",
  "backtext-context",
@@ -452,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-meeting"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "anyhow",
  "backtext-context",
@@ -469,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-platform"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -487,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-storage"
-version = "1.9.10"
+version = "1.9.11"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -503,6 +504,28 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
+name = "backtext-sync-server"
+version = "1.9.11"
+dependencies = [
+ "anyhow",
+ "axum",
+ "backtext-core",
+ "backtext-mcp",
+ "backtext-storage",
+ "chrono",
+ "flate2",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

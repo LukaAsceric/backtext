@@ -432,6 +432,79 @@ export interface McpAuditEntry {
   created_at: string;
 }
 
+export interface CloudSyncSettings {
+  enabled: boolean;
+  server_url: string;
+  allow_insecure_http: boolean;
+  sync_interval_secs: number;
+  max_history_days: number;
+  device_name: string;
+  include_meetings: boolean;
+  include_transcripts: boolean;
+  include_screenshare_ocr: boolean;
+  include_tasks: boolean;
+  include_persons: boolean;
+  include_profile: boolean;
+  include_recipes: boolean;
+  include_dictations: boolean;
+  include_context_snapshots: boolean;
+  include_clipboard: boolean;
+}
+
+export interface CloudSyncCounts {
+  meetings: number;
+  transcript_segments: number;
+  screenshare_frames: number;
+  context_tasks: number;
+  persons: number;
+  dictations: number;
+  context_snapshots: number;
+  context_episodes: number;
+  clipboard_items: number;
+  recipes: number;
+  folders: number;
+  vocabulary: number;
+  learned_preferences: number;
+}
+
+export interface CloudSyncStatus {
+  state: 'disabled' | 'idle' | 'synced' | 'error' | string;
+  last_synced_at: string | null;
+  last_attempt_at: string | null;
+  last_content_hash: string | null;
+  last_server_url: string | null;
+  last_payload_bytes: number;
+  last_counts: CloudSyncCounts | null;
+  last_error: string | null;
+}
+
+export interface CloudSyncStateResponse {
+  settings: CloudSyncSettings;
+  has_sync_token: boolean;
+  status: CloudSyncStatus;
+  preview_counts: CloudSyncCounts;
+  hermes_config_yaml: string;
+}
+
+export interface CloudSyncTestResult {
+  ok: boolean;
+  message: string;
+  server_version: string | null;
+  has_replica: boolean;
+  last_synced_at: string | null;
+  latency_ms: number;
+}
+
+export interface CloudSyncRunResult {
+  ok: boolean;
+  skipped: boolean;
+  unchanged: boolean;
+  compressed_bytes: number;
+  raw_bytes: number;
+  counts: CloudSyncCounts;
+  state: CloudSyncStateResponse;
+}
+
 export interface DictationPolishTemplate {
   id: string;
   name: string;

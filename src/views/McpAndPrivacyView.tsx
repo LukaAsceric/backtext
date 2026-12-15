@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Copy, Check, Shield, Terminal, Activity } from 'lucide-react';
+import { Copy, Check, Shield, Terminal, Activity, Cloud } from 'lucide-react';
+import { CloudSyncSection } from '../components/CloudSyncSection';
 import type {
   Language,
   McpAuditEntry,
@@ -16,7 +17,7 @@ interface McpAndPrivacyViewProps {
   onSavePolicy: (policy: McpGovernancePolicy) => Promise<void>;
 }
 
-type McpSubTab = 'policy' | 'clients' | 'audit';
+type McpSubTab = 'policy' | 'clients' | 'sync' | 'audit';
 
 export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
   lang,
@@ -73,6 +74,17 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
           <Terminal size={13} />
           {lang === 'de' ? 'Client-Einrichtung' : 'Client Setup'}
           <span className="mono-ts">:{policy.http_port}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="mcp-subtab-sync"
+          aria-selected={subTab === 'sync'}
+          className={`settings-subtab-btn ${subTab === 'sync' ? 'active' : ''}`}
+          onClick={() => setSubTab('sync')}
+        >
+          <Cloud size={13} />
+          {lang === 'de' ? 'Remote-Sync' : 'Remote Sync'}
         </button>
         <button
           type="button"
@@ -248,6 +260,8 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
           )}
         </section>
       )}
+
+      {subTab === 'sync' && <CloudSyncSection lang={lang} />}
 
       {subTab === 'audit' && (
         <section className="surface-sheet mcp-audit-sheet" id="mcp-audit-log-section">

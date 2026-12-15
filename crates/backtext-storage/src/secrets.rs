@@ -33,6 +33,7 @@ pub const KEY_PRIMALABS: &str = "primalabs_api_key";
 pub const KEY_DEEPGRAM: &str = "deepgram_api_key";
 pub const KEY_GROQ: &str = "groq_api_key";
 pub const KEY_HTTP_API_TOKEN: &str = "http_api_token";
+pub const KEY_CLOUD_SYNC_TOKEN: &str = "cloud_sync_token";
 
 pub fn custom_llm_secret_key(endpoint_id: &str) -> String {
     format!("custom_llm_api_key:{endpoint_id}")
@@ -221,6 +222,8 @@ fn write_new_atomic_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
 pub struct SecretVault {
     vault_dir: PathBuf,
     backend_name: String,
+    #[allow(dead_code)]
+    force_file_only: bool,
     state: Arc<Mutex<VaultState>>,
 }
 
@@ -228,10 +231,25 @@ impl SecretVault {
     pub fn open(vault_dir: impl AsRef<Path>) -> Self {
         let dir = vault_dir.as_ref().to_path_buf();
         let _ = std::fs::create_dir_all(&dir);
-        let backend_name = Self::detect_backend_name();
+        let backend_name = Self::detect_backend_name(false);
         Self {
             vault_dir: dir,
             backend_name,
+            force_file_only: false,
+            state: Arc::new(Mutex::new(VaultState::default())),
+        }
+    }
+
+    /// Opens a file-only vault (`0600` `master.key` inside `vault_dir`) that never reads or
+    /// writes the macOS Keychain — used by isolated `backtext-sync-server` replica databases.
+    pub fn open_file_only(vault_dir: impl AsRef<Path>) -> Self {
+        let dir = vault_dir.as_ref().to_path_buf();
+        let _ = std::fs::create_dir_all(&dir);
+        let backend_name = Self::detect_backend_name(true);
+        Self {
+            vault_dir: dir,
+            backend_name,
+            force_file_only: true,
             state: Arc::new(Mutex::new(VaultState::default())),
         }
     }
@@ -240,6 +258,7 @@ impl SecretVault {
         Self {
             vault_dir: PathBuf::from(":memory:"),
             backend_name: "in-memory-ephemeral".to_string(),
+            force_file_only: false,
             state: Arc::new(Mutex::new(VaultState {
                 cache: HashMap::new(),
                 master_key_resolved: true,
@@ -249,10 +268,14 @@ impl SecretVault {
         }
     }
 
-    fn detect_backend_name() -> String {
+    fn detect_backend_name(file_only: bool) -> String {
         #[cfg(target_os = "macos")]
         {
-            if std::env::var("CI").is_ok() || std::env::var("BACKTEXT_VAULT_FILE_ONLY").is_ok() {
+            if file_only {
+                "HKDF AES-256-GCM Local Vault (0600, file-only)".to_string()
+            } else if std::env::var("CI").is_ok()
+                || std::env::var("BACKTEXT_VAULT_FILE_ONLY").is_ok()
+            {
                 "AES-256-GCM Local Vault (CI)".to_string()
             } else {
                 "macOS Keychain (Single Master Key + HKDF AES-256-GCM Vault)".to_string()
@@ -260,6 +283,7 @@ impl SecretVault {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = file_only;
             "HKDF AES-256-GCM Local Vault (0600)".to_string()
         }
     }
@@ -270,7 +294,8 @@ impl SecretVault {
 
     #[cfg(target_os = "macos")]
     fn use_macos_keychain(&self) -> bool {
-        self.vault_dir != Path::new(":memory:")
+        !self.force_file_only
+            && self.vault_dir != Path::new(":memory:")
             && std::env::var("CI").is_err()
             && std::env::var("BACKTEXT_VAULT_FILE_ONLY").is_err()
     }

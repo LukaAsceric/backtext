@@ -7,6 +7,10 @@ import type {
   ChatMessage,
   ChatScope,
   ChatThreadSummary,
+  CloudSyncRunResult,
+  CloudSyncSettings,
+  CloudSyncStateResponse,
+  CloudSyncTestResult,
   ContextDiagnosticEntry,
   ContextTask,
   DaemonTelemetry,
@@ -394,6 +398,17 @@ export interface RpcContract {
     };
   };
   save_mcp_policy: { args: { policy: McpGovernancePolicy }; result: McpGovernancePolicy };
+  get_cloud_sync_state: { args: EmptyRpcArgs; result: CloudSyncStateResponse };
+  save_cloud_sync_settings: {
+    args: { settings: CloudSyncSettings; syncToken?: string; clearSyncToken?: boolean };
+    result: CloudSyncStateResponse;
+  };
+  test_cloud_sync_connection: {
+    args: { serverUrl?: string; allowInsecureHttp?: boolean; syncToken?: string };
+    result: CloudSyncTestResult;
+  };
+  trigger_cloud_sync_now: { args: { force?: boolean }; result: CloudSyncRunResult };
+  purge_cloud_sync_remote: { args: EmptyRpcArgs; result: CloudSyncStateResponse };
   save_ai_settings: { args: { settings: AiProviderSettings }; result: AiProviderSettings };
   set_voice_typing_polish: {
     args: { mode?: string; style?: string };

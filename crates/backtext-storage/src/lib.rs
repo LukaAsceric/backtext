@@ -1,3 +1,4 @@
+pub mod cloud_sync;
 pub mod granola_import;
 pub mod migrations;
 pub mod secrets;
@@ -116,7 +117,19 @@ fn migrate_plaintext_to_sqlcipher(db_path: &Path, key_hex: &str) -> Result<()> {
 
 impl StorageEngine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db_path = path.as_ref().to_path_buf();
+        Self::open_internal(path.as_ref(), false)
+    }
+
+    /// Opens an encrypted SQLCipher replica database for `backtext-sync-server`.
+    /// Uses an isolated `0600` file-only master key inside `path`'s directory (never touching
+    /// the desktop app's macOS Keychain) and skips demo-data seeding so an empty or purged
+    /// replica never exposes fake meetings or persons.
+    pub fn open_replica(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal(path.as_ref(), true)
+    }
+
+    fn open_internal(path: &Path, is_replica: bool) -> Result<Self> {
+        let db_path = path.to_path_buf();
         let vault_dir = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -125,7 +138,11 @@ impl StorageEngine {
         std::fs::create_dir_all(&vault_dir)
             .with_context(|| format!("Failed to create storage directory {:?}", vault_dir))?;
 
-        let secrets = SecretVault::open(&vault_dir);
+        let secrets = if is_replica {
+            SecretVault::open_file_only(&vault_dir)
+        } else {
+            SecretVault::open(&vault_dir)
+        };
         let key_hex = secrets.get_or_create_db_master_key_hex()?;
 
         // Auto-migrate legacy unencrypted v0.1.0 SQLite DB in place to AES-256 SQLCipher
@@ -174,11 +191,23 @@ impl StorageEngine {
             secrets,
             db_encrypted: true,
         };
-        engine.ensure_defaults_seeded()?;
+        if is_replica {
+            engine.ensure_replica_policy_initialized()?;
+        } else {
+            engine.ensure_defaults_seeded()?;
+        }
         Ok(engine)
     }
 
     pub fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_internal(false)
+    }
+
+    pub fn open_in_memory_replica() -> Result<Self> {
+        Self::open_in_memory_internal(true)
+    }
+
+    fn open_in_memory_internal(is_replica: bool) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         migrations::apply_schema_migrations(&conn)?;
@@ -188,7 +217,11 @@ impl StorageEngine {
             secrets: SecretVault::open_ephemeral(),
             db_encrypted: false,
         };
-        engine.ensure_defaults_seeded()?;
+        if is_replica {
+            engine.ensure_replica_policy_initialized()?;
+        } else {
+            engine.ensure_defaults_seeded()?;
+        }
         Ok(engine)
     }
 
