@@ -32,6 +32,8 @@ import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
 import { useBacktextEventStream } from './hooks/useBacktextEventStream';
 import { TodayView } from './views/TodayView';
+import { TasksView } from './views/TasksView';
+import type { TaskStatusFilter } from './lib/tasksViewModel';
 import { MeetingWorkspace } from './views/MeetingWorkspace';
 import { ContextTimelineView } from './views/ContextTimelineView';
 import {
@@ -55,6 +57,7 @@ import {
 
 type NavKey =
   | 'today'
+  | 'tasks'
   | 'meetings'
   | 'context'
   | 'people'
@@ -82,6 +85,10 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
   const [settingsInitialSubTab, setSettingsInitialSubTab] = useState<string | undefined>(undefined);
   const [settingsNavNonce, setSettingsNavNonce] = useState(0);
+  const [tasksInitialFilter, setTasksInitialFilter] = useState<TaskStatusFilter | undefined>(
+    undefined,
+  );
+  const [tasksNavNonce, setTasksNavNonce] = useState(0);
   const [contextTasksHighlightNonce, setContextTasksHighlightNonce] = useState(0);
   const [granolaImportOpen, setGranolaImportOpen] = useState(false);
   const [granolaImportProgress, setGranolaImportProgress] =
@@ -273,6 +280,10 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     setSettingsInitialTab,
     setUpdateInfo,
     onOpenContextTasks: () => setContextTasksHighlightNonce((n) => n + 1),
+    onOpenTasksRoute: (filter) => {
+      setTasksInitialFilter(filter);
+      setTasksNavNonce((n) => n + 1);
+    },
   });
 
   // In-window keyboard shortcut fallback (Alt+Space / Escape)
@@ -678,11 +689,22 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onScanContextTasks={async () => {
               const res = await callRpc('scan_context_tasks_now');
-              setData((prev) => (prev ? { ...prev, context_tasks: res.tasks } : prev));
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      context_tasks: res.tasks,
+                      meetings: res.meetings ?? prev.meetings,
+                    }
+                  : prev,
+              );
             }}
-            onOpenContextTaskSettings={() =>
-              handleGuideNavigate('settings', 'meetings', 'context_tasks')
-            }
+            onOpenContextTaskSettings={() => handleGuideNavigate('settings', 'tasks')}
+            onOpenTasks={() => {
+              setTasksInitialFilter('open');
+              setTasksNavNonce((n) => n + 1);
+              setActiveNav('tasks');
+            }}
             onOpenContext={() => setActiveNav('context')}
             onRequestPermission={async (kind) => {
               const updated = await callRpc('request_permission', { kind });
@@ -697,6 +719,70 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               await callRpc('sync_calendars');
               await refreshBootstrap();
             }}
+          />
+        )}
+
+        {activeNav === 'tasks' && (
+          <TasksView
+            lang={lang}
+            meetings={data.meetings}
+            contextTasks={data.context_tasks ?? []}
+            initialFilter={tasksInitialFilter}
+            navNonce={tasksNavNonce}
+            onToggleMeetingActionItem={async (meetingId, actionId) => {
+              const detail = await callRpc('toggle_action_item', {
+                meetingId,
+                actionId,
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      meetings: prev.meetings.map((m) =>
+                        m.id === meetingId ? detail.meeting : m,
+                      ),
+                    }
+                  : prev,
+              );
+              if (selectedMeeting?.meeting.id === meetingId) {
+                setSelectedMeeting(detail);
+              }
+            }}
+            onUpdateContextTaskStatus={async (id, status) => {
+              const context_tasks = await callRpc('update_context_task_status', { id, status });
+              setData((prev) => (prev ? { ...prev, context_tasks } : prev));
+            }}
+            onDeleteContextTask={async (id) => {
+              const context_tasks = await callRpc('delete_context_task', { id });
+              setData((prev) => (prev ? { ...prev, context_tasks } : prev));
+            }}
+            onLoadDismissedContextTasks={() =>
+              callRpc('list_context_tasks', { status: 'dismissed', limit: 100 })
+            }
+            onScanContextTasks={async () => {
+              const res = await callRpc('scan_context_tasks_now');
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      context_tasks: res.tasks,
+                      meetings: res.meetings ?? prev.meetings,
+                    }
+                  : prev,
+              );
+              return {
+                created: res.created.length,
+                completed: res.completed_count ?? 0,
+              };
+            }}
+            onOpenMeeting={async (id) => {
+              const detail = await callRpc('get_meeting_detail', {
+                meetingId: id,
+              });
+              setSelectedMeeting(detail);
+              setActiveNav('meetings');
+            }}
+            onOpenSettings={() => handleGuideNavigate('settings', 'tasks')}
           />
         )}
 
@@ -1434,8 +1520,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onScanContextTasks={async () => {
               const res = await callRpc('scan_context_tasks_now');
-              setData((prev) => (prev ? { ...prev, context_tasks: res.tasks } : prev));
-              return res.created.length;
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      context_tasks: res.tasks,
+                      meetings: res.meetings ?? prev.meetings,
+                    }
+                  : prev,
+              );
+              return {
+                created: res.created.length,
+                completed: res.completed_count ?? 0,
+              };
             }}
             onOpenGranolaImport={() => setGranolaImportOpen(true)}
             onOpenSetupGuide={() => setSetupGuideOpen(true)}

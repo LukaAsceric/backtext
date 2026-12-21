@@ -160,6 +160,10 @@ export interface ActionItem {
   task: string;
   due_hint: string | null;
   completed: boolean;
+  completed_at?: string | null;
+  completion_source?: string | null;
+  completion_evidence?: string | null;
+  completion_app?: string | null;
 }
 
 export interface MeetingParticipant {
@@ -559,6 +563,7 @@ export interface AiProviderSettings {
   context_tasks_mode?: 'hybrid' | 'offline_only' | string;
   context_tasks_strictness?: 'very_strict' | 'balanced' | string;
   context_tasks_auto_accept?: boolean;
+  context_tasks_auto_complete?: boolean;
   context_tasks_notify?: boolean;
   context_tasks_sources?: string[];
   custom_llm_endpoints?: CustomLlmEndpoint[];
@@ -602,6 +607,10 @@ export interface ContextTask {
   created_at: string;
   updated_at: string;
   expires_at: string | null;
+  completed_at?: string | null;
+  completion_source?: string | null;
+  completion_evidence?: string | null;
+  completion_app?: string | null;
 }
 
 export interface RecordingAudioLevel {

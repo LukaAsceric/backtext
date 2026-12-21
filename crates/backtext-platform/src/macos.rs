@@ -715,6 +715,7 @@ impl WarmDictationWorker {
 pub struct MacOsPlatformSensors {
     sensor_bin: Option<PathBuf>,
     dictation_worker: Arc<AsyncMutex<Option<WarmDictationWorker>>>,
+    ocr_custom_words: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 impl Default for MacOsPlatformSensors {
@@ -729,6 +730,25 @@ impl MacOsPlatformSensors {
         Self {
             sensor_bin,
             dictation_worker: Arc::new(AsyncMutex::new(None)),
+            ocr_custom_words: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn custom_words_csv(&self) -> Option<String> {
+        let guard = self.ocr_custom_words.lock();
+        if guard.is_empty() {
+            return None;
+        }
+        let cleaned: Vec<String> = guard
+            .iter()
+            .map(|w| w.trim().replace('\n', " "))
+            .filter(|w| w.chars().count() >= 2 && !w.contains(','))
+            .take(64)
+            .collect();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned.join(","))
         }
     }
 
@@ -1044,12 +1064,16 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         &self,
         include_image: bool,
     ) -> Result<WindowScreenshotOcr> {
-        let args: Vec<&str> = if include_image {
-            vec!["capture-window-ocr", "--image"]
-        } else {
-            vec!["capture-window-ocr"]
-        };
-        if let Some(v) = self.run_sensor_json(&args).await {
+        let mut args: Vec<String> = vec!["capture-window-ocr".into()];
+        if include_image {
+            args.push("--image".into());
+        }
+        if let Some(csv) = self.custom_words_csv() {
+            args.push("--custom-words".into());
+            args.push(csv);
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Some(v) = self.run_sensor_json(&arg_refs).await {
             let ok = v["ok"].as_bool().unwrap_or(false);
             if !ok {
                 if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
@@ -1078,6 +1102,14 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string()),
+                share_mode: v["share_mode"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                presenter_hint: v["presenter_hint"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
             });
         }
         Ok(WindowScreenshotOcr {
@@ -1088,6 +1120,8 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             image_data_url: None,
             app_name: None,
             window_title: None,
+            share_mode: None,
+            presenter_hint: None,
         })
     }
 
@@ -1095,20 +1129,35 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         &self,
         include_image: bool,
         preferred_app: Option<&str>,
+        allow_fallback: bool,
     ) -> Result<WindowScreenshotOcr> {
-        let mut args: Vec<&str> = vec!["capture-window-ocr", "--meeting"];
+        let mut args: Vec<String> = vec!["capture-window-ocr".into(), "--meeting".into()];
         if include_image {
-            args.push("--image");
+            args.push("--image".into());
+        }
+        if allow_fallback {
+            args.push("--allow-fallback".into());
         }
         if let Some(app) = preferred_app.filter(|s| !s.trim().is_empty()) {
-            args.push("--preferred-app");
-            args.push(app);
+            args.push("--preferred-app".into());
+            args.push(app.to_string());
         }
-        if let Some(v) = self.run_sensor_json(&args).await {
+        if let Some(csv) = self.custom_words_csv() {
+            args.push("--custom-words".into());
+            args.push(csv);
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Some(v) = self.run_sensor_json(&arg_refs).await {
             let ok = v["ok"].as_bool().unwrap_or(false);
             if !ok {
                 if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
-                    tracing::warn!("capture-window-ocr --meeting failed: {err}");
+                    if err == "no_active_screenshare" {
+                        tracing::debug!(
+                            "capture-window-ocr --meeting skipped: no active screen share"
+                        );
+                    } else {
+                        tracing::warn!("capture-window-ocr --meeting failed: {err}");
+                    }
                 }
             }
             let dhash_hex = v["dhash_hex"]
@@ -1133,6 +1182,14 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string()),
+                share_mode: v["share_mode"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                presenter_hint: v["presenter_hint"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
             });
         }
         Ok(WindowScreenshotOcr {
@@ -1143,7 +1200,13 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             image_data_url: None,
             app_name: None,
             window_title: None,
+            share_mode: None,
+            presenter_hint: None,
         })
+    }
+
+    fn set_ocr_custom_words(&self, words: Vec<String>) {
+        *self.ocr_custom_words.lock() = words;
     }
 
     async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
@@ -1888,11 +1951,31 @@ guard args.count > 1 else { exit(1) }
 let url = URL(fileURLWithPath: args[1])
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
+if #available(macOS 13.0, *) {
+    request.revision = VNRecognizeTextRequestRevision3
+    request.automaticallyDetectsLanguage = true
+}
 request.recognitionLanguages = ["de-DE", "en-US"]
 request.usesLanguageCorrection = true
+request.minimumTextHeight = 0.0
 let handler = VNImageRequestHandler(url: url, options: [:])
 try handler.perform([request])
-let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+let frags = (request.results ?? []).compactMap { obs -> (String, CGFloat, CGFloat, CGFloat)? in
+    guard let c = obs.topCandidates(1).first, c.confidence >= 0.30 else { return nil }
+    let t = c.string.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !t.isEmpty else { return nil }
+    let b = obs.boundingBox
+    return (t, b.minX, b.midY, b.height)
+}.sorted { $0.2 > $1.2 }
+var rows: [[(String, CGFloat, CGFloat, CGFloat)]] = []
+for f in frags {
+    if let last = rows.last?.first, abs(f.2 - last.2) <= max(f.3, last.3) * 0.55 {
+        rows[rows.count - 1].append(f)
+    } else {
+        rows.append([f])
+    }
+}
+let lines = rows.map { row in row.sorted { $0.1 < $1.1 }.map { $0.0 }.joined(separator: " ") }
 print(lines.joined(separator: "\n"))
 "#;
         let out = tokio::time::timeout(

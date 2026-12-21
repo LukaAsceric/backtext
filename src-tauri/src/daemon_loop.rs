@@ -422,45 +422,39 @@ pub(crate) async fn process_ambient_window_tick(
                         app_name: snapshot.app_name.clone(),
                         window_title: snapshot.window_title.clone(),
                     });
-                let tasks_enabled = controller
-                    .storage
-                    .get_ai_settings()
-                    .map(|s| s.context_tasks_enabled)
-                    .unwrap_or(false);
-                if tasks_enabled {
-                    let allowed_sources = controller
-                        .storage
-                        .get_ai_settings()
-                        .map(|s| s.context_tasks_sources)
-                        .unwrap_or_default();
-                    let task_input = backtext_context::TaskSourceInput {
-                        id: snapshot.id.clone(),
-                        source_kind_hint: None,
-                        app_bundle_id: snapshot.app_bundle_id.clone(),
-                        app_name: snapshot.app_name.clone(),
-                        window_title: snapshot.window_title.clone(),
-                        browser_url: snapshot.browser_url.clone(),
-                        text: snapshot.extracted_text.clone(),
-                        dwell_ms: snapshot.dwell_ms,
-                        captured_at: snapshot.captured_at,
-                        project_tag: snapshot.project_tag.clone(),
-                    };
-                    if backtext_context::prequalify_context_for_tasks(
-                        &task_input,
-                        &profile,
-                        &allowed_sources,
-                    )
-                    .is_some()
-                    {
-                        state.last_task_checked_snapshot_id = Some(snapshot.id.clone());
-                        state.pending_task_snapshots.retain(|s| {
-                            !(s.app_name == snapshot.app_name
-                                && s.window_title == snapshot.window_title)
-                        });
-                        state.pending_task_snapshots.push((*snapshot).clone());
-                        if state.pending_task_snapshots.len() > 12 {
-                            let overflow = state.pending_task_snapshots.len() - 12;
-                            state.pending_task_snapshots.drain(0..overflow);
+                if let Ok(ai_cfg) = controller.storage.get_ai_settings() {
+                    if ai_cfg.context_tasks_enabled {
+                        let task_input = backtext_context::TaskSourceInput {
+                            id: snapshot.id.clone(),
+                            source_kind_hint: None,
+                            app_bundle_id: snapshot.app_bundle_id.clone(),
+                            app_name: snapshot.app_name.clone(),
+                            window_title: snapshot.window_title.clone(),
+                            browser_url: snapshot.browser_url.clone(),
+                            text: snapshot.extracted_text.clone(),
+                            dwell_ms: snapshot.dwell_ms,
+                            captured_at: snapshot.captured_at,
+                            project_tag: snapshot.project_tag.clone(),
+                        };
+                        let preq_hit = backtext_context::prequalify_context_for_tasks(
+                            &task_input,
+                            &profile,
+                            &ai_cfg.context_tasks_sources,
+                        )
+                        .is_some();
+                        let completion_hit = ai_cfg.context_tasks_auto_complete
+                            && backtext_context::has_completion_signal(&snapshot.extracted_text);
+                        if preq_hit || completion_hit {
+                            state.last_task_checked_snapshot_id = Some(snapshot.id.clone());
+                            state.pending_task_snapshots.retain(|s| {
+                                !(s.app_name == snapshot.app_name
+                                    && s.window_title == snapshot.window_title)
+                            });
+                            state.pending_task_snapshots.push((*snapshot).clone());
+                            if state.pending_task_snapshots.len() > 12 {
+                                let overflow = state.pending_task_snapshots.len() - 12;
+                                state.pending_task_snapshots.drain(0..overflow);
+                            }
                         }
                     }
                 }
@@ -536,7 +530,7 @@ pub(crate) async fn process_ambient_window_tick(
             let _ = controller
                 .storage
                 .update_snapshot_dwell(&previous_snapshot_id, clamped);
-            if state.focus_dwell_ms >= 8_000
+            if state.focus_dwell_ms >= 4_000
                 && state.last_task_checked_snapshot_id.as_deref()
                     != Some(previous_snapshot_id.as_str())
             {
@@ -558,13 +552,18 @@ pub(crate) async fn process_ambient_window_tick(
                                 captured_at: snap_for_tasks.captured_at,
                                 project_tag: snap_for_tasks.project_tag.clone(),
                             };
-                            if backtext_context::prequalify_context_for_tasks(
-                                &task_input,
-                                &profile,
-                                &ai_cfg.context_tasks_sources,
-                            )
-                            .is_some()
-                            {
+                            let preq_hit = state.focus_dwell_ms >= 8_000
+                                && backtext_context::prequalify_context_for_tasks(
+                                    &task_input,
+                                    &profile,
+                                    &ai_cfg.context_tasks_sources,
+                                )
+                                .is_some();
+                            let completion_hit = ai_cfg.context_tasks_auto_complete
+                                && backtext_context::has_completion_signal(
+                                    &snap_for_tasks.extracted_text,
+                                );
+                            if preq_hit || completion_hit {
                                 state.last_task_checked_snapshot_id =
                                     Some(previous_snapshot_id.clone());
                                 state.pending_task_snapshots.retain(|s| {
@@ -1213,7 +1212,10 @@ pub fn spawn_background_daemon(controller: AppController) {
                         })
                         .collect();
                     ambient_state.last_task_batch_at = Some(Utc::now());
-                    if let Err(err) = controller.process_context_task_inputs(batch, true).await {
+                    if let Err(err) = controller
+                        .process_context_task_inputs_full(batch, true)
+                        .await
+                    {
                         tracing::debug!("Background context task batch failed: {err}");
                     }
                     controller.maybe_dispatch_context_task_notifications(false);

@@ -4,6 +4,7 @@ import {
   Bell,
   Calendar,
   CheckCircle2,
+  CheckSquare,
   Command,
   Compass,
   Cpu,
@@ -56,7 +57,15 @@ import {
 } from '../components/CustomLlmEndpointsSection';
 import { stopNativeShortcutRecording } from '../lib/ipc';
 
-export type SettingsTab = 'ai' | 'local' | 'shortcuts' | 'meetings' | 'privacy' | 'mcp' | 'system';
+export type SettingsTab =
+  | 'ai'
+  | 'local'
+  | 'shortcuts'
+  | 'meetings'
+  | 'tasks'
+  | 'privacy'
+  | 'mcp'
+  | 'system';
 
 interface SettingsViewProps {
   lang: Language;
@@ -104,7 +113,7 @@ interface SettingsViewProps {
   onAddCalendarFeed: (name: string, icsUrl: string) => Promise<void>;
   onDeleteCalendarFeed: (id: string) => Promise<void>;
   onSyncCalendars: () => Promise<void>;
-  onScanContextTasks?: () => Promise<number | void>;
+  onScanContextTasks?: () => Promise<{ created: number; completed: number } | number | void>;
   onOpenGranolaImport: () => void;
   onOpenSetupGuide?: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
@@ -346,7 +355,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'ai');
   const [aiSubTab, setAiSubTab] = useState<'router' | 'keys' | 'subscriptions'>('router');
   const [shortcutsSubTab, setShortcutsSubTab] = useState<'triggers' | 'polish'>('triggers');
-  const [meetingsSubTab, setMeetingsSubTab] = useState<'recording' | 'calendar' | 'context_tasks'>('recording');
+  const [meetingsSubTab, setMeetingsSubTab] = useState<'recording' | 'calendar'>('recording');
   const [systemSubTab, setSystemSubTab] = useState<'updates' | 'permissions'>('updates');
 
   const [aiForm, setAiForm] = useState<AiProviderSettings>(() => normalizeAiSettings(aiSettings));
@@ -418,12 +427,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setAiSubTab(initialSubTab);
     } else if (initialSubTab === 'triggers' || initialSubTab === 'polish') {
       setShortcutsSubTab(initialSubTab);
-    } else if (
-      initialSubTab === 'recording' ||
-      initialSubTab === 'calendar' ||
-      initialSubTab === 'context_tasks'
-    ) {
+    } else if (initialSubTab === 'recording' || initialSubTab === 'calendar') {
       setMeetingsSubTab(initialSubTab);
+    } else if (initialSubTab === 'context_tasks') {
+      setActiveTab('tasks');
     } else if (initialSubTab === 'updates' || initialSubTab === 'permissions') {
       setSystemSubTab(initialSubTab);
     }
@@ -866,6 +873,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           id: 'meetings',
           label: lang === 'de' ? 'Meetings & Kalender' : 'Meetings & Calendar',
           icon: <Calendar size={14} />,
+        },
+        {
+          id: 'tasks',
+          label: lang === 'de' ? 'Aufgaben & Kontext' : 'Tasks & Context',
+          icon: <CheckSquare size={14} />,
         },
         {
           id: 'privacy',
@@ -3400,17 +3412,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {lang === 'de' ? 'Kalender & Granola-Import' : 'Calendar & Granola Import'}
                   {calendarFeeds.length > 0 && <span className="mono-ts">{calendarFeeds.length}</span>}
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  id="meetings-subtab-context-tasks"
-                  aria-selected={meetingsSubTab === 'context_tasks'}
-                  className={`settings-subtab-btn ${meetingsSubTab === 'context_tasks' ? 'active' : ''}`}
-                  onClick={() => setMeetingsSubTab('context_tasks')}
-                >
-                  <Sparkles size={13} />
-                  {lang === 'de' ? 'Kontext-Aufgaben' : 'Context Tasks'}
-                </button>
               </div>
 
               {meetingsSubTab === 'recording' && (
@@ -3622,231 +3623,269 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </section>
                 </div>
               )}
+            </div>
+          )}
 
-              {meetingsSubTab === 'context_tasks' && (
-                <div className="settings-stack">
-                  <section className="surface-sheet settings-card">
-                    <div className="section-heading" style={{ marginBottom: 0 }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                        <Sparkles size={15} />
+          {/* ================================================================
+              PAGE 5: AUFGABEN & KONTEXT (Kontext-Aufgaben & Auto-Abschluss)
+              ================================================================ */}
+          {activeTab === 'tasks' && (
+            <div className="settings-stack">
+              <section className="surface-sheet settings-card">
+                <div className="section-heading" style={{ marginBottom: 0 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                    <CheckSquare size={15} />
+                    {lang === 'de'
+                      ? 'Aufgaben & Kontext-Erkennung'
+                      : 'Tasks & Context Detection'}
+                  </span>
+                  {onScanContextTasks && (
+                    <button
+                      type="button"
+                      id="settings-scan-context-tasks-btn"
+                      className="btn"
+                      disabled={scanningContextTasks || !(aiForm.context_tasks_enabled ?? true)}
+                      onClick={async () => {
+                        setScanningContextTasks(true);
+                        setContextTasksScanFeedback(null);
+                        try {
+                          const res = await onScanContextTasks();
+                          const created =
+                            typeof res === 'number'
+                              ? res
+                              : res && typeof res === 'object'
+                                ? res.created
+                                : 0;
+                          const completed =
+                            res && typeof res === 'object' ? res.completed : 0;
+                          if (created > 0 || completed > 0) {
+                            setContextTasksScanFeedback(
+                              lang === 'de'
+                                ? `${created} neue Aufgabe(n) · ${completed} automatisch erledigt`
+                                : `${created} new task(s) · ${completed} auto-completed`,
+                            );
+                          } else {
+                            setContextTasksScanFeedback(
+                              lang === 'de'
+                                ? 'Keine neuen hochkonfidenten Aufgaben gefunden'
+                                : 'No new high-confidence tasks found',
+                            );
+                          }
+                        } finally {
+                          setScanningContextTasks(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw
+                        size={13}
+                        className={scanningContextTasks ? 'spin-icon' : ''}
+                      />
+                      {lang === 'de' ? 'Jetzt aus Kontext prüfen' : 'Scan context now'}
+                    </button>
+                  )}
+                </div>
+                <p className="settings-section-hint">
+                  {lang === 'de'
+                    ? 'Erkennt hochkonfidente Zusagen und direkte Anfragen aus Mails, Chats, Tickets, Notizen und Diktaten – und kann offene Aufgaben auf Wunsch automatisch als erledigt markieren.'
+                    : 'Detects high-confidence commitments and direct requests across mail, chat, issues, docs, and dictations — and can optionally mark open tasks complete automatically.'}
+                </p>
+
+                {contextTasksScanFeedback && (
+                  <div className="pill pill-sage" style={{ alignSelf: 'flex-start' }}>
+                    <CheckCircle2 size={12} />
+                    {contextTasksScanFeedback}
+                  </div>
+                )}
+
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong style={{ fontSize: 13 }}>
+                      {lang === 'de'
+                        ? 'Automatische Aufgabenerkennung aktivieren'
+                        : 'Enable automatic context task detection'}
+                    </strong>
+                    <div className="mono-ts" style={{ marginTop: 2 }}>
+                      {lang === 'de'
+                        ? 'Filtert Rauschen lokal vor und prüft nur relevante Signale mit wörtlichem Beleg.'
+                        : 'Pre-filters noise locally and only validates high-signal snippets with verbatim quotes.'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={aiForm.context_tasks_enabled ?? true}
+                    onChange={(e) =>
+                      void saveAiPatch({ context_tasks_enabled: e.target.checked })
+                    }
+                  />
+                </label>
+
+                <div className="settings-field-grid">
+                  <label className="field-label">
+                    <span>{lang === 'de' ? 'Erkennungs-Modus' : 'Detection Mode'}</span>
+                    <select
+                      className="input-field"
+                      value={aiForm.context_tasks_mode ?? 'hybrid'}
+                      disabled={!(aiForm.context_tasks_enabled ?? true)}
+                      onChange={(e) =>
+                        void saveAiPatch({ context_tasks_mode: e.target.value })
+                      }
+                    >
+                      <option value="hybrid">
                         {lang === 'de'
-                          ? 'Aufgaben aus Kontext ableiten'
-                          : 'Derive Tasks from Context'}
-                      </span>
-                      {onScanContextTasks && (
-                        <button
-                          type="button"
-                          id="settings-scan-context-tasks-btn"
-                          className="btn"
-                          disabled={scanningContextTasks || !(aiForm.context_tasks_enabled ?? true)}
-                          onClick={async () => {
-                            setScanningContextTasks(true);
-                            setContextTasksScanFeedback(null);
-                            try {
-                              const count = await onScanContextTasks();
-                              const n = typeof count === 'number' ? count : 0;
-                              setContextTasksScanFeedback(
-                                n > 0
-                                  ? lang === 'de'
-                                    ? `${n} neue Aufgabe(n) erkannt`
-                                    : `${n} new task(s) detected`
-                                  : lang === 'de'
-                                    ? 'Keine neuen hochkonfidenten Aufgaben gefunden'
-                                    : 'No new high-confidence tasks found',
-                              );
-                            } finally {
-                              setScanningContextTasks(false);
-                            }
+                          ? 'Hybrid: Vorfilter + KI + Offline-Fallback'
+                          : 'Hybrid: Pre-filter + AI + Offline fallback'}
+                      </option>
+                      <option value="offline_only">
+                        {lang === 'de'
+                          ? 'Nur Offline-Regeln (ohne LLM)'
+                          : 'Offline rules only (no LLM)'}
+                      </option>
+                    </select>
+                  </label>
+
+                  <label className="field-label">
+                    <span>{lang === 'de' ? 'Präzision & Schwelle' : 'Precision & Threshold'}</span>
+                    <select
+                      className="input-field"
+                      value={aiForm.context_tasks_strictness ?? 'very_strict'}
+                      disabled={!(aiForm.context_tasks_enabled ?? true)}
+                      onChange={(e) =>
+                        void saveAiPatch({ context_tasks_strictness: e.target.value })
+                      }
+                    >
+                      <option value="very_strict">
+                        {lang === 'de'
+                          ? 'Sehr streng (≥ 88 % Konfidenz)'
+                          : 'Very strict (≥ 88% confidence)'}
+                      </option>
+                      <option value="balanced">
+                        {lang === 'de'
+                          ? 'Ausgewogen (≥ 82 % Konfidenz)'
+                          : 'Balanced (≥ 82% confidence)'}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong style={{ fontSize: 13 }}>
+                      {lang === 'de'
+                        ? 'macOS-Benachrichtigungen bei Aufgaben-Änderungen'
+                        : 'macOS notifications for task updates'}
+                    </strong>
+                    <div className="mono-ts" style={{ marginTop: 2 }}>
+                      {lang === 'de'
+                        ? 'Unterbricht niemals aktive Meetings oder Diktate und fasst Hinweise mit 15-Minuten-Cooldown zusammen.'
+                        : 'Never interrupts active meetings or dictation and batches notifications with a 15-minute cooldown.'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={aiForm.context_tasks_notify ?? true}
+                    disabled={!(aiForm.context_tasks_enabled ?? true)}
+                    onChange={(e) =>
+                      void saveAiPatch({ context_tasks_notify: e.target.checked })
+                    }
+                  />
+                </label>
+
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong style={{ fontSize: 13 }}>
+                      {lang === 'de'
+                        ? 'Sehr sichere Treffer direkt übernehmen (≥ 94 %)'
+                        : 'Auto-accept very high confidence tasks (≥ 94%)'}
+                    </strong>
+                    <div className="mono-ts" style={{ marginTop: 2 }}>
+                      {lang === 'de'
+                        ? 'Übernimmt Aufgaben ab 94 % Konfidenz direkt nach „Aufgaben“ statt zuerst als Vorschlag.'
+                        : 'Places tasks with ≥ 94% confidence directly into Tasks instead of the suggestions inbox.'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={aiForm.context_tasks_auto_accept ?? false}
+                    disabled={!(aiForm.context_tasks_enabled ?? true)}
+                    onChange={(e) =>
+                      void saveAiPatch({ context_tasks_auto_accept: e.target.checked })
+                    }
+                  />
+                </label>
+
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong style={{ fontSize: 13 }}>
+                      {lang === 'de'
+                        ? 'Aufgaben automatisch als erledigt markieren (Opt-in)'
+                        : 'Automatically mark tasks complete from context (opt-in)'}
+                    </strong>
+                    <div className="mono-ts" style={{ marginTop: 2 }}>
+                      {lang === 'de'
+                        ? 'Schließt offene Meeting- und Kontext-Aufgaben nur bei eindeutigem Abschluss-Beleg (z. B. gesendete Mail, gemergter PR oder Diktat). Jederzeit mit einem Klick wieder öffenbar.'
+                        : 'Closes open meeting and context tasks only with unambiguous completion evidence (e.g. sent email, merged PR, or dictation). Always reversible in one click.'}
+                    </div>
+                  </div>
+                  <input
+                    id="settings-context-tasks-auto-complete-toggle"
+                    type="checkbox"
+                    checked={aiForm.context_tasks_auto_complete ?? false}
+                    disabled={!(aiForm.context_tasks_enabled ?? true)}
+                    onChange={(e) =>
+                      void saveAiPatch({ context_tasks_auto_complete: e.target.checked })
+                    }
+                  />
+                </label>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                  <span className="mono-ts" style={{ fontWeight: 600 }}>
+                    {lang === 'de' ? 'Aktive Quellen' : 'Active Sources'}
+                  </span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                    {[
+                      { id: 'email', label: 'E-Mail' },
+                      { id: 'chat', label: 'Chat (Slack / Teams)' },
+                      { id: 'issue', label: 'Tickets & PRs' },
+                      { id: 'doc', label: lang === 'de' ? 'Notizen & Docs' : 'Notes & Docs' },
+                      { id: 'dictation', label: lang === 'de' ? 'Diktate' : 'Dictations' },
+                    ].map((src) => {
+                      const currentSources = aiForm.context_tasks_sources ?? [
+                        'email',
+                        'chat',
+                        'issue',
+                        'doc',
+                        'dictation',
+                      ];
+                      const checked = currentSources.includes(src.id);
+                      return (
+                        <label
+                          key={src.id}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            fontSize: 12.5,
+                            cursor: 'pointer',
                           }}
                         >
-                          <RefreshCw
-                            size={13}
-                            className={scanningContextTasks ? 'spin-icon' : ''}
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!(aiForm.context_tasks_enabled ?? true)}
+                            onChange={(e) => {
+                              const nextSources = e.target.checked
+                                ? Array.from(new Set([...currentSources, src.id]))
+                                : currentSources.filter((s) => s !== src.id);
+                              void saveAiPatch({ context_tasks_sources: nextSources });
+                            }}
                           />
-                          {lang === 'de' ? 'Jetzt aus Kontext prüfen' : 'Scan context now'}
-                        </button>
-                      )}
-                    </div>
-                    <p className="settings-section-hint">
-                      {lang === 'de'
-                        ? 'Erkennt hochkonfidente Zusagen und direkte Anfragen an dich aus Mails, Chats, Tickets, Notizen und Diktaten.'
-                        : 'Detects high-confidence commitments and direct requests addressed to you across mail, chat, issues, docs, and dictations.'}
-                    </p>
-
-                    {contextTasksScanFeedback && (
-                      <div className="pill pill-sage" style={{ alignSelf: 'flex-start' }}>
-                        <CheckCircle2 size={12} />
-                        {contextTasksScanFeedback}
-                      </div>
-                    )}
-
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong style={{ fontSize: 13 }}>
-                          {lang === 'de'
-                            ? 'Automatische Aufgabenerkennung aktivieren'
-                            : 'Enable automatic context task detection'}
-                        </strong>
-                        <div className="mono-ts" style={{ marginTop: 2 }}>
-                          {lang === 'de'
-                            ? 'Filtert Rauschen lokal vor und prüft nur relevante Signale mit wörtlichem Beleg.'
-                            : 'Pre-filters noise locally and only validates high-signal snippets with verbatim quotes.'}
-                        </div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={aiForm.context_tasks_enabled ?? true}
-                        onChange={(e) =>
-                          void saveAiPatch({ context_tasks_enabled: e.target.checked })
-                        }
-                      />
-                    </label>
-
-                    <div className="settings-field-grid">
-                      <label className="field-label">
-                        <span>{lang === 'de' ? 'Erkennungs-Modus' : 'Detection Mode'}</span>
-                        <select
-                          className="input-field"
-                          value={aiForm.context_tasks_mode ?? 'hybrid'}
-                          disabled={!(aiForm.context_tasks_enabled ?? true)}
-                          onChange={(e) =>
-                            void saveAiPatch({ context_tasks_mode: e.target.value })
-                          }
-                        >
-                          <option value="hybrid">
-                            {lang === 'de'
-                              ? 'Hybrid: Vorfilter + KI + Offline-Fallback'
-                              : 'Hybrid: Pre-filter + AI + Offline fallback'}
-                          </option>
-                          <option value="offline_only">
-                            {lang === 'de'
-                              ? 'Nur Offline-Regeln (ohne LLM)'
-                              : 'Offline rules only (no LLM)'}
-                          </option>
-                        </select>
-                      </label>
-
-                      <label className="field-label">
-                        <span>{lang === 'de' ? 'Präzision & Schwelle' : 'Precision & Threshold'}</span>
-                        <select
-                          className="input-field"
-                          value={aiForm.context_tasks_strictness ?? 'very_strict'}
-                          disabled={!(aiForm.context_tasks_enabled ?? true)}
-                          onChange={(e) =>
-                            void saveAiPatch({ context_tasks_strictness: e.target.value })
-                          }
-                        >
-                          <option value="very_strict">
-                            {lang === 'de'
-                              ? 'Sehr streng (≥ 88 % Konfidenz)'
-                              : 'Very strict (≥ 88% confidence)'}
-                          </option>
-                          <option value="balanced">
-                            {lang === 'de'
-                              ? 'Ausgewogen (≥ 82 % Konfidenz)'
-                              : 'Balanced (≥ 82% confidence)'}
-                          </option>
-                        </select>
-                      </label>
-                    </div>
-
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong style={{ fontSize: 13 }}>
-                          {lang === 'de'
-                            ? 'macOS-Benachrichtigungen bei neuen Aufgaben'
-                            : 'macOS notifications for new tasks'}
-                        </strong>
-                        <div className="mono-ts" style={{ marginTop: 2 }}>
-                          {lang === 'de'
-                            ? 'Unterbricht niemals aktive Meetings oder Diktate und fasst Hinweise mit 15-Minuten-Cooldown zusammen.'
-                            : 'Never interrupts active meetings or dictation and batches notifications with a 15-minute cooldown.'}
-                        </div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={aiForm.context_tasks_notify ?? true}
-                        disabled={!(aiForm.context_tasks_enabled ?? true)}
-                        onChange={(e) =>
-                          void saveAiPatch({ context_tasks_notify: e.target.checked })
-                        }
-                      />
-                    </label>
-
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong style={{ fontSize: 13 }}>
-                          {lang === 'de'
-                            ? 'Sehr sichere Treffer direkt übernehmen (≥ 94 %)'
-                            : 'Auto-accept very high confidence tasks (≥ 94%)'}
-                        </strong>
-                        <div className="mono-ts" style={{ marginTop: 2 }}>
-                          {lang === 'de'
-                            ? 'Übernimmt Aufgaben ab 94 % Konfidenz direkt nach „Meine Aufgaben“ statt zuerst als Vorschlag.'
-                            : 'Places tasks with ≥ 94% confidence directly into My Tasks instead of the suggestions inbox.'}
-                        </div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={aiForm.context_tasks_auto_accept ?? false}
-                        disabled={!(aiForm.context_tasks_enabled ?? true)}
-                        onChange={(e) =>
-                          void saveAiPatch({ context_tasks_auto_accept: e.target.checked })
-                        }
-                      />
-                    </label>
-
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
-                      <span className="mono-ts" style={{ fontWeight: 600 }}>
-                        {lang === 'de' ? 'Aktive Quellen' : 'Active Sources'}
-                      </span>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-                        {[
-                          { id: 'email', label: 'E-Mail' },
-                          { id: 'chat', label: 'Chat (Slack / Teams)' },
-                          { id: 'issue', label: 'Tickets & PRs' },
-                          { id: 'doc', label: lang === 'de' ? 'Notizen & Docs' : 'Notes & Docs' },
-                          { id: 'dictation', label: lang === 'de' ? 'Diktate' : 'Dictations' },
-                        ].map((src) => {
-                          const currentSources = aiForm.context_tasks_sources ?? [
-                            'email',
-                            'chat',
-                            'issue',
-                            'doc',
-                            'dictation',
-                          ];
-                          const checked = currentSources.includes(src.id);
-                          return (
-                            <label
-                              key={src.id}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 6,
-                                fontSize: 12.5,
-                                cursor: 'pointer',
-                              }}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                disabled={!(aiForm.context_tasks_enabled ?? true)}
-                                onChange={(e) => {
-                                  const nextSources = e.target.checked
-                                    ? Array.from(new Set([...currentSources, src.id]))
-                                    : currentSources.filter((s) => s !== src.id);
-                                  void saveAiPatch({ context_tasks_sources: nextSources });
-                                }}
-                              />
-                              {src.label}
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </section>
+                          {src.label}
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
-              )}
+              </section>
             </div>
           )}
 

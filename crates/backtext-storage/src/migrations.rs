@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 pub(crate) const SCHEMA_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
-pub const LATEST_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_SCHEMA_VERSION: u32 = 5;
 
 struct Migration {
     version: u32,
@@ -30,6 +30,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "0004_meeting_calendar_description",
         apply: apply_v4_meeting_calendar_description,
+    },
+    Migration {
+        version: 5,
+        name: "0005_context_task_completion_provenance",
+        apply: apply_v5_context_task_completion,
     },
 ];
 
@@ -105,6 +110,18 @@ fn apply_v4_meeting_calendar_description(conn: &Connection) -> Result<()> {
         conn,
         "ALTER TABLE meetings ADD COLUMN calendar_description TEXT",
     )?;
+    Ok(())
+}
+
+fn apply_v5_context_task_completion(conn: &Connection) -> Result<()> {
+    for sql in [
+        "ALTER TABLE context_tasks ADD COLUMN completed_at TEXT",
+        "ALTER TABLE context_tasks ADD COLUMN completion_source TEXT",
+        "ALTER TABLE context_tasks ADD COLUMN completion_evidence TEXT",
+        "ALTER TABLE context_tasks ADD COLUMN completion_app TEXT",
+    ] {
+        exec_idempotent_alter(conn, sql)?;
+    }
     Ok(())
 }
 
@@ -313,6 +330,21 @@ mod tests {
             .query_row([], |r| r.get::<_, String>(0))
             .is_ok();
         assert!(has_cal_desc_col);
+
+        // Migration v5 must add completion provenance columns cleanly to `context_tasks`.
+        for col in [
+            "completed_at",
+            "completion_source",
+            "completion_evidence",
+            "completion_app",
+        ] {
+            let exists: bool = conn
+                .prepare("SELECT name FROM pragma_table_info('context_tasks') WHERE name = ?1")
+                .unwrap()
+                .query_row([col], |r| r.get::<_, String>(0))
+                .is_ok();
+            assert!(exists, "missing v5 column context_tasks.{col}");
+        }
     }
 
     #[test]

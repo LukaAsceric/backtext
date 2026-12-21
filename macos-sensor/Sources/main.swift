@@ -323,23 +323,86 @@ func computeDHash64(from cgImage: CGImage) -> UInt64 {
     return hash
 }
 
-func runVisionOCR(on cgImage: CGImage) -> String {
+private struct OcrTextFragment {
+    let text: String
+    let minX: CGFloat
+    let maxX: CGFloat
+    let midY: CGFloat
+    let height: CGFloat
+}
+
+func runVisionOCR(on cgImage: CGImage, customWords: [String] = []) -> String {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
+    if #available(macOS 13.0, *) {
+        request.revision = VNRecognizeTextRequestRevision3
+        request.automaticallyDetectsLanguage = true
+    }
     request.recognitionLanguages = ["de-DE", "en-US"]
     request.usesLanguageCorrection = true
+    request.minimumTextHeight = 0.0
+    if !customWords.isEmpty {
+        request.customWords = Array(customWords.prefix(64))
+    }
 
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     do {
         try handler.perform([request])
-        let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+        let fragments: [OcrTextFragment] = (request.results ?? []).compactMap { obs in
+            guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.30 else {
+                return nil
+            }
+            let text = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let box = obs.boundingBox
+            return OcrTextFragment(
+                text: text,
+                minX: box.minX,
+                maxX: box.maxX,
+                midY: box.midY,
+                height: box.height
+            )
+        }.sorted { $0.midY > $1.midY }
+
+        var rows: [[OcrTextFragment]] = []
+        for frag in fragments {
+            if let lastRow = rows.last, let anchor = lastRow.first {
+                let avgH = max(frag.height, anchor.height)
+                if abs(frag.midY - anchor.midY) <= avgH * 0.55 {
+                    rows[rows.count - 1].append(frag)
+                    continue
+                }
+            }
+            rows.append([frag])
+        }
+
+        let lines: [String] = rows.map { row in
+            let sorted = row.sorted { $0.minX < $1.minX }
+            var line = ""
+            var prevMaxX: CGFloat? = nil
+            var refH: CGFloat = 0.02
+            for frag in sorted {
+                if let pMax = prevMaxX {
+                    let gap = frag.minX - pMax
+                    if gap > max(refH * 0.85, 0.018) {
+                        line += "  "
+                    } else {
+                        line += " "
+                    }
+                }
+                line += frag.text
+                prevMaxX = max(prevMaxX ?? frag.maxX, frag.maxX)
+                refH = max(refH, frag.height)
+            }
+            return line
+        }
         return lines.joined(separator: "\n")
     } catch {
         return ""
     }
 }
 
-func jpegBase64(from cgImage: CGImage, maxWidth: CGFloat = 1120) -> String? {
+func jpegBase64(from cgImage: CGImage, maxWidth: CGFloat = 1280, quality: Double = 0.80) -> String? {
     let origW = CGFloat(cgImage.width)
     let origH = CGFloat(cgImage.height)
     guard origW > 0, origH > 0 else { return nil }
@@ -380,7 +443,7 @@ func jpegBase64(from cgImage: CGImage, maxWidth: CGFloat = 1120) -> String? {
         return nil
     }
     let opts: [CFString: Any] = [
-        kCGImageDestinationLossyCompressionQuality: 0.72
+        kCGImageDestinationLossyCompressionQuality: quality
     ]
     CGImageDestinationAddImage(dest, imageToEncode, opts as CFDictionary)
     guard CGImageDestinationFinalize(dest) else {
@@ -1126,8 +1189,8 @@ func captureSCWindowImage(
 ) async -> (CGImage?, String?) {
     let srcW = max(2.0, Double(targetWin.frame.width))
     let srcH = max(2.0, Double(targetWin.frame.height))
-    let maxW = 1600.0
-    let maxH = 1000.0
+    let maxW = 2560.0
+    let maxH = 1600.0
     let scale = min(2.0, min(maxW / srcW, maxH / srcH))
     let outW = max(2, Int((srcW * scale).rounded()))
     let outH = max(2, Int((srcH * scale).rounded()))
@@ -1296,13 +1359,388 @@ func isPrivateOrPasswordWindow(bundleIDLower: String, appNameLower: String, titl
     return blocked.contains { bundleIDLower.contains($0) || appNameLower.contains($0) }
 }
 
-/// Targets the active meeting / screen-share window across ALL on-screen windows (including
-/// Teams Desktop, Teams Browser Web App, Teams PWAs, Zoom, Google Meet, Webex, Slack Huddle),
-/// even while the user takes notes in backtext or watches passively without moving the mouse.
+struct OnScreenCGWindowInfo {
+    windowID: CGWindowID
+    ownerPID: pid_t
+    ownerName: String
+    title: String
+    layer: Int
+    frame: CGRect
+}
+
+func onScreenCGWindows() -> [OnScreenCGWindowInfo] {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return []
+    }
+    var out: [OnScreenCGWindowInfo] = []
+    out.reserveCapacity(list.count)
+    for win in list {
+        guard let num = win[kCGWindowNumber as String] as? NSNumber,
+              let pidNum = win[kCGWindowOwnerPID as String] as? NSNumber,
+              let bounds = win[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        else {
+            continue
+        }
+        let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
+        let owner = ((win[kCGWindowOwnerName as String] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = ((win[kCGWindowName as String] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        out.append(OnScreenCGWindowInfo(
+            windowID: num.uint32Value,
+            ownerPID: pidNum.int32Value,
+            ownerName: owner,
+            title: title,
+            layer: layer,
+            frame: rect
+        ))
+    }
+    return out
+}
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    var posVal: AnyObject?
+    var sizeVal: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+          AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success,
+          let posRef = posVal,
+          let sizeRef = sizeVal,
+          CFGetTypeID(posRef) == AXValueGetTypeID(),
+          CFGetTypeID(sizeRef) == AXValueGetTypeID()
+    else {
+        return nil
+    }
+    var pt = CGPoint.zero
+    var sz = CGSize.zero
+    guard AXValueGetValue(posRef as! AXValue, .cgPoint, &pt),
+          AXValueGetValue(sizeRef as! AXValue, .cgSize, &sz),
+          sz.width > 1.0,
+          sz.height > 1.0
+    else {
+        return nil
+    }
+    return CGRect(origin: pt, size: sz)
+}
+
+func matchesMeetingAppToken(bundleIDLower: String, appNameLower: String) -> Bool {
+    return bundleIDLower.contains("com.microsoft.teams")
+        || appNameLower.contains("microsoft teams")
+        || appNameLower == "msteams"
+        || appNameLower == "teams"
+        || bundleIDLower == "us.zoom.xos"
+        || appNameLower.contains("zoom")
+        || bundleIDLower.contains("webex")
+        || appNameLower.contains("webex")
+        || bundleIDLower.contains("com.apple.facetime")
+        || appNameLower == "facetime"
+        || appNameLower.contains("google meet")
+        || bundleIDLower.contains("slack")
+}
+
+func isLocalShareControlPhrase(_ raw: String) -> Bool {
+    let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !low.isEmpty, low.count <= 140 else { return false }
+    // Ignore idle start buttons that only invite the user to start sharing
+    let startButtons = [
+        "share screen", "bildschirm teilen", "present now", "präsentation starten",
+        "start sharing", "freigabe starten", "bildschirm freigeben",
+    ]
+    if startButtons.contains(where: { low == $0 }) {
+        return false
+    }
+    let activePhrases = [
+        "stop sharing", "freigabe beenden", "freigabe stoppen", "beenden der freigabe",
+        "you are sharing", "you're sharing", "sharing your screen", "is sharing your screen",
+        "sie teilen ihren bildschirm", "sie geben ihren bildschirm frei", "du teilst deinen bildschirm",
+        "teilt ihren bildschirm", "teilt deinen bildschirm", "stop presenting", "präsentation beenden",
+        "sie präsentieren", "pause share", "freigabe anhalten", "new share", "neue freigabe",
+    ]
+    return activePhrases.contains { low.contains($0) }
+}
+
+func isRemoteSharePhrase(_ raw: String) -> Bool {
+    let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !low.isEmpty, low.count <= 180 else { return false }
+    if isLocalShareControlPhrase(low) {
+        return false
+    }
+    let remotePhrases = [
+        "is sharing", "is presenting", "teilt den bildschirm", "gibt den bildschirm frei",
+        "teilt gerade", "präsentiert gerade", "you are viewing", "you're viewing",
+        "sie sehen den bildschirm", "sie betrachten", "view options", "ansichtsoptionen",
+        "request control", "steuerung anfordern", "take control", "steuerung übernehmen",
+        "shared screen", "geteilter bildschirm", "screen share", "bildschirmfreigabe",
+    ]
+    return remotePhrases.contains { low.contains($0) }
+}
+
+func extractPresenterHint(from raw: String) -> String? {
+    for line in raw.components(separatedBy: .newlines) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6 && trimmed.count <= 110 else { continue }
+        let low = trimmed.lowercased()
+        if low.contains("teilt den bildschirm")
+            || low.contains("gibt den bildschirm frei")
+            || low.contains("präsentiert gerade")
+            || low.contains("is sharing")
+            || low.contains("is presenting")
+            || low.contains("you are viewing")
+            || low.contains("you're viewing")
+            || low.contains("sie sehen den bildschirm")
+        {
+            return trimmed
+        }
+    }
+    return nil
+}
+
+func detectRemoteShareBanner(in ocrText: String) -> String? {
+    for line in ocrText.components(separatedBy: .newlines) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6 && trimmed.count <= 140 else { continue }
+        let low = trimmed.lowercased()
+        let strictBanners = [
+            "teilt den bildschirm", "gibt den bildschirm frei", "präsentiert gerade",
+            "is sharing the screen", "is sharing their screen", "is sharing a window",
+            "is sharing", "is presenting", "you are viewing", "you're viewing",
+            "sie sehen den bildschirm", "ansichtsoptionen", "view options",
+            "request control", "steuerung anfordern", "take control", "steuerung übernehmen",
+        ]
+        if strictBanners.contains(where: { low.contains($0) }) && !isLocalShareControlPhrase(low) {
+            return trimmed
+        }
+    }
+    return nil
+}
+
+struct MeetingShareAXInfo {
+    var localShareActive: Bool = false
+    var remoteShareActive: Bool = false
+    var presenterHint: String? = nil
+    var stageRect: CGRect? = nil
+}
+
+func inspectMeetingWindowShareAX(pid: pid_t, windowTitle: String, windowFrame: CGRect) -> MeetingShareAXInfo {
+    var info = MeetingShareAXInfo()
+    let winTitleLow = windowTitle.lowercased()
+    if !winTitleLow.isEmpty && (winTitleLow.contains("viewing ") || winTitleLow.contains("is sharing") || winTitleLow.contains("teilt den bildschirm")) {
+        info.remoteShareActive = true
+        info.presenterHint = windowTitle
+    }
+
+    let appEl = AXUIElementCreateApplication(pid)
+    let windows = axElementArray(appEl, kAXWindowsAttribute)
+    guard !windows.isEmpty else { return info }
+
+    let targetAXWin = windows.first { el in
+        if let f = axFrame(el) {
+            return abs(f.minX - windowFrame.minX) <= 30
+                && abs(f.minY - windowFrame.minY) <= 30
+                && abs(f.width - windowFrame.width) <= 60
+                && abs(f.height - windowFrame.height) <= 60
+        }
+        if !windowTitle.isEmpty, let t = axStringAttr(el, kAXTitleAttribute) {
+            return t == windowTitle
+        }
+        return false
+    } ?? windows.first
+
+    guard let root = targetAXWin else { return info }
+    let winArea = max(1.0, Double(windowFrame.width * windowFrame.height))
+    var bestStageArea = 0.0
+    var visited = 0
+    let maxNodes = 260
+
+    var stack: [(AXUIElement, Int)] = [(root, 0)]
+    while let (el, depth) = stack.popLast(), visited < maxNodes {
+        visited += 1
+        let role = axStringAttr(el, kAXRoleAttribute) ?? ""
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, "AXHelp"] {
+            if let raw = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty, raw.count <= 220 {
+                if isLocalShareControlPhrase(raw) {
+                    info.localShareActive = true
+                } else if isRemoteSharePhrase(raw) {
+                    info.remoteShareActive = true
+                    if info.presenterHint == nil {
+                        info.presenterHint = extractPresenterHint(from: raw)
+                    }
+                }
+            }
+        }
+
+        if depth >= 1 && (role == "AXImage" || role == "AXWebArea" || role == "AXGroup" || role == "AXScrollArea" || role == "AXCanvas") {
+            if let f = axFrame(el) {
+                let area = Double(f.width * f.height)
+                let ratio = area / winArea
+                let meaningfullySmaller = f.width <= windowFrame.width - 40.0 || f.height <= windowFrame.height - 40.0
+                if f.width >= 360.0 && f.height >= 220.0 && ratio >= 0.28 && ratio <= 0.93 && meaningfullySmaller {
+                    if area > bestStageArea {
+                        bestStageArea = area
+                        info.stageRect = f
+                    }
+                }
+            }
+        }
+
+        if depth < 7 {
+            let children = axElementArray(el, kAXChildrenAttribute)
+            if !children.isEmpty {
+                for ch in children.prefix(40).reversed() {
+                    stack.append((ch, depth + 1))
+                }
+            }
+        }
+    }
+
+    return info
+}
+
+func detectActiveLocalShare(cgWins: [OnScreenCGWindowInfo], meetingPIDs: Set<pid_t>) -> (active: Bool, borderFrames: [CGRect], label: String?) {
+    var active = false
+    var borders: [CGRect] = []
+    var label: String? = nil
+
+    for w in cgWins {
+        let ownerLow = w.ownerName.lowercased()
+        let titleLow = w.title.lowercased()
+        if ownerLow == "backtext" || ownerLow.hasPrefix("ai.backtext.") {
+            continue
+        }
+        let isLikelyMeetingOrBrowser = meetingPIDs.contains(w.ownerPID)
+            || ownerLow.contains("teams")
+            || ownerLow.contains("zoom")
+            || ownerLow.contains("webex")
+            || ownerLow.contains("chrome")
+            || ownerLow.contains("edge")
+            || ownerLow.contains("safari")
+            || ownerLow.contains("firefox")
+            || ownerLow.contains("brave")
+            || ownerLow.contains("arc")
+            || ownerLow.contains("slack")
+
+        if isLocalShareControlPhrase(w.title) {
+            active = true
+            if label == nil {
+                label = w.title
+            }
+        }
+
+        if isLikelyMeetingOrBrowser && w.layer > 0 {
+            if w.frame.width >= 300.0 && w.frame.height >= 200.0 {
+                let borderHint = titleLow.contains("sharing")
+                    || titleLow.contains("freigabe")
+                    || titleLow.contains("border")
+                    || titleLow.contains("frame")
+                    || titleLow.contains("outline")
+                    || ownerLow.contains("zoom")
+                    || ownerLow.contains("teams")
+                if borderHint {
+                    borders.append(w.frame)
+                }
+            } else if w.frame.width >= 120.0 && w.frame.height >= 24.0 && w.frame.height <= 120.0 {
+                // Floating compact share bar — inspect its owner window title/AX safely
+                let barHint = titleLow.contains("sharing")
+                    || titleLow.contains("freigabe")
+                    || titleLow.contains("präsent")
+                    || titleLow.contains("present")
+                if barHint {
+                    active = true
+                    if label == nil && !w.title.isEmpty {
+                        label = w.title
+                    }
+                }
+            }
+        }
+    }
+
+    return (active, borders, label)
+}
+
+func framesClose(_ a: CGRect, _ b: CGRect, tol: CGFloat = 22.0) -> Bool {
+    return abs(a.minX - b.minX) <= tol
+        && abs(a.minY - b.minY) <= tol
+        && abs(a.width - b.width) <= tol
+        && abs(a.height - b.height) <= tol
+}
+
+func cropWindowImage(_ img: CGImage, winFrame: CGRect, stageFrame: CGRect) -> CGImage {
+    let inter = stageFrame.intersection(winFrame)
+    guard !inter.isNull, inter.width >= 320.0, inter.height >= 200.0 else {
+        return img
+    }
+    let scaleX = CGFloat(img.width) / max(1.0, winFrame.width)
+    let scaleY = CGFloat(img.height) / max(1.0, winFrame.height)
+    let relX = max(0.0, (inter.origin.x - winFrame.origin.x) * scaleX)
+    let relY = max(0.0, (inter.origin.y - winFrame.origin.y) * scaleY)
+    let cropW = min(CGFloat(img.width) - relX, inter.width * scaleX)
+    let cropH = min(CGFloat(img.height) - relY, inter.height * scaleY)
+    guard cropW >= 320.0 && cropH >= 200.0,
+          let cropped = img.cropping(to: CGRect(x: relX, y: relY, width: cropW, height: cropH))
+    else {
+        return img
+    }
+    return cropped
+}
+
 @available(macOS 13.0, *)
-func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, String, String)?, String?) {
+func captureSharedDisplaySCImage(display: SCDisplay, content: SCShareableContent) async -> (CGImage?, String?) {
+    let excludeApps = content.applications.filter {
+        $0.bundleIdentifier.lowercased().hasPrefix("ai.backtext.")
+            || $0.applicationName.lowercased() == "backtext"
+    }
+    let filter = SCContentFilter(display: display, excludingApplications: excludeApps, exceptingWindows: [])
+    let dispW = max(2.0, Double(display.frame.width))
+    let dispH = max(2.0, Double(display.frame.height))
+    let scale = min(2.0, min(2560.0 / dispW, 1600.0 / dispH))
+    let outW = max(2, Int((dispW * scale).rounded()))
+    let outH = max(2, Int((dispH * scale).rounded()))
+
+    if #available(macOS 14.0, *) {
+        do {
+            let cfg = SCStreamConfiguration()
+            cfg.width = outW
+            cfg.height = outH
+            cfg.scalesToFit = true
+            cfg.showsCursor = false
+            cfg.capturesAudio = false
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.captureResolution = .best
+            let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            return (img, nil)
+        } catch {
+            // Fall through to one-shot SCStream
+        }
+    }
+    if let img = await captureSingleFrameViaSCStream(filter: filter, width: outW, height: outH) {
+        return (img, nil)
+    }
+    return (nil, "shared display capture failed")
+}
+
+struct CaptureOutcome {
+    let image: CGImage
+    let appName: String
+    let windowTitle: String
+    let shareMode: String?
+    let presenterHint: String?
+    let precomputedOcr: String?
+}
+
+/// Captures only genuinely shared screen content during a meeting:
+/// 1) Local share active -> shared window matched by Zoom/Teams border overlay, shared display,
+///    or frontmost non-meeting/non-private window being presented.
+/// 2) Remote share active -> meeting window (cropped to the inner stage when AX exposes it) or
+///    confirmed via unambiguous remote share banner OCR.
+/// 3) No active share -> returns `no_active_screenshare` unless `allowFallback` is true (manual click).
+@available(macOS 13.0, *)
+func captureMeetingWindowSCImage(
+    preferredApp: String?,
+    allowFallback: Bool = false,
+    customWords: [String] = []
+) async -> (CaptureOutcome?, String?) {
     do {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let cgWins = onScreenCGWindows()
         let prefLow = (preferredApp ?? "").lowercased()
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
 
@@ -1315,10 +1753,9 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
             if win.windowLayer != 0 {
                 return false
             }
-            return win.frame.width >= 320 && win.frame.height >= 220
+            return win.frame.width >= 320.0 && win.frame.height >= 220.0
         }
 
-        // Count windows per browser bundle to help match single-window browser sessions
         var browserWinCounts: [String: Int] = [:]
         var visibleBrowserBundles: Set<String> = []
         for w in eligible {
@@ -1331,10 +1768,11 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
             }
         }
 
-        func scoreWindows(activeBrowserTabs: [(bundleID: String, tabTitle: String, url: String)]) -> (SCWindow?, Int) {
+        func scoreWindows(activeBrowserTabs: [(bundleID: String, tabTitle: String, url: String)]) -> (SCWindow?, Int, Set<pid_t>) {
             var bestWin: SCWindow? = nil
             var bestScore: Int = 0
             var bestArea: Double = 0.0
+            var meetingPIDs: Set<pid_t> = []
 
             for win in eligible {
                 let rawBid = win.owningApplication?.bundleIdentifier ?? ""
@@ -1344,13 +1782,13 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
                 let rawTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let tLow = rawTitle.lowercased()
                 let area = Double(win.frame.width * win.frame.height)
+                let pid = win.owningApplication?.processID ?? 0
 
                 if isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow) {
                     continue
                 }
 
                 var score = 0
-
                 let isTeamsApp = bid.contains("com.microsoft.teams")
                     || appLow.contains("microsoft teams")
                     || appLow == "msteams"
@@ -1369,6 +1807,7 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
                     || tLow.hasPrefix("calls |")
 
                 if isTeamsApp {
+                    meetingPIDs.insert(pid)
                     if !isTeamsIdleNav {
                         score = 1150
                         if tLow.contains("besprechung")
@@ -1377,20 +1816,14 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
                             || tLow.contains("sharing")
                             || tLow.contains("präsentation")
                             || tLow.contains("presenting")
-                            || tLow.contains("bildschirm")
-                            || tLow.contains("screen")
-                            || tLow.contains("anruf")
-                            || tLow.contains("call")
+                            || tLow.contains("viewing")
                         {
                             score += 150
                         }
                     } else {
-                        // Single-window Teams Desktop or Teams PWA where the meeting stays inside the main window
                         score = 720
                     }
-                    if prefLow.contains("teams") {
-                        score += 120
-                    }
+                    if prefLow.contains("teams") { score += 120 }
                 } else if isBrowserBundleID(bid) {
                     let tabMatch = activeBrowserTabs.first { tab in
                         if tab.bundleID.lowercased() != bid { return false }
@@ -1401,15 +1834,12 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
                         return (browserWinCounts[rawBid] ?? 0) == 1
                     }
                     if let tm = tabMatch {
+                        meetingPIDs.insert(pid)
                         score = 1120
                         let uLow = tm.url.lowercased()
-                        if uLow.contains("teams") && prefLow.contains("teams") {
-                            score += 120
-                        } else if uLow.contains("meet.google") && prefLow.contains("meet") {
-                            score += 120
-                        } else if uLow.contains("zoom.us") && prefLow.contains("zoom") {
-                            score += 120
-                        }
+                        if uLow.contains("teams") && prefLow.contains("teams") { score += 120 }
+                        else if uLow.contains("meet.google") && prefLow.contains("meet") { score += 120 }
+                        else if uLow.contains("zoom.us") && prefLow.contains("zoom") { score += 120 }
                     } else if tLow.contains("microsoft teams")
                         || tLow.contains("teams.microsoft")
                         || tLow.contains("teams.live")
@@ -1422,36 +1852,28 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
                         || tLow.contains("whereby")
                         || tLow.contains("jitsi")
                     {
+                        meetingPIDs.insert(pid)
                         score = 1080
-                        if !isTeamsIdleNav {
-                            score += 60
-                        }
-                        if tLow.contains("teams") && prefLow.contains("teams") {
-                            score += 120
-                        }
+                        if !isTeamsIdleNav { score += 60 }
+                        if tLow.contains("teams") && prefLow.contains("teams") { score += 120 }
                     }
                 } else if bid == "us.zoom.xos" || appLow.contains("zoom") {
-                    if tLow.contains("zoom meeting")
-                        || tLow.contains("screen")
-                        || tLow.contains("freigabe")
-                        || tLow.contains("webinar")
-                        || area > 350_000.0
-                    {
+                    meetingPIDs.insert(pid)
+                    if tLow.contains("zoom meeting") || tLow.contains("screen") || tLow.contains("freigabe") || tLow.contains("webinar") || area > 350_000.0 {
                         score = 1120
                     } else {
                         score = 680
                     }
-                    if prefLow.contains("zoom") {
-                        score += 120
-                    }
+                    if prefLow.contains("zoom") { score += 120 }
                 } else if bid.contains("webex") || appLow.contains("webex") {
+                    meetingPIDs.insert(pid)
                     score = 1050
-                    if prefLow.contains("webex") {
-                        score += 120
-                    }
+                    if prefLow.contains("webex") { score += 120 }
                 } else if (bid.contains("slack") || appLow.contains("slack")) && tLow.contains("huddle") {
+                    meetingPIDs.insert(pid)
                     score = 1020
                 } else if bid == "com.apple.facetime" || appLow == "facetime" {
+                    meetingPIDs.insert(pid)
                     score = 980
                 }
 
@@ -1462,64 +1884,199 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
                 }
             }
 
-            return (bestWin, bestScore)
+            return (bestWin, bestScore, meetingPIDs)
         }
 
-        // Fast pass without spawning osascript; only inspect browser tabs if no strong meeting window matched yet
-        var (bestWin, bestScore) = scoreWindows(activeBrowserTabs: [])
-        if bestScore < 1000 && !visibleBrowserBundles.isEmpty {
+        var (meetingWin, meetingScore, meetingPIDs) = scoreWindows(activeBrowserTabs: [])
+        if meetingScore < 1000 && !visibleBrowserBundles.isEmpty {
             let tabs = findActiveBrowserMeetingTabs(onlyBundles: visibleBrowserBundles)
             if !tabs.isEmpty {
-                let (tabWin, tabScore) = scoreWindows(activeBrowserTabs: tabs)
-                if tabScore > bestScore {
-                    bestWin = tabWin
-                    bestScore = tabScore
+                let (tabWin, tabScore, tabPIDs) = scoreWindows(activeBrowserTabs: tabs)
+                meetingPIDs.formUnion(tabPIDs)
+                if tabScore > meetingScore {
+                    meetingWin = tabWin
+                    meetingScore = tabScore
                 }
             }
         }
 
-        // Fallback 1: Frontmost non-private window (e.g. user presenting slides/IDE while call is minimized)
-        if bestWin == nil {
-            let frontCandidates = eligible.filter { win in
-                guard win.owningApplication?.processID == frontPID else { return false }
-                let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
-                let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
-                let tLow = (win.title ?? "").lowercased()
-                return !isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow)
-            }
-            bestWin = frontCandidates.max(by: {
-                ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
-            })
+        let localInfo = detectActiveLocalShare(cgWins: cgWins, meetingPIDs: meetingPIDs)
+        var meetingAX = MeetingShareAXInfo()
+        if let mWin = meetingWin, let mPID = mWin.owningApplication?.processID {
+            let mTitle = (mWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            meetingAX = inspectMeetingWindowShareAX(pid: mPID, windowTitle: mTitle, windowFrame: mWin.frame)
         }
 
-        // Fallback 2: When backtext itself is frontmost (user taking notes!), capture the largest
-        // non-private visible window on screen instead of failing with nil.
-        if bestWin == nil {
-            let safeEligible = eligible.filter { win in
-                let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
-                let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
-                let tLow = (win.title ?? "").lowercased()
-                if bid == "com.apple.finder" && tLow.isEmpty {
-                    return false
+        let localShareDetected = localInfo.active || meetingAX.localShareActive
+
+        // 1. Local Screen Share: prefer the exact bordered SCWindow or SCDisplay, else active non-meeting window
+        if localShareDetected || !localInfo.borderFrames.isEmpty {
+            for bf in localInfo.borderFrames {
+                if let matchedWin = eligible.first(where: { win in
+                    let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
+                    let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
+                    let tLow = (win.title ?? "").lowercased()
+                    if win.windowID == meetingWin?.windowID { return false }
+                    if isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow) {
+                        return false
+                    }
+                    return framesClose(bf, win.frame)
+                }) {
+                    let (maybeImg, err) = await captureSCWindowImage(targetWin: matchedWin, content: content)
+                    if let img = maybeImg {
+                        return (CaptureOutcome(
+                            image: img,
+                            appName: matchedWin.owningApplication?.applicationName ?? "",
+                            windowTitle: (matchedWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                            shareMode: "local_window",
+                            presenterHint: localInfo.label,
+                            precomputedOcr: nil
+                        ), nil)
+                    } else if !localShareDetected {
+                        return (nil, err ?? "shared window capture failed")
+                    }
                 }
-                return !isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow)
+                if let matchedDisp = content.displays.first(where: { framesClose(bf, $0.frame, tol: 30.0) }) {
+                    let (maybeImg, _) = await captureSharedDisplaySCImage(display: matchedDisp, content: content)
+                    if let img = maybeImg {
+                        return (CaptureOutcome(
+                            image: img,
+                            appName: "Bildschirm",
+                            windowTitle: "Geteilter Bildschirm",
+                            shareMode: "local_display",
+                            presenterHint: localInfo.label,
+                            precomputedOcr: nil
+                        ), nil)
+                    }
+                }
             }
-            bestWin = safeEligible.max(by: {
+
+            if localShareDetected {
+                let nonMeetingFront = eligible.filter { win in
+                    guard win.owningApplication?.processID == frontPID else { return false }
+                    let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
+                    let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
+                    let tLow = (win.title ?? "").lowercased()
+                    if win.windowID == meetingWin?.windowID { return false }
+                    return !isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow)
+                        && !matchesMeetingAppToken(bundleIDLower: bid, appNameLower: appLow)
+                }.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
+
+                if let target = nonMeetingFront {
+                    let (maybeImg, _) = await captureSCWindowImage(targetWin: target, content: content)
+                    if let img = maybeImg {
+                        return (CaptureOutcome(
+                            image: img,
+                            appName: target.owningApplication?.applicationName ?? "",
+                            windowTitle: (target.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                            shareMode: "local_active_window",
+                            presenterHint: localInfo.label,
+                            precomputedOcr: nil
+                        ), nil)
+                    }
+                }
+            }
+        }
+
+        // 2. Remote Screen Share: capture meeting window cropped to content stage when AX exposes it
+        if let targetWin = meetingWin {
+            let (maybeImg, err) = await captureSCWindowImage(targetWin: targetWin, content: content)
+            guard let rawImg = maybeImg else {
+                return (nil, err ?? "meeting window capture returned nil")
+            }
+            let appName = targetWin.owningApplication?.applicationName ?? ""
+            let winTitle = (targetWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if meetingAX.remoteShareActive {
+                let finalImg = meetingAX.stageRect.map { cropWindowImage(rawImg, winFrame: targetWin.frame, stageFrame: $0) } ?? rawImg
+                return (CaptureOutcome(
+                    image: finalImg,
+                    appName: appName,
+                    windowTitle: winTitle,
+                    shareMode: "remote_share",
+                    presenterHint: meetingAX.presenterHint,
+                    precomputedOcr: nil
+                ), nil)
+            }
+
+            // Opaque WebRTC/Metal meeting canvas fallback: confirm via in-memory OCR banner before accepting
+            let probeOcr = runVisionOCR(on: rawImg, customWords: customWords)
+            if let banner = detectRemoteShareBanner(in: probeOcr) {
+                let finalImg: CGImage
+                let didCrop: Bool
+                if let stage = meetingAX.stageRect {
+                    let cropped = cropWindowImage(rawImg, winFrame: targetWin.frame, stageFrame: stage)
+                    finalImg = cropped
+                    didCrop = (cropped.width != rawImg.width || cropped.height != rawImg.height)
+                } else {
+                    finalImg = rawImg
+                    didCrop = false
+                }
+                let ocrOut = didCrop ? runVisionOCR(on: finalImg, customWords: customWords) : probeOcr
+                return (CaptureOutcome(
+                    image: finalImg,
+                    appName: appName,
+                    windowTitle: winTitle,
+                    shareMode: "remote_share",
+                    presenterHint: banner,
+                    precomputedOcr: ocrOut
+                ), nil)
+            }
+
+            if allowFallback {
+                return (CaptureOutcome(
+                    image: rawImg,
+                    appName: appName,
+                    windowTitle: winTitle,
+                    shareMode: "manual_fallback",
+                    presenterHint: nil,
+                    precomputedOcr: probeOcr
+                ), nil)
+            }
+            return (nil, "no_active_screenshare")
+        }
+
+        // 3. No meeting window detected — only capture on explicit manual trigger
+        guard allowFallback else {
+            return (nil, "no_active_screenshare")
+        }
+
+        let frontCandidates = eligible.filter { win in
+            guard win.owningApplication?.processID == frontPID else { return false }
+            let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
+            let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
+            let tLow = (win.title ?? "").lowercased()
+            return !isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow)
+        }
+        var fallbackWin = frontCandidates.max(by: {
+            ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
+        })
+        if fallbackWin == nil {
+            fallbackWin = eligible.filter { win in
+                let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
+                let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
+                let tLow = (win.title ?? "").lowercased()
+                if bid == "com.apple.finder" && tLow.isEmpty { return false }
+                return !isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow)
+            }.max(by: {
                 ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
             })
         }
-
-        guard let targetWin = bestWin else {
-            return (nil, "no eligible non-private on-screen window (total=\(content.windows.count), eligible=\(eligible.count))")
+        guard let fb = fallbackWin else {
+            return (nil, "no eligible non-private on-screen window")
         }
-        let (maybeImg, err) = await captureSCWindowImage(targetWin: targetWin, content: content)
+        let (maybeImg, err) = await captureSCWindowImage(targetWin: fb, content: content)
         guard let img = maybeImg else {
             return (nil, err ?? "window capture returned nil")
         }
-
-        let appName = targetWin.owningApplication?.applicationName ?? ""
-        let winTitle = (targetWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return ((img, appName, winTitle), nil)
+        return (CaptureOutcome(
+            image: img,
+            appName: fb.owningApplication?.applicationName ?? "",
+            windowTitle: (fb.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            shareMode: "manual_fallback",
+            presenterHint: nil,
+            precomputedOcr: nil
+        ), nil)
     } catch {
         return (nil, "SCShareableContent failed: \(error.localizedDescription)")
     }
@@ -1527,11 +2084,11 @@ func captureMeetingWindowSCImage(preferredApp: String?) async -> ((CGImage, Stri
 
 final class CaptureResultBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var result: (CGImage, String, String)? = nil
+    private var result: CaptureOutcome? = nil
     private var errorMsg: String? = nil
     private var finished: Bool = false
 
-    func complete(result: (CGImage, String, String)?, error: String?) {
+    func complete(result: CaptureOutcome?, error: String?) {
         lock.lock()
         self.result = result
         self.errorMsg = error
@@ -1539,31 +2096,48 @@ final class CaptureResultBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func snapshot() -> (Bool, (CGImage, String, String)?, String?) {
+    func snapshot() -> (Bool, CaptureOutcome?, String?) {
         lock.lock()
         defer { lock.unlock() }
         return (finished, result, errorMsg)
     }
 }
 
-func handleCaptureWindowOCR(includeImage: Bool, meetingMode: Bool = false, preferredApp: String? = nil) {
-    // Initialize WindowServer/CGS connection on the main thread before creating SCContentFilter,
-    // otherwise macOS aborts the CLI helper with `CGS_REQUIRE_INIT`.
+func handleCaptureWindowOCR(
+    includeImage: Bool,
+    meetingMode: Bool = false,
+    preferredApp: String? = nil,
+    allowFallback: Bool = false,
+    customWords: [String] = []
+) {
     ensureWindowServerInitialized()
 
     let box = CaptureResultBox()
     if #available(macOS 13.0, *) {
         Task.detached(priority: .userInitiated) {
-            let (res, err): ((CGImage, String, String)?, String?)
+            let (res, err): (CaptureOutcome?, String?)
             if meetingMode {
-                (res, err) = await captureMeetingWindowSCImage(preferredApp: preferredApp)
+                (res, err) = await captureMeetingWindowSCImage(
+                    preferredApp: preferredApp,
+                    allowFallback: allowFallback,
+                    customWords: customWords
+                )
             } else {
-                (res, err) = await captureFrontmostSCImage()
+                let (rawRes, rawErr) = await captureFrontmostSCImage()
+                res = rawRes.map {
+                    CaptureOutcome(
+                        image: $0.0,
+                        appName: $0.1,
+                        windowTitle: $0.2,
+                        shareMode: nil,
+                        presenterHint: nil,
+                        precomputedOcr: nil
+                    )
+                }
+                err = rawErr
             }
             box.complete(result: res, error: err)
         }
-        // Pump the main RunLoop while waiting so macOS 14/15/26 ScreenCaptureKit callbacks
-        // never stall behind a blocked main thread.
         let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
             if box.snapshot().0 {
@@ -1575,8 +2149,8 @@ func handleCaptureWindowOCR(includeImage: Bool, meetingMode: Bool = false, prefe
         box.complete(result: nil, error: "macOS 13+ required for ScreenCaptureKit")
     }
 
-    let (done, captured, errMsg) = box.snapshot()
-    guard let (img, appName, winTitle) = captured else {
+    let (done, maybeOutcome, errMsg) = box.snapshot()
+    guard let outcome = maybeOutcome else {
         let finalErr = done ? (errMsg ?? "capture returned nil") : "capture timed out after 10s"
         let emptyPayload: [String: Any] = [
             "ok": false,
@@ -1584,14 +2158,19 @@ func handleCaptureWindowOCR(includeImage: Bool, meetingMode: Bool = false, prefe
             "ocr_text": "",
             "app_name": NSNull(),
             "window_title": NSNull(),
+            "share_mode": NSNull(),
+            "presenter_hint": NSNull(),
             "error": finalErr
         ]
         JSONOut.emit(emptyPayload)
         return
     }
+    let img = outcome.image
     let dhash = computeDHash64(from: img)
-    let ocr = runVisionOCR(on: img)
-    let dataURL = includeImage ? jpegBase64(from: img) : nil
+    let ocr = outcome.precomputedOcr ?? runVisionOCR(on: img, customWords: customWords)
+    let dataURL = includeImage
+        ? jpegBase64(from: img, maxWidth: meetingMode ? 1600 : 1280, quality: meetingMode ? 0.82 : 0.80)
+        : nil
 
     let payload: [String: Any] = [
         "ok": true,
@@ -1599,8 +2178,10 @@ func handleCaptureWindowOCR(includeImage: Bool, meetingMode: Bool = false, prefe
         "dhash_hex": String(format: "%016llx", dhash),
         "ocr_text": ocr,
         "image_data_url": jsonNullable(dataURL),
-        "app_name": jsonNullable(appName.isEmpty ? nil : appName),
-        "window_title": jsonNullable(winTitle.isEmpty ? nil : winTitle)
+        "app_name": jsonNullable(outcome.appName.isEmpty ? nil : outcome.appName),
+        "window_title": jsonNullable(outcome.windowTitle.isEmpty ? nil : outcome.windowTitle),
+        "share_mode": jsonNullable(outcome.shareMode),
+        "presenter_hint": jsonNullable(outcome.presenterHint)
     ]
     JSONOut.emit(payload)
 }
@@ -5178,11 +5759,19 @@ case "audio-env":
 case "capture-window-ocr":
     let includeImg = args.contains("--image")
     let meetingMode = args.contains("--meeting")
+    let allowFallback = args.contains("--allow-fallback")
     let prefApp = argValue("--preferred-app", defaultVal: "")
+    let rawCustomWords = argValue("--custom-words", defaultVal: "")
+    let customWords = rawCustomWords
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { $0.count >= 2 }
     handleCaptureWindowOCR(
         includeImage: includeImg,
         meetingMode: meetingMode,
-        preferredApp: prefApp.isEmpty ? nil : prefApp
+        preferredApp: prefApp.isEmpty ? nil : prefApp,
+        allowFallback: allowFallback,
+        customWords: customWords
     )
 case "clipboard":
     handleClipboard()

@@ -795,6 +795,8 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
             dhash_hex: "0123456789abcdef".into(),
             dhash_u64: 0x0123456789abcdef,
             image_data_url: Some("data:image/jpeg;base64,ZmFrZQ==".into()),
+            share_mode: None,
+            presenter_hint: None,
         }),
     });
     ctrl.sensors = mock_sensors.clone();
@@ -947,6 +949,8 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
         dhash_hex: "fedcba9876543210".into(),
         dhash_u64: 0xfedcba9876543210,
         image_data_url: Some("data:image/jpeg;base64,c2VjcmV0".into()),
+        share_mode: None,
+        presenter_hint: None,
     };
     ctrl.start_dictation_with_options("system", true)
         .await
@@ -979,6 +983,8 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
         dhash_hex: "1111222233334444".into(),
         dhash_u64: 0x1111222233334444,
         image_data_url: Some("data:image/jpeg;base64,dmF1bHQ=".into()),
+        share_mode: None,
+        presenter_hint: None,
     };
     ctrl.start_dictation_with_options("system", true)
         .await
@@ -1008,6 +1014,8 @@ async fn radial_session_templates_context_shortcut_and_privacy_shield_screen_dic
         dhash_hex: "0000000000000000".into(),
         dhash_u64: 0,
         image_data_url: Some("data:image/jpeg;base64,c2xpZGUx".into()),
+        share_mode: None,
+        presenter_hint: None,
     };
     let live = ctrl
         .start_live_meeting(
@@ -1531,6 +1539,8 @@ async fn ambient_tick_enforces_privacy_gate_before_ocr_and_logs_sanitized_diagno
             dhash_hex: "fedcba9876543210".into(),
             dhash_u64: 0xfedcba9876543210,
             image_data_url: None,
+            share_mode: None,
+            presenter_hint: None,
         }),
         clip: Mutex::new(None),
         ocr_calls: ocr_calls.clone(),
@@ -1838,7 +1848,7 @@ async fn pending_hold_release_and_context_task_scan_with_meeting_deferral_work()
         .unwrap();
 
     let mut rx = ctrl.events.subscribe();
-    let created = ctrl.scan_recent_context_for_tasks_now().await.unwrap();
+    let (created, _completed) = ctrl.scan_recent_context_for_tasks_now().await.unwrap();
     assert!(!created.is_empty());
     assert!(created.iter().all(|t| t.notified_at.is_none()));
 
@@ -1863,7 +1873,7 @@ async fn pending_hold_release_and_context_task_scan_with_meeting_deferral_work()
     }
     assert!(routes
         .iter()
-        .any(|r| r.as_deref() == Some("today:context-tasks")));
+        .any(|r| r.as_deref() == Some("tasks:suggestions")));
 }
 
 #[tokio::test]
@@ -2148,6 +2158,8 @@ async fn outlook_pwa_chrome_only_ax_triggers_ocr_and_extracts_task_on_merged_dwe
             dhash_hex: "1122334455667788".into(),
             dhash_u64: 0x1122334455667788,
             image_data_url: None,
+            share_mode: None,
+            presenter_hint: None,
         },
     });
 
@@ -2198,4 +2210,120 @@ async fn outlook_pwa_chrome_only_ax_triggers_ocr_and_extracts_task_on_merged_dwe
     assert_eq!(saved.len(), 1);
     assert!(saved[0].task.contains("Angebot"));
     assert!(saved[0].confidence >= 0.88);
+}
+
+#[tokio::test]
+async fn action_item_and_context_auto_completion_track_provenance_and_respect_opt_in() {
+    let tmp_dir = TempDirGuard::new("backtext_auto_complete_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+
+    // Seed a meeting with one open action item and save it
+    let mut meeting = ctrl
+        .start_live_meeting(None, Some("Enterprise Sync".into()), Some("Teams".into()))
+        .unwrap()
+        .meeting;
+    meeting.action_items.push(ActionItem {
+        id: "ai_offer_1".into(),
+        owner: "Ich".into(),
+        task: "Angebot für die Enterprise-Lizenzen an Max senden".into(),
+        due_hint: Some("Freitag".into()),
+        completed: false,
+        completed_at: None,
+        completion_source: None,
+        completion_evidence: None,
+        completion_app: None,
+    });
+    ctrl.storage.save_meeting(&meeting).unwrap();
+
+    // 1. Opt-in disabled by default: completion-only email must NOT mark task complete
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.context_tasks_enabled = true;
+    ai.context_tasks_mode = "offline_only".into();
+    ai.context_tasks_auto_complete = false;
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    let sent_input = backtext_context::TaskSourceInput {
+        id: "snap_sent_offer".into(),
+        source_kind_hint: Some("email".into()),
+        app_bundle_id: "com.microsoft.outlook".into(),
+        app_name: "Outlook".into(),
+        window_title: "Gesendete Elemente".into(),
+        browser_url: None,
+        text: "Hallo Max, ich habe das Angebot für die Enterprise-Lizenzen gerade verschickt."
+            .into(),
+        dwell_ms: 6_000,
+        captured_at: Utc::now(),
+        project_tag: None,
+    };
+    let (_, completed_off) = ctrl
+        .process_context_task_inputs_full(vec![sent_input.clone()], false)
+        .await
+        .unwrap();
+    assert_eq!(completed_off, 0);
+
+    // 2. Opt-in enabled: auto-completes the meeting action item with full provenance
+    ai.context_tasks_auto_complete = true;
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    let mut ev_rx = ctrl.events.subscribe();
+    let (_, completed_on) = ctrl
+        .process_context_task_inputs_full(vec![sent_input], false)
+        .await
+        .unwrap();
+    assert_eq!(completed_on, 1);
+
+    let after_auto = ctrl
+        .storage
+        .get_meeting_detail(&meeting.id)
+        .unwrap()
+        .unwrap();
+    let item = after_auto
+        .meeting
+        .action_items
+        .iter()
+        .find(|a| a.id == "ai_offer_1")
+        .unwrap();
+    assert!(item.completed);
+    assert_eq!(item.completion_source.as_deref(), Some("context_auto"));
+    assert_eq!(item.completion_app.as_deref(), Some("Outlook"));
+    assert!(item
+        .completion_evidence
+        .as_deref()
+        .unwrap_or("")
+        .contains("verschickt"));
+    assert!(item.completed_at.is_some());
+
+    // Event emitted
+    let mut saw_update_event = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, BacktextEvent::MeetingActionItemUpdated { .. }) {
+            saw_update_event = true;
+        }
+    }
+    assert!(saw_update_event);
+
+    // 3. Reopening manually clears all completion provenance; re-completing sets manual source
+    let reopened = ctrl.toggle_action_item(&meeting.id, "ai_offer_1").unwrap();
+    let r_item = reopened
+        .meeting
+        .action_items
+        .iter()
+        .find(|a| a.id == "ai_offer_1")
+        .unwrap();
+    assert!(!r_item.completed);
+    assert!(r_item.completed_at.is_none());
+    assert!(r_item.completion_source.is_none());
+    assert!(r_item.completion_evidence.is_none());
+    assert!(r_item.completion_app.is_none());
+
+    let manual_done = ctrl.toggle_action_item(&meeting.id, "ai_offer_1").unwrap();
+    let m_item = manual_done
+        .meeting
+        .action_items
+        .iter()
+        .find(|a| a.id == "ai_offer_1")
+        .unwrap();
+    assert!(m_item.completed);
+    assert_eq!(m_item.completion_source.as_deref(), Some("manual"));
+    assert!(m_item.completion_evidence.is_none());
 }

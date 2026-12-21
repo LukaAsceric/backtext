@@ -432,7 +432,12 @@ export interface RpcContract {
   };
   scan_context_tasks_now: {
     args: EmptyRpcArgs;
-    result: { created: ContextTask[]; tasks: ContextTask[] };
+    result: {
+      created: ContextTask[];
+      completed_count?: number;
+      tasks: ContextTask[];
+      meetings?: Meeting[];
+    };
   };
   refresh_meeting_prep_brief: {
     args: { meetingId: string };

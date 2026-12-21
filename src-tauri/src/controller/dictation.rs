@@ -809,8 +809,8 @@ impl AppController {
                 project_tag: None,
             };
             tokio::spawn(async move {
-                if let Ok(saved) = ctrl_tasks
-                    .process_context_task_inputs(vec![dict_input], true)
+                if let Ok((saved, _completed)) = ctrl_tasks
+                    .process_context_task_inputs_full(vec![dict_input], true)
                     .await
                 {
                     if !saved.is_empty() {

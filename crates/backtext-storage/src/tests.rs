@@ -1341,6 +1341,10 @@ fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
         created_at: now,
         updated_at: now,
         expires_at: Some(now + chrono::Duration::days(7)),
+        completed_at: None,
+        completion_source: None,
+        completion_evidence: None,
+        completion_app: None,
     };
     let emb = embed_text_local_256(&t1.task);
     store.upsert_context_task(&t1, &emb).unwrap();
@@ -1428,4 +1432,36 @@ fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
         .unwrap()
         .unwrap();
     assert_eq!(done.status, "completed");
+    assert_eq!(done.completion_source.as_deref(), Some("manual"));
+    store
+        .update_context_task_status("ct_suggested_1", "accepted")
+        .unwrap();
+    // Auto-complete sets completion provenance; reopening clears it cleanly
+    let auto_done = store
+        .auto_complete_context_task(
+            "ct_suggested_1",
+            "Angebot an ACME wurde gerade verschickt",
+            "Outlook (PWA)",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(auto_done.status, "completed");
+    assert_eq!(auto_done.completion_source.as_deref(), Some("context_auto"));
+    assert_eq!(auto_done.completion_app.as_deref(), Some("Outlook (PWA)"));
+    assert!(auto_done.completed_at.is_some());
+    assert!(auto_done
+        .completion_evidence
+        .as_deref()
+        .unwrap()
+        .contains("verschickt"));
+
+    let reopened = store
+        .update_context_task_status("ct_suggested_1", "accepted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.status, "accepted");
+    assert!(reopened.completed_at.is_none());
+    assert!(reopened.completion_source.is_none());
+    assert!(reopened.completion_evidence.is_none());
+    assert!(reopened.completion_app.is_none());
 }

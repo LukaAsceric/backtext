@@ -849,12 +849,14 @@ impl StorageEngine {
                     id, task, owner, requester, due_hint, project_tag, status, confidence,
                     direction, extraction_mode, rationale, evidence_quote, source_kind, source_app,
                     source_window_title, source_url, source_snapshot_id, source_episode_id,
-                    fingerprint_hash, embedding_blob, notified_at, created_at, updated_at, expires_at
+                    fingerprint_hash, embedding_blob, notified_at, created_at, updated_at, expires_at,
+                    completed_at, completion_source, completion_evidence, completion_app
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14,
                     ?15, ?16, ?17, ?18,
-                    ?19, ?20, ?21, ?22, ?23, ?24
+                    ?19, ?20, ?21, ?22, ?23, ?24,
+                    ?25, ?26, ?27, ?28
                  )",
             )?;
             for (t, emb) in payload.context_tasks.iter().zip(task_embeddings.iter()) {
@@ -883,6 +885,10 @@ impl StorageEngine {
                     t.created_at.to_rfc3339(),
                     t.updated_at.to_rfc3339(),
                     t.expires_at.map(|d| d.to_rfc3339()),
+                    t.completed_at.map(|d| d.to_rfc3339()),
+                    t.completion_source,
+                    t.completion_evidence,
+                    t.completion_app,
                 ])?;
             }
         }
@@ -1343,6 +1349,10 @@ mod tests {
                 created_at,
                 updated_at: created_at,
                 expires_at: None,
+                completed_at: None,
+                completion_source: None,
+                completion_evidence: None,
+                completion_app: None,
             };
             self.upsert_context_task(&task, &[])
         }

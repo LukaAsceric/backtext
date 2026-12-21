@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type React from 'react';
 import type {
+  ActionItem,
   BootstrapPayload,
   CaptureStatus,
   ContextTask,
@@ -40,6 +41,7 @@ interface UseBacktextEventStreamOptions {
   setSettingsInitialTab: React.Dispatch<React.SetStateAction<SettingsTab | undefined>>;
   setUpdateInfo: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
   onOpenContextTasks?: () => void;
+  onOpenTasksRoute?: (filter: 'suggested' | 'completed') => void;
 }
 
 export function useBacktextEventStream({
@@ -56,6 +58,7 @@ export function useBacktextEventStream({
   setSettingsInitialTab,
   setUpdateInfo,
   onOpenContextTasks,
+  onOpenTasksRoute,
 }: UseBacktextEventStreamOptions): void {
   const vtClearTimerRef = useRef<number | null>(null);
 
@@ -313,6 +316,38 @@ export function useBacktextEventStream({
           );
         }
         void refreshBootstrap(payload.meeting_id);
+      } else if (ev.event === 'meeting_action_item_updated') {
+        const payload = ev.payload as { meeting_id: string; action_item: ActionItem };
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                meetings: prev.meetings.map((m) =>
+                  m.id === payload.meeting_id
+                    ? {
+                        ...m,
+                        action_items: m.action_items.map((a) =>
+                          a.id === payload.action_item.id ? payload.action_item : a,
+                        ),
+                      }
+                    : m,
+                ),
+              }
+            : prev,
+        );
+        setSelectedMeeting((prev) =>
+          prev && prev.meeting.id === payload.meeting_id
+            ? {
+                ...prev,
+                meeting: {
+                  ...prev.meeting,
+                  action_items: prev.meeting.action_items.map((a) =>
+                    a.id === payload.action_item.id ? payload.action_item : a,
+                  ),
+                },
+              }
+            : prev,
+        );
       } else if (ev.event === 'context_task_updated') {
         const updated = ev.payload as ContextTask;
         setData((prev) => {
@@ -384,10 +419,21 @@ export function useBacktextEventStream({
         } catch {
           // ignore network errors
         }
-      } else if (route === 'today:context-tasks') {
-        setActiveNav('today');
+      } else if (route === 'today:context-tasks' || route === 'tasks:suggestions') {
+        setActiveNav('tasks');
+        onOpenTasksRoute?.('suggested');
         onOpenContextTasks?.();
+      } else if (route === 'tasks:completed') {
+        setActiveNav('tasks');
+        onOpenTasksRoute?.('completed');
       }
     });
-  }, [isHoverStandalone, onOpenContextTasks, setActiveNav, setSettingsInitialTab, setUpdateInfo]);
+  }, [
+    isHoverStandalone,
+    onOpenContextTasks,
+    onOpenTasksRoute,
+    setActiveNav,
+    setSettingsInitialTab,
+    setUpdateInfo,
+  ]);
 }

@@ -6,6 +6,7 @@ use backtext_ai::{
     stop_crispasr_server, stop_whisper_server, stt_readiness_status, transcribe_wav_file,
     EnhancedMeetingResult,
 };
+use backtext_context::{check_privacy_gate_with_shield, RawContextCandidate};
 use backtext_core::*;
 use backtext_meeting::{
     assign_windows_to_turns_with_ids, extract_best_voiceprint_256,
@@ -478,7 +479,7 @@ impl AppController {
 
         let shot = self
             .sensors
-            .capture_meeting_screenshot_ocr(true, preferred_app)
+            .capture_meeting_screenshot_ocr(true, preferred_app, force)
             .await?;
         if !shot.ok || (shot.image_data_url.is_none() && shot.ocr_text.trim().len() < 6) {
             tracing::debug!(
@@ -488,6 +489,31 @@ impl AppController {
                 shot.ocr_text.trim().len()
             );
             return Ok(false);
+        }
+        // Fail-closed Privacy Shield check on the shared window (protects against accidentally sharing 1Password etc.)
+        let rules = self.storage.list_privacy_rules()?;
+        let shield = self.storage.get_privacy_shield_settings()?;
+        let share_app = shot.app_name.as_deref().unwrap_or("");
+        let share_title = shot.window_title.as_deref().unwrap_or("");
+        if !share_app.is_empty() || !share_title.is_empty() {
+            let pre_candidate = RawContextCandidate {
+                app_bundle_id: String::new(),
+                app_name: share_app.to_string(),
+                window_title: share_title.to_string(),
+                browser_url: None,
+                dwell_ms: 0,
+                dhash_u64: shot.dhash_u64,
+                visible_text: String::new(),
+                extraction_method: ExtractionMethod::VisionOcr,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+            };
+            if let Some(reason) = check_privacy_gate_with_shield(&pre_candidate, &rules, &shield) {
+                tracing::debug!(
+                    "Live meeting screen capture blocked by Privacy Shield (meeting_id={meeting_id}): {reason}"
+                );
+                return Ok(false);
+            }
         }
         // Uniform single-color slides can legitimately compute dHash == 0; derive a deterministic
         // non-zero fallback hash from OCR/title/image length so valid frames are never silently dropped.
@@ -552,15 +578,22 @@ impl AppController {
             real_elapsed_ms
         };
 
-        let presenter_banner = shot.ocr_text.lines().map(|l| l.trim()).find(|l| {
-            let low = l.to_lowercase();
-            l.len() >= 6
-                && l.len() <= 96
-                && (low.contains("teilt den bildschirm")
-                    || low.contains("präsentiert")
-                    || low.contains("is sharing")
-                    || low.contains("is presenting"))
-        });
+        let presenter_banner = shot
+            .presenter_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                shot.ocr_text.lines().map(|l| l.trim()).find(|l| {
+                    let low = l.to_lowercase();
+                    l.len() >= 6
+                        && l.len() <= 96
+                        && (low.contains("teilt den bildschirm")
+                            || low.contains("präsentiert")
+                            || low.contains("is sharing")
+                            || low.contains("is presenting"))
+                })
+            });
 
         let first_ocr_line = shot
             .ocr_text
@@ -580,27 +613,37 @@ impl AppController {
             .take(72)
             .collect::<String>();
 
-        let source_label = if let Some(banner) = presenter_banner {
-            banner.to_string()
-        } else {
-            match (
-                shot.app_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                shot.window_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ) {
-                (Some(app), Some(win)) => {
-                    let short_win: String = win.chars().take(48).collect();
-                    format!("{app} — {short_win}")
-                }
-                (Some(app), None) => app.to_string(),
-                (None, Some(win)) => win.chars().take(56).collect(),
-                (None, None) => "Screen-Capture (macOS Vision OCR)".into(),
+        let base_label = match (
+            shot.app_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            shot.window_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(app), Some(win)) => {
+                let short_win: String = win.chars().take(48).collect();
+                format!("{app} — {short_win}")
             }
+            (Some(app), None) => app.to_string(),
+            (None, Some(win)) => win.chars().take(56).collect(),
+            (None, None) => "Screen-Capture".into(),
+        };
+
+        let source_label = match shot.share_mode.as_deref() {
+            Some("local_window" | "local_display" | "local_active_window") => {
+                format!("Eigene Freigabe — {base_label}")
+            }
+            Some("remote_share") => {
+                if let Some(banner) = presenter_banner {
+                    format!("Geteilter Bildschirm — {banner}")
+                } else {
+                    format!("Geteilter Bildschirm — {base_label}")
+                }
+            }
+            _ => presenter_banner.map(str::to_string).unwrap_or(base_label),
         };
 
         let frame = ScreenShareFrame {

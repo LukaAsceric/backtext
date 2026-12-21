@@ -1,0 +1,207 @@
+import type { ContextTask, Language, Meeting } from '../types';
+
+export type TaskStatusFilter = 'open' | 'suggested' | 'completed' | 'dismissed' | 'all';
+export type TaskSourceFilter = 'all' | 'meeting' | 'context';
+
+export interface UnifiedTaskItem {
+  key: string;
+  origin: 'meeting' | 'context';
+  status: 'open' | 'suggested' | 'completed' | 'dismissed';
+  task: string;
+  owner: string;
+  requester: string | null;
+  dueHint: string | null;
+  projectTag: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  expiresAt: string | null;
+  // Meeting provenance
+  meetingId?: string;
+  actionId?: string;
+  meetingTitle?: string;
+  meetingApp?: string;
+  meetingStartedAt?: string;
+  // Context provenance
+  contextTaskId?: string;
+  sourceKind?: string;
+  sourceApp?: string;
+  sourceWindowTitle?: string;
+  sourceUrl?: string | null;
+  evidenceQuote?: string;
+  rationale?: string;
+  confidence?: number;
+  direction?: string;
+  extractionMode?: string;
+  // Completion provenance
+  completedAt: string | null;
+  completionSource: string | null;
+  completionEvidence: string | null;
+  completionApp: string | null;
+}
+
+export function isSafeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildUnifiedTasks(
+  meetings: Meeting[],
+  contextTasks: ContextTask[],
+): UnifiedTaskItem[] {
+  const items: UnifiedTaskItem[] = [];
+
+  for (const m of meetings) {
+    for (const a of m.action_items ?? []) {
+      items.push({
+        key: `mtg:${m.id}:${a.id}`,
+        origin: 'meeting',
+        status: a.completed ? 'completed' : 'open',
+        task: a.task,
+        owner: a.owner || 'Ich',
+        requester: null,
+        dueHint: a.due_hint ?? null,
+        projectTag: m.project_tag ?? null,
+        createdAt: m.started_at ?? null,
+        updatedAt: a.completed_at ?? m.ended_at ?? m.started_at ?? null,
+        expiresAt: null,
+        meetingId: m.id,
+        actionId: a.id,
+        meetingTitle: m.title,
+        meetingApp: m.detected_app,
+        meetingStartedAt: m.started_at,
+        completedAt: a.completed_at ?? null,
+        completionSource: a.completion_source ?? (a.completed ? 'manual' : null),
+        completionEvidence: a.completion_evidence ?? null,
+        completionApp: a.completion_app ?? null,
+      });
+    }
+  }
+
+  for (const ct of contextTasks) {
+    const mappedStatus: UnifiedTaskItem['status'] =
+      ct.status === 'suggested'
+        ? 'suggested'
+        : ct.status === 'completed'
+          ? 'completed'
+          : ct.status === 'dismissed'
+            ? 'dismissed'
+            : 'open';
+
+    items.push({
+      key: `ctx:${ct.id}`,
+      origin: 'context',
+      status: mappedStatus,
+      task: ct.task,
+      owner: ct.owner || 'Ich',
+      requester: ct.requester ?? null,
+      dueHint: ct.due_hint ?? null,
+      projectTag: ct.project_tag ?? null,
+      createdAt: ct.created_at ?? null,
+      updatedAt: ct.updated_at ?? ct.created_at ?? null,
+      expiresAt: ct.expires_at ?? null,
+      contextTaskId: ct.id,
+      sourceKind: ct.source_kind,
+      sourceApp: ct.source_app,
+      sourceWindowTitle: ct.source_window_title,
+      sourceUrl: ct.source_url ?? null,
+      evidenceQuote: ct.evidence_quote,
+      rationale: ct.rationale,
+      confidence: ct.confidence,
+      direction: ct.direction,
+      extractionMode: ct.extraction_mode,
+      completedAt: ct.completed_at ?? null,
+      completionSource: ct.completion_source ?? (mappedStatus === 'completed' ? 'manual' : null),
+      completionEvidence: ct.completion_evidence ?? null,
+      completionApp: ct.completion_app ?? null,
+    });
+  }
+
+  const statusRank = (s: UnifiedTaskItem['status']) => {
+    if (s === 'suggested') return 0;
+    if (s === 'open') return 1;
+    if (s === 'completed') return 2;
+    return 3;
+  };
+
+  items.sort((a, b) => {
+    const rd = statusRank(a.status) - statusRank(b.status);
+    if (rd !== 0) return rd;
+    const at = a.updatedAt || a.createdAt || '';
+    const bt = b.updatedAt || b.createdAt || '';
+    return bt.localeCompare(at);
+  });
+
+  return items;
+}
+
+export function filterUnifiedTasks(
+  items: UnifiedTaskItem[],
+  statusFilter: TaskStatusFilter,
+  sourceFilter: TaskSourceFilter,
+  query: string,
+): UnifiedTaskItem[] {
+  const q = query.trim().toLowerCase();
+  return items.filter((item) => {
+    if (statusFilter !== 'all' && item.status !== statusFilter) return false;
+    if (sourceFilter !== 'all' && item.origin !== sourceFilter) return false;
+    if (!q) return true;
+    const haystack = [
+      item.task,
+      item.owner,
+      item.requester ?? '',
+      item.dueHint ?? '',
+      item.projectTag ?? '',
+      item.meetingTitle ?? '',
+      item.sourceApp ?? '',
+      item.sourceWindowTitle ?? '',
+      item.evidenceQuote ?? '',
+      item.completionEvidence ?? '',
+      item.completionApp ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+export function directionLabel(direction: string | undefined, lang: Language): string {
+  switch (direction) {
+    case 'self_commitment':
+      return lang === 'de' ? 'Eigene Zusage' : 'Self-commitment';
+    case 'direct_request_to_me':
+      return lang === 'de' ? 'Direkte Anfrage' : 'Direct request';
+    case 'assigned_to_me':
+      return lang === 'de' ? 'Zugewiesen' : 'Assigned';
+    case 'explicit_checklist':
+      return lang === 'de' ? 'Checkliste' : 'Checklist';
+    default:
+      return direction ?? '';
+  }
+}
+
+export function sourceKindLabel(kind: string | undefined, lang: Language): string {
+  switch (kind) {
+    case 'email':
+      return 'E-Mail';
+    case 'chat':
+      return 'Chat';
+    case 'issue':
+      return 'Ticket / PR';
+    case 'doc':
+      return lang === 'de' ? 'Notiz / Dokument' : 'Note / Doc';
+    case 'dictation':
+      return lang === 'de' ? 'Diktat' : 'Dictation';
+    default:
+      return kind ?? (lang === 'de' ? 'Kontext' : 'Context');
+  }
+}

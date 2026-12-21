@@ -1,6 +1,6 @@
 use crate::models::{
-    CaptureStatus, ContextDiagnosticEntry, ContextEpisode, ContextTask, DaemonTelemetry,
-    McpAuditEntry, MeetingParticipant, ScreenShareFrame, TranscriptSegment,
+    ActionItem, CaptureStatus, ContextDiagnosticEntry, ContextEpisode, ContextTask,
+    DaemonTelemetry, McpAuditEntry, MeetingParticipant, ScreenShareFrame, TranscriptSegment,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -28,8 +28,12 @@ pub enum BacktextEvent {
         #[serde(default)]
         updated_title: Option<String>,
     },
+    MeetingActionItemUpdated {
+        meeting_id: String,
+        action_item: ActionItem,
+    },
     ContextEpisodeUpdated(ContextEpisode),
-    ContextTaskUpdated(ContextTask),
+    ContextTaskUpdated(Box<ContextTask>),
     ContextSnapshotCaptured {
         app_name: String,
         window_title: String,

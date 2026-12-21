@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.11`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.12`**).
 
 ---
 
@@ -17,28 +17,28 @@ Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, be
 ### Rust Workspace (`Cargo.toml`)
 | Crate / Pfad | Verantwortung |
 |---|---|
-| `crates/backtext-core` | Gemeinsame Domain-Modelle (`models.rs`), Realtime-Events (`events.rs`), Remote-Sync-Protokoll & URL-Validierung (`sync.rs`), Personalisierung & Vektor-Helfer |
-| `crates/backtext-storage` | SQLCipher-Persistenz (inkl. isolierter `open_replica`-DB ohne Demo-Seeding), Schema-Migrationen (`migrations.rs`, aktuell `LATEST_SCHEMA_VERSION = 4`), FTS5 + Embedding-Suche (`search.rs`), `context_tasks.rs`, `cloud_sync.rs` (Vorfilterung, SHA-256-Hash, atomarer Import, Kill-Switch), AES-GCM Secret-Vault (`secrets.rs` inkl. `open_file_only`), Granola-Importer (`granola_import.rs`) |
-| `crates/backtext-context` | 3-Stufen-Kontextfilter (`lib.rs`: Privacy Gate → Scrubber → dHash-Dedup) & 3-Stufen-Pipeline für Kontext-Aufgaben (`tasks.rs`) |
-| `crates/backtext-platform` | OS-Abstraktionen (`traits.rs`), macOS Sensor-Bridge (`macos.rs`: `dictation-daemon` / `record-dictation` / Audio / AX / Screenshots), Kalender (`ics.rs`) |
+| `crates/backtext-core` | Gemeinsame Domain-Modelle (`models.rs`), Realtime-Events (`events.rs`, inkl. `MeetingActionItemUpdated`), Remote-Sync-Protokoll & URL-Validierung (`sync.rs`), Personalisierung & Vektor-Helfer |
+| `crates/backtext-storage` | SQLCipher-Persistenz (inkl. isolierter `open_replica`-DB ohne Demo-Seeding), Schema-Migrationen (`migrations.rs`, aktuell `LATEST_SCHEMA_VERSION = 5`), FTS5 + Embedding-Suche (`search.rs`), `context_tasks.rs` (inkl. Abschluss-Nachweis & `auto_complete_context_task`), `cloud_sync.rs` (Vorfilterung, SHA-256-Hash, atomarer Import, Kill-Switch), AES-GCM Secret-Vault (`secrets.rs` inkl. `open_file_only`), Granola-Importer (`granola_import.rs`) |
+| `crates/backtext-context` | 3-Stufen-Kontextfilter (`lib.rs`: Privacy Gate → Scrubber → dHash-Dedup) & Pipeline für Kontext-Aufgaben inkl. Abschluss-Erkennung (`tasks.rs`: `has_completion_signal`, `extract_offline_task_completions`, `validate_task_completion_proposal`) |
+| `crates/backtext-platform` | OS-Abstraktionen (`traits.rs`, inkl. `set_ocr_custom_words` & `share_mode`/`presenter_hint`), macOS Sensor-Bridge (`macos.rs`: `dictation-daemon` / `record-dictation` / Audio / AX / Screenshots / Vision OCR Revision 3), Kalender (`ics.rs`) |
 | `crates/backtext-meeting` | Bot-freier Meeting-Detektor (`lib.rs`, `meeting_end_and_calendar_tests.rs`), Pure-Rust Echo-DSP (`audio_dsp.rs`), WeSpeaker/CoreML-Voiceprints (`neural_embeddings.rs`) & Diarization (`diarizer.rs`) |
-| `crates/backtext-ai` | Multi-Provider LLM-Router (`lib.rs`, Meeting-Prep-Dossier & Kontext-Aufgaben), Streaming/JSON-Adapter (`providers.rs` inkl. Abo-CLIs & beliebige `custom:<id>` Endpunkte für Chat Completions / Responses / Messages API), STT-Integration (`stt.rs`) & Katalog (`stt_catalog.rs`, `stt-models.json`) |
+| `crates/backtext-ai` | Multi-Provider LLM-Router (`lib.rs`, Meeting-Prep-Dossier, Kontext-Aufgaben & `auto_detect_completed_tasks_hybrid`), Streaming/JSON-Adapter (`providers.rs` inkl. Abo-CLIs & beliebige `custom:<id>` Endpunkte für Chat Completions / Responses / Messages API), STT-Integration (`stt.rs`) & Katalog (`stt_catalog.rs`, `stt-models.json`) |
 | `crates/backtext-mcp` | MCP-Server (`stdio` via Binary `backtext-mcp` & HTTP-Adapter) mit 14 Tools, Governance (`McpGovernancePolicy`), Audit-Log & Remote-Replica-Hinweis (`build_live_context_markdown`) |
 | `crates/backtext-sync-server` | Eigenständiger, headless Linux/macOS-Server (ohne Tauri/macOS-Deps, Axum + `backtext-mcp` + `backtext-storage`) für Stufe-1 Self-Hosted Opt-In Always-On MCP-Repliken inkl. `Dockerfile` & `docker-compose.example.yml` |
 | `src-tauri` | Desktop-Orchestrierung (`lib.rs`), deterministische Shortcut-Engine (`shortcut_engine.rs`), `AppController` (`controller/{mod,cloud_sync,dictation,recording,rpc}.rs`), Hintergrund-Daemon (`daemon_loop.rs`), HTTP/SSE-Server (`http_server.rs`), Privacy Shield (`privacy_shield.rs`) & Updater (`updater.rs`) |
 
 ### Nativ / macOS & Scripts
-- `macos-sensor/Sources/main.swift`: Native Swift-Single-File-Binary (`backtext-macos-sensor`) für `ScreenCaptureKit`-Dual-Audio, Apple Vision OCR, `AXUIElement`/AppleScript-Browser-URLs, `EventKit`-Kalender sowie globalen `CGEventTap`-Hotkey-Watcher (`Fn`, Links/Rechts-Modifier, `DoubleTap`, Chords, `Esc`-Cancel).
+- `macos-sensor/Sources/main.swift`: Native Swift-Single-File-Binary (`backtext-macos-sensor`) für `ScreenCaptureKit`-Dual-Audio & Screen-Share-Only-Capture (`--allow-fallback`, lokale Freigabe-Bars/Border-Matching, Remote-AX-/Stage-Crop-/Banner-Prüfung), Apple Vision OCR (`VNRecognizeTextRequestRevision3`, `automaticallyDetectsLanguage`, `customWords`, Konfidenzfilter & Lesereihenfolge-Sortierung), `AXUIElement`/AppleScript-Browser-URLs, `EventKit`-Kalender sowie globalen `CGEventTap`-Hotkey-Watcher (`Fn`, Links/Rechts-Modifier, `DoubleTap`, Chords, `Esc`-Cancel).
 - `scripts/build-sensor.sh` & `scripts/build-crispasr.sh`: Deterministische macOS-Build-Skripte für `backtext-macos-sensor` und die statisch gelinkte Metal-STT-Engine `crispasr` (gepinnter Commit-SHA + Verification).
 - `src-tauri/entitlements.plist` & `src-tauri/entitlements-sensor.plist`: Minimale Entitlements getrennt für Haupt-App und Sensor-Helper.
 - `docs/CLOUD_SYNC.md` & `.dockerignore`: Stufe-1-Konzept (Format, Sicherheitsmodell, API, Docker-Compose-/Hermes-Agent-Setup, Stufe-2/3-Roadmap) sowie schlanker Docker-Kontext.
 
 ### Frontend (`src/`)
 - `src/App.tsx`: Haupt-Shell (`MainApp`), Bootstrap-Refresh, `window=dictation` (`DictationHud`) & `window=hover` (`HoverModal`) Standalone-Routing.
-- `src/views/`: `TodayView.tsx`, `MeetingWorkspace.tsx`, `ContextTimelineView.tsx`, `PeopleAndProjectsView.tsx`, `RecipesStudioView.tsx`, `PersonalizationView.tsx`, `SettingsView.tsx`, `PrivacyShieldView.tsx`, `McpAndPrivacyView.tsx`.
+- `src/views/`: `TodayView.tsx`, `TasksView.tsx`, `MeetingWorkspace.tsx`, `ContextTimelineView.tsx`, `PeopleAndProjectsView.tsx`, `RecipesStudioView.tsx`, `PersonalizationView.tsx`, `SettingsView.tsx`, `PrivacyShieldView.tsx`, `McpAndPrivacyView.tsx`.
 - `src/components/`: `AppSidebar.tsx`, `UnifiedCommandDock.tsx`, `DictationHud.tsx`, `RadialDictationHud.tsx`, `VoiceTypingWebPill.tsx`, `ShortcutTriggerPicker.tsx`, `RichNotepad.tsx`, `ChatModelSwitcher.tsx`, `CustomLlmEndpointsSection.tsx`, `CloudSyncSection.tsx`, `RecipeChatBar.tsx`, `SetupGuide.tsx`, u. a.
-- `src/hooks/useBacktextEventStream.ts`: Live EventBus-SSE/Tauri-Stream (`backtext://event`) & Notification-Deep-Links (`open_meeting`, `open_route`).
-- `src/lib/`: `rpcContract.ts` (typisierter RPC-Vertrag), `ipc.ts`, `i18n.ts`, `todayActions.ts`, `emailParser.ts`, `peopleMatching.ts`, `mediaSafety.ts`.
+- `src/hooks/useBacktextEventStream.ts`: Live EventBus-SSE/Tauri-Stream (`backtext://event`, inkl. `meeting_action_item_updated`) & Notification-Deep-Links (`open_meeting`, `open_route` inkl. `tasks:suggestions`/`tasks:completed`).
+- `src/lib/`: `rpcContract.ts` (typisierter RPC-Vertrag), `ipc.ts`, `i18n.ts`, `tasksViewModel.ts`, `todayActions.ts`, `emailParser.ts`, `peopleMatching.ts`, `mediaSafety.ts`.
 - `src/styles/`: `tokens.css`, `app.css`.
 
 ---
@@ -96,7 +96,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Beliebige HTTP-LLM-Endpunkte (`custom:<id>`) unterstützen `openai_chat_completions`, `openai_responses` und `anthropic_messages`; URLs werden via `resolve_custom_endpoint_urls` normalisiert und optionale API-Keys unter `custom_llm_api_key:<id>` im verschlüsselten `SecretVault` abgelegt (lokale Server ohne Key wie LM Studio sind explizit erlaubt).
    - Der lokale HTTP-Server (`127.0.0.1:39421` für MCP, `http_server.rs`) erfordert den Bearer-Token aus `~/.backtext-data/http.token`; `backtext-mcp` respektiert stets `McpGovernancePolicy` (`allow_live_context`, `max_history_days`, Blocklists).
 6. **SQLite-Migrationen & `context_tasks`:**
-   - Migrationen in `crates/backtext-storage/src/migrations.rs` müssen idempotent sein (aktuell `LATEST_SCHEMA_VERSION = 4` mit `meetings.calendar_description`); neuere unbekannte Schema-Versionen schlagen fail-closed fehl.
+   - Migrationen in `crates/backtext-storage/src/migrations.rs` müssen idempotent sein (aktuell `LATEST_SCHEMA_VERSION = 5` mit `completed_at`, `completion_source`, `completion_evidence`, `completion_app` in `context_tasks`); neuere unbekannte Schema-Versionen schlagen fail-closed fehl.
    - `purge_recent_context` verwirft unbestätigte `suggested`/`dismissed` Kontext-Aufgaben, **behält aber** vom User übernommene (`accepted`) Aufgaben.
 7. **Remote-MCP-Sync Stufe 1 (`docs/CLOUD_SYNC.md`, `crates/backtext-sync-server`):**
    - `backtext-sync-server` bleibt vollständig frei von Tauri-/macOS-Abhängigkeiten, exponiert **weder** `/api/invoke/:cmd` **noch** `/api/events` und erzwingt zwei unterschiedliche Tokens (`>= 24` Zeichen): `BACKTEXT_SYNC_TOKEN` ausschließlich für `/sync/*`, `BACKTEXT_MCP_TOKEN` ausschließlich für `/mcp`. `POST /sync/push` begrenzt Requests auf `16 MiB` (komprimiert) bzw. `64 MiB` (gzip-entpackt) und prüft `content_hash` immer vor dem `unchanged`-Kurzschluss.
@@ -114,9 +114,17 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.11`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.12`)
 
-### Zuletzt in `v1.9.11` ausgeliefert
+### Zuletzt in `v1.9.12` ausgeliefert
+- **Screen-Share-Only Capture & Privacy-Gate:** `captureMeetingWindowSCImage` (`main.swift`) erfasst automatisch nur noch tatsächlich geteilte Bildschirme (lokale Freigabe-Bars + Border-Matching gegen `SCWindow`/`SCDisplay`, Remote-Share per AX-/Stage-Crop- oder OCR-Banner-Prüfung); ohne aktive Freigabe wird `no_active_screenshare` gemeldet (außer bei manuellem Klick mit `--allow-fallback`). `recording.rs` prüft `check_privacy_gate_with_shield` vor dem Speichern und kennzeichnet eigene vs. fremde Freigaben.
+- **Verbessertes Apple Vision OCR:** `VNRecognizeTextRequestRevision3`, `automaticallyDetectsLanguage = true`, `customWords` aus Vokabular & Profil (`set_ocr_custom_words`), Konfidenzfilter (`>= 0.30`), Zeilen-/Spalten-Sortierung und höhere `SCWindow`-Auflösung (`2560×1600`) / Meeting-JPEG (`1600 px`, `q=0.82`).
+- **Screen-Captures UI & Lightbox (`MeetingWorkspace.tsx`):** `ocr_text` aus Karten entfernt (bleibt in SQLite für Suche/KI/MCP erhalten); Klick öffnet `#screenshare-lightbox` mit Vor/Zurück, `ArrowLeft`/`ArrowRight`/`Escape`.
+- **Eigene Aufgaben-Seite (`TasksView.tsx`, `#nav-tasks`, `tasksViewModel.ts`):** Aggregiert Meeting-Action-Items, übernommene/erledigte Kontext-Aufgaben & Vorschläge inkl. Status-/Quellen-/Suchfiltern, Detailansicht mit Herkunft, `evidence_quote`, sicherem `http(s)`-Link und Abschluss-Nachweis; Sidebar-Badge von `#nav-today` nach `#nav-tasks` verlagert.
+- **Opt-in Auto-Abschluss aus Kontext (`context_tasks_auto_complete`, Schema v5):** Erkennt eindeutig erledigte offene Aufgaben (Meeting- & Kontext-Aufgaben) hybrid/offline ab `4 s` Dwell (mit Negations-/Zukunfts-Guard & Belegzitat), emittiert `MeetingActionItemUpdated` / `ContextTaskUpdated` und Benachrichtigungen (`tasks:completed`).
+- **Settings-Umbau:** *Kontext-Aufgaben* aus *„Meetings & Kalender“* (`2` Sub-Tabs) in eine eigene Kategorie *„Aufgaben & Kontext“* (`SettingsTab = 'tasks'`, insgesamt **`8` Settings-Kategorien**) ausgelagert inkl. `context_tasks_auto_complete`-Schalter.
+
+### Vorher in `v1.9.11` ausgeliefert
 - **Remote-MCP-Sync (Stufe 1 · Self-Hosted Opt-In Always-On MCP-Replik):** Konzept & Setup-Doku in `docs/CLOUD_SYNC.md`; geteilte Protokoll-Modelle & URL-Validierung (`crates/backtext-core/src/sync.rs`, `CLOUD_SYNC_FORMAT_VERSION = 1`); isolierte Replik-DB (`StorageEngine::open_replica`, `SecretVault::open_file_only`) samt Vorfilterung, SHA-256-Hash, atomarem Import & Kill-Switch (`crates/backtext-storage/src/cloud_sync.rs`, ohne Schema-Migration); Frische-Hinweis & `include_tasks`-Unterstützung in `crates/backtext-mcp/src/lib.rs`; eigenständiger headless Axum-Server `crates/backtext-sync-server` inkl. `Dockerfile`, `.dockerignore` & `docker-compose.example.yml`; Desktop-Sync-Client (`src-tauri/src/controller/cloud_sync.rs`), nicht-blockierender Daemon-Hook (`daemon_loop.rs`), 5 typisierte RPCs (`rpc.rs` / `rpcContract.ts`) sowie 4. MCP-Untertab `#mcp-subtab-sync` (`CloudSyncSection.tsx` in `McpAndPrivacyView.tsx`) inkl. kopierfertigem Hermes-Agent-YAML-Snippet.
 
 ### Vorher in `v1.9.10` ausgeliefert
@@ -135,7 +143,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 ### Nächstes geparktes Großthema: **UI-Overhaul (UX-Vereinfachung)**
 Der User wünscht sich ein deutlich ruhigeres, intuitiveres UI: **weniger Text**, **einfachere Menüs**, **intuitivere Bedienelemente** und **sauberere Oberflächen**.
 Aktuelle Reibungspunkte im Bestand:
-- **Zu viele Menü-Ebenen:** `7` Haupttabs in `AppSidebar.tsx`, **`7` Settings-Kategorien mit insgesamt `17` Sub-Tabs** (`10` direkt in `SettingsView.tsx` [~192 KB], `3` in `PrivacyShieldView.tsx`, `4` in `McpAndPrivacyView.tsx`) sowie eine **Doppel-Sidebar** im aktiven Meeting-Workspace (`MeetingWorkspace.tsx` + `AppSidebar.tsx`).
+- **Zu viele Menü-Ebenen:** `8` Haupttabs in `AppSidebar.tsx`, **`8` Settings-Kategorien mit insgesamt `16` Sub-Tabs** (`9` direkt in `SettingsView.tsx` [~197 KB], `3` in `PrivacyShieldView.tsx`, `4` in `McpAndPrivacyView.tsx`) sowie eine **Doppel-Sidebar** im aktiven Meeting-Workspace (`MeetingWorkspace.tsx` + `AppSidebar.tsx`).
 - **Hohe Textdichte & Box-in-Box-Chrome:** Viele Erklär-Absätze unter Schaltern/Karten statt kompakter `?`-Hinweise; teils inkonsistente Toggle-/Button-Stile.
 
 Dafür wurden 4 UX-Richtungen entworfen (warten noch auf Auswahl durch den User vor einer Umsetzung):

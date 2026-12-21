@@ -32,6 +32,10 @@ fn row_to_context_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextTask>
         created_at: parse_dt(&row.get::<_, String>(20)?),
         updated_at: parse_dt(&row.get::<_, String>(21)?),
         expires_at: row.get::<_, Option<String>>(22)?.map(|s| parse_dt(&s)),
+        completed_at: row.get::<_, Option<String>>(23)?.map(|s| parse_dt(&s)),
+        completion_source: row.get(24)?,
+        completion_evidence: row.get(25)?,
+        completion_app: row.get(26)?,
     })
 }
 
@@ -39,7 +43,8 @@ const CONTEXT_TASK_COLUMNS: &str =
     "id, task, owner, requester, due_hint, project_tag, status, confidence,
     direction, extraction_mode, rationale, evidence_quote, source_kind, source_app,
     source_window_title, source_url, source_snapshot_id, source_episode_id,
-    fingerprint_hash, notified_at, created_at, updated_at, expires_at";
+    fingerprint_hash, notified_at, created_at, updated_at, expires_at,
+    completed_at, completion_source, completion_evidence, completion_app";
 
 impl StorageEngine {
     pub fn upsert_context_task(&self, task: &ContextTask, embedding: &[f32]) -> Result<()> {
@@ -54,6 +59,7 @@ impl StorageEngine {
         let created_str = task.created_at.to_rfc3339();
         let updated_str = task.updated_at.to_rfc3339();
         let expires_str = task.expires_at.map(|dt| dt.to_rfc3339());
+        let completed_str = task.completed_at.map(|dt| dt.to_rfc3339());
 
         let conn = self.conn.lock();
         conn.execute(
@@ -61,12 +67,14 @@ impl StorageEngine {
                 id, task, owner, requester, due_hint, project_tag, status, confidence,
                 direction, extraction_mode, rationale, evidence_quote, source_kind, source_app,
                 source_window_title, source_url, source_snapshot_id, source_episode_id,
-                fingerprint_hash, embedding_blob, notified_at, created_at, updated_at, expires_at
+                fingerprint_hash, embedding_blob, notified_at, created_at, updated_at, expires_at,
+                completed_at, completion_source, completion_evidence, completion_app
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23, ?24
+                ?19, ?20, ?21, ?22, ?23, ?24,
+                ?25, ?26, ?27, ?28
              )
              ON CONFLICT(id) DO UPDATE SET
                 task = excluded.task,
@@ -90,7 +98,11 @@ impl StorageEngine {
                 embedding_blob = excluded.embedding_blob,
                 notified_at = COALESCE(excluded.notified_at, context_tasks.notified_at),
                 updated_at = excluded.updated_at,
-                expires_at = excluded.expires_at",
+                expires_at = excluded.expires_at,
+                completed_at = excluded.completed_at,
+                completion_source = excluded.completion_source,
+                completion_evidence = excluded.completion_evidence,
+                completion_app = excluded.completion_app",
             params![
                 task.id,
                 task.task,
@@ -116,6 +128,10 @@ impl StorageEngine {
                 created_str,
                 updated_str,
                 expires_str,
+                completed_str,
+                task.completion_source,
+                task.completion_evidence,
+                task.completion_app,
             ],
         )?;
 
@@ -262,12 +278,36 @@ impl StorageEngine {
         };
 
         let conn = self.conn.lock();
-        let changed = conn.execute(
-            "UPDATE context_tasks
-             SET status = ?2, updated_at = ?3, expires_at = ?4
-             WHERE id = ?1",
-            params![task_id, normalized, now_str, new_expires],
-        )?;
+        let changed = match normalized.as_str() {
+            "completed" => conn.execute(
+                "UPDATE context_tasks
+                 SET status = ?2,
+                     updated_at = ?3,
+                     expires_at = ?4,
+                     completed_at = COALESCE(completed_at, ?3),
+                     completion_source = COALESCE(completion_source, 'manual')
+                 WHERE id = ?1",
+                params![task_id, normalized, now_str, new_expires],
+            )?,
+            "accepted" | "suggested" => conn.execute(
+                "UPDATE context_tasks
+                 SET status = ?2,
+                     updated_at = ?3,
+                     expires_at = ?4,
+                     completed_at = NULL,
+                     completion_source = NULL,
+                     completion_evidence = NULL,
+                     completion_app = NULL
+                 WHERE id = ?1",
+                params![task_id, normalized, now_str, new_expires],
+            )?,
+            _ => conn.execute(
+                "UPDATE context_tasks
+                 SET status = ?2, updated_at = ?3, expires_at = ?4
+                 WHERE id = ?1",
+                params![task_id, normalized, now_str, new_expires],
+            )?,
+        };
         if changed == 0 {
             return Ok(None);
         }
@@ -308,6 +348,43 @@ impl StorageEngine {
             } else if task.status == "dismissed" || task.status == "completed" {
                 let _ = delete_memory_docs_in_conn(&conn, &[doc_id]);
             }
+        }
+        Ok(task_opt)
+    }
+
+    /// Automatically marks an open (`accepted`) context task as completed with verbatim provenance.
+    pub fn auto_complete_context_task(
+        &self,
+        task_id: &str,
+        evidence_quote: &str,
+        source_app: &str,
+    ) -> Result<Option<ContextTask>> {
+        let now_str = Utc::now().to_rfc3339();
+        let evidence: String = evidence_quote.trim().chars().take(400).collect();
+        let app: String = source_app.trim().chars().take(120).collect();
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "UPDATE context_tasks
+             SET status = 'completed',
+                 updated_at = ?2,
+                 expires_at = NULL,
+                 completed_at = ?2,
+                 completion_source = 'context_auto',
+                 completion_evidence = ?3,
+                 completion_app = ?4
+             WHERE id = ?1 AND status = 'accepted'",
+            params![task_id, now_str, evidence, app],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let sql = format!("SELECT {CONTEXT_TASK_COLUMNS} FROM context_tasks WHERE id = ?1");
+        let task_opt = conn
+            .prepare(&sql)?
+            .query_row(params![task_id], row_to_context_task)
+            .optional()?;
+        if task_opt.is_some() {
+            let _ = delete_memory_docs_in_conn(&conn, &[format!("context_task:{task_id}")]);
         }
         Ok(task_opt)
     }
