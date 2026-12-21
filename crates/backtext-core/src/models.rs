@@ -281,6 +281,14 @@ pub struct ActionItem {
     pub task: String,
     pub due_hint: Option<String>,
     pub completed: bool,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completion_source: Option<String>,
+    #[serde(default)]
+    pub completion_evidence: Option<String>,
+    #[serde(default)]
+    pub completion_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -938,6 +946,8 @@ pub struct AiProviderSettings {
     pub context_tasks_strictness: String,
     #[serde(default)]
     pub context_tasks_auto_accept: bool,
+    #[serde(default)]
+    pub context_tasks_auto_complete: bool,
     #[serde(default = "default_context_tasks_notify")]
     pub context_tasks_notify: bool,
     #[serde(default = "default_context_tasks_sources")]
@@ -1142,6 +1152,7 @@ impl Default for AiProviderSettings {
             context_tasks_mode: default_context_tasks_mode(),
             context_tasks_strictness: default_context_tasks_strictness(),
             context_tasks_auto_accept: false,
+            context_tasks_auto_complete: false,
             context_tasks_notify: default_context_tasks_notify(),
             context_tasks_sources: default_context_tasks_sources(),
             custom_llm_endpoints: Vec::new(),
@@ -1178,6 +1189,14 @@ pub struct ContextTask {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completion_source: Option<String>,
+    #[serde(default)]
+    pub completion_evidence: Option<String>,
+    #[serde(default)]
+    pub completion_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

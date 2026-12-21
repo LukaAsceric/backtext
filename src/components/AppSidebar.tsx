@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Calendar,
+  CheckSquare,
   FileText,
   Layers,
   Moon,
@@ -186,6 +187,19 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
         <span className="nav-item-left">
           <Calendar size={15} />
           <span className="nav-label-text">{t(lang, 'today')}</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        id="nav-tasks"
+        title={t(lang, 'tasks')}
+        className={`nav-item ${activeNav === 'tasks' ? 'selected' : ''}`}
+        onClick={() => onSelectNav('tasks')}
+      >
+        <span className="nav-item-left">
+          <CheckSquare size={15} />
+          <span className="nav-label-text">{t(lang, 'tasks')}</span>
         </span>
         {(counts.contextTaskSuggestions ?? 0) > 0 && (
           <span className="nav-badge nav-badge-accent">{counts.contextTaskSuggestions}</span>

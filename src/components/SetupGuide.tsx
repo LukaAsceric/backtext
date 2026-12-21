@@ -24,6 +24,7 @@ import type { SettingsTab } from '../views/SettingsView';
 
 export type GuideNavKey =
   | 'today'
+  | 'tasks'
   | 'meetings'
   | 'context'
   | 'people'

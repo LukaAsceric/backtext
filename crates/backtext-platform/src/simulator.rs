@@ -143,6 +143,8 @@ impl PlatformSensors for SimulatorPlatformSensors {
             image_data_url: None,
             app_name: Some(w.app_name),
             window_title: Some(w.window_title),
+            share_mode: None,
+            presenter_hint: None,
         })
     }
 

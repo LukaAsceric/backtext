@@ -1,8 +1,10 @@
 pub mod tasks;
 pub use tasks::{
     calibrate_and_validate_proposal, classify_task_source_kind, compute_task_fingerprint,
-    extract_offline_high_confidence_tasks, is_evidence_grounded, prequalify_context_for_tasks,
-    strip_email_quotes_and_signatures, PrequalifiedTaskContext, RawTaskProposal, TaskSourceInput,
+    extract_offline_high_confidence_tasks, extract_offline_task_completions, has_completion_signal,
+    is_evidence_grounded, prequalify_context_for_tasks, strip_email_quotes_and_signatures,
+    validate_task_completion_proposal, OpenTaskRef, PrequalifiedTaskContext, RawTaskProposal,
+    TaskCompletionProposal, TaskSourceInput,
 };
 
 use backtext_core::{

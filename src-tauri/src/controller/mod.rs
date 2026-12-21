@@ -513,7 +513,7 @@ impl AppController {
             local_granola_cache_detected: detect_local_granola_cache_path().is_some(),
         };
 
-        Ok(Self {
+        let ctrl = Self {
             storage,
             events,
             ai,
@@ -535,7 +535,37 @@ impl AppController {
             last_task_notify_at: Arc::new(Mutex::new(None)),
             daily_task_llm_calls: Arc::new(Mutex::new((Utc::now().date_naive(), 0))),
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
-        })
+        };
+        ctrl.sync_ocr_custom_words();
+        Ok(ctrl)
+    }
+
+    pub fn sync_ocr_custom_words(&self) {
+        let mut words: Vec<String> = Vec::new();
+        if let Ok(vocab) = self.storage.list_vocabulary() {
+            for entry in vocab {
+                let term = entry.term.trim();
+                if term.chars().count() >= 2 && !words.iter().any(|w| w.eq_ignore_ascii_case(term))
+                {
+                    words.push(term.to_string());
+                }
+            }
+        }
+        if let Ok(profile) = self.storage.get_user_profile() {
+            for term in std::iter::once(profile.organization.as_str())
+                .chain(std::iter::once(profile.role.as_str()))
+                .chain(profile.active_projects.iter().map(String::as_str))
+            {
+                let clean = term.trim();
+                if clean.chars().count() >= 2
+                    && !words.iter().any(|w| w.eq_ignore_ascii_case(clean))
+                {
+                    words.push(clean.to_string());
+                }
+            }
+        }
+        words.truncate(64);
+        self.sensors.set_ocr_custom_words(words);
     }
 
     pub fn http_auth_token(&self) -> &str {
@@ -920,15 +950,68 @@ impl AppController {
             .storage
             .get_meeting_detail(meeting_id)?
             .ok_or_else(|| anyhow::anyhow!("Meeting not found"))?;
+        let mut updated_item: Option<ActionItem> = None;
         for item in &mut detail.meeting.action_items {
             if item.id == action_id {
                 item.completed = !item.completed;
+                if item.completed {
+                    item.completed_at = Some(Utc::now());
+                    item.completion_source = Some("manual".to_string());
+                    item.completion_evidence = None;
+                    item.completion_app = None;
+                } else {
+                    item.completed_at = None;
+                    item.completion_source = None;
+                    item.completion_evidence = None;
+                    item.completion_app = None;
+                }
+                updated_item = Some(item.clone());
             }
         }
         self.storage.save_meeting(&detail.meeting)?;
+        if let Some(ai) = updated_item {
+            self.events
+                .publish(BacktextEvent::MeetingActionItemUpdated {
+                    meeting_id: meeting_id.to_string(),
+                    action_item: ai,
+                });
+        }
         self.storage
             .get_meeting_detail(meeting_id)?
             .ok_or_else(|| anyhow::anyhow!("Meeting not found"))
+    }
+
+    pub fn auto_complete_meeting_action_item(
+        &self,
+        meeting_id: &str,
+        action_id: &str,
+        evidence_quote: &str,
+        source_app: &str,
+    ) -> Result<Option<ActionItem>> {
+        let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? else {
+            return Ok(None);
+        };
+        let mut updated_item: Option<ActionItem> = None;
+        for item in &mut detail.meeting.action_items {
+            if item.id == action_id && !item.completed {
+                item.completed = true;
+                item.completed_at = Some(Utc::now());
+                item.completion_source = Some("context_auto".to_string());
+                item.completion_evidence = Some(evidence_quote.trim().to_string());
+                item.completion_app = Some(source_app.trim().to_string());
+                updated_item = Some(item.clone());
+                break;
+            }
+        }
+        if let Some(ref ai) = updated_item {
+            self.storage.save_meeting(&detail.meeting)?;
+            self.events
+                .publish(BacktextEvent::MeetingActionItemUpdated {
+                    meeting_id: meeting_id.to_string(),
+                    action_item: ai.clone(),
+                });
+        }
+        Ok(updated_item)
     }
 
     pub fn capture_ambient_sample(
@@ -1040,9 +1123,20 @@ impl AppController {
         inputs: Vec<backtext_context::TaskSourceInput>,
         respect_daily_budget: bool,
     ) -> Result<Vec<ContextTask>> {
+        let (saved, _) = self
+            .process_context_task_inputs_full(inputs, respect_daily_budget)
+            .await?;
+        Ok(saved)
+    }
+
+    pub async fn process_context_task_inputs_full(
+        &self,
+        inputs: Vec<backtext_context::TaskSourceInput>,
+        respect_daily_budget: bool,
+    ) -> Result<(Vec<ContextTask>, usize)> {
         let ai_settings = self.storage.get_ai_settings()?;
         if !ai_settings.context_tasks_enabled || inputs.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let profile = self.storage.get_user_profile()?;
         let has_prequalified = inputs.iter().any(|inp| {
@@ -1053,37 +1147,111 @@ impl AppController {
             )
             .is_some()
         });
-        if !has_prequalified {
-            return Ok(Vec::new());
+        let has_completion_candidate = ai_settings.context_tasks_auto_complete
+            && inputs
+                .iter()
+                .any(|inp| backtext_context::has_completion_signal(&inp.text));
+        if !has_prequalified && !has_completion_candidate {
+            return Ok((Vec::new(), 0));
         }
 
-        let allow_llm = if ai_settings.context_tasks_mode != "hybrid" {
-            false
-        } else if !respect_daily_budget {
-            true
-        } else {
-            let today = Utc::now().date_naive();
-            let mut guard = self.daily_task_llm_calls.lock();
-            if guard.0 != today {
-                *guard = (today, 0);
-            }
-            if guard.1 < 30 {
-                guard.1 += 1;
+        let consume_llm_budget = || {
+            if ai_settings.context_tasks_mode != "hybrid" {
+                false
+            } else if !respect_daily_budget {
                 true
             } else {
-                false
+                let today = Utc::now().date_naive();
+                let mut guard = self.daily_task_llm_calls.lock();
+                if guard.0 != today {
+                    *guard = (today, 0);
+                }
+                if guard.1 < 30 {
+                    guard.1 += 1;
+                    true
+                } else {
+                    false
+                }
             }
         };
 
-        let saved = self
-            .ai
-            .derive_context_tasks_hybrid(&self.storage, &inputs, allow_llm)
-            .await?;
-        for task in &saved {
-            self.events
-                .publish(BacktextEvent::ContextTaskUpdated(task.clone()));
+        let mut saved = Vec::new();
+        if has_prequalified {
+            let allow_llm = consume_llm_budget();
+            saved = self
+                .ai
+                .derive_context_tasks_hybrid(&self.storage, &inputs, allow_llm)
+                .await?;
+            for task in &saved {
+                self.events
+                    .publish(BacktextEvent::ContextTaskUpdated(Box::new(task.clone())));
+            }
         }
-        Ok(saved)
+
+        let mut completed_labels: Vec<(String, String)> = Vec::new();
+        if has_completion_candidate {
+            let allow_llm = consume_llm_budget();
+            let completions = self
+                .ai
+                .auto_detect_completed_tasks_hybrid(&self.storage, &inputs, allow_llm)
+                .await?;
+            for prop in completions {
+                if let Some(ctx_id) = prop.task_ref.strip_prefix("ctx:") {
+                    if let Ok(Some(done)) = self.storage.auto_complete_context_task(
+                        ctx_id,
+                        &prop.evidence_quote,
+                        &prop.source_app,
+                    ) {
+                        completed_labels.push((done.task.clone(), prop.source_app.clone()));
+                        self.events
+                            .publish(BacktextEvent::ContextTaskUpdated(Box::new(done)));
+                    }
+                } else if let Some(rest) = prop.task_ref.strip_prefix("mtg:") {
+                    if let Some((meeting_id, action_id)) = rest.split_once(':') {
+                        if let Ok(Some(done)) = self.auto_complete_meeting_action_item(
+                            meeting_id,
+                            action_id,
+                            &prop.evidence_quote,
+                            &prop.source_app,
+                        ) {
+                            completed_labels.push((done.task.clone(), prop.source_app.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let completed_count = completed_labels.len();
+        if completed_count > 0
+            && ai_settings.context_tasks_notify
+            && !matches!(
+                self.current_capture_status(),
+                CaptureStatus::RecordingMeeting { .. } | CaptureStatus::Paused { .. }
+            )
+            && !self.is_dictation_active_or_starting()
+        {
+            let (first_task, first_app) = &completed_labels[0];
+            let (title, body) = if completed_count == 1 {
+                (
+                    format!("Aufgabe automatisch erledigt ({first_app})"),
+                    first_task.clone(),
+                )
+            } else {
+                (
+                    format!("{completed_count} Aufgaben automatisch erledigt"),
+                    format!("{first_task} (+{} weitere)", completed_count - 1),
+                )
+            };
+            self.events
+                .publish(BacktextEvent::NativeNotificationRequested {
+                    title,
+                    body,
+                    meeting_id: None,
+                    open_route: Some("tasks:completed".into()),
+                });
+        }
+
+        Ok((saved, completed_count))
     }
 
     pub fn maybe_dispatch_context_task_notifications(&self, force_bypass_cooldown: bool) {
@@ -1142,7 +1310,7 @@ impl AppController {
                 title,
                 body,
                 meeting_id: None,
-                open_route: Some("today:context-tasks".into()),
+                open_route: Some("tasks:suggestions".into()),
             });
 
         let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
@@ -1150,7 +1318,7 @@ impl AppController {
         *self.last_task_notify_at.lock() = Some(Utc::now());
     }
 
-    pub async fn scan_recent_context_for_tasks_now(&self) -> Result<Vec<ContextTask>> {
+    pub async fn scan_recent_context_for_tasks_now(&self) -> Result<(Vec<ContextTask>, usize)> {
         let mut inputs: Vec<backtext_context::TaskSourceInput> = self
             .storage
             .list_recent_snapshots(15)?
@@ -1187,11 +1355,11 @@ impl AppController {
             });
         }
 
-        let saved = self.process_context_task_inputs(inputs, false).await?;
+        let (saved, completed_count) = self.process_context_task_inputs_full(inputs, false).await?;
         if !saved.is_empty() {
             self.maybe_dispatch_context_task_notifications(true);
         }
-        Ok(saved)
+        Ok((saved, completed_count))
     }
 }
 

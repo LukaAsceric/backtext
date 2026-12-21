@@ -1148,12 +1148,14 @@ impl AppController {
                         project_tag: proj,
                         created_at: Utc::now(),
                     })?;
+                    self.sync_ocr_custom_words();
                 }
                 Ok(serde_json::to_value(self.storage.list_vocabulary()?)?)
             }
             "delete_vocabulary" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 self.storage.delete_vocabulary(id)?;
+                self.sync_ocr_custom_words();
                 Ok(serde_json::to_value(self.storage.list_vocabulary()?)?)
             }
             "toggle_learned_preference" => {
@@ -1651,7 +1653,7 @@ impl AppController {
                     .ok_or_else(|| anyhow::anyhow!("Missing status"))?;
                 if let Some(updated) = self.storage.update_context_task_status(id, status)? {
                     self.events
-                        .publish(BacktextEvent::ContextTaskUpdated(updated));
+                        .publish(BacktextEvent::ContextTaskUpdated(Box::new(updated)));
                 }
                 Ok(serde_json::to_value(
                     self.storage.list_context_tasks(None, 50)?,
@@ -1668,11 +1670,14 @@ impl AppController {
                 )?)
             }
             "scan_context_tasks_now" => {
-                let created = self.scan_recent_context_for_tasks_now().await?;
+                let (created, completed_count) = self.scan_recent_context_for_tasks_now().await?;
                 let tasks = self.storage.list_context_tasks(None, 50)?;
+                let meetings = self.storage.list_meetings()?;
                 Ok(serde_json::json!({
                     "created": created,
-                    "tasks": tasks
+                    "completed_count": completed_count,
+                    "tasks": tasks,
+                    "meetings": meetings
                 }))
             }
             "purge_expired_context_tasks" => {

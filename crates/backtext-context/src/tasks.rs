@@ -839,6 +839,10 @@ pub fn calibrate_and_validate_proposal(
         created_at: now,
         updated_at: now,
         expires_at,
+        completed_at: None,
+        completion_source: None,
+        completion_evidence: None,
+        completion_app: None,
     };
 
     Some((task, task_emb))
@@ -1115,4 +1119,354 @@ mod tests {
             assert!(extract_offline_high_confidence_tasks(&pq_del, &profile).is_empty());
         }
     }
+
+    #[test]
+    fn offline_completion_detector_matches_clear_completions_and_rejects_future_or_negated() {
+        let profile = UserProfile {
+            display_name: "Luka Asceric".into(),
+            email: Some("luka@example.com".into()),
+            ..Default::default()
+        };
+        let open_tasks = vec![
+            OpenTaskRef {
+                task_ref: "ctx:t1".into(),
+                task_text: "Angebot für die Enterprise-Lizenzen an Max senden".into(),
+                owner: "Luka Asceric".into(),
+            },
+            OpenTaskRef {
+                task_ref: "mtg:m1:a1".into(),
+                task_text: "Q4 Budget Forecast im Repository aktualisieren".into(),
+                owner: "Luka Asceric".into(),
+            },
+        ];
+
+        let sent_mail = TaskSourceInput {
+            id: "snap_sent_1".into(),
+            source_kind_hint: Some("email".into()),
+            app_bundle_id: "com.microsoft.outlook".into(),
+            app_name: "Outlook (PWA)".into(),
+            window_title: "Gesendete Elemente — Enterprise-Lizenzen".into(),
+            browser_url: None,
+            text: "Hallo Max, ich habe das Angebot für die Enterprise-Lizenzen gerade verschickt. Viele Grüße, Luka".into(),
+            dwell_ms: 8_000,
+            captured_at: Utc::now(),
+            project_tag: None,
+        };
+        assert!(has_completion_signal(&sent_mail.text));
+        let matches = extract_offline_task_completions(&sent_mail, &open_tasks, &profile);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].task_ref, "ctx:t1");
+        assert!(matches[0].confidence >= 0.90);
+
+        let negated = TaskSourceInput {
+            id: "snap_neg".into(),
+            text: "Hallo Max, ich habe das Angebot für die Enterprise-Lizenzen noch nicht verschickt, kommt morgen.".into(),
+            ..sent_mail.clone()
+        };
+        assert!(extract_offline_task_completions(&negated, &open_tasks, &profile).is_empty());
+
+        let future_promise = TaskSourceInput {
+            id: "snap_fut".into(),
+            text: "Hallo Max, ich werde das Angebot für die Enterprise-Lizenzen morgen senden."
+                .into(),
+            ..sent_mail.clone()
+        };
+        assert!(
+            extract_offline_task_completions(&future_promise, &open_tasks, &profile).is_empty()
+        );
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenTaskRef {
+    pub task_ref: String,
+    pub task_text: String,
+    pub owner: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCompletionProposal {
+    pub task_ref: String,
+    pub source_id: String,
+    pub source_app: String,
+    pub evidence_quote: String,
+    pub confidence: f32,
+    pub rationale: String,
+}
+
+fn completion_signal_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(gesendet|verschickt|zugesandt|abgeschickt|geschickt|erledigt|abgeschlossen|fertiggestellt|fertig|angeh[aä]ngt|freigegeben|unterschrieben|unterzeichnet|[uü]berwiesen|merged|closed|resolved|fixed|deployed|submitted|completed|sent|attached|shipped|done)\b|ist\s+raus|wurde\s+(versandt|verschickt|gesendet|erledigt|abgeschlossen|freigegeben)|have\s+sent|just\s+sent|already\s+sent|is\s+done|has\s+been\s+(sent|merged|closed|completed|resolved)",
+        )
+        .expect("valid completion signal regex")
+    })
+}
+
+fn completion_blocker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(noch\s+nicht|nicht\s+(gesendet|verschickt|geschickt|erledigt|abgeschlossen|fertig|merged|closed)|werde\b|werden\s+wir|muss\s+noch|m[uü]ssen\s+noch|soll\s+noch|bitte\b|kannst\s+du|k[oö]nnen\s+sie|k[oö]nntest\s+du|not\s+yet|didn'?t|haven'?t|hasn'?t|won'?t|will\s+send|need\s+to|please\b|could\s+you|can\s+you|reminder)\b",
+        )
+        .expect("valid completion blocker regex")
+    })
+}
+
+fn task_stopwords() -> &'static [&'static str] {
+    &[
+        "aber",
+        "alle",
+        "also",
+        "auch",
+        "beim",
+        "bis",
+        "bitte",
+        "dann",
+        "dass",
+        "dein",
+        "deine",
+        "dem",
+        "den",
+        "der",
+        "des",
+        "die",
+        "dies",
+        "diese",
+        "dieser",
+        "doch",
+        "durch",
+        "eine",
+        "einem",
+        "einen",
+        "einer",
+        "eines",
+        "euch",
+        "für",
+        "fuer",
+        "gerade",
+        "habe",
+        "haben",
+        "hat",
+        "hier",
+        "ich",
+        "ihr",
+        "ihre",
+        "kann",
+        "kein",
+        "keine",
+        "mal",
+        "mein",
+        "meine",
+        "mich",
+        "mir",
+        "mit",
+        "nach",
+        "noch",
+        "nur",
+        "oder",
+        "schon",
+        "sehr",
+        "sein",
+        "seine",
+        "sich",
+        "sie",
+        "sind",
+        "soll",
+        "über",
+        "ueber",
+        "und",
+        "uns",
+        "unter",
+        "vom",
+        "von",
+        "vor",
+        "was",
+        "wenn",
+        "wer",
+        "wie",
+        "wir",
+        "wird",
+        "wurde",
+        "zum",
+        "zur",
+        "senden",
+        "schicken",
+        "verschicken",
+        "erstellen",
+        "prüfen",
+        "pruefen",
+        "machen",
+        "fertig",
+        "erledigen",
+        "aktualisieren",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "have",
+        "has",
+        "had",
+        "was",
+        "were",
+        "will",
+        "just",
+        "sent",
+        "send",
+        "done",
+        "task",
+        "update",
+        "please",
+        "about",
+        "into",
+        "your",
+        "our",
+        "all",
+        "not",
+        "yet",
+        "now",
+        "today",
+        "heute",
+        "morgen",
+        "freitag",
+        "montag",
+        "dienstag",
+        "mittwoch",
+        "donnerstag",
+        "samstag",
+        "sonntag",
+    ]
+}
+
+fn core_task_tokens(text: &str) -> Vec<String> {
+    let stops = task_stopwords();
+    let mut out: Vec<String> = normalize_for_grounding(text)
+        .split_whitespace()
+        .filter(|tok| tok.len() >= 4 && !stops.contains(tok))
+        .map(|tok| tok.to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Fast local check whether a snippet contains at least one non-negated completion indicator.
+pub fn has_completion_signal(text: &str) -> bool {
+    let cleaned = strip_email_quotes_and_signatures(text);
+    if cleaned.trim().len() < 12 {
+        return false;
+    }
+    completion_signal_re().is_match(&cleaned)
+}
+
+fn split_clauses(text: &str) -> Vec<&str> {
+    text.split(['\n', '.', '!', ';'])
+        .map(str::trim)
+        .filter(|s| s.len() >= 10)
+        .collect()
+}
+
+/// Deterministic offline matcher detecting clearly completed open tasks from context text.
+/// Enforces high token overlap, explicit completion marker, and zero negation/future phrasing
+/// within the same clause.
+pub fn extract_offline_task_completions(
+    input: &TaskSourceInput,
+    open_tasks: &[OpenTaskRef],
+    _profile: &UserProfile,
+) -> Vec<TaskCompletionProposal> {
+    if open_tasks.is_empty() {
+        return Vec::new();
+    }
+    let cleaned = strip_email_quotes_and_signatures(&input.text);
+    if !completion_signal_re().is_match(&cleaned) {
+        return Vec::new();
+    }
+
+    let clauses = split_clauses(&cleaned);
+    let mut matches: Vec<TaskCompletionProposal> = Vec::new();
+    for clause in clauses {
+        if clause.contains('?') {
+            continue;
+        }
+        if !completion_signal_re().is_match(clause) || completion_blocker_re().is_match(clause) {
+            continue;
+        }
+        let clause_norm = normalize_for_grounding(clause);
+        for task in open_tasks {
+            let t_tokens = core_task_tokens(&task.task_text);
+            if t_tokens.is_empty() {
+                continue;
+            }
+            let hits = t_tokens
+                .iter()
+                .filter(|tok| {
+                    clause_norm.contains(tok.as_str())
+                        || (tok.len() >= 6 && clause_norm.contains(&tok[..tok.len() - 2]))
+                })
+                .count();
+            let coverage = (hits as f32) / (t_tokens.len() as f32);
+            let strong_match = (hits >= 2 && coverage >= 0.55)
+                || (t_tokens.len() == 1 && hits == 1 && t_tokens[0].len() >= 7);
+            if !strong_match {
+                continue;
+            }
+            let evidence: String = clause.chars().take(240).collect();
+            if !is_evidence_grounded(&evidence, &cleaned) {
+                continue;
+            }
+            let confidence = (0.86 + (coverage.min(1.0) * 0.10)).clamp(0.86, 0.96);
+            if matches.iter().any(|m| m.task_ref == task.task_ref) {
+                continue;
+            }
+            matches.push(TaskCompletionProposal {
+                task_ref: task.task_ref.clone(),
+                source_id: input.id.clone(),
+                source_app: input.app_name.clone(),
+                evidence_quote: evidence,
+                confidence,
+                rationale:
+                    "Eindeutiges Abschluss-Signal im Kontext mit hoher Aufgaben-Übereinstimmung."
+                        .to_string(),
+            });
+        }
+    }
+    matches
+}
+
+/// Validates any LLM- or rule-proposed task completion against grounding, negation, and threshold gates.
+pub fn validate_task_completion_proposal(
+    proposal: &TaskCompletionProposal,
+    source_text: &str,
+    valid_refs: &[OpenTaskRef],
+    min_confidence: f32,
+) -> Option<TaskCompletionProposal> {
+    if proposal.confidence < min_confidence {
+        return None;
+    }
+    if !valid_refs.iter().any(|t| t.task_ref == proposal.task_ref) {
+        return None;
+    }
+    let cleaned = strip_email_quotes_and_signatures(source_text);
+    let quote = proposal.evidence_quote.trim();
+    if quote.len() < 8 || !is_evidence_grounded(quote, &cleaned) {
+        return None;
+    }
+    if quote.contains('?') || completion_blocker_re().is_match(quote) {
+        return None;
+    }
+    if !completion_signal_re().is_match(quote) {
+        return None;
+    }
+    Some(TaskCompletionProposal {
+        task_ref: proposal.task_ref.clone(),
+        source_id: proposal.source_id.clone(),
+        source_app: proposal.source_app.clone(),
+        evidence_quote: quote.chars().take(320).collect(),
+        confidence: proposal.confidence.clamp(0.0, 1.0),
+        rationale: proposal.rationale.trim().to_string(),
+    })
 }

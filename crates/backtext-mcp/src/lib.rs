@@ -2060,6 +2060,10 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             expires_at: None,
+            completed_at: None,
+            completion_source: None,
+            completion_evidence: None,
+            completion_app: None,
         };
         let suggested_task = ContextTask {
             id: "ctx_mcp_sug".into(),
@@ -2244,6 +2248,10 @@ mod tests {
                     created_at: now - chrono::Duration::days(120),
                     updated_at: now,
                     expires_at: None,
+                    completed_at: None,
+                    completion_source: None,
+                    completion_evidence: None,
+                    completion_app: None,
                 },
                 &[],
             )

@@ -43,6 +43,10 @@ pub struct WindowScreenshotOcr {
     pub app_name: Option<String>,
     #[serde(default)]
     pub window_title: Option<String>,
+    #[serde(default)]
+    pub share_mode: Option<String>,
+    #[serde(default)]
+    pub presenter_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,9 +277,11 @@ pub trait PlatformSensors: Send + Sync {
         &self,
         include_image: bool,
         _preferred_app: Option<&str>,
+        _allow_fallback: bool,
     ) -> anyhow::Result<WindowScreenshotOcr> {
         self.capture_window_screenshot_ocr(include_image).await
     }
+    fn set_ocr_custom_words(&self, _words: Vec<String>) {}
     async fn observe_audio_environment(&self) -> anyhow::Result<AudioEnvironmentSignal>;
     async fn record_dual_audio_chunk(
         &self,

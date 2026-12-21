@@ -44,6 +44,7 @@ interface TodayViewProps {
   onDeleteContextTask?: (id: string) => Promise<void>;
   onScanContextTasks?: () => Promise<void>;
   onOpenContextTaskSettings?: () => void;
+  onOpenTasks?: () => void;
   onOpenContext?: () => void;
   onRequestPermission: (kind: string) => Promise<void>;
   onRefreshPermissions: () => Promise<void>;
@@ -111,6 +112,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onDeleteContextTask,
   onScanContextTasks,
   onOpenContextTaskSettings,
+  onOpenTasks,
   onOpenContext,
   onRequestPermission,
   onRefreshPermissions,
@@ -684,8 +686,24 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
           )}
 
-          {/* Subtle single-line bridge to Context Memory instead of duplicating full episode cards */}
-          <div className="today-context-footer">
+          {/* Subtle bridges to dedicated Tasks & Context Memory pages */}
+          <div className="today-context-footer" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {onOpenTasks && (
+              <button
+                type="button"
+                id="today-open-tasks-btn"
+                className="today-context-link"
+                onClick={onOpenTasks}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <CheckSquare size={14} />
+                  {lang === 'de'
+                    ? 'Alle Aufgaben & Herkunft öffnen'
+                    : 'Open all tasks & provenance'}
+                </span>
+                <ArrowRight size={13} />
+              </button>
+            )}
             <button
               type="button"
               id="today-open-context-btn"

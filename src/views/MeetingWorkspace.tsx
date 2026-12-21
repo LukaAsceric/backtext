@@ -32,6 +32,8 @@ import {
   Upload,
   Merge,
   Camera,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import type {
   ChatScope,
@@ -358,6 +360,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [mergingSpeakerLabel, setMergingSpeakerLabel] = useState<string | null>(null);
   const [undoingMergeId, setUndoingMergeId] = useState<string | null>(null);
   const [capturingScreen, setCapturingScreen] = useState(false);
+  const [lightboxFrameId, setLightboxFrameId] = useState<string | null>(null);
 
   const noteRevisions: MeetingNoteRevision[] = useMemo(
     () => selectedDetail?.note_revisions ?? [],
@@ -452,6 +455,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       setShowFolderPopover(false);
       setEditingTranscriptTurnKey(null);
       setHighlightedSegmentId(null);
+      setLightboxFrameId(null);
       setSaveState('idle');
       setEnhancedSaveState('idle');
       if (current.status === 'live') {
@@ -463,6 +467,39 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       }
     }
   }, [current]);
+
+  const screenshareImages = useMemo(
+    () => (selectedDetail?.screenshares ?? []).filter((f) => Boolean(f.image_data_url)),
+    [selectedDetail?.screenshares],
+  );
+  const activeLightboxIndex = useMemo(
+    () =>
+      lightboxFrameId ? screenshareImages.findIndex((f) => f.id === lightboxFrameId) : -1,
+    [lightboxFrameId, screenshareImages],
+  );
+  const activeLightboxFrame =
+    activeLightboxIndex >= 0 ? screenshareImages[activeLightboxIndex] : null;
+
+  useEffect(() => {
+    if (!activeLightboxFrame || screenshareImages.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setLightboxFrameId(null);
+      } else if (e.key === 'ArrowRight' && screenshareImages.length > 1) {
+        e.preventDefault();
+        const nextIdx = (activeLightboxIndex + 1) % screenshareImages.length;
+        setLightboxFrameId(screenshareImages[nextIdx].id);
+      } else if (e.key === 'ArrowLeft' && screenshareImages.length > 1) {
+        e.preventDefault();
+        const prevIdx =
+          (activeLightboxIndex - 1 + screenshareImages.length) % screenshareImages.length;
+        setLightboxFrameId(screenshareImages[prevIdx].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeLightboxFrame, activeLightboxIndex, screenshareImages]);
 
   const currentId = current?.id;
   const currentEnhanced = current?.enhanced_markdown;
@@ -2553,8 +2590,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     >
                       <span style={{ fontSize: 12.2, color: 'var(--text-tertiary)' }}>
                         {lang === 'de'
-                          ? 'Geteilte Bildschirme (Teams, Zoom, Meet) werden alle ~8 Sek. automatisch bei Änderungen erfasst.'
-                          : 'Shared screens (Teams, Zoom, Meet) are automatically captured every ~8s when content changes.'}
+                          ? 'Aktiv geteilte Bildschirme (eigene oder fremde Freigabe) werden automatisch bei Änderungen erfasst.'
+                          : 'Actively shared screens (yours or a presenter’s) are captured automatically when content changes.'}
                       </span>
                       <button
                         type="button"
@@ -2585,15 +2622,29 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   {selectedDetail.screenshares.length === 0 ? (
                     <div style={{ color: 'var(--text-secondary)', fontSize: 13.5, padding: '18px 4px', lineHeight: 1.5 }}>
                       {lang === 'de'
-                        ? 'Noch keine Screen-Captures für dieses Meeting erfasst. Geteilte Bildschirme und Präsentationen in Teams, Zoom oder Meet werden während der Aufnahme automatisch als Einzelbilder inkl. OCR gespeichert.'
-                        : 'No screen captures recorded for this meeting yet. Shared screens and slides in Teams, Zoom, or Meet are automatically captured as snapshots with OCR during recording.'}
+                        ? 'Noch keine geteilten Bildschirme für dieses Meeting erfasst. Sobald du oder jemand anderes im Call einen Bildschirm teilt, erscheinen die Aufnahmen hier.'
+                        : 'No shared screens captured for this meeting yet. Once you or someone else shares a screen in the call, snapshots appear here.'}
                     </div>
                   ) : (
                     <div className="slides-grid">
                       {selectedDetail.screenshares.map((frame) => (
                         <div key={frame.id} className="slide-card">
                           {frame.image_data_url && (
-                            <img src={frame.image_data_url} alt={frame.slide_title} />
+                            <button
+                              type="button"
+                              className="slide-card-img-btn"
+                              aria-label={
+                                lang === 'de'
+                                  ? `${frame.slide_title} vergrößern`
+                                  : `Enlarge ${frame.slide_title}`
+                              }
+                              onClick={() => setLightboxFrameId(frame.id)}
+                            >
+                              <img src={frame.image_data_url} alt={frame.slide_title} />
+                              <span className="slide-card-zoom-hint" aria-hidden="true">
+                                <Maximize2 size={13} />
+                              </span>
+                            </button>
                           )}
                           <div className="slide-card-body">
                             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
@@ -2604,11 +2655,6 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                               <Monitor size={11} style={{ verticalAlign: 'middle', marginRight: 4 }} />
                               {frame.presenter_name ?? 'Screen-Capture'}
                             </div>
-                            {frame.ocr_text.trim().length > 0 && (
-                              <div style={{ fontSize: 12.2, color: 'var(--text-secondary)', marginTop: 4 }}>
-                                {frame.ocr_text}
-                              </div>
-                            )}
                           </div>
                         </div>
                       ))}
@@ -2853,6 +2899,77 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   );
                 })}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeLightboxFrame && activeLightboxFrame.image_data_url && (
+        <div
+          id="screenshare-lightbox"
+          className="lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeLightboxFrame.slide_title}
+          onClick={() => setLightboxFrameId(null)}
+        >
+          <div className="lightbox-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="lightbox-header">
+              <div className="lightbox-meta">
+                <strong>{activeLightboxFrame.slide_title}</strong>
+                <span className="mono-ts">
+                  @{formatDurationMs(activeLightboxFrame.captured_at_ms)} ·{' '}
+                  {activeLightboxFrame.presenter_name ?? 'Screen-Capture'}
+                  {screenshareImages.length > 1
+                    ? ` · ${activeLightboxIndex + 1} / ${screenshareImages.length}`
+                    : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                id="screenshare-lightbox-close-btn"
+                className="mini-btn"
+                aria-label={lang === 'de' ? 'Schließen' : 'Close'}
+                onClick={() => setLightboxFrameId(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="lightbox-stage">
+              {screenshareImages.length > 1 && (
+                <button
+                  type="button"
+                  id="screenshare-lightbox-prev-btn"
+                  className="lightbox-nav-btn lightbox-nav-prev"
+                  aria-label={lang === 'de' ? 'Vorheriges Bild' : 'Previous image'}
+                  onClick={() => {
+                    const prevIdx =
+                      (activeLightboxIndex - 1 + screenshareImages.length) %
+                      screenshareImages.length;
+                    setLightboxFrameId(screenshareImages[prevIdx].id);
+                  }}
+                >
+                  <ChevronLeft size={18} />
+                </button>
+              )}
+              <img
+                src={activeLightboxFrame.image_data_url}
+                alt={activeLightboxFrame.slide_title}
+              />
+              {screenshareImages.length > 1 && (
+                <button
+                  type="button"
+                  id="screenshare-lightbox-next-btn"
+                  className="lightbox-nav-btn lightbox-nav-next"
+                  aria-label={lang === 'de' ? 'Nächstes Bild' : 'Next image'}
+                  onClick={() => {
+                    const nextIdx = (activeLightboxIndex + 1) % screenshareImages.length;
+                    setLightboxFrameId(screenshareImages[nextIdx].id);
+                  }}
+                >
+                  <ChevronRight size={18} />
+                </button>
+              )}
             </div>
           </div>
         </div>
