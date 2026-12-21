@@ -1360,12 +1360,12 @@ func isPrivateOrPasswordWindow(bundleIDLower: String, appNameLower: String, titl
 }
 
 struct OnScreenCGWindowInfo {
-    windowID: CGWindowID
-    ownerPID: pid_t
-    ownerName: String
-    title: String
-    layer: Int
-    frame: CGRect
+    let windowID: CGWindowID
+    let ownerPID: pid_t
+    let ownerName: String
+    let title: String
+    let layer: Int
+    let frame: CGRect
 }
 
 func onScreenCGWindows() -> [OnScreenCGWindowInfo] {
