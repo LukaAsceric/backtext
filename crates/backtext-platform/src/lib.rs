@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod ics;
 pub mod simulator;
 pub mod traits;

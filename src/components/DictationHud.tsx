@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
 import type { DictationPolishTemplate, VoiceTypingStatePayload } from '../types';
-import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
+import {
+  callRpc,
+  isTauriRuntime,
+  subscribeBacktextEvents,
+  subscribeHudHidden,
+} from '../lib/ipc';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
   RadialDictationHud,
@@ -82,14 +87,18 @@ function readHudDetailFromStorage(): HudDetailMode {
  * - `detailed`: full floating caption card with live transcript preview, polish selector, and actions.
  */
 export const DictationHud: React.FC = () => {
-  const [state, setState] = useState<VoiceTypingStatePayload>({
-    active: true,
+  // In Tauri, the `dictation` window is pre-created hidden (`visible: false`). Stay completely
+  // unmounted with zero timers, animations, or GPU layers until a real dictation session begins.
+  // Outside Tauri (browser preview & unit tests), start visible so standalone rendering works.
+  const [hudVisible, setHudVisible] = useState<boolean>(() => !isTauriRuntime());
+  const [state, setState] = useState<VoiceTypingStatePayload>(() => ({
+    active: !isTauriRuntime(),
     mode: 'system',
     status: 'Diktat · Aktive App',
     text: null,
     target_app: null,
     with_screen_context: false,
-  });
+  }));
   const [liveText, setLiveText] = useState<string>('');
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [shortcutLabel, setShortcutLabel] = useState<string>('⌥⇧ D');
@@ -159,7 +168,10 @@ export const DictationHud: React.FC = () => {
   useEffect(() => {
     document.documentElement.classList.add('hud-window');
     document.body.classList.add('hud-window');
-    refreshMetadata();
+    syncThemeFromStorage();
+    if (!isTauriRuntime()) {
+      refreshMetadata();
+    }
 
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === 'backtext-theme') {
@@ -171,10 +183,17 @@ export const DictationHud: React.FC = () => {
     };
     window.addEventListener('storage', onStorage);
 
+    const unsubHidden = subscribeHudHidden(() => {
+      setHudVisible(false);
+      setBusyAction(false);
+      setState((prev) => (prev.active ? { ...prev, active: false } : prev));
+    });
+
     const unsub = subscribeBacktextEvents((ev) => {
       if (ev.event === 'voice_typing_state_changed') {
         const payload = ev.payload as VoiceTypingStatePayload;
         if (payload.mode === 'system') {
+          setHudVisible(true);
           setState(payload);
           setBusyAction(false);
 
@@ -215,6 +234,7 @@ export const DictationHud: React.FC = () => {
     });
 
     return () => {
+      unsubHidden();
       unsub();
       window.removeEventListener('storage', onStorage);
       document.documentElement.classList.remove('hud-window');
@@ -222,14 +242,14 @@ export const DictationHud: React.FC = () => {
     };
   }, []);
 
-  // Tick live recording timer while actively dictating
+  // Tick live recording timer only while the HUD is visibly recording
   useEffect(() => {
-    if (!state.active) return;
+    if (!hudVisible || !state.active) return;
     const id = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [state.active]);
+  }, [hudVisible, state.active]);
 
   // Keep live caption box smoothly scrolled to the newest dictated words
   useEffect(() => {
@@ -296,10 +316,10 @@ export const DictationHud: React.FC = () => {
     }
   }, [busyAction, state.active]);
 
-  // Keyboard shortcuts when the HUD window is focused (e.g. direct click or preview)
+  // Keyboard shortcuts when the HUD window is visibly active
   useEffect(() => {
+    if (!hudVisible || !state.active) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!state.active) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         void handleCancel();
@@ -310,7 +330,11 @@ export const DictationHud: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.active, handleCancel, handleInsert]);
+  }, [hudVisible, state.active, handleCancel, handleInsert]);
+
+  if (!hudVisible) {
+    return null;
+  }
 
   const isProcessing = !state.active && state.status.includes('Transkribiert');
   const isCancelled = !state.active && state.status === 'Abgebrochen';

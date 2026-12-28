@@ -108,6 +108,50 @@ export function subscribeHoverShown(handler: () => void): () => void {
   };
 }
 
+export function subscribeHudHidden(handler: () => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  listen('backtext://hud-hidden', () => {
+    if (!disposed) handler();
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlistenFn?.();
+    unlistenFn = null;
+  };
+}
+
+export function subscribeMainWindowShown(handler: () => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  listen('backtext://window-shown', () => {
+    if (!disposed) handler();
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlistenFn?.();
+    unlistenFn = null;
+  };
+}
+
 export function subscribeOpenMeeting(handler: (meetingId: string) => void): () => void {
   if (!isTauriRuntime()) return () => {};
   let disposed = false;

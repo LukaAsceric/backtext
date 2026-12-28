@@ -11,11 +11,19 @@ import type {
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const { callRpcMock, subscribeBacktextEventsMock, subscribeRadialPointerMock } = vi.hoisted(() => ({
+const {
+  callRpcMock,
+  isTauriRuntimeMock,
+  subscribeBacktextEventsMock,
+  subscribeHudHiddenMock,
+  subscribeRadialPointerMock,
+} = vi.hoisted(() => ({
   callRpcMock: vi.fn(),
+  isTauriRuntimeMock: vi.fn<() => boolean>(() => false),
   subscribeBacktextEventsMock: vi.fn<
     (cb: (ev: { event: string; payload: unknown }) => void) => () => void
   >(() => () => {}),
+  subscribeHudHiddenMock: vi.fn<(cb: () => void) => () => void>(() => () => {}),
   subscribeRadialPointerMock: vi.fn<
     (cb: (pos: { dx: number; dy: number }) => void) => () => void
   >(() => () => {}),
@@ -23,7 +31,9 @@ const { callRpcMock, subscribeBacktextEventsMock, subscribeRadialPointerMock } =
 
 vi.mock('../lib/ipc', () => ({
   callRpc: callRpcMock,
+  isTauriRuntime: isTauriRuntimeMock,
   subscribeBacktextEvents: subscribeBacktextEventsMock,
+  subscribeHudHidden: subscribeHudHiddenMock,
   subscribeRadialPointer: subscribeRadialPointerMock,
   startNativeShortcutRecording: vi.fn(async () => {}),
   stopNativeShortcutRecording: vi.fn(async () => {}),
@@ -168,8 +178,12 @@ function setFieldValue(
 beforeEach(() => {
   localStorage.clear();
   callRpcMock.mockReset();
+  isTauriRuntimeMock.mockReset();
+  isTauriRuntimeMock.mockReturnValue(false);
   subscribeBacktextEventsMock.mockClear();
   subscribeBacktextEventsMock.mockImplementation(() => () => {});
+  subscribeHudHiddenMock.mockClear();
+  subscribeHudHiddenMock.mockImplementation(() => () => {});
 });
 
 afterEach(() => {
@@ -913,6 +927,94 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
       act(() => root.unmount());
       container.remove();
     }
+  });
+
+  it('stays unmounted with zero timers/RPCs in hidden Tauri dictation window until session starts, and unmounts on hud-hidden', async () => {
+    isTauriRuntimeMock.mockReturnValue(true);
+    let eventHandler: ((ev: { event: string; payload: unknown }) => void) | null = null;
+    let hiddenHandler: (() => void) | null = null;
+    subscribeBacktextEventsMock.mockImplementation((cb) => {
+      eventHandler = cb;
+      return () => {};
+    });
+    subscribeHudHiddenMock.mockImplementation((cb) => {
+      hiddenHandler = cb;
+      return () => {};
+    });
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return { ...BASE_AI_SETTINGS, voice_typing_hud_detail: 'minimal' };
+      }
+      return null;
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    // Hidden at launch: 0 DOM nodes and 0 startup RPCs
+    expect(container.querySelector('#global-dictation-hud')).toBeNull();
+    expect(callRpcMock).not.toHaveBeenCalled();
+
+    // System dictation starts -> mounts HUD & fetches metadata
+    act(() => {
+      eventHandler?.({
+        event: 'voice_typing_state_changed',
+        payload: {
+          active: true,
+          mode: 'system',
+          status: 'Diktat · Aktive App',
+          text: null,
+          target_app: 'Notes',
+          with_screen_context: false,
+        },
+      });
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('#hud-dictation-minimal')).not.toBeNull();
+
+    // Backend hides window -> HUD unmounts back to null (zero idle GPU layers/timers)
+    act(() => {
+      hiddenHandler?.();
+    });
+    expect(container.querySelector('#global-dictation-hud')).toBeNull();
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('does not schedule idle requestAnimationFrame loops in RadialDictationHud when resting on Center Hub', async () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return { ...BASE_AI_SETTINGS, voice_typing_hud_detail: 'radial' };
+      }
+      return null;
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector('#hud-dictation-radial')).not.toBeNull();
+    // Resting on Center Hub (no slice targeted) schedules zero rAF loops
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    rafSpy.mockRestore();
+    act(() => root.unmount());
+    container.remove();
   });
 });
 

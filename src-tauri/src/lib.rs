@@ -1036,6 +1036,7 @@ fn setup_menubar_tray(
                 if let Some(w) = app_handle.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
+                    let _ = w.emit("backtext://window-shown", ());
                 }
             }
             "open_hover" => {
@@ -1228,19 +1229,22 @@ pub fn run() {
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
+                    let _ = win.emit("backtext://window-shown", ());
                 }
                 if let Some(notif) = performed.notification() {
                     if let Some(meeting_id) =
                         notif.extra().get("meeting_id").and_then(|v| v.as_str())
                     {
-                        let _ = handle_for_notif.emit(
+                        let _ = handle_for_notif.emit_to(
+                            "main",
                             "backtext://open-meeting",
                             serde_json::json!({ "meeting_id": meeting_id }),
                         );
                     } else if let Some(route) =
                         notif.extra().get("open_route").and_then(|v| v.as_str())
                     {
-                        let _ = handle_for_notif.emit(
+                        let _ = handle_for_notif.emit_to(
+                            "main",
                             "backtext://open-route",
                             serde_json::json!({ "route": route }),
                         );
@@ -1299,6 +1303,7 @@ pub fn run() {
             let hud_gen = Arc::new(AtomicU64::new(0));
             let hud_session_open = Arc::new(AtomicBool::new(false));
             tauri::async_runtime::spawn(async move {
+                let mut last_dictation_shortcut_meta: Option<(String, String)> = None;
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
@@ -1594,6 +1599,7 @@ pub fn run() {
                                                 if let Some(hud) =
                                                     handle_hide.get_webview_window("dictation")
                                                 {
+                                                    let _ = hud.emit("backtext://hud-hidden", ());
                                                     let _ = hud.hide();
                                                 }
                                             }
@@ -1613,7 +1619,78 @@ pub fn run() {
                                 }
                             }
 
-                            let _ = app_handle_for_events.emit("backtext://event", &ev);
+                            // Selective visibility-aware event routing so hidden WebViews
+                            // (dictation HUD, hover overlay, tray-hidden main window) stay
+                            // completely asleep instead of waking WKWebView on every tick.
+                            if !matches!(
+                                ev,
+                                BacktextEvent::NativeNotificationRequested { .. }
+                                    | BacktextEvent::McpToolInvoked(_)
+                            ) {
+                                // 1. Dictation HUD: only system voice-typing events or shortcut changes
+                                let send_to_dictation = match &ev {
+                                    BacktextEvent::VoiceTypingStateChanged { mode, .. } => {
+                                        mode == "system"
+                                    }
+                                    BacktextEvent::DaemonTelemetryUpdated(tel) => {
+                                        let next_meta = (
+                                            tel.voice_typing_shortcut.clone(),
+                                            tel.voice_typing_trigger_mode.clone(),
+                                        );
+                                        if last_dictation_shortcut_meta.as_ref() != Some(&next_meta)
+                                        {
+                                            last_dictation_shortcut_meta = Some(next_meta);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                if send_to_dictation {
+                                    let _ = app_handle_for_events.emit_to(
+                                        "dictation",
+                                        "backtext://event",
+                                        &ev,
+                                    );
+                                }
+
+                                // 2. Hover overlay: only when visible and only for chat/context events
+                                if let Some(hover) =
+                                    app_handle_for_events.get_webview_window("hover")
+                                {
+                                    if hover.is_visible().unwrap_or(false)
+                                        && matches!(
+                                            ev,
+                                            BacktextEvent::ChatStreamDelta { .. }
+                                                | BacktextEvent::VoiceTypingStateChanged { .. }
+                                                | BacktextEvent::ContextSnapshotCaptured { .. }
+                                                | BacktextEvent::CaptureStatusChanged(_)
+                                        )
+                                    {
+                                        let _ = hover.emit("backtext://event", &ev);
+                                    }
+                                }
+
+                                // 3. Main window: suppress high-churn live-UI events while hidden in tray
+                                if let Some(main_win) =
+                                    app_handle_for_events.get_webview_window("main")
+                                {
+                                    let main_visible = main_win.is_visible().unwrap_or(true);
+                                    let suppress_while_hidden = matches!(
+                                        ev,
+                                        BacktextEvent::DaemonTelemetryUpdated(_)
+                                            | BacktextEvent::ContextDiagnosticLogged(_)
+                                            | BacktextEvent::RecordingAudioLevel { .. }
+                                            | BacktextEvent::ContextSnapshotCaptured { .. }
+                                            | BacktextEvent::ContextEpisodeUpdated(_)
+                                            | BacktextEvent::CalendarSynced { .. }
+                                    );
+                                    if main_visible || !suppress_while_hidden {
+                                        let _ = main_win.emit("backtext://event", &ev);
+                                    }
+                                }
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1688,7 +1765,17 @@ pub fn run() {
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
+                    let _ = win.emit("backtext://window-shown", ());
                 }
+            }
+            if let tauri::RunEvent::Exit = event {
+                let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    async {
+                        backtext_ai::stop_crispasr_server().await;
+                        backtext_ai::stop_whisper_server().await;
+                    },
+                ));
             }
             let _ = (&app_handle, &event);
         });

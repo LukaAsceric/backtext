@@ -180,6 +180,14 @@ pub struct AppController {
     pub(super) last_task_notify_at: Arc<Mutex<Option<chrono::DateTime<Utc>>>>,
     pub(super) daily_task_llm_calls: Arc<Mutex<(chrono::NaiveDate, u32)>>,
     pub(super) cloud_sync_in_flight: Arc<AtomicBool>,
+    pub(super) telemetry_probes_refreshed_at: Arc<Mutex<std::time::Instant>>,
+    pub(super) ollama_models_cache: Arc<Mutex<Option<CachedOllamaModels>>>,
+}
+
+pub(super) struct CachedOllamaModels {
+    pub fetched_at: std::time::Instant,
+    pub url: String,
+    pub models: Vec<String>,
 }
 
 fn is_side_specific_or_fn_modifier_token(tok: &str) -> bool {
@@ -535,6 +543,8 @@ impl AppController {
             last_task_notify_at: Arc::new(Mutex::new(None)),
             daily_task_llm_calls: Arc::new(Mutex::new((Utc::now().date_naive(), 0))),
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            telemetry_probes_refreshed_at: Arc::new(Mutex::new(std::time::Instant::now())),
+            ollama_models_cache: Arc::new(Mutex::new(None)),
         };
         ctrl.sync_ocr_custom_words();
         Ok(ctrl)
@@ -602,33 +612,62 @@ impl AppController {
     pub fn update_telemetry<F: FnOnce(&mut DaemonTelemetry)>(&self, f: F) -> DaemonTelemetry {
         let mut guard = self.telemetry.lock();
         f(&mut guard);
-        guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
         guard.clone()
     }
 
     pub fn get_telemetry(&self) -> DaemonTelemetry {
+        const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        let should_refresh_probes = {
+            let mut last = self.telemetry_probes_refreshed_at.lock();
+            if last.elapsed() >= PROBE_TTL {
+                *last = std::time::Instant::now();
+                true
+            } else {
+                false
+            }
+        };
         let mut guard = self.telemetry.lock();
-        guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
-        guard.whisper_cli_detected = detect_whisper_cli_path().is_some();
-        guard.whisper_server_detected = detect_whisper_server_path().is_some();
-        guard.crispasr_detected = detect_crispasr_binary_path().is_some();
-        guard.speakrs_detected = true;
-        guard.neural_voiceprints_ready = are_neural_voiceprint_models_cached();
-        guard.neural_voiceprint_backend = preferred_neural_backend_label().to_string();
-        guard.persistent_signing_ready = crate::updater::is_persistent_signing_ready();
-        guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
-        guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
-        guard.antigravity_cli_detected = detect_subscription_cli_path("agy").is_some();
-        guard.local_granola_cache_detected = detect_local_granola_cache_path().is_some();
+        if should_refresh_probes {
+            guard.demo_data_present = self.storage.has_demo_data().unwrap_or(false);
+            guard.whisper_cli_detected = detect_whisper_cli_path().is_some();
+            guard.whisper_server_detected = detect_whisper_server_path().is_some();
+            guard.crispasr_detected = detect_crispasr_binary_path().is_some();
+            guard.speakrs_detected = true;
+            guard.neural_voiceprints_ready = are_neural_voiceprint_models_cached();
+            guard.neural_voiceprint_backend = preferred_neural_backend_label().to_string();
+            guard.persistent_signing_ready = crate::updater::is_persistent_signing_ready();
+            guard.claude_cli_detected = detect_subscription_cli_path("claude").is_some();
+            guard.codex_cli_detected = detect_subscription_cli_path("codex").is_some();
+            guard.antigravity_cli_detected = detect_subscription_cli_path("agy").is_some();
+            guard.local_granola_cache_detected = detect_local_granola_cache_path().is_some();
+        }
         guard.clone()
+    }
+
+    async fn cached_ollama_models(&self, ollama_url: &str) -> Vec<String> {
+        const OLLAMA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+        {
+            let guard = self.ollama_models_cache.lock();
+            if let Some(ref cached) = *guard {
+                if cached.url == ollama_url && cached.fetched_at.elapsed() < OLLAMA_CACHE_TTL {
+                    return cached.models.clone();
+                }
+            }
+        }
+        let models = list_ollama_models(self.ai.http_client(), ollama_url).await;
+        *self.ollama_models_cache.lock() = Some(CachedOllamaModels {
+            fetched_at: std::time::Instant::now(),
+            url: ollama_url.to_string(),
+            models: models.clone(),
+        });
+        models
     }
 
     pub async fn bootstrap(&self) -> Result<BootstrapPayload> {
         let permissions = self.sensors.check_permissions().await;
         let status = self.current_capture_status();
         let ai_settings = self.storage.get_ai_settings()?;
-        let ollama_models =
-            list_ollama_models(self.ai.http_client(), &ai_settings.ollama_url).await;
+        let ollama_models = self.cached_ollama_models(&ai_settings.ollama_url).await;
         let bin_hint = std::env::current_exe().ok().and_then(|p| {
             p.parent()
                 .map(|dir| dir.join("backtext-mcp").display().to_string())

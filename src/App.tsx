@@ -27,6 +27,7 @@ import {
   setNativeVoiceTypingContextShortcut,
   setNativeVoiceTypingShortcut,
   setNativeVoiceTypingTriggerMode,
+  subscribeHoverShown,
 } from './lib/ipc';
 import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
@@ -135,6 +136,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     }
   }, [activeNav, selectedMeeting?.meeting.id]);
 
+  // Pause CSS animations automatically whenever the WebView document is hidden/occluded
+  useEffect(() => {
+    const syncVisibilityClass = () => {
+      document.documentElement.classList.toggle('window-hidden', document.hidden);
+    };
+    syncVisibilityClass();
+    document.addEventListener('visibilitychange', syncVisibilityClass);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibilityClass);
+      document.documentElement.classList.remove('window-hidden');
+    };
+  }, []);
+
   // Auto-open the interactive Setup Guide on first run (when steps are open) or when deferred via "Später"
   useEffect(() => {
     if (!data || isHoverStandalone || setupGuideAutoChecked) return;
@@ -170,6 +184,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   // Auto-adapt main navigation rail on half-screen / narrow desktop windows
   useEffect(() => {
+    if (isHoverStandalone) return;
     let lastCompact = window.innerWidth <= 1080;
     const onResize = () => {
       const compact = window.innerWidth <= 1080;
@@ -180,7 +195,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, []);
+  }, [isHoverStandalone]);
 
   // Silent non-blocking check for GitHub Releases shortly after startup
   useEffect(() => {
@@ -213,12 +228,35 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   const selectedMeetingIdRef = useRef<string | undefined>(selectedMeeting?.meeting.id);
   const workspaceThreadIdRef = useRef<string>(workspaceThreadId);
+  const allPermissionsGrantedRef = useRef<boolean>(false);
+  const lastFocusPermCheckAtRef = useRef<number>(0);
   useEffect(() => {
     selectedMeetingIdRef.current = selectedMeeting?.meeting.id;
   }, [selectedMeeting?.meeting.id]);
   useEffect(() => {
     workspaceThreadIdRef.current = workspaceThreadId;
   }, [workspaceThreadId]);
+  useEffect(() => {
+    const p = data?.permissions;
+    allPermissionsGrantedRef.current = Boolean(
+      p?.accessibility_granted &&
+        p?.screen_capture_granted &&
+        p?.microphone_granted &&
+        p?.calendar_granted,
+    );
+  }, [data?.permissions]);
+
+  // Lightweight ambient refresh for background snapshot/episode/calendar updates:
+  // skips redundant chat thread & heavy meeting detail (transcript + base64 screenshares) fetches.
+  const refreshAmbientBootstrap = useCallback(async () => {
+    try {
+      const boot = await callRpc('get_bootstrap');
+      setData(boot);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
 
   const refreshBootstrap = useCallback(
     async (preferredMeetingId?: string) => {
@@ -229,46 +267,65 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           threadId: workspaceThreadIdRef.current,
         });
         setGlobalMessages(globalMsgs);
-        void refreshChatThreads();
 
-        const targetId =
-          preferredMeetingId ??
-          selectedMeetingIdRef.current ??
-          boot.meetings.find((m) => m.status === 'live')?.id ??
-          boot.meetings.find((m) => m.status === 'completed')?.id ??
-          boot.meetings[0]?.id;
-        if (targetId) {
-          const detail = await callRpc('get_meeting_detail', {
-            meetingId: targetId,
-          });
-          setSelectedMeeting(detail);
-        } else {
-          setSelectedMeeting(null);
+        // Standalone Hover overlay never displays thread lists or full meeting details
+        if (!isHoverStandalone) {
+          void refreshChatThreads();
+          const targetId =
+            preferredMeetingId ??
+            selectedMeetingIdRef.current ??
+            boot.meetings.find((m) => m.status === 'live')?.id ??
+            boot.meetings.find((m) => m.status === 'completed')?.id ??
+            boot.meetings[0]?.id;
+          if (targetId) {
+            const detail = await callRpc('get_meeting_detail', {
+              meetingId: targetId,
+            });
+            setSelectedMeeting(detail);
+          } else {
+            setSelectedMeeting(null);
+          }
         }
         setErrorMsg(null);
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     },
-    [refreshChatThreads],
+    [isHoverStandalone, refreshChatThreads],
   );
 
   useEffect(() => {
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
-  // Auto-recheck macOS permissions whenever the user returns from System Settings
+  // Refresh standalone Hover overlay on demand right when opened (since it stays asleep while hidden)
   useEffect(() => {
+    if (!isHoverStandalone) return;
+    return subscribeHoverShown(() => {
+      void refreshBootstrap();
+    });
+  }, [isHoverStandalone, refreshBootstrap]);
+
+  // Auto-recheck macOS permissions whenever the user returns from System Settings
+  // (immediate while any permission is missing; throttled to 30s once all are granted).
+  useEffect(() => {
+    if (isHoverStandalone) return;
     const onFocus = () => {
-      refreshPermissions();
+      const now = Date.now();
+      if (allPermissionsGrantedRef.current && now - lastFocusPermCheckAtRef.current < 30_000) {
+        return;
+      }
+      lastFocusPermCheckAtRef.current = now;
+      void refreshPermissions();
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [refreshPermissions]);
+  }, [isHoverStandalone, refreshPermissions]);
 
   useBacktextEventStream({
     isHoverStandalone,
     refreshBootstrap,
+    refreshAmbientBootstrap,
     setData,
     setSelectedMeeting,
     setStreamingByThread,

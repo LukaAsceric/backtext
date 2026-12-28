@@ -101,7 +101,7 @@ impl AppController {
         calendar_event_id: Option<&str>,
         detected_title: Option<&str>,
     ) -> Option<Meeting> {
-        let meetings = self.storage.list_meetings().ok()?;
+        let meetings = self.storage.list_scheduled_meetings().ok()?;
         let cal_id = calendar_event_id.map(str::trim).filter(|s| !s.is_empty());
         let title_low = detected_title.unwrap_or("").trim().to_lowercase();
 
@@ -477,9 +477,18 @@ impl AppController {
         const MAX_AUTO_SCREENSHARES_PER_MEETING: usize = 120;
         const MAX_MANUAL_SCREENSHARES_PER_MEETING: usize = 200;
 
+        let last_dhash = if force {
+            None
+        } else {
+            self.live_sessions
+                .lock()
+                .get(meeting_id)
+                .and_then(|rt| rt.screenshare_dedup.last_saved_dhash())
+        };
+
         let shot = self
             .sensors
-            .capture_meeting_screenshot_ocr(true, preferred_app, force)
+            .capture_meeting_screenshot_ocr_with_dhash(true, preferred_app, force, last_dhash)
             .await?;
         if !shot.ok || (shot.image_data_url.is_none() && shot.ocr_text.trim().len() < 6) {
             tracing::debug!(
