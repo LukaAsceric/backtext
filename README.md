@@ -45,10 +45,43 @@
 | **High-Accuracy-Metal-STT & CoreML `speakrs`** | Lokale **High-Accuracy-Metal-Engine** (`crispasr` mit Fluid Speech Pro, Parakeet Ultra, Cohere Transcribe 2B & Nemotron 3.5) + gebündeltes **`speakrs` (Apple CoreML)** für neuronale Sprechertrennung (pyannote community-1 + WeSpeaker ResNet34) am Ende jeder Aufnahme + optional Cloud-STT (**Deepgram Nova-3**, **Groq**, **OpenAI**, **OpenRouter**) und optionale **KI-Transkript-Korrektur** über dein Standard-LLM. |
 | **Rich Notepad, KI-Notizen & Revisionen** | Ruhiges Notizblatt mit automatischer Formatierung (`- ` Listen, `1. ` Nummerierung, `[] ` Checkboxen, `## ` Titel), **Bild-Support via `⌘V` & Drag & Drop**, **KI-Notizen-Revisionen** (vollständige Versionshistorie mit Zeitstempel, KI-Modell, Vorschau & 1-Klick-Wiederherstellung), **automatischen Meeting-Titeln**, klickbaren **`[MM:SS]`-Transkript-Referenzen**, 3-stufiger Lesebreite, Ordnern, Serien-Verknüpfung & frei editierbaren **Templates** + **`/`-Recipes**. |
 | **Kontext-Gedächtnis** | Stiller Hintergrund-Sensor (`AXUIElement`, `ScreenCaptureKit`, Apple `Vision` OCR, sichere Zwischenablage) mit **3-Stufen-Filter**: Privacy-Blocklisten (`1Password`, Banking, Privatfenster, `AXSecureTextField`), lokaler Secret-/PII-Scrubber (API-Keys, JWTs, IBANs, Kreditkarten) & `dHash`-Deduplizierung. |
-| **Systemweites Voice Typing** | Globaler Shortcut (`⌥⇧ D`) mit transparentem, **nicht-fokussierendem Diktat-HUD** über allen macOS-Apps, zuverlässigem In-Process-CoreGraphics-Paste (`Word`, `Safari`, `Slack`, …) sowie konfigurierbarem Feinschliff (`Aus`, lokal via **Ollama**, oder über den **KI-Router**). |
+| **Systemweites Voice Typing** | Flexible Auslöser (`Fn`, Modifier, Hold-to-Talk, `⌥⇧ D`) mit transparentem, **nicht-fokussierendem Diktat-HUD** in drei Modi (**Minimal**, **Radial** am Mauscursor, **Detailliert**), optionalem **Kontext-Diktat** (OCR + Vision), In-Process-CoreGraphics-Paste (`Word`, `Safari`, `Slack`, …) & konfigurierbarem KI-Feinschliff. [Screenshots →](#systemweites-voice-typing--diktat-hud) |
 | **Multi-LLM Router & Abo-CLIs** | Natives SSE-Streaming für **OpenRouter**, **PrimaLabs (Zero Data Retention)**, **Anthropic Claude**, **OpenAI**, **Google Gemini**, lokales **Ollama** sowie bestehende **Abo-Modelle ohne API-Key** über die lokale **`claude`**, **`codex`** und **`agy`** (Antigravity) CLI. |
 | **Hover-Assistent (`⌥ Space`)** | Minimalistisches, vor Bildschirmfreigaben geschütztes Overlay (`NSWindowSharingNone`) für schnelle Fragen mit Live-Fensterkontext, direkter Spracheingabe & `/`-*Recipes*. |
 | **1-Klick In-App Auto-Updater** | Zeigt Release Notes direkt vor dem Update an, benachrichtigt optional (Opt-in) bei neuen Versionen, lädt Releases direkt in der App und bewahrt die offizielle **Apple-Developer-ID-Signatur**, sodass macOS-Berechtigungen dauerhaft erhalten bleiben. |
+
+---
+
+## Systemweites Voice Typing & Diktat-HUD
+
+Das globale, nicht-fokussierende Diktat-HUD schwebt über jeder macOS-App und lässt sich wahlweise per **Gedrückt halten** oder **Antippen** auslösen (`Fn`, einzelne Modifier-Taste oder Shortcut wie `⌥⇧ D`; `Esc` bricht ab). Transkribiert wird lokal über Metal (`crispasr`) oder per Cloud-STT — optional mit eigenen KI-Feinschliff-Templates und **Kontext-Diktat** (Apple Vision OCR + Screenshot für Vision-LLMs, vorab vom lokalen Privacy Shield geprüft).
+
+<table>
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <img src="docs/screenshots/dictation-minimal.png" alt="backtext Minimal-HUD im Dark Mode mit pulsierendem Punkt, animierter Wellenform und Abbrechen-Button" width="100%" />
+      <br />
+      <sub><strong>Minimal-HUD (Standard)</strong><br /><em>Kompakte Status-Pille mit animierter Wellenform und 1-Klick-Abbruch direkt über dem aktiven Fenster.</em></sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <img src="docs/screenshots/dictation-detailed.png" alt="backtext Detailliert-HUD im Dark Mode über Slack mit Live-Vorschau, Timer, STT-Engine und Feinschliff-Auswahl" width="100%" />
+      <br />
+      <sub><strong>Detailliert-HUD</strong><br /><em>Schwebende Karte mit Live-Transkript, Ziel-App, Engine-Anzeige, Timer und direkter Feinschliff-Umschaltung.</em></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <img src="docs/screenshots/dictation-radial.png" alt="backtext Radial-HUD im Dark Mode über Mail mit hervorgehobenem Professionell-Segment und Kompass-Indikator" width="100%" />
+      <br />
+      <sub><strong>Radial-HUD (Mauscursor-Ring)</strong><br /><em>Erscheint direkt am Mauscursor: Zentrum für reines Diktat, Ring-Segmente für eigene Feinschliff-Templates (Halten: ziehen &amp; loslassen).</em></sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <img src="docs/screenshots/dictation-radial-context.png" alt="backtext Radial-HUD im Light Mode mit aktiviertem Screen-Kontext-Badge, sechs Template-Segmenten und Seitenwechsel 1/2" width="100%" />
+      <br />
+      <sub><strong>Radial-HUD · Kontext-Diktat &amp; Seitenwechsel</strong><br /><em>Optionaler Bildschirmkontext (<code>Screen</code>-Badge via OCR &amp; Vision) und automatischer Seitenwechsel (<code>1/2</code>) ab mehr als 6 Templates.</em></sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
