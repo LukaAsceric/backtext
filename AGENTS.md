@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.12`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.13`**).
 
 ---
 
@@ -118,15 +118,15 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.12`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.13`)
 
-### Aktuelle Optimierungen (Branch `perf/reduce-battery-and-resource-usage`)
+### Zuletzt in `v1.9.13` ausgeliefert
 - **macOS In-Process-Sensor-Gates & Caches (`crates/backtext-platform/{cache,macos}.rs`):** In-Process CoreGraphics/CoreAudio/AppKit-Gates für Idle/Screen-Lock, `NSPasteboard.changeCount`, `NSProcessInfo.isLowPowerModeEnabled`, CoreAudio-Input-Geräte (macOS 14.2+), Self-App-Skip, 2-Attribut-AX-Precheck (`ActiveWindowObservationCache`) & 300s-Permission-Cache (`check_permissions_fresh` für explizite UI-Checks) — reduziert Leerlauf-Subprocess-Spawns um >95 %.
 - **Swift-Sensor-Effizienz (`macos-sensor/Sources/main.swift`):** `proc_pidpath` statt `/bin/ps`, `--last-dhash`-Pre-OCR-/JPEG-Abbruch bei statischen Slides, Fast-Strip-Banner-OCR (`detectRemoteShareBannerFast`), Zero-Copy-Mic-Buffer + `2048`-Frame-Tap für lange Meetings (Voice Typing bleibt `512` Frames), `Set<String>`-AX-Dedup sowie 1.5s-Watchdog-Leeway & bedarfsgeprüfte Modifier-Flags.
 - **Adaptiver Daemon, Caching & STT-Speicherfreigabe (`daemon_loop.rs`, `updater.rs`, `controller/mod.rs`, `meetings.rs`, `stt.rs`):** Adaptive Sleep-Kadenz (`4s` aktiv/Meeting, `8s` Stromsparmodus, `12s` Idle >60s, `15s` Pause/gesperrt), `Instant`-Timer, gekapselte Kalender-/indizierte `list_scheduled_meetings()`-Abfragen, Ambient-OCR-Idle-/48s-Backoff, Screen-Share-Backoff (`8s → 16s`), gedrosselte Telemetrie-Events, gecachte `codesign`-/`get_telemetry`-/`ollama`-Probes sowie `crispasr`-Idle-Reaper (3 Min.) und Cleanup bei `RunEvent::Exit`.
 - **Versteckte WebViews & GPU/UI-Ruhe (`lib.rs`, `DictationHud.tsx`, `RadialDictationHud.tsx`, `useBacktextEventStream.ts`, `App.tsx`, `app.css`):** Selektives sichtbarkeitsabhängiges Event-Routing, verstecktes `DictationHud` unmounted (`null`), bedarfsgesteuerter `RadialDictationHud`-rAF-Loop, 2.5s-Ambient-Debounce + `document.hidden`-Deferral + leichtgewichtiger `refreshAmbientBootstrap`, schlankes Hover-Refresh on-show sowie `html.window-hidden` Animations-Pause.
 
-### Zuletzt in `v1.9.12` ausgeliefert
+### Vorher in `v1.9.12` ausgeliefert
 - **Screen-Share-Only Capture & Privacy-Gate:** `captureMeetingWindowSCImage` (`main.swift`) erfasst automatisch nur noch tatsächlich geteilte Bildschirme (lokale Freigabe-Bars + Border-Matching gegen `SCWindow`/`SCDisplay`, Remote-Share per AX-/Stage-Crop- oder OCR-Banner-Prüfung); ohne aktive Freigabe wird `no_active_screenshare` gemeldet (außer bei manuellem Klick mit `--allow-fallback`). `recording.rs` prüft `check_privacy_gate_with_shield` vor dem Speichern und kennzeichnet eigene vs. fremde Freigaben.
 - **Verbessertes Apple Vision OCR:** `VNRecognizeTextRequestRevision3`, `automaticallyDetectsLanguage = true`, `customWords` aus Vokabular & Profil (`set_ocr_custom_words`), Konfidenzfilter (`>= 0.30`), Zeilen-/Spalten-Sortierung und höhere `SCWindow`-Auflösung (`2560×1600`) / Meeting-JPEG (`1600 px`, `q=0.82`).
 - **Screen-Captures UI & Lightbox (`MeetingWorkspace.tsx`):** `ocr_text` aus Karten entfernt (bleibt in SQLite für Suche/KI/MCP erhalten); Klick öffnet `#screenshare-lightbox` mit Vor/Zurück, `ArrowLeft`/`ArrowRight`/`Escape`.
