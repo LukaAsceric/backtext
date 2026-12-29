@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.13`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.14`**).
 
 ---
 
@@ -118,9 +118,15 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.13`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.14`)
 
-### Zuletzt in `v1.9.13` ausgeliefert
+### Zuletzt in `v1.9.14` ausgeliefert
+- **Teams-Web- & Teams-PWA-Screen-Capture (`macos-sensor/Sources/main.swift`, `src-tauri/src/controller/recording.rs`):** Ungelesen-Badge-Normalisierung (`stripUnreadBadgePrefix`), Document-PiP-Erkennung (`isDocumentPiPMeetingWindow`, inkl. unbenannter Browser-PiPs), Multi-Kandidaten-Ranking (PiP/Call strikt über Chat-/Kalender-Tabs), `AXManualAccessibility`-Stage-Crop ohne `AXWebArea`, PiP-/Teams-Chrome-Zuschnitt, Fast-Strip-/WebRTC-Stage-Erkennung (`inspectBannerAndCallChromeFast`, `hasSubstantialScreenShareText`), Slide-Titel-Chrome-Filter (`is_meeting_ui_chrome_line`) & deduplizierte Quellen-Labels.
+- **Screenshot-Einzellöschung (`meetings.rs`, `recording.rs`, `rpc.rs`, `rpcContract.ts`, `MeetingWorkspace.tsx`):** `delete_screenshare_frame` löscht Bildzeile & FTS5-/Vektor-Indexeintrag (`screenshare:<id>`) atomar; Delete-Buttons auf jeder Slide-Karte (`#delete-screenshare-*`) und im Lightbox-Header (`#screenshare-lightbox-delete-btn`) inkl. sauberem Nachrücken/Schließen.
+- **Multiline-Chatfenster (`RecipeChatBar.tsx`, `app.css`):** Auto-Resize-`<textarea>` in Standard- & Hover-Chat (`Shift+Enter` für Zeilenumbrüche, `Enter` zum Absenden, `pre-wrap` in Recipe-Argumenten).
+- **Optionales Ausblenden des Dock-Icons (`settings.rs`, `models.rs`, `lib.rs`, `ipc.ts`, `SettingsView.tsx`):** `hide_dock_icon` in `kv_settings` + `DaemonTelemetry`, nativer Tauri-Befehl `set_dock_icon_hidden` (`ActivationPolicy::Accessory`/`Regular` live & beim macOS-Start) sowie Schalter `#hide-dock-icon-toggle` unter *Einstellungen → System*.
+
+### Vorher in `v1.9.13` ausgeliefert
 - **macOS In-Process-Sensor-Gates & Caches (`crates/backtext-platform/{cache,macos}.rs`):** In-Process CoreGraphics/CoreAudio/AppKit-Gates für Idle/Screen-Lock, `NSPasteboard.changeCount`, `NSProcessInfo.isLowPowerModeEnabled`, CoreAudio-Input-Geräte (macOS 14.2+), Self-App-Skip, 2-Attribut-AX-Precheck (`ActiveWindowObservationCache`) & 300s-Permission-Cache (`check_permissions_fresh` für explizite UI-Checks) — reduziert Leerlauf-Subprocess-Spawns um >95 %.
 - **Swift-Sensor-Effizienz (`macos-sensor/Sources/main.swift`):** `proc_pidpath` statt `/bin/ps`, `--last-dhash`-Pre-OCR-/JPEG-Abbruch bei statischen Slides, Fast-Strip-Banner-OCR (`detectRemoteShareBannerFast`), Zero-Copy-Mic-Buffer + `2048`-Frame-Tap für lange Meetings (Voice Typing bleibt `512` Frames), `Set<String>`-AX-Dedup sowie 1.5s-Watchdog-Leeway & bedarfsgeprüfte Modifier-Flags.
 - **Adaptiver Daemon, Caching & STT-Speicherfreigabe (`daemon_loop.rs`, `updater.rs`, `controller/mod.rs`, `meetings.rs`, `stt.rs`):** Adaptive Sleep-Kadenz (`4s` aktiv/Meeting, `8s` Stromsparmodus, `12s` Idle >60s, `15s` Pause/gesperrt), `Instant`-Timer, gekapselte Kalender-/indizierte `list_scheduled_meetings()`-Abfragen, Ambient-OCR-Idle-/48s-Backoff, Screen-Share-Backoff (`8s → 16s`), gedrosselte Telemetrie-Events, gecachte `codesign`-/`get_telemetry`-/`ollama`-Probes sowie `crispasr`-Idle-Reaper (3 Min.) und Cleanup bei `RunEvent::Exit`.
