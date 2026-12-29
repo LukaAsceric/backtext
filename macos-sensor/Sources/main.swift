@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -170,20 +171,17 @@ struct ActiveMicProcess {
 }
 
 func processCommandName(for pid: Int32) -> String {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-    proc.arguments = ["-o", "comm=", "-p", "\(pid)"]
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = Pipe()
-    do {
-        try proc.run()
-        proc.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    } catch {
-        return ""
+    var pathBuf = [CChar](repeating: 0, count: 4096)
+    let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+    if len > 0 {
+        pathBuf[pathBuf.count - 1] = 0
+        return String(cString: pathBuf)
     }
+    if let app = NSRunningApplication(processIdentifier: pid),
+       let execPath = app.executableURL?.path, !execPath.isEmpty {
+        return execPath
+    }
+    return ""
 }
 
 func isIgnoredSelfOrSystemMicProcess(bundleID: String, command: String) -> Bool {
@@ -331,17 +329,17 @@ private struct OcrTextFragment {
     let height: CGFloat
 }
 
-func runVisionOCR(on cgImage: CGImage, customWords: [String] = []) -> String {
+func runVisionOCR(on cgImage: CGImage, customWords: [String] = [], fast: Bool = false) -> String {
     let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
+    request.recognitionLevel = fast ? .fast : .accurate
     if #available(macOS 13.0, *) {
         request.revision = VNRecognizeTextRequestRevision3
-        request.automaticallyDetectsLanguage = true
+        request.automaticallyDetectsLanguage = !fast
     }
     request.recognitionLanguages = ["de-DE", "en-US"]
-    request.usesLanguageCorrection = true
-    request.minimumTextHeight = 0.0
-    if !customWords.isEmpty {
+    request.usesLanguageCorrection = !fast
+    request.minimumTextHeight = fast ? 0.012 : 0.0
+    if !fast && !customWords.isEmpty {
         request.customWords = Array(customWords.prefix(64))
     }
 
@@ -467,13 +465,14 @@ func collectAXText(
     maxDepth: Int,
     visitedNodes: inout Int,
     buffer: inout [String],
+    seenTexts: inout Set<String>,
     seenChars: inout Int,
     secureDetected: inout Bool
 ) {
     if depth > maxDepth || seenChars > 4800 || visitedNodes >= 550 { return }
     visitedNodes += 1
     let role = axStringAttr(el, kAXRoleAttribute) ?? ""
-    if role == "AXSecureTextField" || axStringAttr(el, "AXSubrole") == "AXSecureTextField" {
+    if role == "AXSecureTextField" || (role == "AXTextField" && axStringAttr(el, "AXSubrole") == "AXSecureTextField") {
         secureDetected = true
         return
     }
@@ -502,11 +501,11 @@ func collectAXText(
             if let rawTxt = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
                rawTxt.count >= 2 {
                 let txt = rawTxt.count > 2400 ? String(rawTxt.prefix(2400)) : rawTxt
-                if !buffer.contains(txt) {
+                if seenTexts.insert(txt).inserted {
                     buffer.append(txt)
                     seenChars += txt.count
                 }
-                if isContentRole && attr == kAXValueAttribute && txt.count >= 40 {
+                if isContentRole && attr == kAXValueAttribute && (role == "AXStaticText" || txt.count >= 40) {
                     break
                 }
             }
@@ -523,6 +522,7 @@ func collectAXText(
                 maxDepth: maxDepth,
                 visitedNodes: &visitedNodes,
                 buffer: &buffer,
+                seenTexts: &seenTexts,
                 seenChars: &seenChars,
                 secureDetected: &secureDetected
             )
@@ -885,6 +885,7 @@ func handleActiveWindow() {
     var windowTitle = ""
     var secureFocused = false
     var textChunks: [String] = []
+    var seenTexts = Set<String>()
     var seenChars = 0
     var axWin: AXUIElement? = nil
 
@@ -898,13 +899,15 @@ func handleActiveWindow() {
            let focEl = focusedElRef {
             let axFoc = focEl as! AXUIElement
             let focRole = axStringAttr(axFoc, kAXRoleAttribute) ?? ""
-            if focRole == "AXSecureTextField" || axStringAttr(axFoc, "AXSubrole") == "AXSecureTextField" {
+            if focRole == "AXSecureTextField" || (focRole == "AXTextField" && axStringAttr(axFoc, "AXSubrole") == "AXSecureTextField") {
                 secureFocused = true
             } else if let focVal = axStringAttr(axFoc, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       focVal.count >= 2 {
                 let capped = focVal.count > 2400 ? String(focVal.prefix(2400)) : focVal
-                textChunks.append(capped)
-                seenChars += capped.count
+                if seenTexts.insert(capped).inserted {
+                    textChunks.append(capped)
+                    seenChars += capped.count
+                }
             }
         }
         var focusedWinRef: AnyObject?
@@ -920,6 +923,7 @@ func handleActiveWindow() {
                 maxDepth: 12,
                 visitedNodes: &visitedNodes,
                 buffer: &textChunks,
+                seenTexts: &seenTexts,
                 seenChars: &seenChars,
                 secureDetected: &secureFocused
             )
@@ -961,8 +965,7 @@ func handleActiveWindow() {
         "is_private_browsing": isPrivate,
         "is_secure_field_focused": secureFocused,
         "detected_screen_share_presenter": jsonNullable(presenter),
-        "detected_active_speaker_tile": jsonNullable(activeSpeaker),
-        "mic_running": isAnyInputDeviceRunning()
+        "detected_active_speaker_tile": jsonNullable(activeSpeaker)
     ]
     JSONOut.emit(payload)
 }
@@ -1512,6 +1515,28 @@ func detectRemoteShareBanner(in ocrText: String) -> String? {
     return nil
 }
 
+func detectRemoteShareBannerFast(in cgImage: CGImage) -> String? {
+    let w = cgImage.width
+    let h = cgImage.height
+    guard w >= 120, h >= 120 else { return nil }
+    let topH = max(48, min(h, Int((Double(h) * 0.18).rounded())))
+    if let topStrip = cgImage.cropping(to: CGRect(x: 0, y: 0, width: w, height: topH)) {
+        let topText = runVisionOCR(on: topStrip, fast: true)
+        if let banner = detectRemoteShareBanner(in: topText) {
+            return banner
+        }
+    }
+    let botH = max(48, min(h, Int((Double(h) * 0.14).rounded())))
+    if h > topH + 20,
+       let botStrip = cgImage.cropping(to: CGRect(x: 0, y: max(0, h - botH), width: w, height: botH)) {
+        let botText = runVisionOCR(on: botStrip, fast: true)
+        if let banner = detectRemoteShareBanner(in: botText) {
+            return banner
+        }
+    }
+    return nil
+}
+
 struct MeetingShareAXInfo {
     var localShareActive: Bool = false
     var remoteShareActive: Bool = false
@@ -1999,27 +2024,17 @@ func captureMeetingWindowSCImage(
                 ), nil)
             }
 
-            // Opaque WebRTC/Metal meeting canvas fallback: confirm via in-memory OCR banner before accepting
-            let probeOcr = runVisionOCR(on: rawImg, customWords: customWords)
-            if let banner = detectRemoteShareBanner(in: probeOcr) {
-                let finalImg: CGImage
-                let didCrop: Bool
-                if let stage = meetingAX.stageRect {
-                    let cropped = cropWindowImage(rawImg, winFrame: targetWin.frame, stageFrame: stage)
-                    finalImg = cropped
-                    didCrop = (cropped.width != rawImg.width || cropped.height != rawImg.height)
-                } else {
-                    finalImg = rawImg
-                    didCrop = false
-                }
-                let ocrOut = didCrop ? runVisionOCR(on: finalImg, customWords: customWords) : probeOcr
+            // Opaque WebRTC/Metal meeting canvas fallback: confirm via lightweight fast-OCR banner strip
+            // (top 18% / bottom 14%) before running expensive full-frame accurate OCR & JPEG encoding.
+            if let banner = detectRemoteShareBannerFast(in: rawImg) {
+                let finalImg = meetingAX.stageRect.map { cropWindowImage(rawImg, winFrame: targetWin.frame, stageFrame: $0) } ?? rawImg
                 return (CaptureOutcome(
                     image: finalImg,
                     appName: appName,
                     windowTitle: winTitle,
                     shareMode: "remote_share",
                     presenterHint: banner,
-                    precomputedOcr: ocrOut
+                    precomputedOcr: nil
                 ), nil)
             }
 
@@ -2030,7 +2045,7 @@ func captureMeetingWindowSCImage(
                     windowTitle: winTitle,
                     shareMode: "manual_fallback",
                     presenterHint: nil,
-                    precomputedOcr: probeOcr
+                    precomputedOcr: nil
                 ), nil)
             }
             return (nil, "no_active_screenshare")
@@ -2108,7 +2123,8 @@ func handleCaptureWindowOCR(
     meetingMode: Bool = false,
     preferredApp: String? = nil,
     allowFallback: Bool = false,
-    customWords: [String] = []
+    customWords: [String] = [],
+    lastDhash: UInt64? = nil
 ) {
     ensureWindowServerInitialized()
 
@@ -2167,6 +2183,23 @@ func handleCaptureWindowOCR(
     }
     let img = outcome.image
     let dhash = computeDHash64(from: img)
+    if !allowFallback, let prevHash = lastDhash, prevHash != 0, dhash != 0 {
+        if (dhash ^ prevHash).nonzeroBitCount < 6 {
+            let unchangedPayload: [String: Any] = [
+                "ok": false,
+                "dhash_u64": dhash,
+                "dhash_hex": String(format: "%016llx", dhash),
+                "ocr_text": "",
+                "app_name": jsonNullable(outcome.appName.isEmpty ? nil : outcome.appName),
+                "window_title": jsonNullable(outcome.windowTitle.isEmpty ? nil : outcome.windowTitle),
+                "share_mode": jsonNullable(outcome.shareMode),
+                "presenter_hint": jsonNullable(outcome.presenterHint),
+                "error": "unchanged_frame"
+            ]
+            JSONOut.emit(unchangedPayload)
+            return
+        }
+    }
     let ocr = outcome.precomputedOcr ?? runVisionOCR(on: img, customWords: customWords)
     let dataURL = includeImage
         ? jpegBase64(from: img, maxWidth: meetingMode ? 1600 : 1280, quality: meetingMode ? 0.82 : 0.80)
@@ -2306,7 +2339,7 @@ func writeMono16kWav(samples: [Int16], to path: String) throws {
     try data.write(to: URL(fileURLWithPath: path))
 }
 
-func computeRmsNormalized(_ samples: [Int16]) -> Double {
+func computeRmsNormalized(_ samples: UnsafeBufferPointer<Int16>) -> Double {
     let n: Int = samples.count
     if n == 0 { return 0.0 }
     var sumSq: Double = 0.0
@@ -2316,6 +2349,10 @@ func computeRmsNormalized(_ samples: [Int16]) -> Double {
     }
     let rms = sqrt(sumSq / Double(n))
     return min(1.0, rms * 3.5)
+}
+
+func computeRmsNormalized(_ samples: [Int16]) -> Double {
+    return samples.withUnsafeBufferPointer { computeRmsNormalized($0) }
 }
 
 final class ContinuousMicRecorder {
@@ -2371,7 +2408,7 @@ final class ContinuousMicRecorder {
         engine.prepare()
     }
 
-    func start() {
+    func start(bufferSize: AVAudioFrameCount = 512) {
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         if auth == .denied || auth == .restricted {
             errorMessage = "Mikrofon-Berechtigung in macOS Systemeinstellungen nicht erteilt."
@@ -2413,8 +2450,9 @@ final class ContinuousMicRecorder {
             return
         }
 
-        // Low-latency 512-frame tap (~10.6ms at 48kHz vs ~42.6ms with 2048) captures the very first syllable
-        input.installTap(onBus: 0, bufferSize: 512, format: inputFmt) { [weak self] pcmBuf, _ in
+        // Low-latency 512-frame tap (~10.6ms at 48kHz) for Voice Typing, or 2048-frame tap (~42.6ms)
+        // for long meetings (4x fewer audio thread wakeups) with zero intermediate Array allocations.
+        input.installTap(onBus: 0, bufferSize: bufferSize, format: inputFmt) { [weak self] pcmBuf, _ in
             guard let self = self else { return }
             let ratio = 16000.0 / max(1.0, inputFmt.sampleRate)
             let outFrames = AVAudioFrameCount(Double(pcmBuf.frameLength) * ratio) + 64
@@ -2432,15 +2470,17 @@ final class ContinuousMicRecorder {
             }
             if err == nil, let ptr = outBuf.int16ChannelData?[0] {
                 let count = Int(outBuf.frameLength)
-                let slice = Array(UnsafeBufferPointer(start: ptr, count: count))
-                let rms = computeRmsNormalized(slice)
-                self.lock.lock()
-                self.buffer.append(contentsOf: slice)
-                self.latestRms = rms
-                if rms > self.peakRmsSinceCheck {
-                    self.peakRmsSinceCheck = rms
+                if count > 0 {
+                    let bufPtr = UnsafeBufferPointer(start: ptr, count: count)
+                    let rms = computeRmsNormalized(bufPtr)
+                    self.lock.lock()
+                    self.buffer.append(contentsOf: bufPtr)
+                    self.latestRms = rms
+                    if rms > self.peakRmsSinceCheck {
+                        self.peakRmsSinceCheck = rms
+                    }
+                    self.lock.unlock()
                 }
-                self.lock.unlock()
             }
         }
         tapInstalled = true
@@ -2587,7 +2627,7 @@ final class SystemAudioCollector: NSObject, SCStreamOutput {
 
 func recordMicrophoneSamples(durationSecs: Double) -> [Int16] {
     let rec = ContinuousMicRecorder()
-    rec.start()
+    rec.start(bufferSize: 2048)
     guard rec.isRunning else { return [] }
     Thread.sleep(forTimeInterval: durationSecs)
     rec.stop()
@@ -2694,7 +2734,7 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
     sigTermSrc.resume()
 
     let micRec = ContinuousMicRecorder()
-    micRec.start()
+    micRec.start(bufferSize: 2048)
 
     var sysCollector: AnyObject? = nil
     var sysStream: AnyObject? = nil
@@ -4307,6 +4347,10 @@ final class ModifierTriggerSlot {
         let dirty = isDown || awaitingFullRelease || contaminated || consumedKeyDown || lastCleanTapReleaseAt > 0
         return dirty && lastStateChangeAt > 0 && (now - lastStateChangeAt) >= minStaleSecs
     }
+
+    var hasAnyDirtyOrActiveState: Bool {
+        holdActive || isDown || awaitingFullRelease || contaminated || consumedKeyDown || lastCleanTapReleaseAt > 0
+    }
 }
 
 final class ModifierHotkeyWatcher {
@@ -4319,6 +4363,10 @@ final class ModifierHotkeyWatcher {
 
     init(slots: [ModifierTriggerSlot]) {
         self.slots = slots
+    }
+
+    var hasAnyDirtyOrActiveSlot: Bool {
+        trackedFnDown || slots.contains(where: { $0.hasAnyDirtyOrActiveState })
     }
 
     func setDictationActive(_ active: Bool) {
@@ -4501,7 +4549,7 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
         CGEventFlags.maskSecondaryFn.rawValue
 
     let watchdogTimer = DispatchSource.makeTimerSource(queue: .main)
-    watchdogTimer.schedule(deadline: .now() + 4.0, repeating: 4.0)
+    watchdogTimer.schedule(deadline: .now() + 4.0, repeating: 4.0, leeway: .milliseconds(1500))
     watchdogTimer.setEventHandler {
         if let tap = watcher.eventTap {
             if !CGEvent.tapIsEnabled(tap: tap) {
@@ -4513,9 +4561,11 @@ func handleWatchHotkey(hoverSpec: String, voiceSpec: String, voiceContextSpec: S
             JSONOut.emit(["event": "upgrade_needed"])
             exit(0)
         }
-        let sessionFlags = CGEventSource.flagsState(.combinedSessionState).rawValue
-        if (sessionFlags & allRelevantModMask) == 0 {
-            watcher.resetStuckStatesIfIdle(minStaleSecs: 3.0)
+        if watcher.hasAnyDirtyOrActiveSlot {
+            let sessionFlags = CGEventSource.flagsState(.combinedSessionState).rawValue
+            if (sessionFlags & allRelevantModMask) == 0 {
+                watcher.resetStuckStatesIfIdle(minStaleSecs: 3.0)
+            }
         }
     }
     watchdogTimer.resume()
@@ -5766,12 +5816,15 @@ case "capture-window-ocr":
         .split(separator: ",")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { $0.count >= 2 }
+    let rawLastDhash = argValue("--last-dhash", defaultVal: "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let lastDhash: UInt64? = rawLastDhash.isEmpty ? nil : UInt64(rawLastDhash, radix: 16)
     handleCaptureWindowOCR(
         includeImage: includeImg,
         meetingMode: meetingMode,
         preferredApp: prefApp.isEmpty ? nil : prefApp,
         allowFallback: allowFallback,
-        customWords: customWords
+        customWords: customWords,
+        lastDhash: lastDhash
     )
 case "clipboard":
     handleClipboard()

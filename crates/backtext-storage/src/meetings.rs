@@ -1112,6 +1112,53 @@ impl StorageEngine {
         Ok(meetings)
     }
 
+    /// Lightweight indexed query returning ONLY `Scheduled` meetings (uses `idx_meetings_status`)
+    /// without decrypting/loading historical completed transcripts, markdown, or participants.
+    pub fn list_scheduled_meetings(&self) -> Result<Vec<Meeting>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, calendar_event_id, detected_app, project_tag,
+                    started_at, ended_at, template_id, calendar_description,
+                    (SELECT COUNT(*) FROM transcript_segments ts WHERE ts.meeting_id = meetings.id)
+             FROM meetings
+             WHERE status = 'scheduled'
+             ORDER BY started_at DESC",
+        )?;
+        let meetings = stmt
+            .query_map([], |row| {
+                let started_at = parse_dt(&row.get::<_, String>(5)?);
+                let ended_str: Option<String> = row.get(6)?;
+                let ended_at = ended_str.map(|s| parse_dt(&s));
+                let title: String = row.get(1)?;
+                let series_key = compute_series_key(&title);
+                Ok(Meeting {
+                    id: row.get(0)?,
+                    title,
+                    calendar_event_id: row.get(2)?,
+                    detected_app: row.get(3)?,
+                    project_tag: row.get(4)?,
+                    started_at,
+                    ended_at,
+                    status: MeetingStatus::Scheduled,
+                    template_id: row.get(7)?,
+                    prep_brief: None,
+                    calendar_description: row.get(8)?,
+                    raw_user_notes: String::new(),
+                    executive_summary: String::new(),
+                    enhanced_markdown: String::new(),
+                    action_items: Vec::new(),
+                    participants: Vec::new(),
+                    transcript_count: row.get::<_, i64>(9)? as usize,
+                    screenshare_count: 0,
+                    folder_ids: Vec::new(),
+                    series_key,
+                    duration_ms: compute_meeting_duration_ms(started_at, ended_at, None),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(meetings)
+    }
+
     pub fn get_meeting_by_id(&self, meeting_id: &str) -> Result<Option<Meeting>> {
         let conn = self.conn.lock();
         let mut meeting = match conn
@@ -1945,5 +1992,59 @@ impl StorageEngine {
             }
         }
         self.list_meeting_folders()
+    }
+}
+
+#[cfg(test)]
+mod scheduled_meetings_tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn sample_meeting(id: &str, status: MeetingStatus) -> Meeting {
+        Meeting {
+            id: id.to_string(),
+            title: format!("Meeting {id}"),
+            calendar_event_id: None,
+            detected_app: "Zoom".into(),
+            project_tag: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            status,
+            template_id: "general".into(),
+            prep_brief: None,
+            calendar_description: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![],
+            transcript_count: 0,
+            screenshare_count: 0,
+            duration_ms: None,
+            folder_ids: vec![],
+            series_key: None,
+        }
+    }
+
+    #[test]
+    fn list_scheduled_meetings_returns_only_scheduled_status() {
+        let storage = StorageEngine::open_in_memory().unwrap();
+        storage
+            .save_meeting(&sample_meeting("mtg_sched_1", MeetingStatus::Scheduled))
+            .unwrap();
+        storage
+            .save_meeting(&sample_meeting("mtg_live_1", MeetingStatus::Live))
+            .unwrap();
+        storage
+            .save_meeting(&sample_meeting("mtg_done_1", MeetingStatus::Completed))
+            .unwrap();
+
+        let scheduled = storage.list_scheduled_meetings().unwrap();
+        assert!(scheduled
+            .iter()
+            .all(|m| m.status == MeetingStatus::Scheduled));
+        assert!(scheduled.iter().any(|m| m.id == "mtg_sched_1"));
+        assert!(!scheduled.iter().any(|m| m.id == "mtg_live_1"));
+        assert!(!scheduled.iter().any(|m| m.id == "mtg_done_1"));
     }
 }

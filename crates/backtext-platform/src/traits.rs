@@ -266,6 +266,14 @@ pub struct MeetingMuteSnapshot {
 #[async_trait]
 pub trait PlatformSensors: Send + Sync {
     async fn check_permissions(&self) -> PermissionStatus;
+    /// Forces a fresh check of all OS permissions (bypassing background caches for user-initiated refreshes).
+    async fn check_permissions_fresh(&self) -> PermissionStatus {
+        self.check_permissions().await
+    }
+    /// Returns `true` when the OS is currently in Low Power / Energy Saver mode.
+    fn is_low_power_mode(&self) -> bool {
+        false
+    }
     async fn request_permission(&self, kind: &str) -> anyhow::Result<PermissionStatus>;
     async fn open_permission_settings(&self, kind: &str) -> anyhow::Result<()>;
     async fn observe_active_window(&self) -> anyhow::Result<ActiveWindowObservation>;
@@ -280,6 +288,18 @@ pub trait PlatformSensors: Send + Sync {
         _allow_fallback: bool,
     ) -> anyhow::Result<WindowScreenshotOcr> {
         self.capture_window_screenshot_ocr(include_image).await
+    }
+    /// Captures a meeting screen-share frame, optionally passing `last_dhash` so the native sensor
+    /// can skip expensive Vision OCR & JPEG encoding when the frame is visually unchanged.
+    async fn capture_meeting_screenshot_ocr_with_dhash(
+        &self,
+        include_image: bool,
+        preferred_app: Option<&str>,
+        allow_fallback: bool,
+        _last_dhash: Option<u64>,
+    ) -> anyhow::Result<WindowScreenshotOcr> {
+        self.capture_meeting_screenshot_ocr(include_image, preferred_app, allow_fallback)
+            .await
     }
     fn set_ocr_custom_words(&self, _words: Vec<String>) {}
     async fn observe_audio_environment(&self) -> anyhow::Result<AudioEnvironmentSignal>;

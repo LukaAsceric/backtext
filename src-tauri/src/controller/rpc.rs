@@ -21,7 +21,7 @@ impl AppController {
             "get_bootstrap" => Ok(serde_json::to_value(self.bootstrap().await?)?),
             "get_daemon_telemetry" => Ok(serde_json::to_value(self.get_telemetry())?),
             "check_permissions" => Ok(serde_json::to_value(
-                self.sensors.check_permissions().await,
+                self.sensors.check_permissions_fresh().await,
             )?),
             "request_permission" => {
                 let kind = args

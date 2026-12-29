@@ -20,6 +20,7 @@ struct CrispasrServerProc {
     model_path: PathBuf,
     language: String,
     ready: bool,
+    last_used_at: std::time::Instant,
     child: Child,
 }
 
@@ -906,6 +907,27 @@ pub async fn stop_crispasr_server() {
     }
 }
 
+/// Shuts down the persistent local `crispasr` Metal server if it has been idle for at least
+/// `max_idle`, freeing Unified Memory / VRAM and letting the Apple Silicon GPU sleep deeply.
+/// Returns `true` if a running server process was stopped.
+pub async fn stop_crispasr_server_if_idle(max_idle: std::time::Duration) -> bool {
+    let mut guard = crispasr_server_lock().lock().await;
+    let should_stop = match guard.as_mut() {
+        Some(proc) => {
+            let alive = matches!(proc.child.try_wait(), Ok(None));
+            !alive || (proc.ready && proc.last_used_at.elapsed() >= max_idle)
+        }
+        None => false,
+    };
+    if should_stop {
+        if let Some(mut proc) = guard.take() {
+            let _ = proc.child.kill().await;
+            return true;
+        }
+    }
+    false
+}
+
 /// Ensures `crispasr --server --backend <backend>` stays warm in Apple Metal across live chunks.
 async fn ensure_crispasr_server_running(
     http: &reqwest::Client,
@@ -928,6 +950,7 @@ async fn ensure_crispasr_server_running(
             && proc.model_path == model_path
             && proc.language == server_lang
         {
+            proc.last_used_at = std::time::Instant::now();
             if proc.ready {
                 return Ok(transcribe_url);
             }
@@ -975,6 +998,7 @@ async fn ensure_crispasr_server_running(
             model_path: model_path.to_path_buf(),
             language: server_lang.to_string(),
             ready: false,
+            last_used_at: std::time::Instant::now(),
             child,
         });
     }
@@ -1005,6 +1029,7 @@ async fn ensure_crispasr_server_running(
             if resp.status().is_success() {
                 if let Some(ref mut proc) = *guard {
                     proc.ready = true;
+                    proc.last_used_at = std::time::Instant::now();
                 }
                 return Ok(transcribe_url);
             }
@@ -2601,5 +2626,11 @@ mod tests {
         assert!(verify_downloaded_model_file(&html_path, WHISPER_GGML_MAGICS).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_crispasr_server_if_idle_is_noop_when_no_server_running() {
+        stop_crispasr_server().await;
+        assert!(!stop_crispasr_server_if_idle(std::time::Duration::from_secs(0)).await);
     }
 }

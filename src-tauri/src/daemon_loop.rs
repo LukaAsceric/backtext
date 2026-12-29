@@ -11,13 +11,14 @@ use chrono::Utc;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct AmbientTickState {
     pub last_focus_key: String,
     pub focus_dwell_ms: u64,
     pub accepted_since_compact: u32,
+    pub consecutive_ocr_duplicates: u32,
     pub last_clip_hash: Option<String>,
     pub last_clip_diag_key: Option<u64>,
     pub last_clip_change_count: Option<i64>,
@@ -25,6 +26,29 @@ pub(crate) struct AmbientTickState {
     pub pending_task_snapshots: Vec<ContextSnapshot>,
     pub last_task_batch_at: Option<chrono::DateTime<Utc>>,
     pub last_task_checked_snapshot_id: Option<String>,
+}
+
+/// Computes the adaptive background daemon poll interval in seconds based on live activity and
+/// macOS power state, minimizing idle wakeups while preserving responsive meeting and context
+/// capture.
+pub fn compute_daemon_sleep_secs(
+    is_recording_meeting: bool,
+    is_paused: bool,
+    screen_locked: bool,
+    idle_seconds: u64,
+    low_power_mode: bool,
+) -> u64 {
+    if is_recording_meeting {
+        4
+    } else if is_paused || screen_locked {
+        15
+    } else if idle_seconds > 60 {
+        12
+    } else if low_power_mode {
+        8
+    } else {
+        4
+    }
 }
 
 const APPLESCRIPT_BROWSER_BUNDLES: &[&str] = &[
@@ -261,6 +285,7 @@ pub(crate) async fn process_ambient_window_tick(
     } else {
         state.last_focus_key = focus_key;
         state.focus_dwell_ms = 4_000;
+        state.consecutive_ocr_duplicates = 0;
     }
 
     let rules = controller.storage.list_privacy_rules().unwrap_or_default();
@@ -320,7 +345,7 @@ pub(crate) async fn process_ambient_window_tick(
     let mut extraction_method = obs.extraction_method;
     let mut dhash_u64 = obs.dhash_u64;
 
-    let (should_run_ocr, reason_code) = decide_vision_ocr(
+    let (mut should_run_ocr, reason_code) = decide_vision_ocr(
         is_recording_meeting,
         perms.screen_capture_granted,
         &obs.app_bundle_id,
@@ -329,6 +354,19 @@ pub(crate) async fn process_ambient_window_tick(
         state.focus_dwell_ms,
     );
     let mut ocr_reason = reason_code.to_string();
+    // Skip periodic Vision OCR refreshes while the user is idle (>= 12s without input),
+    // and back off static screens from 16s/24s to 48s after a duplicate OCR refresh.
+    if should_run_ocr && state.focus_dwell_ms > 4_000 {
+        if perms.idle_seconds >= 12 {
+            should_run_ocr = false;
+            ocr_reason = "skipped_user_idle".to_string();
+        } else if state.consecutive_ocr_duplicates >= 1
+            && !state.focus_dwell_ms.is_multiple_of(48_000)
+        {
+            should_run_ocr = false;
+            ocr_reason = "waiting_backed_off_48s_interval".to_string();
+        }
+    }
 
     let mut ocr_triggered = false;
     if should_run_ocr {
@@ -405,6 +443,7 @@ pub(crate) async fn process_ambient_window_tick(
     match decision {
         FilterDecision::Accepted { snapshot } => {
             state.active_window_privacy_blocked = None;
+            state.consecutive_ocr_duplicates = 0;
             if controller
                 .storage
                 .insert_context_snapshot(&snapshot)
@@ -422,7 +461,8 @@ pub(crate) async fn process_ambient_window_tick(
                         app_name: snapshot.app_name.clone(),
                         window_title: snapshot.window_title.clone(),
                     });
-                if let Ok(ai_cfg) = controller.storage.get_ai_settings() {
+                let ai_cfg_opt = controller.storage.get_ai_settings().ok();
+                if let Some(ai_cfg) = ai_cfg_opt.as_ref() {
                     if ai_cfg.context_tasks_enabled {
                         let task_input = backtext_context::TaskSourceInput {
                             id: snapshot.id.clone(),
@@ -485,12 +525,12 @@ pub(crate) async fn process_ambient_window_tick(
                 });
 
                 // Upgrade vector embedding asynchronously if Ollama/OpenAI neural embeddings are enabled
-                if let Ok(ai_cfg) = controller.storage.get_ai_settings() {
+                if let Some(ai_cfg) = ai_cfg_opt.as_ref() {
                     if ai_cfg.embedding_provider != "local_hybrid" {
                         let emb = backtext_ai::compute_embedding_256(
                             controller.ai.http_client(),
                             &format!("{} {}", snapshot.window_title, snapshot.extracted_text),
-                            &ai_cfg,
+                            ai_cfg,
                             controller.storage.secrets(),
                         )
                         .await;
@@ -526,6 +566,10 @@ pub(crate) async fn process_ambient_window_tick(
             added_dwell_ms,
         } => {
             state.active_window_privacy_blocked = None;
+            if ocr_triggered {
+                state.consecutive_ocr_duplicates =
+                    state.consecutive_ocr_duplicates.saturating_add(1);
+            }
             let clamped = added_dwell_ms.min(4_000);
             let _ = controller
                 .storage
@@ -857,6 +901,40 @@ pub(crate) fn merge_scheduled_meetings_into_calendar_events(
     }
 }
 
+struct TelemetryPublishState {
+    meeting_detector_phase: String,
+    snapshots_accepted: u64,
+    snapshots_filtered: u64,
+    last_window_app: Option<String>,
+    last_window_title: Option<String>,
+    poll_interval_secs: u64,
+    published_at: Instant,
+}
+
+impl TelemetryPublishState {
+    fn from_telemetry(t: &DaemonTelemetry, now: Instant) -> Self {
+        Self {
+            meeting_detector_phase: t.meeting_detector_phase.clone(),
+            snapshots_accepted: t.snapshots_accepted,
+            snapshots_filtered: t.snapshots_filtered,
+            last_window_app: t.last_window_app.clone(),
+            last_window_title: t.last_window_title.clone(),
+            poll_interval_secs: t.poll_interval_secs,
+            published_at: now,
+        }
+    }
+
+    fn should_publish(&self, t: &DaemonTelemetry, now: Instant) -> bool {
+        self.meeting_detector_phase != t.meeting_detector_phase
+            || self.snapshots_accepted != t.snapshots_accepted
+            || self.snapshots_filtered != t.snapshots_filtered
+            || self.last_window_app != t.last_window_app
+            || self.last_window_title != t.last_window_title
+            || self.poll_interval_secs != t.poll_interval_secs
+            || now.duration_since(self.published_at) >= Duration::from_secs(32)
+    }
+}
+
 /// Spawns the autonomous background context capture, meeting auto-detection,
 /// and periodic calendar synchronization loop.
 pub fn spawn_background_daemon(controller: AppController) {
@@ -865,8 +943,26 @@ pub fn spawn_background_daemon(controller: AppController) {
         let mut ambient_state = AmbientTickState::default();
         let mut notified_meeting_ids: HashSet<String> = HashSet::new();
         let mut last_notified_update_version: Option<String> = None;
-        let mut last_cloud_sync_check: Option<std::time::Instant> = None;
+        let mut last_cloud_sync_check: Option<Instant> = None;
         let mut tick_count: u64 = 0;
+
+        let start_instant = Instant::now();
+        let mut last_calendar_sync: Option<Instant> = None;
+        let mut last_prune_meetings: Option<Instant> = None;
+        let mut did_initial_update_check = false;
+        let mut last_update_check: Option<Instant> = None;
+        let mut last_retention_purge: Option<Instant> = None;
+        let mut last_task_purge: Option<Instant> = None;
+        let mut last_pre_meeting_check: Option<Instant> = None;
+        let mut last_task_notify_check: Option<Instant> = None;
+        let mut last_crispasr_idle_check: Option<Instant> = None;
+        let mut last_audio_env_poll: Option<Instant> = None;
+        let mut last_screenshare_probe: Option<Instant> = None;
+        let mut last_screenshare_meeting_id: Option<String> = None;
+        let mut consecutive_no_screenshare: u32 = 0;
+        let mut cached_calendar_events: Option<(Instant, Vec<CalendarMeetingEvent>)> = None;
+        let mut last_telemetry_publish: Option<TelemetryPublishState> = None;
+        let mut next_sleep_secs: u64 = 4;
 
         controller.update_telemetry(|t| {
             t.loop_running = true;
@@ -880,16 +976,21 @@ pub fn spawn_background_daemon(controller: AppController) {
             warmup_sensors.warmup_dictation().await;
         });
 
-        let mut interval = tokio::time::interval(Duration::from_secs(4));
-        // Skip burst catch-up ticks if laptop wakes from sleep
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
         loop {
-            interval.tick().await;
+            if tick_count > 0 {
+                tokio::time::sleep(Duration::from_secs(next_sleep_secs)).await;
+            }
             tick_count += 1;
+            let tick_started = Instant::now();
 
             // Periodic calendar sync (on startup tick 2 and every ~5 minutes)
-            if tick_count == 2 || tick_count.is_multiple_of(75) {
+            let calendar_sync_due = tick_count == 2
+                || last_calendar_sync
+                    .map(|t| tick_started.duration_since(t) >= Duration::from_secs(300))
+                    .unwrap_or(false);
+            if calendar_sync_due {
+                last_calendar_sync = Some(tick_started);
+                cached_calendar_events = None;
                 if let Ok(imported) = controller.sync_calendars().await {
                     if imported > 0 {
                         controller.events.publish(BacktextEvent::CalendarSynced {
@@ -900,7 +1001,12 @@ pub fn spawn_background_daemon(controller: AppController) {
             }
 
             // Automatically delete expired unrecorded calendar meetings (~15 min grace after end)
-            if tick_count == 3 || tick_count.is_multiple_of(15) {
+            let prune_due = tick_count == 3
+                || last_prune_meetings
+                    .map(|t| tick_started.duration_since(t) >= Duration::from_secs(60))
+                    .unwrap_or(false);
+            if prune_due {
+                last_prune_meetings = Some(tick_started);
                 if let Ok(pruned) = controller
                     .storage
                     .prune_expired_unrecorded_calendar_meetings(15)
@@ -913,8 +1019,15 @@ pub fn spawn_background_daemon(controller: AppController) {
                 }
             }
 
-            // Opt-in background update notification (once ~32s after launch, then every ~6 hours)
-            if tick_count == 8 || tick_count.is_multiple_of(5_400) {
+            // Opt-in background update notification (once ~30s after launch, then every ~6 hours)
+            let update_due = (!did_initial_update_check
+                && tick_started.duration_since(start_instant) >= Duration::from_secs(30))
+                || last_update_check
+                    .map(|t| tick_started.duration_since(t) >= Duration::from_secs(21_600))
+                    .unwrap_or(false);
+            if update_due {
+                did_initial_update_check = true;
+                last_update_check = Some(tick_started);
                 let wants_notify = controller
                     .storage
                     .get_ai_settings()
@@ -942,7 +1055,12 @@ pub fn spawn_background_daemon(controller: AppController) {
             }
 
             // Enforce configured retention_days policy (startup tick 5, then every ~6 hours)
-            if tick_count == 5 || tick_count.is_multiple_of(5_400) {
+            let retention_due = tick_count == 5
+                || last_retention_purge
+                    .map(|t| tick_started.duration_since(t) >= Duration::from_secs(21_600))
+                    .unwrap_or(false);
+            if retention_due {
+                last_retention_purge = Some(tick_started);
                 if let Ok(profile) = controller.storage.get_user_profile() {
                     if let Err(err) = controller
                         .storage
@@ -957,7 +1075,7 @@ pub fn spawn_background_daemon(controller: AppController) {
             if tick_count >= 4 {
                 if let Ok(sync_cfg) = controller.storage.get_cloud_sync_settings() {
                     if sync_cfg.enabled {
-                        let now_inst = std::time::Instant::now();
+                        let now_inst = Instant::now();
                         let due = last_cloud_sync_check
                             .map(|prev| {
                                 now_inst.duration_since(prev)
@@ -979,14 +1097,15 @@ pub fn spawn_background_daemon(controller: AppController) {
                 }
             }
 
-            // Pre-meeting 5-minute notification check
-            if tick_count.is_multiple_of(15) {
-                if let Ok(meetings) = controller.storage.list_meetings() {
+            // Pre-meeting 5-minute notification check (every ~60s using indexed scheduled query)
+            let pre_meeting_due = tick_count >= 2
+                && last_pre_meeting_check
+                    .map(|t| tick_started.duration_since(t) >= Duration::from_secs(60))
+                    .unwrap_or(true);
+            if pre_meeting_due {
+                last_pre_meeting_check = Some(tick_started);
+                if let Ok(scheduled) = controller.storage.list_scheduled_meetings() {
                     let now = Utc::now();
-                    let scheduled: Vec<_> = meetings
-                        .into_iter()
-                        .filter(|m| m.status == MeetingStatus::Scheduled)
-                        .collect();
                     if notified_meeting_ids.len() > 256 {
                         let active_ids: HashSet<String> =
                             scheduled.iter().map(|m| m.id.clone()).collect();
@@ -1012,17 +1131,38 @@ pub fn spawn_background_daemon(controller: AppController) {
 
             let status = controller.current_capture_status();
             let perms = controller.sensors.check_permissions().await;
+            let low_power_mode = controller.sensors.is_low_power_mode();
+            let is_recording_meeting = matches!(status, CaptureStatus::RecordingMeeting { .. });
+
+            // Reap idle local crispasr Metal server after 3 minutes of inactivity to free GPU/RAM
+            let crispasr_check_due = last_crispasr_idle_check
+                .map(|t| tick_started.duration_since(t) >= Duration::from_secs(30))
+                .unwrap_or(true);
+            if crispasr_check_due {
+                last_crispasr_idle_check = Some(tick_started);
+                if !is_recording_meeting && !controller.is_dictation_active_or_starting() {
+                    let _ =
+                        backtext_ai::stop_crispasr_server_if_idle(Duration::from_secs(180)).await;
+                }
+            }
 
             // Respect explicit Pause mode globally
             if matches!(status, CaptureStatus::Paused { .. }) {
+                next_sleep_secs = compute_daemon_sleep_secs(
+                    false,
+                    true,
+                    perms.screen_locked,
+                    perms.idle_seconds,
+                    low_power_mode,
+                );
                 controller.update_telemetry(|t| {
                     t.ticks_processed = tick_count;
                     t.last_tick_at = Some(Utc::now());
+                    t.poll_interval_secs = next_sleep_secs;
                 });
                 continue;
             }
 
-            let is_recording_meeting = matches!(status, CaptureStatus::RecordingMeeting { .. });
             // Ambient desktop/clipboard capture pauses when locked or idle > 120s,
             // but Meeting-End Detection & Screen-Share Capture MUST keep running while a user
             // passively watches a presentation or walks away after hanging up!
@@ -1047,21 +1187,43 @@ pub fn spawn_background_daemon(controller: AppController) {
                 detector.mark_manually_stopped(Utc::now(), 90);
             }
 
-            // During active meetings, poll audio-env & screen-share every 8s (2 ticks)
-            // so meeting-end transitions and Teams screen-share slides respond promptly.
-            let should_poll_audio_env = !is_recording_meeting || tick_count.is_multiple_of(2);
+            // During active meetings, poll audio-env every ~8s so meeting-end transitions
+            // and screen-share slides respond promptly without excessive sensor spawns.
+            let should_poll_audio_env = !is_recording_meeting
+                || last_audio_env_poll
+                    .map(|t| tick_started.duration_since(t) >= Duration::from_millis(7_500))
+                    .unwrap_or(true);
             if should_poll_audio_env {
+                last_audio_env_poll = Some(tick_started);
                 if let Ok(audio_sig) = controller.sensors.observe_audio_environment().await {
                     let profile = controller.storage.get_user_profile().unwrap_or_default();
-                    let cal_events = if is_recording_meeting {
+                    let needs_calendar_context = !is_recording_meeting
+                        && (audio_sig.microphone_in_use
+                            || audio_sig.detected_meeting_app.is_some()
+                            || audio_sig.has_call_controls_ui
+                            || !matches!(detector.phase, DetectorPhase::Idle));
+                    let cal_events = if !needs_calendar_context {
                         Vec::new()
                     } else {
-                        let mut events = controller
-                            .sensors
-                            .upcoming_calendar_events()
-                            .await
-                            .unwrap_or_default();
-                        if let Ok(scheduled_meetings) = controller.storage.list_meetings() {
+                        let now_cal = Instant::now();
+                        let mut events = match &cached_calendar_events {
+                            Some((ts, evs))
+                                if now_cal.duration_since(*ts) < Duration::from_secs(60) =>
+                            {
+                                evs.clone()
+                            }
+                            _ => {
+                                let evs = controller
+                                    .sensors
+                                    .upcoming_calendar_events()
+                                    .await
+                                    .unwrap_or_default();
+                                cached_calendar_events = Some((now_cal, evs.clone()));
+                                evs
+                            }
+                        };
+                        if let Ok(scheduled_meetings) = controller.storage.list_scheduled_meetings()
+                        {
                             merge_scheduled_meetings_into_calendar_events(
                                 &mut events,
                                 scheduled_meetings,
@@ -1083,25 +1245,55 @@ pub fn spawn_background_daemon(controller: AppController) {
                         ) {
                             detector.mark_active(meeting_id.clone(), started_at);
                         }
+                        if last_screenshare_meeting_id.as_deref() != Some(meeting_id.as_str()) {
+                            last_screenshare_meeting_id = Some(meeting_id.clone());
+                            last_screenshare_probe = None;
+                            consecutive_no_screenshare = 0;
+                        }
                         // Capture deduplicated Screen-Captures during active macOS meetings every ~8s
-                        // (even while user watches passively without moving mouse, as long as screen isn't locked).
+                        // (backing off to ~16s when no active screen share or static slide is detected).
                         if cfg!(target_os = "macos")
                             && perms.screen_capture_granted
                             && !perms.screen_locked
                         {
-                            let _ = controller
-                                .capture_live_screenshare_if_changed(
-                                    meeting_id,
-                                    audio_sig.detected_meeting_app.as_deref(),
-                                    false,
-                                )
-                                .await;
+                            let probe_interval = if consecutive_no_screenshare >= 2 {
+                                Duration::from_millis(15_500)
+                            } else {
+                                Duration::from_millis(7_500)
+                            };
+                            let probe_due = last_screenshare_probe
+                                .map(|t| tick_started.duration_since(t) >= probe_interval)
+                                .unwrap_or(true);
+                            if probe_due {
+                                last_screenshare_probe = Some(tick_started);
+                                match controller
+                                    .capture_live_screenshare_if_changed(
+                                        meeting_id,
+                                        audio_sig.detected_meeting_app.as_deref(),
+                                        false,
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        consecutive_no_screenshare = 0;
+                                    }
+                                    Ok(false) | Err(_) => {
+                                        consecutive_no_screenshare =
+                                            consecutive_no_screenshare.saturating_add(1);
+                                    }
+                                }
+                            }
                         }
-                    } else if matches!(
-                        detector.phase,
-                        DetectorPhase::Active { .. } | DetectorPhase::GraceCooldown { .. }
-                    ) {
-                        detector.mark_idle();
+                    } else {
+                        last_screenshare_meeting_id = None;
+                        last_screenshare_probe = None;
+                        consecutive_no_screenshare = 0;
+                        if matches!(
+                            detector.phase,
+                            DetectorPhase::Active { .. } | DetectorPhase::GraceCooldown { .. }
+                        ) {
+                            detector.mark_idle();
+                        }
                     }
 
                     // Never auto-start a brand-new recording while screen is locked,
@@ -1179,15 +1371,21 @@ pub fn spawn_background_daemon(controller: AppController) {
                 }
             }
 
-            if tick_count == 10 || tick_count.is_multiple_of(5_400) {
+            let task_purge_due = tick_count == 10
+                || last_task_purge
+                    .map(|t| tick_started.duration_since(t) >= Duration::from_secs(21_600))
+                    .unwrap_or(false);
+            if task_purge_due {
+                last_task_purge = Some(tick_started);
                 let _ = controller.storage.purge_expired_context_tasks();
             }
 
-            if !matches!(
-                controller.current_capture_status(),
-                CaptureStatus::RecordingMeeting { .. } | CaptureStatus::Paused { .. }
-            ) && !controller.is_dictation_active_or_starting()
-            {
+            let current_status_after = controller.current_capture_status();
+            let recording_after =
+                matches!(current_status_after, CaptureStatus::RecordingMeeting { .. });
+            let paused_after = matches!(current_status_after, CaptureStatus::Paused { .. });
+
+            if !recording_after && !paused_after && !controller.is_dictation_active_or_starting() {
                 let should_process_batch = !ambient_state.pending_task_snapshots.is_empty()
                     && (ambient_state.pending_task_snapshots.len() >= 3
                         || ambient_state
@@ -1219,8 +1417,14 @@ pub fn spawn_background_daemon(controller: AppController) {
                         tracing::debug!("Background context task batch failed: {err}");
                     }
                     controller.maybe_dispatch_context_task_notifications(false);
-                } else if tick_count.is_multiple_of(15) {
-                    controller.maybe_dispatch_context_task_notifications(false);
+                } else {
+                    let notify_due = last_task_notify_check
+                        .map(|t| tick_started.duration_since(t) >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if notify_due {
+                        last_task_notify_check = Some(tick_started);
+                        controller.maybe_dispatch_context_task_notifications(false);
+                    }
                 }
             }
 
@@ -1232,12 +1436,31 @@ pub fn spawn_background_daemon(controller: AppController) {
             }
             .to_string();
 
+            let high_cadence =
+                recording_after || matches!(detector.phase, DetectorPhase::Candidate { .. });
+            next_sleep_secs = compute_daemon_sleep_secs(
+                high_cadence,
+                paused_after,
+                perms.screen_locked,
+                perms.idle_seconds,
+                low_power_mode,
+            );
+
             let updated_tel = controller.update_telemetry(|t| {
                 t.ticks_processed = tick_count;
                 t.last_tick_at = Some(Utc::now());
                 t.meeting_detector_phase = phase_label;
+                t.poll_interval_secs = next_sleep_secs;
             });
-            if tick_count == 1 || tick_count.is_multiple_of(2) {
+
+            let now_pub = Instant::now();
+            let should_publish_tel = last_telemetry_publish
+                .as_ref()
+                .map(|prev| prev.should_publish(&updated_tel, now_pub))
+                .unwrap_or(true);
+            if should_publish_tel {
+                last_telemetry_publish =
+                    Some(TelemetryPublishState::from_telemetry(&updated_tel, now_pub));
                 controller
                     .events
                     .publish(BacktextEvent::DaemonTelemetryUpdated(updated_tel));
@@ -1307,5 +1530,79 @@ mod tests {
             ),
             (false, "skipped_ax_sufficient_gte_120")
         );
+    }
+
+    #[test]
+    fn adaptive_daemon_sleep_cadence_scales_with_activity_and_power_state() {
+        // Active desktop stays responsive at 4s
+        assert_eq!(compute_daemon_sleep_secs(false, false, false, 0, false), 4);
+        assert_eq!(compute_daemon_sleep_secs(false, false, false, 60, false), 4);
+
+        // macOS Low Power Mode halves active desktop polling frequency
+        assert_eq!(compute_daemon_sleep_secs(false, false, false, 10, true), 8);
+
+        // Idle desktop (> 60s) backs off to 12s regardless of Low Power Mode
+        assert_eq!(
+            compute_daemon_sleep_secs(false, false, false, 61, false),
+            12
+        );
+        assert_eq!(
+            compute_daemon_sleep_secs(false, false, false, 180, true),
+            12
+        );
+
+        // Paused or screen-locked drops to 15s
+        assert_eq!(compute_daemon_sleep_secs(false, true, false, 0, false), 15);
+        assert_eq!(compute_daemon_sleep_secs(false, false, true, 0, false), 15);
+
+        // Active meeting recording (or candidate) always maintains 4s responsiveness
+        assert_eq!(compute_daemon_sleep_secs(true, false, false, 300, true), 4);
+        assert_eq!(compute_daemon_sleep_secs(true, false, true, 300, true), 4);
+    }
+
+    #[test]
+    fn telemetry_publish_state_throttles_unchanged_ticks() {
+        let base_time = Instant::now();
+        let mut tel = DaemonTelemetry {
+            loop_running: true,
+            poll_interval_secs: 4,
+            ticks_processed: 1,
+            snapshots_accepted: 5,
+            snapshots_filtered: 2,
+            last_window_app: Some("Safari".into()),
+            last_window_title: Some("Docs".into()),
+            last_tick_at: None,
+            meeting_detector_phase: "idle".into(),
+            db_encrypted: true,
+            keychain_backend: "file".into(),
+            autostart_enabled: false,
+            global_shortcut: String::new(),
+            voice_typing_shortcut: String::new(),
+            voice_typing_context_shortcut: String::new(),
+            voice_typing_trigger_mode: "toggle".into(),
+            demo_data_present: false,
+            whisper_cli_detected: false,
+            whisper_server_detected: false,
+            crispasr_detected: false,
+            speakrs_detected: true,
+            neural_voiceprints_ready: false,
+            neural_voiceprint_backend: String::new(),
+            persistent_signing_ready: false,
+            claude_cli_detected: false,
+            codex_cli_detected: false,
+            antigravity_cli_detected: false,
+            local_granola_cache_detected: false,
+        };
+        let state = TelemetryPublishState::from_telemetry(&tel, base_time);
+
+        // Unchanged tick within 32s is suppressed
+        assert!(!state.should_publish(&tel, base_time + Duration::from_secs(8)));
+
+        // Heartbeat publishes once >= 32s have elapsed
+        assert!(state.should_publish(&tel, base_time + Duration::from_secs(32)));
+
+        // Any meaningful field change publishes immediately
+        tel.poll_interval_secs = 12;
+        assert!(state.should_publish(&tel, base_time + Duration::from_secs(4)));
     }
 }

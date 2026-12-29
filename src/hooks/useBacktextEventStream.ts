@@ -19,15 +19,19 @@ import type {
 import {
   callRpc,
   subscribeBacktextEvents,
+  subscribeMainWindowShown,
   subscribeOpenMeeting,
   subscribeOpenRoute,
 } from '../lib/ipc';
 import type { GuideNavKey } from '../components/SetupGuide';
 import type { SettingsTab } from '../views/SettingsView';
 
+const AMBIENT_REFRESH_DEBOUNCE_MS = 2500;
+
 interface UseBacktextEventStreamOptions {
   isHoverStandalone: boolean;
   refreshBootstrap: (preferredMeetingId?: string) => Promise<void>;
+  refreshAmbientBootstrap?: () => Promise<void>;
   setData: React.Dispatch<React.SetStateAction<BootstrapPayload | null>>;
   setSelectedMeeting: React.Dispatch<React.SetStateAction<MeetingDetail | null>>;
   setStreamingByThread: React.Dispatch<React.SetStateAction<Record<string, string>>>;
@@ -47,6 +51,7 @@ interface UseBacktextEventStreamOptions {
 export function useBacktextEventStream({
   isHoverStandalone,
   refreshBootstrap,
+  refreshAmbientBootstrap,
   setData,
   setSelectedMeeting,
   setStreamingByThread,
@@ -61,10 +66,98 @@ export function useBacktextEventStream({
   onOpenTasksRoute,
 }: UseBacktextEventStreamOptions): void {
   const vtClearTimerRef = useRef<number | null>(null);
+  const ambientRefreshTimerRef = useRef<number | null>(null);
+  const pendingAmbientRefreshRef = useRef<boolean>(false);
 
   // Subscribe to live backend streaming events (Tauri EventBus / HTTP SSE)
   useEffect(() => {
+    const runAmbientRefresh = () => {
+      pendingAmbientRefreshRef.current = false;
+      if (refreshAmbientBootstrap) {
+        void refreshAmbientBootstrap();
+      } else {
+        void refreshBootstrap();
+      }
+    };
+
+    const scheduleAmbientRefresh = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        pendingAmbientRefreshRef.current = true;
+        return;
+      }
+      if (ambientRefreshTimerRef.current !== null) return;
+      ambientRefreshTimerRef.current = window.setTimeout(() => {
+        ambientRefreshTimerRef.current = null;
+        if (typeof document !== 'undefined' && document.hidden) {
+          pendingAmbientRefreshRef.current = true;
+          return;
+        }
+        runAmbientRefresh();
+      }, AMBIENT_REFRESH_DEBOUNCE_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (
+        !isHoverStandalone &&
+        typeof document !== 'undefined' &&
+        !document.hidden &&
+        pendingAmbientRefreshRef.current
+      ) {
+        if (ambientRefreshTimerRef.current !== null) {
+          window.clearTimeout(ambientRefreshTimerRef.current);
+          ambientRefreshTimerRef.current = null;
+        }
+        runAmbientRefresh();
+      }
+    };
+    if (!isHoverStandalone && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    // When main window is restored from menubar tray, Rust suppressed ambient/telemetry events
+    // while hidden, so perform one lightweight catch-up refresh immediately.
+    const unsubMainShown = isHoverStandalone
+      ? () => {}
+      : subscribeMainWindowShown(() => {
+          if (ambientRefreshTimerRef.current !== null) {
+            window.clearTimeout(ambientRefreshTimerRef.current);
+            ambientRefreshTimerRef.current = null;
+          }
+          runAmbientRefresh();
+        });
+
     const unsub = subscribeBacktextEvents((ev) => {
+      // Standalone Hover overlay only needs chat streaming, voice typing, capture status,
+      // and (while visible) latest ambient snapshot refresh — ignore main-window churn.
+      if (isHoverStandalone) {
+        if (ev.event === 'chat_stream_delta') {
+          const payload = ev.payload as {
+            thread_id: string;
+            delta: string;
+            done: boolean;
+          };
+          setStreamingByThread((prev) => {
+            if (payload.done) {
+              const copy = { ...prev };
+              delete copy[payload.thread_id];
+              return copy;
+            }
+            return {
+              ...prev,
+              [payload.thread_id]: (prev[payload.thread_id] ?? '') + payload.delta,
+            };
+          });
+        } else if (ev.event === 'capture_status_changed') {
+          const nextStatus = ev.payload as CaptureStatus;
+          setData((prev) => (prev ? { ...prev, capture_status: nextStatus } : prev));
+        } else if (ev.event === 'context_snapshot_captured') {
+          if (typeof document === 'undefined' || !document.hidden) {
+            scheduleAmbientRefresh();
+          }
+        }
+        return;
+      }
+
       if (ev.event === 'chat_stream_delta') {
         const payload = ev.payload as {
           thread_id: string;
@@ -367,7 +460,7 @@ export function useBacktextEventStream({
         ev.event === 'context_episode_updated' ||
         ev.event === 'context_snapshot_captured'
       ) {
-        void refreshBootstrap();
+        scheduleAmbientRefresh();
       }
     });
     return () => {
@@ -375,9 +468,19 @@ export function useBacktextEventStream({
         window.clearTimeout(vtClearTimerRef.current);
         vtClearTimerRef.current = null;
       }
+      if (ambientRefreshTimerRef.current !== null) {
+        window.clearTimeout(ambientRefreshTimerRef.current);
+        ambientRefreshTimerRef.current = null;
+      }
+      if (!isHoverStandalone && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      unsubMainShown();
       unsub();
     };
   }, [
+    isHoverStandalone,
+    refreshAmbientBootstrap,
     refreshBootstrap,
     setData,
     setGranolaImportProgress,

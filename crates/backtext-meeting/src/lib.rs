@@ -1314,6 +1314,10 @@ impl Default for ScreenShareDeduplicator {
 }
 
 impl ScreenShareDeduplicator {
+    pub fn last_saved_dhash(&self) -> Option<u64> {
+        self.last_saved_dhash
+    }
+
     /// Returns `true` for periodic (e.g. every 8s) meeting screen-share snapshots whenever
     /// the frame is non-blank (`dhash != 0`), differs meaningfully from the last saved snapshot
     /// (`dHash` Hamming distance >= `min_dhash_distance`), and respects `min_interval_ms`.

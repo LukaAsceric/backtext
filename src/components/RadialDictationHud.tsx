@@ -546,71 +546,88 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     });
   }, [pageTemplates]);
 
-  // Keep magnetic compass target synced with active hovered/selected slice
-  useEffect(() => {
-    const targetId = state.active ? hoveredId ?? selectedTemplateId : selectedTemplateId;
-    if (!targetId) {
-      compassTargetRef.current = null;
-      return;
-    }
-    const found = sliceGeometry.find((s) => s.tpl.id === targetId);
-    if (!found) {
-      compassTargetRef.current = null;
-      return;
-    }
-    if (!compassInitializedRef.current) {
-      compassCurrentRef.current = found.centerAngle;
-      compassInitializedRef.current = true;
-    }
-    compassTargetRef.current = found.centerAngle;
-  }, [hoveredId, selectedTemplateId, state.active, sliceGeometry]);
-
-  // Smooth 60fps shortest-path angular spring for the magnetic compass indicator
+  // Keep magnetic compass target synced and animate on demand (0 idle rAF frames when settled or hidden)
   useEffect(() => {
     const pathEl = compassPathRef.current;
     if (!pathEl) return undefined;
 
     const showLoop = state.active || isProcessing;
-    if (!showLoop) {
+    const targetId = state.active ? hoveredId ?? selectedTemplateId : selectedTemplateId;
+    const found =
+      showLoop && targetId ? sliceGeometry.find((s) => s.tpl.id === targetId) : undefined;
+
+    if (!found) {
+      compassTargetRef.current = null;
       pathEl.setAttribute('opacity', '0');
+      return undefined;
+    }
+
+    const count = Math.max(1, pageTemplates.length);
+    const step = (Math.PI * 2) / count;
+    const halfSpan = Math.min(0.46, step * 0.36);
+
+    const drawCompass = (angle: number) => {
+      pathEl.setAttribute(
+        'd',
+        describeArcStroke(
+          RADIAL_CENTER,
+          RADIAL_CENTER,
+          RADIAL_COMPASS_RADIUS,
+          angle - halfSpan,
+          angle + halfSpan,
+        ),
+      );
+      pathEl.setAttribute('opacity', '1');
+    };
+
+    if (!compassInitializedRef.current) {
+      compassCurrentRef.current = found.centerAngle;
+      compassTargetRef.current = found.centerAngle;
+      compassInitializedRef.current = true;
+      drawCompass(found.centerAngle);
+      return undefined;
+    }
+
+    compassTargetRef.current = found.centerAngle;
+    const initialDiff = Math.atan2(
+      Math.sin(found.centerAngle - compassCurrentRef.current),
+      Math.cos(found.centerAngle - compassCurrentRef.current),
+    );
+    if (Math.abs(initialDiff) < 0.001) {
+      compassCurrentRef.current = found.centerAngle;
+      drawCompass(found.centerAngle);
       return undefined;
     }
 
     let rafId = 0;
     let lastTs = performance.now();
-    const count = Math.max(1, pageTemplates.length);
-    const step = (Math.PI * 2) / count;
-    const halfSpan = Math.min(0.46, step * 0.36);
 
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
       const target = compassTargetRef.current;
-      if (target !== null) {
-        const current = compassCurrentRef.current;
-        const diff = Math.atan2(Math.sin(target - current), Math.cos(target - current));
-        const next = current + diff * (1 - Math.exp(-18 * dt));
-        compassCurrentRef.current = next;
-        pathEl.setAttribute(
-          'd',
-          describeArcStroke(
-            RADIAL_CENTER,
-            RADIAL_CENTER,
-            RADIAL_COMPASS_RADIUS,
-            next - halfSpan,
-            next + halfSpan,
-          ),
-        );
-        pathEl.setAttribute('opacity', '1');
-      } else {
+      if (target === null) {
         pathEl.setAttribute('opacity', '0');
+        return;
       }
+      const current = compassCurrentRef.current;
+      const diff = Math.atan2(Math.sin(target - current), Math.cos(target - current));
+      if (Math.abs(diff) < 0.001) {
+        compassCurrentRef.current = target;
+        drawCompass(target);
+        return;
+      }
+      const next = current + diff * (1 - Math.exp(-18 * dt));
+      compassCurrentRef.current = next;
+      drawCompass(next);
       rafId = window.requestAnimationFrame(tick);
     };
 
     rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [state.active, isProcessing, pageTemplates.length]);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [hoveredId, selectedTemplateId, state.active, isProcessing, sliceGeometry, pageTemplates.length]);
 
   const flipToPage = useCallback(
     (nextPageRaw: number) => {
