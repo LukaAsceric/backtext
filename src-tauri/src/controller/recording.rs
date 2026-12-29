@@ -604,42 +604,14 @@ impl AppController {
                 })
             });
 
-        let first_ocr_line = shot
-            .ocr_text
-            .lines()
-            .map(|l| l.trim())
-            .find(|l| l.chars().count() >= 4 && Some(*l) != presenter_banner);
+        let slide_title = pick_screenshare_slide_title(
+            &shot.ocr_text,
+            presenter_banner,
+            shot.window_title.as_deref(),
+        );
 
-        let slide_title = first_ocr_line
-            .or_else(|| {
-                shot.window_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("Geteilter Bildschirm")
-            .chars()
-            .take(72)
-            .collect::<String>();
-
-        let base_label = match (
-            shot.app_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            shot.window_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            (Some(app), Some(win)) => {
-                let short_win: String = win.chars().take(48).collect();
-                format!("{app} — {short_win}")
-            }
-            (Some(app), None) => app.to_string(),
-            (None, Some(win)) => win.chars().take(56).collect(),
-            (None, None) => "Screen-Capture".into(),
-        };
+        let base_label =
+            format_screenshare_source_label(shot.app_name.as_deref(), shot.window_title.as_deref());
 
         let source_label = match shot.share_mode.as_deref() {
             Some("local_window" | "local_display" | "local_active_window") => {
@@ -669,6 +641,23 @@ impl AppController {
         self.events
             .publish(BacktextEvent::ScreenShareCaptured(frame));
         Ok(true)
+    }
+
+    pub fn delete_screenshare_frame(
+        &self,
+        meeting_id: &str,
+        frame_id: &str,
+    ) -> Result<Option<MeetingDetail>> {
+        let removed = self
+            .storage
+            .delete_screenshare_frame(meeting_id, frame_id)?;
+        if removed {
+            let mut sessions = self.live_sessions.lock();
+            if let Some(rt) = sessions.get_mut(meeting_id) {
+                rt.screenshare_saved_count = rt.screenshare_saved_count.saturating_sub(1);
+            }
+        }
+        self.storage.get_meeting_detail(meeting_id)
     }
 
     async fn process_recorded_audio_pair(
@@ -1827,4 +1816,213 @@ pub(super) fn finalize_recording_wide_diarization(
     }
 
     Ok(num_speakers)
+}
+
+fn clean_meeting_window_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix('(') {
+        let Some(close_idx) = rest.find(')') else {
+            break;
+        };
+        let inner = &rest[..close_idx];
+        let is_badge = !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit() || b == b'+');
+        if !is_badge {
+            break;
+        }
+        s = rest[close_idx + 1..].trim_start();
+    }
+    s.trim().to_string()
+}
+
+fn is_meeting_ui_chrome_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.chars().count() < 4 {
+        return true;
+    }
+    let low = trimmed.to_lowercase();
+    let chrome_substrings = [
+        "suchen oder copilot",
+        "search or ask copilot",
+        "https://teams.",
+        "teams.cloud.microsoft",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "meet.google.com",
+        "jetzt besprechen",
+        "nachricht eingeben",
+        "type a message",
+        "ungelesen",
+        "steuerung anfordern",
+        "request control",
+        "inhalt an fenster anpassen",
+        "fit to frame",
+    ];
+    if chrome_substrings.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let exact_toolbar_words = [
+        "chat",
+        "personen",
+        "people",
+        "reagieren",
+        "react",
+        "ansicht",
+        "view",
+        "mehr",
+        "more",
+        "kamera",
+        "camera",
+        "mikro",
+        "mic",
+        "stumm",
+        "mute",
+        "teilen",
+        "share",
+        "verlassen",
+        "leave",
+        "auflegen",
+        "freigegeben",
+        "notizen",
+        "zusammenfassung",
+        "copilot",
+        "aktivität",
+        "activity",
+        "kalender",
+        "calendar",
+        "teams",
+        "anrufe",
+        "calls",
+        "onedrive",
+        "apps",
+        "kanäle",
+        "channels",
+    ];
+    if exact_toolbar_words.contains(&low.as_str()) {
+        return true;
+    }
+    // Pure call timer like "52:43" or "01:02:15"
+    if trimmed.contains(':')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b':' || b == b' ')
+    {
+        return true;
+    }
+    false
+}
+
+fn pick_screenshare_slide_title(
+    ocr_text: &str,
+    presenter_banner: Option<&str>,
+    window_title: Option<&str>,
+) -> String {
+    let first_ocr_line = ocr_text
+        .lines()
+        .map(str::trim)
+        .find(|l| Some(*l) != presenter_banner && !is_meeting_ui_chrome_line(l));
+
+    if let Some(line) = first_ocr_line {
+        return line.chars().take(72).collect();
+    }
+    if let Some(raw_win) = window_title {
+        let cleaned = clean_meeting_window_title(raw_win);
+        if !cleaned.is_empty() && !is_meeting_ui_chrome_line(&cleaned) {
+            return cleaned.chars().take(72).collect();
+        }
+    }
+    "Geteilter Bildschirm".to_string()
+}
+
+fn format_screenshare_source_label(app_name: Option<&str>, window_title: Option<&str>) -> String {
+    let app = app_name.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned_win = window_title
+        .map(clean_meeting_window_title)
+        .filter(|s| !s.is_empty());
+
+    match (app, cleaned_win.as_deref()) {
+        (Some(app), Some(win)) => {
+            let app_low = app.to_lowercase();
+            let win_low = win.to_lowercase();
+            if app_low == win_low
+                || app_low.starts_with(&win_low)
+                || win_low == "https://teams.cloud.microsoft"
+                || win_low == "teams.cloud.microsoft"
+            {
+                app.to_string()
+            } else {
+                let short_win: String = win.chars().take(48).collect();
+                format!("{app} — {short_win}")
+            }
+        }
+        (Some(app), None) => app.to_string(),
+        (None, Some(win)) => win.chars().take(56).collect(),
+        (None, None) => "Screen-Capture".into(),
+    }
+}
+
+#[cfg(test)]
+mod screenshare_label_tests {
+    use super::*;
+
+    #[test]
+    fn strips_unread_badge_prefixes_but_keeps_regular_parentheses() {
+        assert_eq!(
+            clean_meeting_window_title("(1) Chat | Stützer, Massimo | Microsoft Teams"),
+            "Chat | Stützer, Massimo | Microsoft Teams"
+        );
+        assert_eq!(
+            clean_meeting_window_title("(99+) Aktivität | Microsoft Teams"),
+            "Aktivität | Microsoft Teams"
+        );
+        assert_eq!(
+            clean_meeting_window_title("(WIP) Roadmap Q4"),
+            "(WIP) Roadmap Q4"
+        );
+    }
+
+    #[test]
+    fn skips_teams_search_bar_and_toolbar_chrome_for_slide_title() {
+        let ocr = "\
+Suchen oder Copilot fragen (T 9 E) BE 0365 MS-CI.
+52:43
+Chat
+Personen
+Reagieren
+Verlassen
+Q4 Projektplanung & Budgetübersicht
+Tabelle 1: Umsatzprognose";
+        assert_eq!(
+            pick_screenshare_slide_title(ocr, None, Some("Microsoft Teams (PWA)")),
+            "Q4 Projektplanung & Budgetübersicht"
+        );
+    }
+
+    #[test]
+    fn deduplicates_identical_app_and_window_title_labels() {
+        assert_eq!(
+            format_screenshare_source_label(
+                Some("Microsoft Teams (PWA)"),
+                Some("Microsoft Teams (PWA)")
+            ),
+            "Microsoft Teams (PWA)"
+        );
+        assert_eq!(
+            format_screenshare_source_label(Some("Microsoft Teams (PWA)"), Some("Microsoft Teams")),
+            "Microsoft Teams (PWA)"
+        );
+        assert_eq!(
+            format_screenshare_source_label(
+                Some("Microsoft Teams (PWA)"),
+                Some("https://teams.cloud.microsoft")
+            ),
+            "Microsoft Teams (PWA)"
+        );
+        assert_eq!(
+            format_screenshare_source_label(
+                Some("Microsoft Teams (PWA)"),
+                Some("(2) Weekly Architecture Review")
+            ),
+            "Microsoft Teams (PWA) — Weekly Architecture Review"
+        );
+    }
 }

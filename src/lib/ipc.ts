@@ -207,6 +207,14 @@ export async function setNativeAutostart(enabled: boolean): Promise<boolean> {
   return enabled;
 }
 
+export async function setNativeHideDockIcon(hidden: boolean): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return await invoke<boolean>('set_dock_icon_hidden', { hidden });
+  }
+  const res = await callRpc('set_hide_dock_icon', { hidden });
+  return res.hidden;
+}
+
 export async function setNativeGlobalShortcut(shortcut: string): Promise<string> {
   if (isTauriRuntime()) {
     return await invoke<string>('set_global_shortcut', { shortcut });

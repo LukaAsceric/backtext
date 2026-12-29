@@ -86,7 +86,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   const [pendingPrompt, setPendingPrompt] = useState<{ text: string; slug?: string } | null>(null);
   const [thinkingSecs, setThinkingSecs] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const preDictationDraftRef = useRef<string>('');
   const dictatingRef = useRef<boolean>(false);
 
@@ -99,6 +99,17 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   useEffect(() => {
     dictatingRef.current = dictating;
   }, [dictating]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxHeight = minimalHover ? 140 : 160;
+    const nextHeight = Math.min(el.scrollHeight, maxHeight);
+    if (nextHeight > 0) {
+      el.style.height = `${nextHeight}px`;
+    }
+  }, [input, minimalHover]);
 
   useEffect(() => {
     if (autoFocus || focusSignal > 0) {
@@ -277,7 +288,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   }, [input, availableRecipes.length, showSlash]);
 
   const isSlashMenuVisible =
-    (showSlash || (input.startsWith('/') && !input.includes(' '))) &&
+    (showSlash || (input.startsWith('/') && !/\s/.test(input))) &&
     availableRecipes.length > 0;
 
   const quickChips = useMemo(
@@ -305,14 +316,13 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitCurrentInput = async () => {
     if (dictating) {
       await handleToggleChatMic();
       return;
     }
     if (!input.trim() || busy) return;
-    if (isSlashMenuVisible && input.startsWith('/') && !input.includes(' ')) {
+    if (isSlashMenuVisible && input.startsWith('/') && !/\s/.test(input)) {
       const exact = availableRecipes.find(
         (r) => r.slug.toLowerCase() === input.trim().toLowerCase(),
       );
@@ -323,6 +333,11 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
       }
     }
     await runPrompt(input);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitCurrentInput();
   };
 
   const handleSelectRecipe = async (rec: Recipe) => {
@@ -346,7 +361,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
     window.setTimeout(() => setAppliedId((prev) => (prev === msg.id ? null : prev)), 1800);
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (dictating) {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
@@ -399,6 +414,13 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
         e.stopPropagation();
         onEscape();
       }
+      return;
+    }
+
+    // Enter without Shift submits the chat prompt; Shift+Enter inserts a newline naturally.
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void submitCurrentInput();
     }
   };
 
@@ -429,7 +451,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
       <div className="chat-user-recipe-line">
         <span className="recipe-slug">{cleanSlug}</span>
         {extraArgs ? (
-          <span>{extraArgs}</span>
+          <span style={{ whiteSpace: 'pre-wrap' }}>{extraArgs}</span>
         ) : friendlyName ? (
           <span className="chat-user-recipe-name">{friendlyName}</span>
         ) : null}
@@ -820,17 +842,18 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               dictating ? 'is-dictating' : ''
             }`}
           >
-            <input
+            <textarea
               ref={inputRef}
               id="recipe-chat-input"
               className="hover-composer-input"
+              rows={1}
               value={input}
               onChange={(e) => {
                 const v = e.target.value;
                 setInput(v);
-                if (v.startsWith('/') && !v.includes(' ')) {
+                if (v.startsWith('/') && !/\s/.test(v)) {
                   setShowSlash(true);
-                } else if (!v.startsWith('/')) {
+                } else if (!v.startsWith('/') || /\s/.test(v)) {
                   setShowSlash(false);
                 }
               }}
@@ -846,8 +869,8 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                       : 'Speak now — Enter to insert, Esc to cancel…'
                     : placeholderOverride ||
                       (lang === 'de'
-                        ? 'Frag backtext etwas…'
-                        : 'Ask backtext anything…')
+                        ? 'Frag backtext etwas… (Shift+Enter für Zeilenumbruch)'
+                        : 'Ask backtext anything… (Shift+Enter for new line)')
               }
               disabled={isWaitingForAi}
               autoComplete="off"
@@ -947,17 +970,18 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               <Slash size={13} />
             </button>
 
-            <input
+            <textarea
               ref={inputRef}
               id="recipe-chat-input"
               className="composer-input"
+              rows={1}
               value={input}
               onChange={(e) => {
                 const v = e.target.value;
                 setInput(v);
-                if (v.startsWith('/') && !v.includes(' ')) {
+                if (v.startsWith('/') && !/\s/.test(v)) {
                   setShowSlash(true);
-                } else if (!v.startsWith('/')) {
+                } else if (!v.startsWith('/') || /\s/.test(v)) {
                   setShowSlash(false);
                 }
               }}
@@ -979,8 +1003,8 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                           : `Ask across "${scopeChip.label}"…`
                         : compact
                           ? lang === 'de'
-                            ? 'Frage zum Meeting, /rewrite zum Umschreiben oder / Recipe…'
-                            : 'Ask about this meeting, /rewrite to edit notes, or / Recipe…'
+                            ? 'Frage zum Meeting, /rewrite oder / Recipe… (Shift+Enter: Umbruch)'
+                            : 'Ask about this meeting, /rewrite, or / Recipe… (Shift+Enter: new line)'
                           : t(lang, 'chatPlaceholder')
               }
               disabled={isWaitingForAi}

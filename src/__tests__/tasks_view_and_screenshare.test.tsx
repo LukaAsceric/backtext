@@ -553,4 +553,256 @@ describe('SettingsView Context-Tasks relocation & auto-complete toggle', () => {
       expect.objectContaining({ context_tasks_auto_complete: true }),
     );
   });
+
+  it('exposes the optional hide-dock-icon (menubar-only) toggle under System settings', async () => {
+    const onToggleHideDockIcon = vi.fn().mockResolvedValue(undefined);
+    const container = mount(
+      <SettingsView
+        lang="de"
+        initialTab="system"
+        profile={baseProfile}
+        permissions={basePerms}
+        telemetry={{ ...baseTelemetry, hide_dock_icon: false }}
+        aiSettings={baseAi}
+        nemotronModels={[]}
+        ollamaModels={[]}
+        calendarFeeds={[]}
+        dictations={[]}
+        voiceTypingActive={false}
+        updateInfo={null}
+        updateProgress={null}
+        mcpPolicy={{
+          enabled: true,
+          http_port: 39421,
+          allow_live_context: true,
+          allow_raw_transcripts: false,
+          allow_screenshare_ocr: false,
+          allow_clipboard: false,
+          allow_agent_writeback: false,
+          max_history_days: 30,
+        }}
+        mcpSnippets={{
+          stdio_binary_path: '/tmp/backtext-mcp',
+          streamable_http_url: 'http://127.0.0.1:39421/mcp',
+          claude_desktop_json: '{}',
+          cursor_mcp_json: '{}',
+          claude_code_cli: 'claude mcp add backtext',
+        }}
+        mcpAuditLogs={[]}
+        privacyShield={basePrivacy}
+        onSaveProfile={vi.fn().mockResolvedValue(undefined)}
+        onSaveAiSettings={vi.fn().mockResolvedValue(undefined)}
+        onSetApiKey={vi.fn().mockResolvedValue(undefined)}
+        onDeleteApiKey={vi.fn().mockResolvedValue(undefined)}
+        onTestProvider={vi.fn().mockResolvedValue({ ok: true, message: 'ok' })}
+        onFetchProviderModels={vi.fn().mockResolvedValue([])}
+        onDownloadNemotronModel={vi.fn().mockResolvedValue(undefined)}
+        onSetGlobalShortcut={vi.fn().mockResolvedValue('Alt+Space')}
+        onSetVoiceTypingShortcut={vi.fn().mockResolvedValue('Fn')}
+        onSetVoiceTypingTriggerMode={vi.fn().mockResolvedValue('hold')}
+        onToggleVoiceTyping={vi.fn().mockResolvedValue(undefined)}
+        onAddCalendarFeed={vi.fn().mockResolvedValue(undefined)}
+        onDeleteCalendarFeed={vi.fn().mockResolvedValue(undefined)}
+        onSyncCalendars={vi.fn().mockResolvedValue(undefined)}
+        onOpenGranolaImport={vi.fn()}
+        onToggleAutostart={vi.fn().mockResolvedValue(undefined)}
+        onToggleHideDockIcon={onToggleHideDockIcon}
+        onCheckUpdates={vi.fn().mockResolvedValue({
+          current_version: '1.9.13',
+          latest_version: '1.9.13',
+          update_available: false,
+          release_url: '',
+          release_notes: '',
+        })}
+        onInstallUpdate={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onRefreshPermissions={vi.fn().mockResolvedValue(undefined)}
+        onClearDemoData={vi.fn().mockResolvedValue(undefined)}
+        onSaveMcpPolicy={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePrivacyShieldSettings={vi.fn().mockResolvedValue(undefined)}
+        onTogglePrivacyApp={vi.fn().mockResolvedValue(undefined)}
+        onTogglePrivacyWebsite={vi.fn().mockResolvedValue(undefined)}
+        onAddPrivacyApp={vi.fn().mockResolvedValue(undefined)}
+        onAddPrivacyWebsite={vi.fn().mockResolvedValue(undefined)}
+        onRemovePrivacyCustomItem={vi.fn().mockResolvedValue(undefined)}
+        onTogglePrivacyRule={vi.fn().mockResolvedValue(undefined)}
+        onAddPrivacyRule={vi.fn().mockResolvedValue(undefined)}
+        onDeletePrivacyRule={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const dockToggle = container.querySelector('#hide-dock-icon-toggle') as HTMLInputElement;
+    expect(dockToggle).toBeTruthy();
+    expect(dockToggle.checked).toBe(false);
+
+    act(() => {
+      dockToggle.click();
+    });
+    await flushMicrotasks();
+    expect(onToggleHideDockIcon).toHaveBeenCalledWith(true);
+  });
+});
+
+describe('MeetingWorkspace screenshot deletion', () => {
+  it('deletes a captured screenshot from the slide card and from the lightbox header', async () => {
+    const onDeleteScreenShare = vi.fn().mockResolvedValue(undefined);
+    const detail: MeetingDetail = {
+      meeting: sampleMeeting,
+      transcript: [],
+      screenshares: [
+        {
+          id: 'frame_del_a',
+          meeting_id: 'mtg_1',
+          captured_at_ms: 15_000,
+          presenter_name: 'Geteilter Bildschirm — Microsoft Teams (PWA)',
+          dhash_hex: 'aaaa',
+          image_data_url: 'data:image/jpeg;base64,AAA=',
+          ocr_text: 'Slide A',
+          slide_title: 'Slide A',
+        },
+        {
+          id: 'frame_del_b',
+          meeting_id: 'mtg_1',
+          captured_at_ms: 35_000,
+          presenter_name: 'Geteilter Bildschirm — Microsoft Teams (PWA)',
+          dhash_hex: 'bbbb',
+          image_data_url: 'data:image/jpeg;base64,BBB=',
+          ocr_text: 'Slide B',
+          slide_title: 'Slide B',
+        },
+      ],
+      chat_messages: [],
+      note_revisions: [],
+      speaker_merges: [],
+    };
+
+    const container = mount(
+      <MeetingWorkspace
+        lang="de"
+        platform="macos"
+        contentWidth="standard"
+        meetings={[sampleMeeting]}
+        folders={[]}
+        templates={[]}
+        defaultTemplateId="general"
+        persons={[]}
+        selectedDetail={detail}
+        recordingLevel={null}
+        jumpToTranscriptSignal={null}
+        busy={false}
+        navCollapsed={false}
+        onSetNavCollapsed={vi.fn()}
+        onSelectMeeting={vi.fn().mockResolvedValue(undefined)}
+        onStartAdhocMeeting={vi.fn().mockResolvedValue(undefined)}
+        onStartScheduledMeeting={vi.fn().mockResolvedValue(undefined)}
+        onDeleteMeeting={vi.fn().mockResolvedValue(undefined)}
+        onRenameMeeting={vi.fn().mockResolvedValue(undefined)}
+        onSimulateLiveStep={vi.fn().mockResolvedValue(undefined)}
+        onStopMeeting={vi.fn().mockResolvedValue(undefined)}
+        onSaveUserNotes={vi.fn().mockResolvedValue(undefined)}
+        onSaveEnhancedNotes={vi.fn().mockResolvedValue(undefined)}
+        onRestoreNoteRevision={vi.fn().mockResolvedValue(undefined)}
+        onEnhanceMeeting={vi.fn().mockResolvedValue(undefined)}
+        onSetMeetingTemplate={vi.fn().mockResolvedValue(undefined)}
+        onSaveTemplate={vi.fn().mockResolvedValue(undefined)}
+        onDeleteTemplate={vi.fn().mockResolvedValue(undefined)}
+        onResetTemplate={vi.fn().mockResolvedValue(undefined)}
+        onSetDefaultTemplate={vi.fn().mockResolvedValue(undefined)}
+        onOpenTemplateManager={vi.fn()}
+        onSaveFolder={vi.fn().mockResolvedValue(undefined)}
+        onDeleteFolder={vi.fn().mockResolvedValue(undefined)}
+        onSetMeetingFolders={vi.fn().mockResolvedValue(undefined)}
+        onAddMeetingsToFolder={vi.fn().mockResolvedValue(undefined)}
+        onAddSeriesAutoFolder={vi.fn().mockResolvedValue(undefined)}
+        onStartScopedChat={vi.fn()}
+        onToggleActionItem={vi.fn().mockResolvedValue(undefined)}
+        onAssignSpeaker={vi.fn().mockResolvedValue(undefined)}
+        onMergeSpeakers={vi.fn().mockResolvedValue(undefined)}
+        onDeleteScreenShare={onDeleteScreenShare}
+        onAddParticipant={vi.fn().mockResolvedValue(undefined)}
+        onRemoveParticipant={vi.fn().mockResolvedValue(undefined)}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    const slidesTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Screen-Captures'),
+    );
+    act(() => {
+      slidesTab!.click();
+    });
+
+    const cardDeleteBtn = container.querySelector('#delete-screenshare-frame_del_a') as HTMLButtonElement;
+    expect(cardDeleteBtn).toBeTruthy();
+    act(() => {
+      cardDeleteBtn.click();
+    });
+    await flushMicrotasks();
+    expect(onDeleteScreenShare).toHaveBeenCalledWith('mtg_1', 'frame_del_a');
+
+    // Open Lightbox on first frame and delete from Lightbox header
+    const firstImgBtn = container.querySelector('button.slide-card-img-btn') as HTMLButtonElement;
+    act(() => {
+      firstImgBtn.click();
+    });
+    const lightboxDeleteBtn = container.querySelector(
+      '#screenshare-lightbox-delete-btn',
+    ) as HTMLButtonElement;
+    expect(lightboxDeleteBtn).toBeTruthy();
+    act(() => {
+      lightboxDeleteBtn.click();
+    });
+    await flushMicrotasks();
+    expect(onDeleteScreenShare).toHaveBeenCalledTimes(2);
+    expect(onDeleteScreenShare).toHaveBeenLastCalledWith('mtg_1', 'frame_del_a');
+  });
+});
+
+describe('RecipeChatBar multiline textarea composer', () => {
+  it('supports multiline input, ignores Shift+Enter for submission, and submits on Enter', async () => {
+    const onExecute = vi.fn().mockResolvedValue(undefined);
+    const { RecipeChatBar } = await import('../components/RecipeChatBar');
+    const container = mount(
+      <RecipeChatBar
+        lang="de"
+        recipes={[]}
+        messages={[]}
+        busy={false}
+        onExecute={onExecute}
+      />,
+    );
+
+    const textarea = container.querySelector('#recipe-chat-input') as HTMLTextAreaElement;
+    expect(textarea).toBeTruthy();
+    expect(textarea.tagName).toBe('TEXTAREA');
+
+    // Simulate multiline text (e.g. Shift+Enter or pasted multiline block)
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )?.set;
+    act(() => {
+      setter?.call(textarea, 'Zeile 1\nZeile 2');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(textarea.value).toBe('Zeile 1\nZeile 2');
+
+    // Shift+Enter must NOT submit
+    act(() => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await flushMicrotasks();
+    expect(onExecute).not.toHaveBeenCalled();
+
+    // Plain Enter submits with full multiline text preserved
+    act(() => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', shiftKey: false, bubbles: true, cancelable: true }),
+      );
+    });
+    await flushMicrotasks();
+    expect(onExecute).toHaveBeenCalledWith('Zeile 1\nZeile 2', undefined);
+  });
 });

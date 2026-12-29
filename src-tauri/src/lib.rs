@@ -131,6 +131,42 @@ fn set_autostart_enabled(
     Ok(active)
 }
 
+#[tauri::command]
+fn set_dock_icon_hidden(
+    app: tauri::AppHandle,
+    controller: State<'_, AppController>,
+    hidden: bool,
+) -> Result<bool, String> {
+    controller
+        .storage
+        .set_hide_dock_icon(hidden)
+        .map_err(|e| e.to_string())?;
+    let tel = controller.update_telemetry(|t| t.hide_dock_icon = hidden);
+    controller
+        .events
+        .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+    #[cfg(target_os = "macos")]
+    {
+        let policy = if hidden {
+            tauri::ActivationPolicy::Accessory
+        } else {
+            tauri::ActivationPolicy::Regular
+        };
+        app.set_activation_policy(policy)
+            .map_err(|e| e.to_string())?;
+        if let Some(w) = app.get_webview_window("main") {
+            if w.is_visible().unwrap_or(false) {
+                let _ = app.show();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = &app;
+    Ok(hidden)
+}
+
 /// Configures the floating Dictation HUD on macOS so that clicking polish pills or action buttons
 /// inside the HUD NEVER activates `backtext` or pulls the main window in front of the user's
 /// active target app (Word, Safari, Slack, Cursor, etc.).
@@ -1034,6 +1070,9 @@ fn setup_menubar_tray(
         .on_menu_event(move |app_handle, event| match event.id.as_ref() {
             "open_main" => {
                 if let Some(w) = app_handle.get_webview_window("main") {
+                    #[cfg(target_os = "macos")]
+                    let _ = app_handle.show();
+                    let _ = w.unminimize();
                     let _ = w.show();
                     let _ = w.set_focus();
                     let _ = w.emit("backtext://window-shown", ());
@@ -1226,6 +1265,8 @@ pub fn run() {
             let handle_for_notif = app.handle().clone();
             let _ = app.notification().on_action(move |performed| {
                 if let Some(win) = handle_for_notif.get_webview_window("main") {
+                    #[cfg(target_os = "macos")]
+                    let _ = handle_for_notif.show();
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
@@ -1252,9 +1293,20 @@ pub fn run() {
                 }
             });
 
-            // Read initial autostart state cleanly
+            // Read initial autostart & Dock-icon visibility states cleanly
             let autostart_active = app.autolaunch().is_enabled().unwrap_or(false);
-            setup_controller.update_telemetry(|t| t.autostart_enabled = autostart_active);
+            let hide_dock_icon = setup_controller
+                .storage
+                .get_hide_dock_icon()
+                .unwrap_or(false);
+            setup_controller.update_telemetry(|t| {
+                t.autostart_enabled = autostart_active;
+                t.hide_dock_icon = hide_dock_icon;
+            });
+            #[cfg(target_os = "macos")]
+            if hide_dock_icon {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
 
             // Register user-configured global hotkeys (Hover Overlay + Standard & Screen-Context Voice Typing)
             let saved_ai = setup_controller
@@ -1749,6 +1801,7 @@ pub fn run() {
             toggle_hover_overlay,
             hide_hover_overlay,
             set_autostart_enabled,
+            set_dock_icon_hidden,
             set_global_shortcut,
             set_voice_typing_shortcut,
             set_voice_typing_context_shortcut,

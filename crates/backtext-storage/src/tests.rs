@@ -1465,3 +1465,105 @@ fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
     assert!(reopened.completion_evidence.is_none());
     assert!(reopened.completion_app.is_none());
 }
+
+#[test]
+fn delete_screenshare_frame_removes_row_and_search_index() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let mid = "mtg_del_frame_test";
+    store
+        .save_meeting(&Meeting {
+            id: mid.into(),
+            title: "Screen Deletion Test".into(),
+            calendar_event_id: None,
+            detected_app: "Microsoft Teams (PWA)".into(),
+            project_tag: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            status: MeetingStatus::Completed,
+            template_id: "general".into(),
+            prep_brief: None,
+            calendar_description: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![],
+            transcript_count: 0,
+            screenshare_count: 0,
+            folder_ids: vec![],
+            series_key: None,
+            duration_ms: None,
+        })
+        .unwrap();
+
+    let f1 = ScreenShareFrame {
+        id: "frame_del_1".into(),
+        meeting_id: mid.into(),
+        captured_at_ms: 15_000,
+        presenter_name: Some("Geteilter Bildschirm — Microsoft Teams (PWA)".into()),
+        dhash_hex: "0000000000001234".into(),
+        image_data_url: Some("data:image/jpeg;base64,AAAA".into()),
+        ocr_text: "UniqueDeleteNeedle9911 Quartalszahlen".into(),
+        slide_title: "Quartalszahlen".into(),
+    };
+    let f2 = ScreenShareFrame {
+        id: "frame_keep_2".into(),
+        meeting_id: mid.into(),
+        captured_at_ms: 45_000,
+        presenter_name: Some("Geteilter Bildschirm — Microsoft Teams (PWA)".into()),
+        dhash_hex: "0000000000005678".into(),
+        image_data_url: Some("data:image/jpeg;base64,BBBB".into()),
+        ocr_text: "UniqueKeepNeedle8822 Roadmap".into(),
+        slide_title: "Roadmap".into(),
+    };
+    store.insert_screenshare_frame(&f1).unwrap();
+    store.insert_screenshare_frame(&f2).unwrap();
+
+    assert!(
+        store
+            .search_hybrid("UniqueDeleteNeedle9911", 5, Some("screenshare"), None, None)
+            .unwrap()
+            .iter()
+            .any(|h| h.id == "screenshare:frame_del_1"),
+        "Inserted screenshare OCR must be searchable before deletion"
+    );
+
+    assert!(store.delete_screenshare_frame(mid, "frame_del_1").unwrap());
+    assert!(!store.delete_screenshare_frame(mid, "frame_del_1").unwrap());
+    assert!(
+        !store
+            .delete_screenshare_frame("other_meeting", "frame_keep_2")
+            .unwrap(),
+        "Deleting with wrong meeting_id must not remove frame"
+    );
+
+    let detail = store.get_meeting_detail(mid).unwrap().unwrap();
+    assert_eq!(detail.screenshares.len(), 1);
+    assert_eq!(detail.screenshares[0].id, "frame_keep_2");
+    assert!(
+        !store
+            .search_hybrid("UniqueDeleteNeedle9911", 5, Some("screenshare"), None, None)
+            .unwrap()
+            .iter()
+            .any(|h| h.id == "screenshare:frame_del_1"),
+        "Deleted screenshare OCR must also be purged from search index"
+    );
+    assert!(
+        store
+            .search_hybrid("UniqueKeepNeedle8822", 5, Some("screenshare"), None, None)
+            .unwrap()
+            .iter()
+            .any(|h| h.id == "screenshare:frame_keep_2"),
+        "Remaining screenshare OCR must stay searchable"
+    );
+}
+
+#[test]
+fn hide_dock_icon_persists_in_kv_settings() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    assert!(!store.get_hide_dock_icon().unwrap());
+    store.set_hide_dock_icon(true).unwrap();
+    assert!(store.get_hide_dock_icon().unwrap());
+    store.set_hide_dock_icon(false).unwrap();
+    assert!(!store.get_hide_dock_icon().unwrap());
+}
