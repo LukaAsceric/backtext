@@ -674,6 +674,47 @@ html.window-hidden *::after {
   gap: 5px;
 }
 
+.slide-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slide-card-source {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slide-card-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.slide-card-delete-btn:hover,
+.slide-card-delete-btn:focus-visible {
+  color: var(--accent-terracotta);
+  background: color-mix(in srgb, var(--accent-terracotta) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent-terracotta) 24%, transparent);
+}
+
+.slide-card-delete-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .slide-card-img-btn {
   position: relative;
   display: block;
@@ -748,6 +789,13 @@ html.window-hidden *::after {
   gap: 12px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.lightbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .lightbox-meta {
@@ -2011,7 +2059,7 @@ html.window-hidden *::after {
 .chat-composer {
   flex: 1;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 6px;
   padding: 5px 6px 5px 7px;
   border-radius: 12px;
@@ -2057,8 +2105,14 @@ html.window-hidden *::after {
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 13.5px;
+  line-height: 1.45;
   padding: 5px 6px;
   outline: none;
+  resize: none;
+  overflow-y: auto;
+  max-height: 160px;
+  min-height: 30px;
+  box-sizing: border-box;
 }
 
 .composer-input::placeholder {
@@ -4137,6 +4191,11 @@ html.hud-window #root {
   line-height: 1.45;
   outline: none;
   padding: 2px 0;
+  resize: none;
+  overflow-y: auto;
+  max-height: 140px;
+  min-height: 28px;
+  box-sizing: border-box;
 }
 
 .hover-composer-input::placeholder {

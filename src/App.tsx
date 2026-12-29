@@ -23,6 +23,7 @@ import {
   handleTitlebarMouseDown,
   isTauriRuntime,
   setNativeAutostart,
+  setNativeHideDockIcon,
   setNativeGlobalShortcut,
   setNativeVoiceTypingContextShortcut,
   setNativeVoiceTypingShortcut,
@@ -1183,6 +1184,27 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
               return res.captured;
             }}
+            onDeleteScreenShare={async (meetingId, frameId) => {
+              const detail = await callRpc('delete_screenshare_frame', {
+                meetingId,
+                frameId,
+              });
+              if (detail) {
+                setSelectedMeeting(detail);
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        meetings: prev.meetings.map((m) =>
+                          m.id === meetingId
+                            ? { ...m, screenshare_count: detail.screenshares.length }
+                            : m,
+                        ),
+                      }
+                    : prev,
+                );
+              }
+            }}
             onAddParticipant={async (meetingId, displayName, email, personId, company) => {
               const res = await callRpc(
                 'add_meeting_participant',
@@ -1597,6 +1619,12 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               const active = await setNativeAutostart(enabled);
               setData((prev) =>
                 prev ? { ...prev, telemetry: { ...prev.telemetry, autostart_enabled: active } } : prev,
+              );
+            }}
+            onToggleHideDockIcon={async (hidden) => {
+              const active = await setNativeHideDockIcon(hidden);
+              setData((prev) =>
+                prev ? { ...prev, telemetry: { ...prev.telemetry, hide_dock_icon: active } } : prev,
               );
             }}
             onCheckUpdates={async () => {

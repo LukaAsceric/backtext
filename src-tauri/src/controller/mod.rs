@@ -503,6 +503,7 @@ impl AppController {
             db_encrypted: storage.is_encrypted(),
             keychain_backend: storage.secrets().backend_name().to_string(),
             autostart_enabled: false,
+            hide_dock_icon: storage.get_hide_dock_icon().unwrap_or(false),
             global_shortcut: format_shortcut_display(&saved_shortcut),
             voice_typing_shortcut: format_shortcut_display(&saved_vt_shortcut),
             voice_typing_context_shortcut: format_shortcut_display(&saved_vt_ctx_shortcut),

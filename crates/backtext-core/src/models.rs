@@ -1265,6 +1265,8 @@ pub struct DaemonTelemetry {
     pub db_encrypted: bool,
     pub keychain_backend: String,
     pub autostart_enabled: bool,
+    #[serde(default)]
+    pub hide_dock_icon: bool,
     pub global_shortcut: String,
     #[serde(default)]
     pub voice_typing_shortcut: String,

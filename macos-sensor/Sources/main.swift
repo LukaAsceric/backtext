@@ -1460,20 +1460,100 @@ func isLocalShareControlPhrase(_ raw: String) -> Bool {
     return activePhrases.contains { low.contains($0) }
 }
 
-func isRemoteSharePhrase(_ raw: String) -> Bool {
+func stripUnreadBadgePrefix(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while s.hasPrefix("(") {
+        guard let closeIdx = s.firstIndex(of: ")") else { break }
+        let inner = s[s.index(after: s.startIndex)..<closeIdx]
+        let isBadge = !inner.isEmpty && inner.allSatisfy { ch in
+            ch.isASCII && (ch.isNumber || ch == "+")
+        }
+        guard isBadge else { break }
+        let after = s.index(after: closeIdx)
+        s = String(s[after...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return s
+}
+
+func isExplicitTeamsIdleTabTitle(_ titleLowerNoBadge: String) -> Bool {
+    let t = titleLowerNoBadge.trimmingCharacters(in: .whitespacesAndNewlines)
+    let idlePrefixes = [
+        "chat |", "chat -", "chat –",
+        "kalender |", "calendar |", "kalender -", "calendar -",
+        "aktivität |", "activity |", "aktivität -", "activity -",
+        "teams |", "teams -",
+        "anrufe |", "calls |", "anrufe -", "calls -",
+        "onedrive |", "dateien |", "files |",
+        "planner |", "aufgaben |", "tasks |",
+        "copilot |", "apps |",
+    ]
+    return idlePrefixes.contains { t.hasPrefix($0) }
+}
+
+func isTeamsIdleNavTitle(_ titleLowerNoBadge: String) -> Bool {
+    let t = titleLowerNoBadge.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.isEmpty || t == "microsoft teams" || t == "teams" {
+        return true
+    }
+    return isExplicitTeamsIdleTabTitle(t)
+}
+
+func hasCallTimerToken(in text: String) -> Bool {
+    let chars = Array(text)
+    let n = chars.count
+    var i = 0
+    while i < n {
+        if chars[i] == ":" {
+            var leftCount = 0
+            var l = i - 1
+            while l >= 0 && chars[l].isASCII && chars[l].isNumber && leftCount < 3 {
+                leftCount += 1
+                l -= 1
+            }
+            let leftBoundaryOk = l < 0 || !(chars[l].isASCII && chars[l].isNumber)
+            var rightCount = 0
+            var r = i + 1
+            while r < n && chars[r].isASCII && chars[r].isNumber && rightCount < 3 {
+                rightCount += 1
+                r += 1
+            }
+            let rightBoundaryOk = r >= n || !(chars[r].isASCII && chars[r].isNumber)
+            if (leftCount == 1 || leftCount == 2) && rightCount == 2 && leftBoundaryOk && rightBoundaryOk {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func isRemoteSharePhrase(_ raw: String, strictOnly: Bool = false) -> Bool {
     let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !low.isEmpty, low.count <= 180 else { return false }
     if isLocalShareControlPhrase(low) {
         return false
     }
-    let remotePhrases = [
+    let strictRemotePhrases = [
         "is sharing", "is presenting", "teilt den bildschirm", "gibt den bildschirm frei",
         "teilt gerade", "präsentiert gerade", "you are viewing", "you're viewing",
         "sie sehen den bildschirm", "sie betrachten", "view options", "ansichtsoptionen",
         "request control", "steuerung anfordern", "take control", "steuerung übernehmen",
+        "stop viewing", "präsentation verlassen", "fit to frame", "inhalt an fenster anpassen",
+        "an fenster anpassen", "actual size", "tatsächliche größe", "presented by ",
+        "präsentiert von ", "shared content", "geteilter inhalt", "freigegebener inhalt",
+        "bildschirm wird geteilt", "inhalt wird geteilt", "follow presenter",
+        "folgen sie der präsentation", "stop following", "folgen beenden",
+    ]
+    if strictRemotePhrases.contains(where: { low.contains($0) }) {
+        return true
+    }
+    if strictOnly {
+        return false
+    }
+    let contextRemotePhrases = [
         "shared screen", "geteilter bildschirm", "screen share", "bildschirmfreigabe",
     ]
-    return remotePhrases.contains { low.contains($0) }
+    return contextRemotePhrases.contains { low.contains($0) }
 }
 
 func extractPresenterHint(from raw: String) -> String? {
@@ -1484,6 +1564,8 @@ func extractPresenterHint(from raw: String) -> String? {
         if low.contains("teilt den bildschirm")
             || low.contains("gibt den bildschirm frei")
             || low.contains("präsentiert gerade")
+            || low.contains("präsentiert von ")
+            || low.contains("presented by ")
             || low.contains("is sharing")
             || low.contains("is presenting")
             || low.contains("you are viewing")
@@ -1503,10 +1585,13 @@ func detectRemoteShareBanner(in ocrText: String) -> String? {
         let low = trimmed.lowercased()
         let strictBanners = [
             "teilt den bildschirm", "gibt den bildschirm frei", "präsentiert gerade",
+            "präsentiert von ", "presented by ",
             "is sharing the screen", "is sharing their screen", "is sharing a window",
             "is sharing", "is presenting", "you are viewing", "you're viewing",
             "sie sehen den bildschirm", "ansichtsoptionen", "view options",
             "request control", "steuerung anfordern", "take control", "steuerung übernehmen",
+            "fit to frame", "inhalt an fenster anpassen", "an fenster anpassen",
+            "präsentation verlassen", "stop viewing", "geteilter inhalt", "shared content",
         ]
         if strictBanners.contains(where: { low.contains($0) }) && !isLocalShareControlPhrase(low) {
             return trimmed
@@ -1515,15 +1600,60 @@ func detectRemoteShareBanner(in ocrText: String) -> String? {
     return nil
 }
 
-func detectRemoteShareBannerFast(in cgImage: CGImage) -> String? {
+func hasActiveCallControls(in ocrText: String) -> Bool {
+    let low = ocrText.lowercased()
+    let hasLeave = low.contains("verlassen")
+        || low.contains("auflegen")
+        || low.contains("leave")
+        || low.contains("hang up")
+        || low.contains("end call")
+    let controlTokens = [
+        "teilen", "share", "kamera", "camera", "mikro", "mic", "stumm", "mute",
+        "reagieren", "react", "personen", "people", "teilnehmer", "participants",
+        "ansicht", "view", "hand heben", "raise", "bildschirm",
+    ]
+    var hits = 0
+    for tok in controlTokens {
+        if low.contains(tok) {
+            hits += 1
+        }
+    }
+    if hasLeave && hits >= 2 {
+        return true
+    }
+    if hasCallTimerToken(in: ocrText) && (hasLeave || hits >= 2) {
+        return true
+    }
+    return false
+}
+
+func hasMeetingOriginText(in ocrText: String) -> Bool {
+    let low = ocrText.lowercased()
+    return low.contains("teams.cloud.microsoft")
+        || low.contains("teams.microsoft.com")
+        || low.contains("teams.live.com")
+        || low.contains("meet.google.com")
+        || low.contains("zoom.us")
+        || low.contains("webex.com")
+}
+
+func inspectBannerAndCallChromeFast(in cgImage: CGImage) -> (banner: String?, hasActiveCallChrome: Bool, hasMeetingOrigin: Bool) {
     let w = cgImage.width
     let h = cgImage.height
-    guard w >= 120, h >= 120 else { return nil }
-    let topH = max(48, min(h, Int((Double(h) * 0.18).rounded())))
+    guard w >= 120, h >= 120 else { return (nil, false, false) }
+    var activeCall = false
+    var meetingOrigin = false
+    let topH = max(48, min(h, Int((Double(h) * 0.22).rounded())))
     if let topStrip = cgImage.cropping(to: CGRect(x: 0, y: 0, width: w, height: topH)) {
         let topText = runVisionOCR(on: topStrip, fast: true)
         if let banner = detectRemoteShareBanner(in: topText) {
-            return banner
+            return (banner, true, true)
+        }
+        if hasActiveCallControls(in: topText) {
+            activeCall = true
+        }
+        if hasMeetingOriginText(in: topText) {
+            meetingOrigin = true
         }
     }
     let botH = max(48, min(h, Int((Double(h) * 0.14).rounded())))
@@ -1531,20 +1661,96 @@ func detectRemoteShareBannerFast(in cgImage: CGImage) -> String? {
        let botStrip = cgImage.cropping(to: CGRect(x: 0, y: max(0, h - botH), width: w, height: botH)) {
         let botText = runVisionOCR(on: botStrip, fast: true)
         if let banner = detectRemoteShareBanner(in: botText) {
-            return banner
+            return (banner, true, meetingOrigin)
+        }
+        if hasActiveCallControls(in: botText) {
+            activeCall = true
         }
     }
-    return nil
+    return (nil, activeCall, meetingOrigin)
+}
+
+func isMeetingStageChromeOrNameLine(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.count < 3 {
+        return true
+    }
+    let low = trimmed.lowercased()
+    let chromeSubstrings = [
+        "suchen oder copilot", "search or ask copilot", "https://teams.",
+        "teams.cloud.microsoft", "teams.microsoft.com", "teams.live.com",
+        "meet.google.com", "warten auf andere", "waiting for others",
+        "besprechung läuft", "call in progress", "jetzt besprechen",
+        "nachricht eingeben", "type a message", "ungelesen", "kanäle",
+    ]
+    if chromeSubstrings.contains(where: { low.contains($0) }) {
+        return true
+    }
+    let exactToolbarWords: Set<String> = [
+        "chat", "personen", "people", "reagieren", "react", "ansicht", "view",
+        "mehr", "more", "kamera", "camera", "mikro", "mic", "stumm", "mute",
+        "teilen", "share", "verlassen", "leave", "auflegen", "freigegeben",
+        "notizen", "zusammenfassung", "copilot", "aktivität", "activity",
+        "kalender", "calendar", "teams", "anrufe", "calls", "onedrive", "apps",
+        "besprechung", "meeting", "hand", "raise", "notes", "recap", "shared",
+    ]
+    if exactToolbarWords.contains(low) {
+        return true
+    }
+    // Pure call timer line like "52:43" or "01:02:15"
+    let timerOnly = trimmed.allSatisfy { ($0.isASCII && $0.isNumber) || $0 == ":" || $0 == " " }
+    if timerOnly && trimmed.contains(":") {
+        return true
+    }
+    // Likely participant name badge ("Zander, Florian", "Max Mustermann", "MS")
+    let hasDigit = trimmed.contains { $0.isASCII && $0.isNumber }
+    let uiSymbols = CharacterSet(charactersIn: "/:=()[]{}%@#$€£+*<>|!?;_\\")
+    let hasUiSymbol = trimmed.unicodeScalars.contains { uiSymbols.contains($0) }
+    if !hasDigit && !hasUiSymbol && trimmed.count <= 28 {
+        let words = trimmed.split(whereSeparator: { $0.isWhitespace })
+        if words.count == 1 && trimmed.count <= 4 {
+            return true
+        }
+        if words.count == 2 && (trimmed.contains(",") || trimmed.count <= 22) {
+            return true
+        }
+    }
+    return false
+}
+
+func hasSubstantialScreenShareText(_ ocrText: String, isDocPiP: Bool) -> Bool {
+    var substantiveLines = 0
+    var substantiveChars = 0
+    for line in ocrText.components(separatedBy: .newlines) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isMeetingStageChromeOrNameLine(trimmed) {
+            continue
+        }
+        substantiveLines += 1
+        substantiveChars += trimmed.count
+    }
+    if isDocPiP {
+        return (substantiveLines >= 2 && substantiveChars >= 24) || substantiveChars >= 40
+    }
+    return substantiveLines >= 3 && substantiveChars >= 50
 }
 
 struct MeetingShareAXInfo {
     var localShareActive: Bool = false
     var remoteShareActive: Bool = false
+    var hasActiveCallControls: Bool = false
     var presenterHint: String? = nil
     var stageRect: CGRect? = nil
 }
 
-func inspectMeetingWindowShareAX(pid: pid_t, windowTitle: String, windowFrame: CGRect) -> MeetingShareAXInfo {
+func inspectMeetingWindowShareAX(
+    pid: pid_t,
+    bundleID: String,
+    appName: String,
+    windowTitle: String,
+    windowFrame: CGRect,
+    isIdleNavTab: Bool
+) -> MeetingShareAXInfo {
     var info = MeetingShareAXInfo()
     let winTitleLow = windowTitle.lowercased()
     if !winTitleLow.isEmpty && (winTitleLow.contains("viewing ") || winTitleLow.contains("is sharing") || winTitleLow.contains("teilt den bildschirm")) {
@@ -1553,6 +1759,9 @@ func inspectMeetingWindowShareAX(pid: pid_t, windowTitle: String, windowFrame: C
     }
 
     let appEl = AXUIElementCreateApplication(pid)
+    if isChromiumOrElectronApp(bundleID: bundleID, appName: appName) {
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
     let windows = axElementArray(appEl, kAXWindowsAttribute)
     guard !windows.isEmpty else { return info }
 
@@ -1571,43 +1780,75 @@ func inspectMeetingWindowShareAX(pid: pid_t, windowTitle: String, windowFrame: C
 
     guard let root = targetAXWin else { return info }
     let winArea = max(1.0, Double(windowFrame.width * windowFrame.height))
-    var bestStageArea = 0.0
+    var bestStageScore = 0.0
     var visited = 0
-    let maxNodes = 260
+    let maxNodes = 420
+    var callControlHits = 0
+    var hasLeaveButton = false
 
     var stack: [(AXUIElement, Int)] = [(root, 0)]
     while let (el, depth) = stack.popLast(), visited < maxNodes {
         visited += 1
         let role = axStringAttr(el, kAXRoleAttribute) ?? ""
+        var combinedLabelLow = ""
         for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, "AXHelp"] {
             if let raw = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty, raw.count <= 220 {
+                let low = raw.lowercased()
+                if combinedLabelLow.isEmpty {
+                    combinedLabelLow = low
+                } else {
+                    combinedLabelLow.append(" ")
+                    combinedLabelLow.append(low)
+                }
                 if isLocalShareControlPhrase(raw) {
                     info.localShareActive = true
-                } else if isRemoteSharePhrase(raw) {
+                } else if isRemoteSharePhrase(raw, strictOnly: isIdleNavTab) {
                     info.remoteShareActive = true
                     if info.presenterHint == nil {
                         info.presenterHint = extractPresenterHint(from: raw)
                     }
                 }
+                if low == "verlassen" || low == "leave" || low.contains("besprechung verlassen") || low.contains("leave call") || low.contains("auflegen") || low.contains("hang up") {
+                    hasLeaveButton = true
+                } else if low.contains("stumm") || low.contains("mute") || low.contains("kamera") || low.contains("camera") || low.contains("hand heben") || low.contains("raise hand") || low.contains("bildschirm teilen") || low.contains("share screen") {
+                    callControlHits += 1
+                }
             }
         }
 
-        if depth >= 1 && (role == "AXImage" || role == "AXWebArea" || role == "AXGroup" || role == "AXScrollArea" || role == "AXCanvas") {
+        // Never pick AXWebArea (the full browser viewport including Teams search bar & app rail) as stageRect.
+        if depth >= 1 && (role == "AXImage" || role == "AXCanvas" || role == "AXVideo" || role == "AXGroup" || role == "AXScrollArea") {
             if let f = axFrame(el) {
                 let area = Double(f.width * f.height)
                 let ratio = area / winArea
-                let meaningfullySmaller = f.width <= windowFrame.width - 40.0 || f.height <= windowFrame.height - 40.0
-                if f.width >= 360.0 && f.height >= 220.0 && ratio >= 0.28 && ratio <= 0.93 && meaningfullySmaller {
-                    if area > bestStageArea {
-                        bestStageArea = area
+                let minW: CGFloat = windowFrame.width < 520.0 ? 220.0 : 340.0
+                let minH: CGFloat = windowFrame.height < 400.0 ? 140.0 : 220.0
+                let meaningfullySmaller = f.width <= windowFrame.width - 36.0 || f.height <= windowFrame.height - 48.0
+                let belowTopChrome = windowFrame.height < 480.0 || f.minY >= windowFrame.minY + 42.0
+                let isStageHint = role == "AXCanvas"
+                    || role == "AXVideo"
+                    || combinedLabelLow.contains("stage")
+                    || combinedLabelLow.contains("bühne")
+                    || combinedLabelLow.contains("screen")
+                    || combinedLabelLow.contains("bildschirm")
+                    || combinedLabelLow.contains("present")
+                    || combinedLabelLow.contains("präsent")
+                    || combinedLabelLow.contains("shared")
+                    || combinedLabelLow.contains("freigegeb")
+                    || combinedLabelLow.contains("content")
+                    || combinedLabelLow.contains("inhalt")
+                if f.width >= minW && f.height >= minH && ratio >= 0.24 && ratio <= 0.90 && meaningfullySmaller && (belowTopChrome || isStageHint) {
+                    let candidateScore = area * (isStageHint ? 2.5 : 1.0)
+                    if candidateScore > bestStageScore {
+                        bestStageScore = candidateScore
                         info.stageRect = f
                     }
                 }
             }
         }
 
-        if depth < 7 {
+        if depth < 12 {
             let children = axElementArray(el, kAXChildrenAttribute)
             if !children.isEmpty {
                 for ch in children.prefix(40).reversed() {
@@ -1617,12 +1858,16 @@ func inspectMeetingWindowShareAX(pid: pid_t, windowTitle: String, windowFrame: C
         }
     }
 
+    if hasLeaveButton && callControlHits >= 1 {
+        info.hasActiveCallControls = true
+    }
     return info
 }
 
 func detectActiveLocalShare(cgWins: [OnScreenCGWindowInfo], meetingPIDs: Set<pid_t>) -> (active: Bool, borderFrames: [CGRect], label: String?) {
     var active = false
     var borders: [CGRect] = []
+    var unnamedMeetingOverlays: [CGRect] = []
     var label: String? = nil
 
     for w in cgWins {
@@ -1652,15 +1897,18 @@ func detectActiveLocalShare(cgWins: [OnScreenCGWindowInfo], meetingPIDs: Set<pid
 
         if isLikelyMeetingOrBrowser && w.layer > 0 {
             if w.frame.width >= 300.0 && w.frame.height >= 200.0 {
-                let borderHint = titleLow.contains("sharing")
+                let explicitBorderHint = titleLow.contains("sharing")
                     || titleLow.contains("freigabe")
                     || titleLow.contains("border")
                     || titleLow.contains("frame")
                     || titleLow.contains("outline")
-                    || ownerLow.contains("zoom")
-                    || ownerLow.contains("teams")
-                if borderHint {
+                if explicitBorderHint {
                     borders.append(w.frame)
+                } else if titleLow.isEmpty && (ownerLow.contains("zoom") || ownerLow.contains("teams")) {
+                    // Only treat unnamed floating Zoom/Teams frames as share borders if an explicit
+                    // local-share bar is also active — otherwise a floating Teams Document PiP window
+                    // would be misclassified as a local screen-share border!
+                    unnamedMeetingOverlays.append(w.frame)
                 }
             } else if w.frame.width >= 120.0 && w.frame.height >= 24.0 && w.frame.height <= 120.0 {
                 // Floating compact share bar — inspect its owner window title/AX safely
@@ -1678,6 +1926,10 @@ func detectActiveLocalShare(cgWins: [OnScreenCGWindowInfo], meetingPIDs: Set<pid
         }
     }
 
+    if active && !unnamedMeetingOverlays.isEmpty {
+        borders.append(contentsOf: unnamedMeetingOverlays)
+    }
+
     return (active, borders, label)
 }
 
@@ -1690,7 +1942,9 @@ func framesClose(_ a: CGRect, _ b: CGRect, tol: CGFloat = 22.0) -> Bool {
 
 func cropWindowImage(_ img: CGImage, winFrame: CGRect, stageFrame: CGRect) -> CGImage {
     let inter = stageFrame.intersection(winFrame)
-    guard !inter.isNull, inter.width >= 320.0, inter.height >= 200.0 else {
+    let minW: CGFloat = winFrame.width < 520.0 ? 220.0 : 320.0
+    let minH: CGFloat = winFrame.height < 400.0 ? 140.0 : 200.0
+    guard !inter.isNull, inter.width >= minW, inter.height >= minH else {
         return img
     }
     let scaleX = CGFloat(img.width) / max(1.0, winFrame.width)
@@ -1699,12 +1953,71 @@ func cropWindowImage(_ img: CGImage, winFrame: CGRect, stageFrame: CGRect) -> CG
     let relY = max(0.0, (inter.origin.y - winFrame.origin.y) * scaleY)
     let cropW = min(CGFloat(img.width) - relX, inter.width * scaleX)
     let cropH = min(CGFloat(img.height) - relY, inter.height * scaleY)
-    guard cropW >= 320.0 && cropH >= 200.0,
+    guard cropW >= minW && cropH >= minH,
           let cropped = img.cropping(to: CGRect(x: relX, y: relY, width: cropW, height: cropH))
     else {
         return img
     }
     return cropped
+}
+
+/// Removes the browser Document PiP URL bar and Teams compact call control strip (~72pt top chrome).
+func cropDocumentPiPChrome(_ img: CGImage, winFrame: CGRect) -> CGImage {
+    let scaleY = CGFloat(img.height) / max(1.0, winFrame.height)
+    let topPx = min(Int((CGFloat(img.height) * 0.26).rounded()), Int((72.0 * scaleY).rounded()))
+    guard topPx >= 20, img.height - topPx >= 150,
+          let cropped = img.cropping(to: CGRect(x: 0, y: topPx, width: img.width, height: img.height - topPx))
+    else {
+        return img
+    }
+    return cropped
+}
+
+/// Removes the Teams Web / PWA top title & "Suchen oder Copilot fragen" search bar when AX did not provide a stage rect.
+func cropTeamsWebTopChrome(_ img: CGImage, winFrame: CGRect) -> CGImage {
+    guard winFrame.height >= 480.0 else { return img }
+    let scaleY = CGFloat(img.height) / max(1.0, winFrame.height)
+    let topPx = min(Int((CGFloat(img.height) * 0.11).rounded()), Int((68.0 * scaleY).rounded()))
+    guard topPx >= 24, img.height - topPx >= 260,
+          let cropped = img.cropping(to: CGRect(x: 0, y: topPx, width: img.width, height: img.height - topPx))
+    else {
+        return img
+    }
+    return cropped
+}
+
+func isDocumentPiPMeetingWindow(
+    bundleIDLower: String,
+    appNameLower: String,
+    titleLower: String,
+    layer: Int,
+    frame: CGRect
+) -> Bool {
+    guard layer > 0 && layer <= 10 else { return false }
+    guard frame.width >= 240.0 && frame.height >= 160.0 else { return false }
+    if isLocalShareControlPhrase(titleLower)
+        || titleLower.contains("border")
+        || titleLower.contains("outline")
+    {
+        return false
+    }
+    if matchesMeetingAppToken(bundleIDLower: bundleIDLower, appNameLower: appNameLower) {
+        return true
+    }
+    if isBrowserBundleID(bundleIDLower) {
+        return titleLower.contains("teams.cloud.microsoft")
+            || titleLower.contains("teams.microsoft")
+            || titleLower.contains("teams.live")
+            || titleLower.contains("microsoft teams")
+            || titleLower.contains("meet.google")
+            || titleLower.contains("google meet")
+            || titleLower.contains("zoom.us")
+            || titleLower.contains("zoom meeting")
+            || titleLower.contains("picture in picture")
+            || titleLower.contains("picture-in-picture")
+            || titleLower.contains("bild-im-bild")
+    }
+    return false
 }
 
 @available(macOS 13.0, *)
@@ -1751,17 +2064,30 @@ struct CaptureOutcome {
     let precomputedOcr: String?
 }
 
+@available(macOS 13.0, *)
+struct RankedMeetingWindow {
+    let win: SCWindow
+    let score: Int
+    let area: Double
+    let isDocPiP: Bool
+    let isExplicitIdleNav: Bool
+    let isTeamsWebOrPWA: Bool
+    let requiresOriginConfirm: Bool
+}
+
 /// Captures only genuinely shared screen content during a meeting:
 /// 1) Local share active -> shared window matched by Zoom/Teams border overlay, shared display,
 ///    or frontmost non-meeting/non-private window being presented.
-/// 2) Remote share active -> meeting window (cropped to the inner stage when AX exposes it) or
-///    confirmed via unambiguous remote share banner OCR.
+/// 2) Remote share active -> ranked meeting windows (preferring active call / Document PiP windows
+///    over idle Teams Chat/Calendar tabs), cropped to the inner stage when AX exposes it or via
+///    Teams Web / PiP chrome trimming, confirmed via AX, fast banner OCR, or WebRTC stage content.
 /// 3) No active share -> returns `no_active_screenshare` unless `allowFallback` is true (manual click).
 @available(macOS 13.0, *)
 func captureMeetingWindowSCImage(
     preferredApp: String?,
     allowFallback: Bool = false,
-    customWords: [String] = []
+    customWords: [String] = [],
+    lastDhash: UInt64? = nil
 ) async -> (CaptureOutcome?, String?) {
     do {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -1772,18 +2098,32 @@ func captureMeetingWindowSCImage(
         let eligible = content.windows.filter { win in
             let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
             let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
+            let tLow = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if bid.hasPrefix("ai.backtext.") || appLow == "backtext" {
                 return false
             }
-            if win.windowLayer != 0 {
-                return false
+            if win.windowLayer == 0 {
+                return win.frame.width >= 320.0 && win.frame.height >= 220.0
             }
-            return win.frame.width >= 320.0 && win.frame.height >= 220.0
+            if isDocumentPiPMeetingWindow(
+                bundleIDLower: bid,
+                appNameLower: appLow,
+                titleLower: tLow,
+                layer: win.windowLayer,
+                frame: win.frame
+            ) {
+                return true
+            }
+            // Chromium/Edge Document PiP sometimes leaves SCWindow.title empty or "Untitled".
+            return isBrowserBundleID(bid)
+                && win.windowLayer > 0 && win.windowLayer <= 10
+                && win.frame.width >= 260.0 && win.frame.height >= 180.0
+                && (tLow.isEmpty || tLow == "untitled")
         }
 
         var browserWinCounts: [String: Int] = [:]
         var visibleBrowserBundles: Set<String> = []
-        for w in eligible {
+        for w in eligible where w.windowLayer == 0 {
             let bid = w.owningApplication?.bundleIdentifier ?? ""
             if !bid.isEmpty {
                 browserWinCounts[bid, default: 0] += 1
@@ -1793,19 +2133,20 @@ func captureMeetingWindowSCImage(
             }
         }
 
-        func scoreWindows(activeBrowserTabs: [(bundleID: String, tabTitle: String, url: String)]) -> (SCWindow?, Int, Set<pid_t>) {
-            var bestWin: SCWindow? = nil
-            var bestScore: Int = 0
-            var bestArea: Double = 0.0
+        func rankWindows(activeBrowserTabs: [(bundleID: String, tabTitle: String, url: String)]) -> ([RankedMeetingWindow], Set<pid_t>) {
+            var ranked: [RankedMeetingWindow] = []
             var meetingPIDs: Set<pid_t> = []
+            // Visit layer-0 windows first so meetingPIDs is populated before checking unnamed browser PiP windows.
+            let orderedEligible = eligible.sorted { $0.windowLayer < $1.windowLayer }
 
-            for win in eligible {
+            for win in orderedEligible {
                 let rawBid = win.owningApplication?.bundleIdentifier ?? ""
                 let bid = rawBid.lowercased()
                 let rawApp = win.owningApplication?.applicationName ?? ""
                 let appLow = rawApp.lowercased()
                 let rawTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let tLow = rawTitle.lowercased()
+                let cleanedTitle = stripUnreadBadgePrefix(rawTitle)
+                let tLow = cleanedTitle.lowercased()
                 let area = Double(win.frame.width * win.frame.height)
                 let pid = win.owningApplication?.processID ?? 0
 
@@ -1813,30 +2154,40 @@ func captureMeetingWindowSCImage(
                     continue
                 }
 
-                var score = 0
+                let explicitDocPiP = isDocumentPiPMeetingWindow(
+                    bundleIDLower: bid,
+                    appNameLower: appLow,
+                    titleLower: tLow,
+                    layer: win.windowLayer,
+                    frame: win.frame
+                )
+                let unnamedBrowserPiP = !explicitDocPiP
+                    && isBrowserBundleID(bid)
+                    && win.windowLayer > 0 && win.windowLayer <= 10
+                    && (tLow.isEmpty || tLow == "untitled")
+                    && meetingPIDs.contains(pid)
+                let isDocPiP = explicitDocPiP || unnamedBrowserPiP
                 let isTeamsApp = bid.contains("com.microsoft.teams")
                     || appLow.contains("microsoft teams")
                     || appLow == "msteams"
                     || appLow == "teams"
-
-                let isTeamsIdleNav = tLow.isEmpty
-                    || tLow == "microsoft teams"
-                    || tLow == "teams"
-                    || tLow.hasPrefix("chat |")
-                    || tLow.hasPrefix("kalender |")
-                    || tLow.hasPrefix("calendar |")
-                    || tLow.hasPrefix("aktivität |")
-                    || tLow.hasPrefix("activity |")
-                    || tLow.hasPrefix("teams |")
-                    || tLow.hasPrefix("anrufe |")
-                    || tLow.hasPrefix("calls |")
+                let isTeamsPWA = isTeamsApp && (bid.contains(".app.") || appLow.contains("(pwa)"))
+                let isExplicitIdle = isExplicitTeamsIdleTabTitle(tLow)
+                let isIdleNav = isTeamsIdleNavTitle(tLow)
+                var isTeamsWebOrPWA = isTeamsPWA
+                var score = 0
 
                 if isTeamsApp {
                     meetingPIDs.insert(pid)
-                    if !isTeamsIdleNav {
-                        score = 1150
+                    if isDocPiP {
+                        score = 1320
+                        isTeamsWebOrPWA = true
+                    } else if !isIdleNav {
+                        score = 1180
                         if tLow.contains("besprechung")
                             || tLow.contains("meeting")
+                            || tLow.contains("anruf")
+                            || tLow.contains("call")
                             || tLow.contains("freigabe")
                             || tLow.contains("sharing")
                             || tLow.contains("präsentation")
@@ -1845,30 +2196,47 @@ func captureMeetingWindowSCImage(
                         {
                             score += 150
                         }
+                    } else if isExplicitIdle {
+                        score = 620
                     } else {
-                        score = 720
+                        score = 760
                     }
                     if prefLow.contains("teams") { score += 120 }
                 } else if isBrowserBundleID(bid) {
-                    let tabMatch = activeBrowserTabs.first { tab in
-                        if tab.bundleID.lowercased() != bid { return false }
-                        let tabLow = tab.tabTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if !tabLow.isEmpty && !tLow.isEmpty && (tLow.contains(tabLow) || tabLow.contains(tLow)) {
-                            return true
-                        }
-                        return (browserWinCounts[rawBid] ?? 0) == 1
-                    }
-                    if let tm = tabMatch {
-                        meetingPIDs.insert(pid)
-                        score = 1120
-                        let uLow = tm.url.lowercased()
-                        if uLow.contains("teams") && prefLow.contains("teams") { score += 120 }
-                        else if uLow.contains("meet.google") && prefLow.contains("meet") { score += 120 }
-                        else if uLow.contains("zoom.us") && prefLow.contains("zoom") { score += 120 }
-                    } else if tLow.contains("microsoft teams")
+                    let isTeamsBrowserTitle = tLow.contains("microsoft teams")
                         || tLow.contains("teams.microsoft")
                         || tLow.contains("teams.live")
                         || tLow.contains("teams.cloud.microsoft")
+                    let tabMatch = activeBrowserTabs.first { tab in
+                        if tab.bundleID.lowercased() != bid { return false }
+                        let tabLow = stripUnreadBadgePrefix(tab.tabTitle).lowercased()
+                        if !tabLow.isEmpty && !tLow.isEmpty && (tLow.contains(tabLow) || tabLow.contains(tLow)) {
+                            return true
+                        }
+                        return win.windowLayer == 0 && (browserWinCounts[rawBid] ?? 0) == 1
+                    }
+                    if isDocPiP {
+                        meetingPIDs.insert(pid)
+                        score = unnamedBrowserPiP ? 1260 : 1310
+                        if isTeamsBrowserTitle || tLow.contains("teams") {
+                            isTeamsWebOrPWA = true
+                            if prefLow.contains("teams") { score += 120 }
+                        } else if tLow.contains("meet") && prefLow.contains("meet") {
+                            score += 120
+                        } else if tLow.contains("zoom") && prefLow.contains("zoom") {
+                            score += 120
+                        }
+                    } else if let tm = tabMatch {
+                        meetingPIDs.insert(pid)
+                        let uLow = tm.url.lowercased()
+                        if uLow.contains("teams") {
+                            isTeamsWebOrPWA = true
+                        }
+                        score = isExplicitIdle ? 640 : 1140
+                        if uLow.contains("teams") && prefLow.contains("teams") { score += 120 }
+                        else if uLow.contains("meet.google") && prefLow.contains("meet") { score += 120 }
+                        else if uLow.contains("zoom.us") && prefLow.contains("zoom") { score += 120 }
+                    } else if isTeamsBrowserTitle
                         || tLow.contains("google meet")
                         || tLow.hasPrefix("meet - ")
                         || tLow.hasPrefix("meet – ")
@@ -1878,13 +2246,22 @@ func captureMeetingWindowSCImage(
                         || tLow.contains("jitsi")
                     {
                         meetingPIDs.insert(pid)
-                        score = 1080
-                        if !isTeamsIdleNav { score += 60 }
+                        if isTeamsBrowserTitle {
+                            isTeamsWebOrPWA = true
+                        }
+                        if isTeamsBrowserTitle && isExplicitIdle {
+                            score = 620
+                        } else {
+                            score = 1080
+                            if !isIdleNav { score += 80 }
+                        }
                         if tLow.contains("teams") && prefLow.contains("teams") { score += 120 }
                     }
                 } else if bid == "us.zoom.xos" || appLow.contains("zoom") {
                     meetingPIDs.insert(pid)
-                    if tLow.contains("zoom meeting") || tLow.contains("screen") || tLow.contains("freigabe") || tLow.contains("webinar") || area > 350_000.0 {
+                    if isDocPiP {
+                        score = 1160
+                    } else if tLow.contains("zoom meeting") || tLow.contains("screen") || tLow.contains("freigabe") || tLow.contains("webinar") || area > 350_000.0 {
                         score = 1120
                     } else {
                         score = 680
@@ -1902,46 +2279,76 @@ func captureMeetingWindowSCImage(
                     score = 980
                 }
 
-                if score > bestScore || (score == bestScore && score > 0 && area > bestArea) {
-                    bestScore = score
-                    bestArea = area
-                    bestWin = win
+                if score > 0 {
+                    ranked.append(RankedMeetingWindow(
+                        win: win,
+                        score: score,
+                        area: area,
+                        isDocPiP: isDocPiP,
+                        isExplicitIdleNav: isExplicitIdle && !isDocPiP,
+                        isTeamsWebOrPWA: isTeamsWebOrPWA,
+                        requiresOriginConfirm: unnamedBrowserPiP
+                    ))
                 }
             }
 
-            return (bestWin, bestScore, meetingPIDs)
+            ranked.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.area > rhs.area
+            }
+            return (ranked, meetingPIDs)
         }
 
-        var (meetingWin, meetingScore, meetingPIDs) = scoreWindows(activeBrowserTabs: [])
-        if meetingScore < 1000 && !visibleBrowserBundles.isEmpty {
+        var (rankedCandidates, meetingPIDs) = rankWindows(activeBrowserTabs: [])
+        let topScore = rankedCandidates.first?.score ?? 0
+        if topScore < 1000 && !visibleBrowserBundles.isEmpty {
             let tabs = findActiveBrowserMeetingTabs(onlyBundles: visibleBrowserBundles)
             if !tabs.isEmpty {
-                let (tabWin, tabScore, tabPIDs) = scoreWindows(activeBrowserTabs: tabs)
+                let (tabRanked, tabPIDs) = rankWindows(activeBrowserTabs: tabs)
                 meetingPIDs.formUnion(tabPIDs)
-                if tabScore > meetingScore {
-                    meetingWin = tabWin
-                    meetingScore = tabScore
+                if (tabRanked.first?.score ?? 0) > topScore {
+                    rankedCandidates = tabRanked
                 }
             }
         }
 
+        let topCandidates = Array(rankedCandidates.prefix(3))
+        let primaryMeetingWin = topCandidates.first?.win
+
         let localInfo = detectActiveLocalShare(cgWins: cgWins, meetingPIDs: meetingPIDs)
-        var meetingAX = MeetingShareAXInfo()
-        if let mWin = meetingWin, let mPID = mWin.owningApplication?.processID {
-            let mTitle = (mWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            meetingAX = inspectMeetingWindowShareAX(pid: mPID, windowTitle: mTitle, windowFrame: mWin.frame)
+        var candidateAX: [CGWindowID: MeetingShareAXInfo] = [:]
+        var anyAXLocalShare = false
+        for cand in topCandidates {
+            if let mPID = cand.win.owningApplication?.processID {
+                let bid = cand.win.owningApplication?.bundleIdentifier ?? ""
+                let appName = cand.win.owningApplication?.applicationName ?? ""
+                let mTitle = (cand.win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let axInfo = inspectMeetingWindowShareAX(
+                    pid: mPID,
+                    bundleID: bid,
+                    appName: appName,
+                    windowTitle: mTitle,
+                    windowFrame: cand.win.frame,
+                    isIdleNavTab: cand.isExplicitIdleNav
+                )
+                candidateAX[cand.win.windowID] = axInfo
+                if axInfo.localShareActive {
+                    anyAXLocalShare = true
+                }
+            }
         }
 
-        let localShareDetected = localInfo.active || meetingAX.localShareActive
+        let localShareDetected = localInfo.active || anyAXLocalShare
 
         // 1. Local Screen Share: prefer the exact bordered SCWindow or SCDisplay, else active non-meeting window
         if localShareDetected || !localInfo.borderFrames.isEmpty {
             for bf in localInfo.borderFrames {
                 if let matchedWin = eligible.first(where: { win in
+                    if win.windowLayer != 0 { return false }
                     let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
                     let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
                     let tLow = (win.title ?? "").lowercased()
-                    if win.windowID == meetingWin?.windowID { return false }
+                    if win.windowID == primaryMeetingWin?.windowID { return false }
                     if isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow) {
                         return false
                     }
@@ -1978,11 +2385,11 @@ func captureMeetingWindowSCImage(
 
             if localShareDetected {
                 let nonMeetingFront = eligible.filter { win in
-                    guard win.owningApplication?.processID == frontPID else { return false }
+                    guard win.windowLayer == 0, win.owningApplication?.processID == frontPID else { return false }
                     let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
                     let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
                     let tLow = (win.title ?? "").lowercased()
-                    if win.windowID == meetingWin?.windowID { return false }
+                    if win.windowID == primaryMeetingWin?.windowID { return false }
                     return !isPrivateOrPasswordWindow(bundleIDLower: bid, appNameLower: appLow, titleLower: tLow)
                         && !matchesMeetingAppToken(bundleIDLower: bid, appNameLower: appLow)
                 }.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
@@ -2003,19 +2410,43 @@ func captureMeetingWindowSCImage(
             }
         }
 
-        // 2. Remote Screen Share: capture meeting window cropped to content stage when AX exposes it
-        if let targetWin = meetingWin {
-            let (maybeImg, err) = await captureSCWindowImage(targetWin: targetWin, content: content)
+        // 2. Remote Screen Share: iterate ranked meeting windows (Document PiP / active Call first,
+        //    never capturing an idle Chat/Calendar window when a live Call/PiP window is present).
+        let hasNonIdleCandidate = topCandidates.contains { !$0.isExplicitIdleNav }
+        var manualFallbackCandidate: (CGImage, String, String)? = nil
+        var sawUnchangedFrame = false
+
+        for cand in topCandidates {
+            if cand.isExplicitIdleNav && hasNonIdleCandidate {
+                continue
+            }
+            let targetWin = cand.win
+            let meetingAX = candidateAX[targetWin.windowID] ?? MeetingShareAXInfo()
+            let (maybeImg, _) = await captureSCWindowImage(targetWin: targetWin, content: content)
             guard let rawImg = maybeImg else {
-                return (nil, err ?? "meeting window capture returned nil")
+                continue
             }
             let appName = targetWin.owningApplication?.applicationName ?? ""
             let winTitle = (targetWin.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
+            let croppedStageImg: CGImage
+            if let stageRect = meetingAX.stageRect {
+                croppedStageImg = cropWindowImage(rawImg, winFrame: targetWin.frame, stageFrame: stageRect)
+            } else if cand.isDocPiP {
+                croppedStageImg = cropDocumentPiPChrome(rawImg, winFrame: targetWin.frame)
+            } else if cand.isTeamsWebOrPWA {
+                croppedStageImg = cropTeamsWebTopChrome(rawImg, winFrame: targetWin.frame)
+            } else {
+                croppedStageImg = rawImg
+            }
+
+            if manualFallbackCandidate == nil && !cand.requiresOriginConfirm {
+                manualFallbackCandidate = (croppedStageImg, appName, winTitle)
+            }
+
             if meetingAX.remoteShareActive {
-                let finalImg = meetingAX.stageRect.map { cropWindowImage(rawImg, winFrame: targetWin.frame, stageFrame: $0) } ?? rawImg
                 return (CaptureOutcome(
-                    image: finalImg,
+                    image: croppedStageImg,
                     appName: appName,
                     windowTitle: winTitle,
                     shareMode: "remote_share",
@@ -2024,12 +2455,23 @@ func captureMeetingWindowSCImage(
                 ), nil)
             }
 
+            // Fast unchanged-frame check before OCR on active non-idle call/PiP windows:
+            // if the stage matches the previously confirmed screen-share dHash, skip OCR entirely.
+            if !allowFallback && !cand.isExplicitIdleNav && !cand.requiresOriginConfirm,
+               let prevHash = lastDhash, prevHash != 0 {
+                let stageDhash = computeDHash64(from: croppedStageImg)
+                if stageDhash != 0 && (stageDhash ^ prevHash).nonzeroBitCount < 6 {
+                    sawUnchangedFrame = true
+                    continue
+                }
+            }
+
             // Opaque WebRTC/Metal meeting canvas fallback: confirm via lightweight fast-OCR banner strip
-            // (top 18% / bottom 14%) before running expensive full-frame accurate OCR & JPEG encoding.
-            if let banner = detectRemoteShareBannerFast(in: rawImg) {
-                let finalImg = meetingAX.stageRect.map { cropWindowImage(rawImg, winFrame: targetWin.frame, stageFrame: $0) } ?? rawImg
+            // (top 22% / bottom 14%) before running expensive full-frame accurate OCR & JPEG encoding.
+            let stripInfo = inspectBannerAndCallChromeFast(in: rawImg)
+            if let banner = stripInfo.banner {
                 return (CaptureOutcome(
-                    image: finalImg,
+                    image: croppedStageImg,
                     appName: appName,
                     windowTitle: winTitle,
                     shareMode: "remote_share",
@@ -2038,15 +2480,43 @@ func captureMeetingWindowSCImage(
                 ), nil)
             }
 
+            // Teams Web / Teams PWA / Document PiP fallback:
+            // Teams Web auto-hides its "X teilt den Bildschirm" hover bar after ~3s, and Document PiP
+            // renders the shared screen without any sharing banner at all. For confirmed active call
+            // or Document PiP windows (never idle Chat/Calendar tabs), inspect the cropped stage with
+            // fast OCR and accept it when real document/UI content (not just camera name badges) is present.
+            let confirmedPiP = cand.isDocPiP
+                && (!cand.requiresOriginConfirm || meetingAX.hasActiveCallControls || stripInfo.hasActiveCallChrome || stripInfo.hasMeetingOrigin)
+            let confirmedTeamsWebCall = cand.isTeamsWebOrPWA
+                && (meetingAX.hasActiveCallControls || stripInfo.hasActiveCallChrome)
+            if !cand.isExplicitIdleNav && (confirmedPiP || confirmedTeamsWebCall) {
+                let stageFastText = runVisionOCR(on: croppedStageImg, fast: true)
+                if hasSubstantialScreenShareText(stageFastText, isDocPiP: cand.isDocPiP) {
+                    return (CaptureOutcome(
+                        image: croppedStageImg,
+                        appName: appName,
+                        windowTitle: winTitle,
+                        shareMode: "remote_share",
+                        presenterHint: meetingAX.presenterHint,
+                        precomputedOcr: nil
+                    ), nil)
+                }
+            }
+        }
+
+        if let (fbImg, fbApp, fbTitle) = manualFallbackCandidate {
             if allowFallback {
                 return (CaptureOutcome(
-                    image: rawImg,
-                    appName: appName,
-                    windowTitle: winTitle,
+                    image: fbImg,
+                    appName: fbApp,
+                    windowTitle: fbTitle,
                     shareMode: "manual_fallback",
                     presenterHint: nil,
                     precomputedOcr: nil
                 ), nil)
+            }
+            if sawUnchangedFrame {
+                return (nil, "unchanged_frame")
             }
             return (nil, "no_active_screenshare")
         }
@@ -2057,7 +2527,7 @@ func captureMeetingWindowSCImage(
         }
 
         let frontCandidates = eligible.filter { win in
-            guard win.owningApplication?.processID == frontPID else { return false }
+            guard win.windowLayer == 0, win.owningApplication?.processID == frontPID else { return false }
             let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
             let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
             let tLow = (win.title ?? "").lowercased()
@@ -2068,6 +2538,7 @@ func captureMeetingWindowSCImage(
         })
         if fallbackWin == nil {
             fallbackWin = eligible.filter { win in
+                guard win.windowLayer == 0 else { return false }
                 let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
                 let appLow = (win.owningApplication?.applicationName ?? "").lowercased()
                 let tLow = (win.title ?? "").lowercased()
@@ -2136,7 +2607,8 @@ func handleCaptureWindowOCR(
                 (res, err) = await captureMeetingWindowSCImage(
                     preferredApp: preferredApp,
                     allowFallback: allowFallback,
-                    customWords: customWords
+                    customWords: customWords,
+                    lastDhash: lastDhash
                 )
             } else {
                 let (rawRes, rawErr) = await captureFrontmostSCImage()

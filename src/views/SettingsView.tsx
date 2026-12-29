@@ -117,6 +117,7 @@ interface SettingsViewProps {
   onOpenGranolaImport: () => void;
   onOpenSetupGuide?: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
+  onToggleHideDockIcon?: (hidden: boolean) => Promise<void>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallUpdate: (downloadUrl: string, assetName?: string | null) => Promise<void>;
   onRequestPermission: (kind: string) => Promise<void>;
@@ -318,6 +319,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenGranolaImport,
   onOpenSetupGuide,
   onToggleAutostart,
+  onToggleHideDockIcon,
   onCheckUpdates,
   onInstallUpdate,
   onRequestPermission,
@@ -3973,12 +3975,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </h2>
 
                   <label className="settings-toggle-row">
-                    <strong style={{ fontSize: 13 }}>Autostart beim macOS-Login</strong>
+                    <strong style={{ fontSize: 13 }}>
+                      {lang === 'de' ? 'Autostart beim macOS-Login' : 'Launch at macOS login'}
+                    </strong>
                     <input
                       id="autostart-toggle"
                       type="checkbox"
                       checked={telemetry.autostart_enabled}
                       onChange={(e) => void onToggleAutostart(e.target.checked)}
+                    />
+                  </label>
+
+                  <label className="settings-toggle-row">
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <strong style={{ fontSize: 13 }}>
+                        {lang === 'de'
+                          ? 'Aus dem Dock ausblenden (nur Menüleiste)'
+                          : 'Hide Dock icon (Menubar only)'}
+                      </strong>
+                      <span style={{ fontSize: 11.8, color: 'var(--text-secondary)' }}>
+                        {lang === 'de'
+                          ? 'Entfernt backtext aus dem macOS-Dock; die App bleibt jederzeit über das Menüleisten-Icon erreichbar.'
+                          : 'Removes backtext from the macOS Dock; the app stays accessible anytime from the menubar icon.'}
+                      </span>
+                    </div>
+                    <input
+                      id="hide-dock-icon-toggle"
+                      type="checkbox"
+                      checked={Boolean(telemetry.hide_dock_icon)}
+                      onChange={(e) => void onToggleHideDockIcon?.(e.target.checked)}
                     />
                   </label>
 

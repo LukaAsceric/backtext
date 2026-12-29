@@ -28,6 +28,7 @@ export interface DaemonTelemetry {
   db_encrypted: boolean;
   keychain_backend: string;
   autostart_enabled: boolean;
+  hide_dock_icon?: boolean;
   global_shortcut: string;
   voice_typing_shortcut: string;
   voice_typing_context_shortcut?: string;

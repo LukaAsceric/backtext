@@ -717,6 +717,21 @@ impl StorageEngine {
         Ok(affected > 0)
     }
 
+    pub fn delete_screenshare_frame(&self, meeting_id: &str, frame_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let affected = tx.execute(
+            "DELETE FROM screenshare_frames WHERE id = ?1 AND meeting_id = ?2",
+            params![frame_id, meeting_id],
+        )?;
+        if affected > 0 {
+            let doc_ids = vec![format!("screenshare:{frame_id}")];
+            delete_memory_docs_in_conn(&tx, &doc_ids)?;
+        }
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
     /// Atomically replaces all system-audio (`channel = 'system'`) transcript segments and
     /// auto-clustered remote participants for a meeting after recording-wide neural diarization.
     /// Preserves all microphone (`SELF`) segments and manually/calendar-added participants.

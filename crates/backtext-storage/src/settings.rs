@@ -850,4 +850,30 @@ impl StorageEngine {
         tx.commit()?;
         Ok(removed)
     }
+
+    pub fn get_hide_dock_icon(&self) -> Result<bool> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'hide_dock_icon'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<bool>(s).ok())
+            .unwrap_or(false))
+    }
+
+    pub fn set_hide_dock_icon(&self, hidden: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        let val = if hidden { "true" } else { "false" };
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('hide_dock_icon', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![val, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
 }

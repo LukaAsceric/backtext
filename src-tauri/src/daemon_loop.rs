@@ -1576,6 +1576,7 @@ mod tests {
             db_encrypted: true,
             keychain_backend: "file".into(),
             autostart_enabled: false,
+            hide_dock_icon: false,
             global_shortcut: String::new(),
             voice_typing_shortcut: String::new(),
             voice_typing_context_shortcut: String::new(),

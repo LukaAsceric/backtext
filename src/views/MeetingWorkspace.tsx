@@ -127,6 +127,7 @@ interface MeetingWorkspaceProps {
     },
   ) => Promise<void>;
   onCaptureScreenShare?: (meetingId: string) => Promise<boolean>;
+  onDeleteScreenShare?: (meetingId: string, frameId: string) => Promise<void>;
   onAddParticipant: (
     meetingId: string,
     displayName: string,
@@ -332,6 +333,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onUndoSpeakerMerge,
   onReassignTranscriptSegments,
   onCaptureScreenShare,
+  onDeleteScreenShare,
   onAddParticipant,
   onRemoveParticipant,
   onOpenSettings,
@@ -360,6 +362,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [mergingSpeakerLabel, setMergingSpeakerLabel] = useState<string | null>(null);
   const [undoingMergeId, setUndoingMergeId] = useState<string | null>(null);
   const [capturingScreen, setCapturingScreen] = useState(false);
+  const [deletingFrameId, setDeletingFrameId] = useState<string | null>(null);
   const [lightboxFrameId, setLightboxFrameId] = useState<string | null>(null);
 
   const noteRevisions: MeetingNoteRevision[] = useMemo(
@@ -500,6 +503,29 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeLightboxFrame, activeLightboxIndex, screenshareImages]);
+
+  const handleDeleteScreenShare = async (frameId: string) => {
+    if (!current || !onDeleteScreenShare || deletingFrameId) return;
+    let nextLightboxId = lightboxFrameId;
+    if (lightboxFrameId === frameId) {
+      const idx = screenshareImages.findIndex((f) => f.id === frameId);
+      const remaining = screenshareImages.filter((f) => f.id !== frameId);
+      if (remaining.length === 0) {
+        nextLightboxId = null;
+      } else {
+        nextLightboxId = remaining[Math.min(idx >= 0 ? idx : 0, remaining.length - 1)].id;
+      }
+    }
+    setDeletingFrameId(frameId);
+    try {
+      await onDeleteScreenShare(current.id, frameId);
+      if (lightboxFrameId === frameId) {
+        setLightboxFrameId(nextLightboxId);
+      }
+    } finally {
+      setDeletingFrameId(null);
+    }
+  };
 
   const currentId = current?.id;
   const currentEnhanced = current?.enhanced_markdown;
@@ -2651,9 +2677,28 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                               <strong style={{ fontSize: 13 }}>{frame.slide_title}</strong>
                               <span className="mono-ts">@{formatDurationMs(frame.captured_at_ms)}</span>
                             </div>
-                            <div className="mono-ts">
-                              <Monitor size={11} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                              {frame.presenter_name ?? 'Screen-Capture'}
+                            <div className="slide-card-footer">
+                              <div className="mono-ts slide-card-source">
+                                <Monitor size={11} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                                {frame.presenter_name ?? 'Screen-Capture'}
+                              </div>
+                              {onDeleteScreenShare && (
+                                <button
+                                  type="button"
+                                  id={`delete-screenshare-${frame.id}`}
+                                  className="slide-card-delete-btn"
+                                  disabled={deletingFrameId === frame.id}
+                                  title={lang === 'de' ? 'Screenshot löschen' : 'Delete screenshot'}
+                                  aria-label={
+                                    lang === 'de'
+                                      ? `${frame.slide_title} löschen`
+                                      : `Delete ${frame.slide_title}`
+                                  }
+                                  onClick={() => void handleDeleteScreenShare(frame.id)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -2925,15 +2970,30 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     : ''}
                 </span>
               </div>
-              <button
-                type="button"
-                id="screenshare-lightbox-close-btn"
-                className="mini-btn"
-                aria-label={lang === 'de' ? 'Schließen' : 'Close'}
-                onClick={() => setLightboxFrameId(null)}
-              >
-                <X size={14} />
-              </button>
+              <div className="lightbox-actions">
+                {onDeleteScreenShare && (
+                  <button
+                    type="button"
+                    id="screenshare-lightbox-delete-btn"
+                    className="mini-btn"
+                    disabled={deletingFrameId === activeLightboxFrame.id}
+                    title={lang === 'de' ? 'Screenshot löschen' : 'Delete screenshot'}
+                    aria-label={lang === 'de' ? 'Screenshot löschen' : 'Delete screenshot'}
+                    onClick={() => void handleDeleteScreenShare(activeLightboxFrame.id)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  id="screenshare-lightbox-close-btn"
+                  className="mini-btn"
+                  aria-label={lang === 'de' ? 'Schließen' : 'Close'}
+                  onClick={() => setLightboxFrameId(null)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
             </div>
             <div className="lightbox-stage">
               {screenshareImages.length > 1 && (

@@ -523,6 +523,12 @@ impl AppController {
                     "detail": detail
                 }))
             }
+            "delete_screenshare_frame" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let frame_id = args.get("frameId").and_then(|v| v.as_str()).unwrap_or("");
+                let detail = self.delete_screenshare_frame(mid, frame_id)?;
+                Ok(serde_json::to_value(detail)?)
+            }
             "add_meeting_participant" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let name = args
@@ -959,6 +965,17 @@ impl AppController {
                 self.events
                     .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
                 Ok(serde_json::json!({ "mode": mode }))
+            }
+            "set_hide_dock_icon" => {
+                let hidden = args
+                    .get("hidden")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.storage.set_hide_dock_icon(hidden)?;
+                let tel = self.update_telemetry(|t| t.hide_dock_icon = hidden);
+                self.events
+                    .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+                Ok(serde_json::json!({ "hidden": hidden }))
             }
             "list_ollama_models" => {
                 let settings = self.storage.get_ai_settings()?;
