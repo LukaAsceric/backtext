@@ -683,13 +683,13 @@ func detectPrivateBrowserWindow(bundleID: String, windowTitle: String, axWin: AX
     return false
 }
 
-func queryBrowserURL(bundleID: String, appName _: String, axWin: AXUIElement?) -> String? {
+func queryBrowserURL(bundleID: String, appName _: String, axWin: AXUIElement?, osaTimeoutMs: Int = 750) -> String? {
     let bidLow = bundleID.lowercased()
     guard isBrowserBundleID(bidLow) else {
         return nil
     }
     if let script = browserURLScriptsByBundleID[bundleID] {
-        let s = runOsaWithTimeout(script, timeoutMs: 750)
+        let s = runOsaWithTimeout(script, timeoutMs: osaTimeoutMs)
         if !s.isEmpty {
             return s
         }
@@ -966,6 +966,542 @@ func handleActiveWindow() {
         "is_secure_field_focused": secureFocused,
         "detected_screen_share_presenter": jsonNullable(presenter),
         "detected_active_speaker_tile": jsonNullable(activeSpeaker)
+    ]
+    JSONOut.emit(payload)
+}
+
+func axSelectedTextRange(_ el: AXUIElement) -> CFRange? {
+    var rangeVal: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeVal) == .success,
+          let rangeRef = rangeVal,
+          CFGetTypeID(rangeRef) == AXValueGetTypeID()
+    else {
+        return nil
+    }
+    var cfRange = CFRange(location: 0, length: 0)
+    guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &cfRange) else {
+        return nil
+    }
+    return cfRange
+}
+
+func safeUTF16Prefix(_ text: String, maxUnits: Int) -> String {
+    guard maxUnits > 0 else { return "" }
+    let ns = text as NSString
+    let totalLen = ns.length
+    guard totalLen > 0 else { return "" }
+    if totalLen <= maxUnits {
+        return text
+    }
+    let seq = ns.rangeOfComposedCharacterSequence(at: maxUnits)
+    let cut = seq.location < maxUnits ? seq.location : maxUnits
+    return cut > 0 ? ns.substring(with: NSRange(location: 0, length: cut)) : ""
+}
+
+/// Safely slices cursor-adjacent UTF-16 windows (`before`: up to 300 units, `selected`: up to 200 units,
+/// `after`: up to 200 units) aligned to `NSString.rangeOfComposedCharacterSequence(at:)` boundaries
+/// so surrogate pairs (emoji) and combining marks are never split mid-sequence.
+func sliceUTF16CursorWindow(_ text: String, location: Int, length: Int) -> (before: String, selected: String, after: String) {
+    let ns = text as NSString
+    let totalLen = ns.length
+    guard totalLen > 0 else {
+        return ("", "", "")
+    }
+
+    let clampedLoc = max(0, min(location, totalLen))
+    let remaining = totalLen - clampedLoc
+    let clampedLen = max(0, min(length, remaining))
+
+    let safeLoc: Int
+    if clampedLoc > 0 && clampedLoc < totalLen {
+        let seq = ns.rangeOfComposedCharacterSequence(at: clampedLoc)
+        safeLoc = seq.location
+    } else {
+        safeLoc = clampedLoc
+    }
+
+    let rawSelEnd = clampedLoc + clampedLen
+    let safeSelEnd: Int
+    if clampedLen == 0 {
+        safeSelEnd = safeLoc
+    } else if rawSelEnd > 0 && rawSelEnd < totalLen {
+        let seq = ns.rangeOfComposedCharacterSequence(at: rawSelEnd)
+        safeSelEnd = seq.location < rawSelEnd ? min(totalLen, seq.location + seq.length) : rawSelEnd
+    } else {
+        safeSelEnd = max(safeLoc, min(rawSelEnd, totalLen))
+    }
+
+    let before: String
+    if safeLoc > 0 {
+        let rawStart = max(0, safeLoc - 300)
+        let start: Int
+        if rawStart > 0 {
+            let seq = ns.rangeOfComposedCharacterSequence(at: rawStart)
+            start = seq.location < rawStart ? min(safeLoc, seq.location + seq.length) : rawStart
+        } else {
+            start = 0
+        }
+        before = start < safeLoc ? ns.substring(with: NSRange(location: start, length: safeLoc - start)) : ""
+    } else {
+        before = ""
+    }
+
+    let selected: String
+    if safeSelEnd > safeLoc {
+        let rawCapEnd = min(safeSelEnd, safeLoc + 200)
+        let capEnd: Int
+        if rawCapEnd < safeSelEnd && rawCapEnd < totalLen {
+            let seq = ns.rangeOfComposedCharacterSequence(at: rawCapEnd)
+            capEnd = seq.location < rawCapEnd ? max(safeLoc, seq.location) : rawCapEnd
+        } else {
+            capEnd = rawCapEnd
+        }
+        selected = capEnd > safeLoc ? ns.substring(with: NSRange(location: safeLoc, length: capEnd - safeLoc)) : ""
+    } else {
+        selected = ""
+    }
+
+    let after: String
+    if safeSelEnd < totalLen {
+        let rawEnd = min(totalLen, safeSelEnd + 200)
+        let end: Int
+        if rawEnd < totalLen {
+            let seq = ns.rangeOfComposedCharacterSequence(at: rawEnd)
+            end = seq.location < rawEnd ? max(safeSelEnd, seq.location) : rawEnd
+        } else {
+            end = totalLen
+        }
+        after = end > safeSelEnd ? ns.substring(with: NSRange(location: safeSelEnd, length: end - safeSelEnd)) : ""
+    } else {
+        after = ""
+    }
+
+    return (before, selected, after)
+}
+
+func collectShallowContextSnippet(
+    _ win: AXUIElement,
+    maxDepth: Int = 4,
+    maxNodes: Int = 60,
+    maxChars: Int = 1200
+) -> String {
+    var visitedNodes = 0
+    var seenChars = 0
+    var buffer: [String] = []
+    var seenTexts = Set<String>()
+
+    func walk(_ el: AXUIElement, depth: Int) {
+        if depth > maxDepth || visitedNodes >= maxNodes || seenChars >= maxChars {
+            return
+        }
+        visitedNodes += 1
+        let role = axStringAttr(el, kAXRoleAttribute) ?? ""
+        let subrole = axStringAttr(el, "AXSubrole") ?? ""
+        if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            return
+        }
+        if role == "AXMenuBar"
+            || role == "AXMenuBarItem"
+            || role == "AXMenu"
+            || role == "AXToolbar"
+            || role == "AXScrollBar"
+            || role == "AXSplitter"
+            || role == "AXGrowArea"
+            || role == "AXRuler"
+        {
+            return
+        }
+
+        let isChromeButton = (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton") && depth <= 2
+        if !isChromeButton {
+            let attrs = (role == "AXStaticText" || role == "AXTextField" || role == "AXComboBox" || role == "AXTextArea")
+                ? [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute]
+                : [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute]
+            for attr in attrs {
+                let remaining = maxChars - seenChars
+                if remaining < 2 { break }
+                if let rawTxt = axStringAttr(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   rawTxt.count >= 2 {
+                    let perNodeCap = min(240, remaining)
+                    let txt = rawTxt.count > perNodeCap ? String(rawTxt.prefix(perNodeCap)) : rawTxt
+                    if seenTexts.insert(txt).inserted {
+                        buffer.append(txt)
+                        seenChars += txt.count
+                    }
+                    if attr == kAXValueAttribute && (role == "AXStaticText" || txt.count >= 40) {
+                        break
+                    }
+                }
+            }
+        }
+
+        var childrenRef: AnyObject?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children.prefix(25) {
+                if visitedNodes >= maxNodes || seenChars >= maxChars { break }
+                walk(child, depth: depth + 1)
+            }
+        }
+    }
+
+    walk(win, depth: 0)
+    let joined = buffer.joined(separator: " · ")
+    return joined.count > maxChars ? String(joined.prefix(maxChars)) : joined
+}
+
+func handleObserveDictationContext(targetPid _: Int32?) {
+    guard let front = NSWorkspace.shared.frontmostApplication else {
+        let payload: [String: Any] = [
+            "pid": 0,
+            "app_bundle_id": "unknown",
+            "app_name": "macOS",
+            "window_title": "",
+            "browser_url": NSNull(),
+            "field_role": "",
+            "field_subrole": "",
+            "is_single_line": false,
+            "is_secure_field": false,
+            "is_private_browsing": false,
+            "text_before_cursor": "",
+            "text_after_cursor": "",
+            "selected_text": "",
+            "surrounding_snippet": ""
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let pid = front.processIdentifier
+    let bundleID = front.bundleIdentifier ?? "unknown"
+    let appName = front.localizedName ?? "macOS App"
+
+    if !isAccessibilityGranted() {
+        let windowTitle = frontmostCGWindowTitle(for: pid)
+        let isPrivate = detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: nil)
+        let payload: [String: Any] = [
+            "pid": Int(pid),
+            "app_bundle_id": bundleID,
+            "app_name": appName,
+            "window_title": windowTitle,
+            "browser_url": NSNull(),
+            "field_role": "",
+            "field_subrole": "",
+            "is_single_line": false,
+            "is_secure_field": false,
+            "is_private_browsing": isPrivate,
+            "text_before_cursor": "",
+            "text_after_cursor": "",
+            "selected_text": "",
+            "surrounding_snippet": ""
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let appEl = AXUIElementCreateApplication(pid)
+    if isChromiumOrElectronApp(bundleID: bundleID, appName: appName) {
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    var fieldRole = ""
+    var fieldSubrole = ""
+    var isSingleLine = false
+    var isSecureField = false
+    var focusedAxEl: AXUIElement? = nil
+
+    var focusedElRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedElRef) == .success,
+       let focObj = focusedElRef,
+       CFGetTypeID(focObj) == AXUIElementGetTypeID() {
+        let axFoc = focObj as! AXUIElement
+        focusedAxEl = axFoc
+        fieldRole = axStringAttr(axFoc, kAXRoleAttribute) ?? ""
+        fieldSubrole = axStringAttr(axFoc, "AXSubrole") ?? ""
+        if fieldRole == "AXSecureTextField" || fieldSubrole == "AXSecureTextField" {
+            isSecureField = true
+        }
+        isSingleLine = (fieldRole == "AXTextField"
+            || fieldRole == "AXSearchField"
+            || fieldRole == "AXComboBox"
+            || fieldSubrole == "AXSearchField")
+    }
+
+    if isSecureField {
+        let windowTitle = frontmostCGWindowTitle(for: pid)
+        let isPrivate = detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: nil)
+        let payload: [String: Any] = [
+            "pid": Int(pid),
+            "app_bundle_id": bundleID,
+            "app_name": appName,
+            "window_title": windowTitle,
+            "browser_url": NSNull(),
+            "field_role": fieldRole,
+            "field_subrole": fieldSubrole,
+            "is_single_line": isSingleLine,
+            "is_secure_field": true,
+            "is_private_browsing": isPrivate,
+            "text_before_cursor": "",
+            "text_after_cursor": "",
+            "selected_text": "",
+            "surrounding_snippet": ""
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    var axWin: AXUIElement? = nil
+    var windowTitle = ""
+    var focusedWinRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+       let winObj = focusedWinRef,
+       CFGetTypeID(winObj) == AXUIElementGetTypeID() {
+        let win = winObj as! AXUIElement
+        axWin = win
+        windowTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+    }
+    if windowTitle.isEmpty {
+        windowTitle = frontmostCGWindowTitle(for: pid)
+    }
+
+    let isPrivate = detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: axWin)
+    if isPrivate {
+        let payload: [String: Any] = [
+            "pid": Int(pid),
+            "app_bundle_id": bundleID,
+            "app_name": appName,
+            "window_title": windowTitle,
+            "browser_url": NSNull(),
+            "field_role": fieldRole,
+            "field_subrole": fieldSubrole,
+            "is_single_line": isSingleLine,
+            "is_secure_field": false,
+            "is_private_browsing": true,
+            "text_before_cursor": "",
+            "text_after_cursor": "",
+            "selected_text": "",
+            "surrounding_snippet": ""
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    var textBeforeCursor = ""
+    var textAfterCursor = ""
+    var selectedText = ""
+    if let axFoc = focusedAxEl {
+        if let fieldValue = axStringAttr(axFoc, kAXValueAttribute), !fieldValue.isEmpty {
+            if let cfRange = axSelectedTextRange(axFoc), cfRange.location >= 0 {
+                let sliced = sliceUTF16CursorWindow(
+                    fieldValue,
+                    location: cfRange.location,
+                    length: max(0, cfRange.length)
+                )
+                textBeforeCursor = sliced.before
+                selectedText = sliced.selected
+                textAfterCursor = sliced.after
+            } else {
+                let nsLen = (fieldValue as NSString).length
+                let sliced = sliceUTF16CursorWindow(fieldValue, location: nsLen, length: 0)
+                textBeforeCursor = sliced.before
+            }
+        }
+        if selectedText.isEmpty,
+           let rawSel = axStringAttr(axFoc, kAXSelectedTextAttribute),
+           !rawSel.isEmpty {
+            selectedText = safeUTF16Prefix(rawSel, maxUnits: 200)
+        }
+    }
+
+    let browserURL = queryBrowserURL(bundleID: bundleID, appName: appName, axWin: axWin, osaTimeoutMs: 250)
+    let surroundingSnippet = axWin.map {
+        collectShallowContextSnippet($0, maxDepth: 4, maxNodes: 60, maxChars: 1200)
+    } ?? ""
+
+    let payload: [String: Any] = [
+        "pid": Int(pid),
+        "app_bundle_id": bundleID,
+        "app_name": appName,
+        "window_title": windowTitle,
+        "browser_url": jsonNullable(browserURL),
+        "field_role": fieldRole,
+        "field_subrole": fieldSubrole,
+        "is_single_line": isSingleLine,
+        "is_secure_field": false,
+        "is_private_browsing": false,
+        "text_before_cursor": textBeforeCursor,
+        "text_after_cursor": textAfterCursor,
+        "selected_text": selectedText,
+        "surrounding_snippet": surroundingSnippet
+    ]
+    JSONOut.emit(payload)
+}
+
+func handleReadFocusedText(expectedPid: Int32) {
+    guard let front = NSWorkspace.shared.frontmostApplication else {
+        let payload: [String: Any] = [
+            "ok": false,
+            "focus_changed": true,
+            "is_secure_field": false,
+            "is_private_browsing": false,
+            "pid": 0,
+            "app_bundle_id": "",
+            "app_name": "",
+            "window_title": "",
+            "browser_url": NSNull(),
+            "field_role": "",
+            "text": "",
+            "cursor_offset": NSNull()
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let pid = front.processIdentifier
+    let bundleID = front.bundleIdentifier ?? "unknown"
+    let appName = front.localizedName ?? "macOS App"
+
+    if expectedPid <= 0 || pid != expectedPid {
+        let payload: [String: Any] = [
+            "ok": false,
+            "focus_changed": true,
+            "is_secure_field": false,
+            "is_private_browsing": false,
+            "pid": Int(pid),
+            "app_bundle_id": bundleID,
+            "app_name": appName,
+            "window_title": "",
+            "browser_url": NSNull(),
+            "field_role": "",
+            "text": "",
+            "cursor_offset": NSNull()
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    if !isAccessibilityGranted() {
+        let windowTitle = frontmostCGWindowTitle(for: pid)
+        let isPrivate = detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: nil)
+        let payload: [String: Any] = [
+            "ok": false,
+            "focus_changed": false,
+            "is_secure_field": false,
+            "is_private_browsing": isPrivate,
+            "pid": Int(pid),
+            "app_bundle_id": bundleID,
+            "app_name": appName,
+            "window_title": windowTitle,
+            "browser_url": NSNull(),
+            "field_role": "",
+            "text": "",
+            "cursor_offset": NSNull()
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let appEl = AXUIElementCreateApplication(pid)
+    if isChromiumOrElectronApp(bundleID: bundleID, appName: appName) {
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    var fieldRole = ""
+    var fieldSubrole = ""
+    var isSecureField = false
+    var focusedAxEl: AXUIElement? = nil
+
+    var focusedElRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedElRef) == .success,
+       let focObj = focusedElRef,
+       CFGetTypeID(focObj) == AXUIElementGetTypeID() {
+        let axFoc = focObj as! AXUIElement
+        focusedAxEl = axFoc
+        fieldRole = axStringAttr(axFoc, kAXRoleAttribute) ?? ""
+        fieldSubrole = axStringAttr(axFoc, "AXSubrole") ?? ""
+        if fieldRole == "AXSecureTextField" || fieldSubrole == "AXSecureTextField" {
+            isSecureField = true
+        }
+    }
+
+    var axWin: AXUIElement? = nil
+    var windowTitle = ""
+    var focusedWinRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+       let winObj = focusedWinRef,
+       CFGetTypeID(winObj) == AXUIElementGetTypeID() {
+        let win = winObj as! AXUIElement
+        axWin = win
+        windowTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+    }
+    if windowTitle.isEmpty {
+        windowTitle = frontmostCGWindowTitle(for: pid)
+    }
+
+    let isPrivate = detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: axWin)
+    if isSecureField || isPrivate {
+        let payload: [String: Any] = [
+            "ok": false,
+            "focus_changed": false,
+            "is_secure_field": isSecureField,
+            "is_private_browsing": isPrivate,
+            "pid": Int(pid),
+            "app_bundle_id": bundleID,
+            "app_name": appName,
+            "window_title": windowTitle,
+            "browser_url": NSNull(),
+            "field_role": fieldRole,
+            "text": "",
+            "cursor_offset": NSNull()
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let browserURL = queryBrowserURL(bundleID: bundleID, appName: appName, axWin: axWin, osaTimeoutMs: 250)
+    guard let axFoc = focusedAxEl,
+          let rawVal = axStringAttr(axFoc, kAXValueAttribute)
+    else {
+        let payload: [String: Any] = [
+            "ok": false,
+            "focus_changed": false,
+            "is_secure_field": false,
+            "is_private_browsing": false,
+            "pid": Int(pid),
+            "app_bundle_id": bundleID,
+            "app_name": appName,
+            "window_title": windowTitle,
+            "browser_url": jsonNullable(browserURL),
+            "field_role": fieldRole,
+            "text": "",
+            "cursor_offset": NSNull()
+        ]
+        JSONOut.emit(payload)
+        return
+    }
+
+    let cappedText = String(rawVal.prefix(8000))
+    var cursorOffset: Int? = nil
+    if let cfRange = axSelectedTextRange(axFoc), cfRange.location >= 0 {
+        let totalUtf16 = rawVal.utf16.count
+        if cfRange.location <= totalUtf16 {
+            cursorOffset = cfRange.location
+        }
+    }
+
+    let payload: [String: Any] = [
+        "ok": true,
+        "focus_changed": false,
+        "is_secure_field": false,
+        "is_private_browsing": false,
+        "pid": Int(pid),
+        "app_bundle_id": bundleID,
+        "app_name": appName,
+        "window_title": windowTitle,
+        "browser_url": jsonNullable(browserURL),
+        "field_role": fieldRole,
+        "text": cappedText,
+        "cursor_offset": jsonNullable(cursorOffset)
     ]
     JSONOut.emit(payload)
 }
@@ -6276,6 +6812,12 @@ case "request-permission":
     handleRequestPermission(args.count > 2 ? args[2] : "screen")
 case "active-window":
     handleActiveWindow()
+case "observe-dictation-context":
+    let rawPid = Int32(argValue("--pid", defaultVal: "0")) ?? 0
+    handleObserveDictationContext(targetPid: rawPid > 0 ? rawPid : nil)
+case "read-focused-text":
+    let expectedPid = Int32(argValue("--pid", defaultVal: "0")) ?? 0
+    handleReadFocusedText(expectedPid: expectedPid)
 case "audio-env":
     handleAudioEnvironment()
 case "capture-window-ocr":
