@@ -1150,8 +1150,17 @@ func collectShallowContextSnippet(
     return joined.count > maxChars ? String(joined.prefix(maxChars)) : joined
 }
 
-func handleObserveDictationContext(targetPid _: Int32?) {
-    guard let front = NSWorkspace.shared.frontmostApplication else {
+func handleObserveDictationContext(targetPid: Int32?) {
+    var targetApp: NSRunningApplication? = nil
+    if let reqPid = targetPid, reqPid > 0,
+       let app = NSRunningApplication(processIdentifier: reqPid),
+       !app.isTerminated {
+        targetApp = app
+    }
+    if targetApp == nil {
+        targetApp = NSWorkspace.shared.frontmostApplication
+    }
+    guard let front = targetApp else {
         let payload: [String: Any] = [
             "pid": 0,
             "app_bundle_id": "unknown",
@@ -1259,6 +1268,16 @@ func handleObserveDictationContext(targetPid _: Int32?) {
         let win = winObj as! AXUIElement
         axWin = win
         windowTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+    }
+    if axWin == nil {
+        var mainWinRef: AnyObject?
+        if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &mainWinRef) == .success,
+           let winObj = mainWinRef,
+           CFGetTypeID(winObj) == AXUIElementGetTypeID() {
+            let win = winObj as! AXUIElement
+            axWin = win
+            windowTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+        }
     }
     if windowTitle.isEmpty {
         windowTitle = frontmostCGWindowTitle(for: pid)
@@ -1483,8 +1502,8 @@ func handleReadFocusedText(expectedPid: Int32) {
     let cappedText = String(rawVal.prefix(8000))
     var cursorOffset: Int? = nil
     if let cfRange = axSelectedTextRange(axFoc), cfRange.location >= 0 {
-        let totalUtf16 = rawVal.utf16.count
-        if cfRange.location <= totalUtf16 {
+        let cappedUtf16 = cappedText.utf16.count
+        if cfRange.location <= cappedUtf16 {
             cursorOffset = cfRange.location
         }
     }

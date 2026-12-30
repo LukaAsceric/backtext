@@ -896,22 +896,32 @@ fn read_focused_field_in_process(pid: i32, bundle_id: &str) -> Option<InProcessF
         let mut is_private_browsing = false;
         let is_safari = bundle_id.to_lowercase().contains("com.apple.safari");
 
+        let mut win_ref: *const c_void = std::ptr::null();
         let win_key = cfstring_new("AXFocusedWindow");
         if !win_key.is_null() {
-            let mut win_ref: *const c_void = std::ptr::null();
-            if AXUIElementCopyAttributeValue(app_el, win_key, &mut win_ref) == 0
-                && !win_ref.is_null()
-            {
-                window_title = ax_copy_string_attr(win_ref, "AXTitle").unwrap_or_default();
-                is_private_browsing = title_indicates_private_browsing(bundle_id, &window_title);
-                if !is_private_browsing && is_safari {
-                    let mut scanned = 0usize;
-                    is_private_browsing =
-                        find_safari_private_toolbar_in_process(win_ref, 0, &mut scanned);
-                }
-                CFRelease(win_ref);
+            if AXUIElementCopyAttributeValue(app_el, win_key, &mut win_ref) != 0 {
+                win_ref = std::ptr::null();
             }
             CFRelease(win_key);
+        }
+        if win_ref.is_null() {
+            let main_win_key = cfstring_new("AXMainWindow");
+            if !main_win_key.is_null() {
+                if AXUIElementCopyAttributeValue(app_el, main_win_key, &mut win_ref) != 0 {
+                    win_ref = std::ptr::null();
+                }
+                CFRelease(main_win_key);
+            }
+        }
+        if !win_ref.is_null() {
+            window_title = ax_copy_string_attr(win_ref, "AXTitle").unwrap_or_default();
+            is_private_browsing = title_indicates_private_browsing(bundle_id, &window_title);
+            if !is_private_browsing && is_safari {
+                let mut scanned = 0usize;
+                is_private_browsing =
+                    find_safari_private_toolbar_in_process(win_ref, 0, &mut scanned);
+            }
+            CFRelease(win_ref);
         }
 
         let mut field_role = String::new();
@@ -2389,23 +2399,21 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         &self,
         target_pid: Option<i32>,
     ) -> Result<Option<DictationTargetContext>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         let mut args: Vec<String> = vec!["observe-dictation-context".into()];
         if let Some(pid) = target_pid.filter(|&p| p > 0) {
             args.push("--pid".into());
             args.push(pid.to_string());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let raw =
-            match tokio::time::timeout(Duration::from_millis(500), self.run_sensor_json(&arg_refs))
-                .await
-            {
-                Ok(Some(v)) => v,
-                Ok(None) => return Ok(None),
-                Err(_) => {
-                    tracing::debug!("observe-dictation-context timed out after 500ms");
-                    return Ok(None);
-                }
-            };
+        let raw = match tokio::time::timeout_at(deadline, self.run_sensor_json(&arg_refs)).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err(_) => {
+                tracing::debug!("observe-dictation-context timed out after 500ms");
+                return Ok(None);
+            }
+        };
         let mut ctx = match parse_dictation_target_context(raw) {
             Ok(c) => c,
             Err(err) => {
@@ -2415,18 +2423,22 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         };
 
         // If backtext-desktop holds Accessibility trust while the spawned helper lacked it,
-        // enrich focused-field metadata in-process (fail-closed on secure/private windows).
+        // enrich focused-field metadata in-process within the same shared 500ms deadline
+        // (fail-closed on secure/private windows).
         if ctx.field_role.is_empty()
             && !ctx.is_secure_field
             && !ctx.is_private_browsing
             && ctx.pid > 0
+            && has_remaining_budget(deadline, Duration::from_millis(20))
             && in_process_ax_trusted()
         {
             let pid = ctx.pid;
             let bundle_id = ctx.app_bundle_id.clone();
-            if let Ok(Some(in_proc)) =
-                tokio::task::spawn_blocking(move || read_focused_field_in_process(pid, &bundle_id))
-                    .await
+            if let Ok(Ok(Some(in_proc))) = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || read_focused_field_in_process(pid, &bundle_id)),
+            )
+            .await
             {
                 if ctx.window_title.is_empty() && !in_proc.window_title.is_empty() {
                     ctx.window_title = in_proc.window_title;
@@ -2462,9 +2474,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         if expected_pid <= 0 {
             return Ok(None);
         }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         let pid_str = expected_pid.to_string();
-        let raw = match tokio::time::timeout(
-            Duration::from_millis(500),
+        let raw = match tokio::time::timeout_at(
+            deadline,
             self.run_sensor_json(&["read-focused-text", "--pid", &pid_str]),
         )
         .await
@@ -2485,23 +2498,28 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         };
 
         // If backtext-desktop holds Accessibility trust while the spawned helper lacked it,
-        // attempt an in-process focused-field read ONLY while focus still belongs to expected_pid.
+        // attempt an in-process focused-field read ONLY while focus still belongs to expected_pid
+        // and within the same shared 500ms deadline.
         if !snap.ok
             && !snap.focus_changed
             && !snap.is_secure_field
             && !snap.is_private_browsing
             && snap.field_role.is_empty()
             && snap.pid == expected_pid
+            && has_remaining_budget(deadline, Duration::from_millis(20))
             && in_process_ax_trusted()
         {
             let bundle_id = snap.app_bundle_id.clone();
-            if let Ok(Some(in_proc)) = tokio::task::spawn_blocking(move || {
-                let (front_pid, _, _) = in_process_frontmost_app_identity()?;
-                if front_pid != expected_pid {
-                    return None;
-                }
-                read_focused_field_in_process(expected_pid, &bundle_id)
-            })
+            if let Ok(Ok(Some(in_proc))) = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || {
+                    let (front_pid, _, _) = in_process_frontmost_app_identity()?;
+                    if front_pid != expected_pid {
+                        return None;
+                    }
+                    read_focused_field_in_process(expected_pid, &bundle_id)
+                }),
+            )
             .await
             {
                 if snap.window_title.is_empty() && !in_proc.window_title.is_empty() {

@@ -296,6 +296,8 @@ pub struct FocusedFieldSnapshot {
     pub browser_url: Option<String>,
     pub field_role: String,
     pub text: String,
+    /// Caret position as a UTF-16 code-unit offset (`CFRange.location`) within `text`,
+    /// or `None` when unavailable or when the caret lies past the truncated prefix.
     pub cursor_offset: Option<usize>,
 }
 
@@ -363,6 +365,14 @@ pub(crate) fn take_first_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn has_remaining_budget(
+    deadline: tokio::time::Instant,
+    min_remaining: std::time::Duration,
+) -> bool {
+    deadline.saturating_duration_since(tokio::time::Instant::now()) >= min_remaining
+}
+
 impl DictationTargetContext {
     /// Enforces fail-closed zero-text and zero-URL guarantees whenever a password field
     /// or private browsing window is detected (defense-in-depth alongside the native sensor).
@@ -392,7 +402,8 @@ impl DictationTargetContext {
 
 impl FocusedFieldSnapshot {
     /// Enforces fail-closed zero-text guarantees whenever focus changed, a password field
-    /// is focused, or a private browsing window is active.
+    /// is focused, or a private browsing window is active, and clears any out-of-bounds
+    /// UTF-16 `cursor_offset`.
     pub fn sanitize_fail_closed(&mut self) {
         if self.field_role == "AXSecureTextField" {
             self.is_secure_field = true;
@@ -416,6 +427,10 @@ impl FocusedFieldSnapshot {
             self.ok = false;
             self.text.clear();
             self.cursor_offset = None;
+        } else if let Some(offset) = self.cursor_offset {
+            if offset > self.text.encode_utf16().count() {
+                self.cursor_offset = None;
+            }
         }
     }
 }
@@ -837,5 +852,74 @@ mod dictation_context_tests {
         assert!(implicit_private.text.is_empty());
         assert!(implicit_private.browser_url.is_none());
         assert!(implicit_private.cursor_offset.is_none());
+    }
+
+    #[test]
+    fn focused_field_snapshot_clears_out_of_bounds_utf16_cursor_offset() {
+        // "a🚀b" has 3 Unicode scalar values but 4 UTF-16 code units (surrogate pair for 🚀).
+        let at_end = parse_focused_field_snapshot(json!({
+            "ok": true,
+            "pid": 42,
+            "text": "a🚀b",
+            "cursor_offset": 4
+        }))
+        .unwrap();
+        assert_eq!(at_end.cursor_offset, Some(4));
+
+        let past_end = parse_focused_field_snapshot(json!({
+            "ok": true,
+            "pid": 42,
+            "text": "a🚀b",
+            "cursor_offset": 5
+        }))
+        .unwrap();
+        assert_eq!(past_end.cursor_offset, None);
+
+        // Simulated caret beyond an 8,000-char truncated prefix must be cleared to None.
+        let truncated_text = "x".repeat(8000);
+        let past_truncated = parse_focused_field_snapshot(json!({
+            "ok": true,
+            "pid": 42,
+            "text": truncated_text,
+            "cursor_offset": 8001
+        }))
+        .unwrap();
+        assert!(past_truncated.ok);
+        assert_eq!(past_truncated.cursor_offset, None);
+
+        let empty_zero = parse_focused_field_snapshot(json!({
+            "ok": true,
+            "pid": 42,
+            "text": "",
+            "cursor_offset": 0
+        }))
+        .unwrap();
+        assert_eq!(empty_zero.cursor_offset, Some(0));
+
+        let empty_oob = parse_focused_field_snapshot(json!({
+            "ok": true,
+            "pid": 42,
+            "text": "",
+            "cursor_offset": 1
+        }))
+        .unwrap();
+        assert_eq!(empty_oob.cursor_offset, None);
+    }
+
+    #[test]
+    fn dictation_probe_budget_helper_enforces_minimum_remaining_time() {
+        use super::has_remaining_budget;
+        use std::time::Duration;
+
+        let now = tokio::time::Instant::now();
+        assert!(has_remaining_budget(
+            now + Duration::from_millis(200),
+            Duration::from_millis(20)
+        ));
+        assert!(!has_remaining_budget(
+            now + Duration::from_millis(5),
+            Duration::from_millis(20)
+        ));
+        assert!(!has_remaining_budget(now, Duration::from_millis(20)));
     }
 }
