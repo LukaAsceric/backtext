@@ -943,7 +943,7 @@ fn filler_standalone_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:^|(?P<pre>[ \t]+))(?:(?:ähm|äh|öhm|öh|uhm|uh|erm)(?:,|\.\.\.)?|um(?:,|\.\.\.))(?:$|[ \t]+)",
+            r"(?i)(?:^|[ \t\r\n])(?P<f>(?:(?:ähm|äh|öhm|öh|uhm|uh|erm)(?:,|\.\.\.)?|um(?:,|\.\.\.)))(?:$|[ \t\r\n])",
         )
         .expect("valid filler regex")
     })
@@ -1081,20 +1081,27 @@ fn byte_in_spans(byte_idx: usize, spans: &[(usize, usize)]) -> bool {
 
 fn strip_spoken_fillers(text: &str, protected_terms: &[String]) -> String {
     let spans = find_protected_spans(text, protected_terms);
+    let re = filler_standalone_re();
     let mut out = String::with_capacity(text.len());
-    let mut last = 0usize;
+    let mut emit_pos = 0usize;
+    let mut search_pos = 0usize;
 
-    for m in filler_standalone_re().find_iter(text) {
+    while search_pos < text.len() {
+        let Some(caps) = re.captures_at(text, search_pos) else {
+            break;
+        };
+        let Some(m) = caps.name("f") else {
+            break;
+        };
         if spans.iter().any(|&(s, e)| m.start() < e && m.end() > s) {
+            search_pos = m.end();
             continue;
         }
-        out.push_str(&text[last..m.start()]);
-        if !out.is_empty() && !out.ends_with([' ', '\t', '\n']) && m.end() < text.len() {
-            out.push(' ');
-        }
-        last = m.end();
+        out.push_str(&text[emit_pos..m.start()]);
+        emit_pos = m.end();
+        search_pos = m.end();
     }
-    out.push_str(&text[last..]);
+    out.push_str(&text[emit_pos..]);
 
     // Clean horizontal spacing while preserving newlines
     let mut cleaned_lines: Vec<String> = Vec::new();
@@ -2026,6 +2033,17 @@ fn tokenize_for_diff(text: &str) -> Vec<DiffToken> {
     tokens
 }
 
+fn next_char_boundary(text: &str, idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    idx + text[idx..]
+        .chars()
+        .next()
+        .map(|c| c.len_utf8())
+        .unwrap_or(1)
+}
+
 fn extract_anchored_span<'a>(
     pasted_text: &str,
     baseline_prefix: &str,
@@ -2042,18 +2060,26 @@ fn extract_anchored_span<'a>(
         let mut best: Option<(usize, usize, usize)> = None;
         let mut search = 0usize;
         while let Some(rel) = updated_field_text[search..].find(baseline_prefix) {
-            let start = search + rel + baseline_prefix.len();
-            if let Some(s_rel) = updated_field_text[start..].find(baseline_suffix) {
-                let end = start + s_rel;
+            let prefix_start = search + rel;
+            let start = prefix_start + baseline_prefix.len();
+            let mut s_search = start;
+            while let Some(s_rel) = updated_field_text[s_search..].find(baseline_suffix) {
+                let end = s_search + s_rel;
                 let dist = end.saturating_sub(start).abs_diff(target_len);
                 if best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
                     best = Some((start, end, dist));
                 }
+                let next_s = next_char_boundary(updated_field_text, end);
+                if next_s <= s_search || next_s >= updated_field_text.len() {
+                    break;
+                }
+                s_search = next_s;
             }
-            search = start;
-            if search >= updated_field_text.len() {
+            let next_p = next_char_boundary(updated_field_text, prefix_start);
+            if next_p <= search || next_p >= updated_field_text.len() {
                 break;
             }
+            search = next_p;
         }
         return best.map(|(s, e, _)| &updated_field_text[s..e]);
     }
@@ -2062,7 +2088,8 @@ fn extract_anchored_span<'a>(
         let mut best: Option<(usize, usize)> = None;
         let mut search = 0usize;
         while let Some(rel) = updated_field_text[search..].find(baseline_prefix) {
-            let start = search + rel + baseline_prefix.len();
+            let prefix_start = search + rel;
+            let start = prefix_start + baseline_prefix.len();
             let dist = updated_field_text
                 .len()
                 .saturating_sub(start)
@@ -2070,10 +2097,11 @@ fn extract_anchored_span<'a>(
             if best.is_none_or(|(_, best_dist)| dist < best_dist) {
                 best = Some((start, dist));
             }
-            search = start;
-            if search >= updated_field_text.len() {
+            let next_p = next_char_boundary(updated_field_text, prefix_start);
+            if next_p <= search || next_p >= updated_field_text.len() {
                 break;
             }
+            search = next_p;
         }
         return best.map(|(s, _)| &updated_field_text[s..]);
     }
@@ -2087,10 +2115,11 @@ fn extract_anchored_span<'a>(
         if best.is_none_or(|(_, best_dist)| dist < best_dist) {
             best = Some((end, dist));
         }
-        search = end + baseline_suffix.len();
-        if search >= updated_field_text.len() {
+        let next_s = next_char_boundary(updated_field_text, end);
+        if next_s <= search || next_s >= updated_field_text.len() {
             break;
         }
+        search = next_s;
     }
     best.map(|(e, _)| &updated_field_text[..e])
 }
@@ -3075,5 +3104,115 @@ mod tests {
                 store_misspelling: true,
             })
         );
+    }
+
+    #[test]
+    fn extract_anchored_span_scans_all_suffixes_and_overlapping_anchors() {
+        // Short space suffix that also occurs inside the pasted text
+        assert_eq!(
+            detect_auto_add_spelling_correction(
+                "Hi Shavon",
+                "Hallo, ",
+                " ",
+                "Hallo, Hi Siobhan ",
+                &[],
+                &[],
+            ),
+            Some(AutoAddCandidate {
+                old_term: "Shavon".into(),
+                new_term: "Siobhan".into(),
+                store_misspelling: true,
+            })
+        );
+
+        // Short period suffix when pasted text already contains a sentence period
+        assert_eq!(
+            detect_auto_add_spelling_correction(
+                "Satz 1. Hi Shavon",
+                "Betreff: Sync\n",
+                ".",
+                "Betreff: Sync\nSatz 1. Hi Siobhan.",
+                &[],
+                &[],
+            ),
+            Some(AutoAddCandidate {
+                old_term: "Shavon".into(),
+                new_term: "Siobhan".into(),
+                store_misspelling: true,
+            })
+        );
+
+        // Overlapping prefix anchor ("aa" inside "aaa") does not skip the closer span
+        assert_eq!(
+            extract_anchored_span("Hi Shavon", "aa", ".", "aaaHi Siobhan."),
+            Some("Hi Siobhan")
+        );
+    }
+
+    #[test]
+    fn strip_spoken_fillers_handles_consecutive_and_post_newline_fillers() {
+        // Consecutive fillers at start of dictation
+        let consecutive = apply_deterministic_dictation_style(
+            "Ähm, äh, wir treffen uns",
+            &DeterministicStyleOptions {
+                style: DictationStyle::Auto,
+                strip_fillers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(consecutive, "Wir treffen uns");
+
+        // Triple consecutive fillers + German preposition "um 15 Uhr" preserved
+        let triple = apply_deterministic_dictation_style(
+            "Ähm, äh, um, wir treffen uns um 15 Uhr",
+            &DeterministicStyleOptions {
+                style: DictationStyle::Auto,
+                strip_fillers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(triple, "Wir treffen uns um 15 Uhr");
+
+        // Filler immediately after newline (both LF and CRLF)
+        let after_nl = apply_deterministic_dictation_style(
+            "Hallo.\nÄhm, wir kommen gleich",
+            &DeterministicStyleOptions {
+                style: DictationStyle::Formal,
+                strip_fillers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_nl, "Hallo.\nWir kommen gleich.");
+
+        let after_crlf = apply_deterministic_dictation_style(
+            "Hallo.\r\nÄhm, wir kommen gleich",
+            &DeterministicStyleOptions {
+                style: DictationStyle::Formal,
+                strip_fillers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_crlf, "Hallo.\r\nWir kommen gleich.");
+
+        let after_nl_consecutive = apply_deterministic_dictation_style(
+            "Hallo.\nÄhm, äh, wir kommen gleich",
+            &DeterministicStyleOptions {
+                style: DictationStyle::Formal,
+                strip_fillers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_nl_consecutive, "Hallo.\nWir kommen gleich.");
+
+        // Filler inside backtick protected span stays untouched while outer filler is stripped
+        let protected = apply_deterministic_dictation_style(
+            "Nutze `foo ähm bar` und ähm weiter",
+            &DeterministicStyleOptions {
+                style: DictationStyle::Auto,
+                strip_fillers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(protected, "Nutze `foo ähm bar` und weiter");
     }
 }
