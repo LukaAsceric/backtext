@@ -143,6 +143,10 @@ impl StorageEngine {
                     phonetic_hint: row.get(2)?,
                     category: row.get(3)?,
                     project_tag: row.get(4)?,
+                    misspellings: Vec::new(),
+                    source: "manual".into(),
+                    use_count: 0,
+                    last_used_at: None,
                     created_at: parse_dt(&row.get::<_, String>(5)?),
                 })
             })?

@@ -84,6 +84,14 @@ pub enum BacktextEvent {
         #[serde(default)]
         with_screen_context: bool,
     },
+    DictationWordAutoAdded {
+        entry_id: String,
+        term: String,
+        #[serde(default)]
+        replaced_from: Option<String>,
+        #[serde(default)]
+        added_misspelling_only: Option<String>,
+    },
     MeetingNotesUpdated {
         meeting_id: String,
         enhanced_markdown: String,

@@ -1163,6 +1163,10 @@ impl AppController {
                         phonetic_hint: hint,
                         category: cat.to_string(),
                         project_tag: proj,
+                        misspellings: Vec::new(),
+                        source: "manual".into(),
+                        use_count: 0,
+                        last_used_at: None,
                         created_at: Utc::now(),
                     })?;
                     self.sync_ocr_custom_words();

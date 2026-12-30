@@ -397,6 +397,7 @@ name = "backtext-core"
 version = "1.9.14"
 dependencies = [
  "chrono",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
