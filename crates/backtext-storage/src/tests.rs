@@ -1645,15 +1645,15 @@ fn vocabulary_upsert_merges_misspellings_tracks_usage_and_removes_single_misspel
     assert_eq!(found_ci.misspellings, vec!["tech toe"]);
     assert_eq!(found_ci.source, "manual");
 
-    // 2. Upsert by term (different id + lowercase + auto_dictation) merges misspellings,
-    //    avoids duplicates, and preserves manual source & metadata
+    // 2. Upsert by term (different id + lowercase + auto_dictation with non-empty auto metadata)
+    //    merges misspellings, avoids duplicates, and preserves manual source & metadata
     store
         .upsert_vocabulary(&VocabularyEntry {
             id: "voc_tekto_2".into(),
             term: "tekto".into(),
-            phonetic_hint: None,
+            phonetic_hint: Some("Auto-Tekto".into()),
             category: "Auto".into(),
-            project_tag: None,
+            project_tag: Some("auto_meeting_proj".into()),
             misspellings: vec!["Tecto".into(), "TECH TOE".into(), "Tekto".into()],
             source: "auto_dictation".into(),
             use_count: 0,
@@ -1681,6 +1681,69 @@ fn vocabulary_upsert_merges_misspellings_tracks_usage_and_removes_single_misspel
     assert_eq!(merged.category, "Produkt");
     assert_eq!(merged.project_tag.as_deref(), Some("alpha"));
     assert_eq!(merged.misspellings, vec!["tech toe", "Tecto"]);
+
+    // 2b. Auto-sourced conflict still backfills phonetic_hint/project_tag when existing had None,
+    //     and a later manual term-conflict upsert can update them
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_backfill_1".into(),
+            term: "Velox".into(),
+            phonetic_hint: None,
+            category: "Produkt".into(),
+            project_tag: None,
+            misspellings: vec![],
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_backfill_2".into(),
+            term: "velox".into(),
+            phonetic_hint: Some("We-lox".into()),
+            category: "Auto".into(),
+            project_tag: Some("velox-launch".into()),
+            misspellings: vec!["Fellox".into()],
+            source: "auto_jargon".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    let backfilled = store
+        .get_vocabulary_by_id("voc_backfill_1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfilled.source, "manual");
+    assert_eq!(backfilled.category, "Produkt");
+    assert_eq!(backfilled.phonetic_hint.as_deref(), Some("We-lox"));
+    assert_eq!(backfilled.project_tag.as_deref(), Some("velox-launch"));
+    assert_eq!(backfilled.misspellings, vec!["Fellox"]);
+
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_backfill_3".into(),
+            term: "Velox".into(),
+            phonetic_hint: Some("Veh-lox".into()),
+            category: "Plattform".into(),
+            project_tag: Some("velox-v2".into()),
+            misspellings: vec![],
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    let manual_updated = store
+        .get_vocabulary_by_id("voc_backfill_1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(manual_updated.phonetic_hint.as_deref(), Some("Veh-lox"));
+    assert_eq!(manual_updated.category, "Plattform");
+    assert_eq!(manual_updated.project_tag.as_deref(), Some("velox-v2"));
+    assert_eq!(manual_updated.misspellings, vec!["Fellox"]);
 
     // 3. Record usage increments use_count once per distinct id and sets last_used_at
     store

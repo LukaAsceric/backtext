@@ -327,18 +327,32 @@ impl StorageEngine {
             let merged_misspellings = normalize_misspellings(&merged_term, &combined_misspellings);
             let misspellings_json = serde_json::to_string(&merged_misspellings)?;
 
-            let merged_phonetic = entry
-                .phonetic_hint
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or(existing.phonetic_hint);
-            let merged_project = entry
-                .project_tag
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or(existing.project_tag);
-            let merged_category = if (incoming_source != "manual"
-                || entry.category.trim().is_empty())
+            let prefer_existing_meta = incoming_source != "manual";
+            let merged_phonetic = if prefer_existing_meta {
+                existing
+                    .phonetic_hint
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| entry.phonetic_hint.clone().filter(|s| !s.trim().is_empty()))
+            } else {
+                entry
+                    .phonetic_hint
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.phonetic_hint.filter(|s| !s.trim().is_empty()))
+            };
+            let merged_project = if prefer_existing_meta {
+                existing
+                    .project_tag
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| entry.project_tag.clone().filter(|s| !s.trim().is_empty()))
+            } else {
+                entry
+                    .project_tag
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.project_tag.filter(|s| !s.trim().is_empty()))
+            };
+            let merged_category = if (prefer_existing_meta || entry.category.trim().is_empty())
                 && !existing.category.trim().is_empty()
             {
                 existing.category
