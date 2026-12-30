@@ -1545,7 +1545,8 @@ pub async fn transcribe_wav_file(
         }
         "deepgram" => {
             if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
-                return transcribe_deepgram(http, wav_path, &language, &key).await;
+                return transcribe_deepgram(http, wav_path, vocabulary_prompt, &language, &key)
+                    .await;
             }
         }
         "openai_audio" => {
@@ -1625,7 +1626,7 @@ pub async fn transcribe_wav_file(
             .await;
     }
     if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
-        return transcribe_deepgram(http, wav_path, &language, &key).await;
+        return transcribe_deepgram(http, wav_path, vocabulary_prompt, &language, &key).await;
     }
     if let Some(key) = vault.get_secret(KEY_OPENAI) {
         return transcribe_openai_compatible(
@@ -1643,21 +1644,115 @@ pub async fn transcribe_wav_file(
     Ok(Vec::new())
 }
 
+const DEEPGRAM_MAX_KEYTERMS: usize = 50;
+
+/// Extracts up to `max_terms` clean Deepgram `nova-3` keyterms (2..=50 Unicode chars,
+/// max 6 words, case-insensitively deduplicated) from the shared STT vocabulary prompt.
+pub fn extract_deepgram_keyterms(vocabulary_prompt: &str, max_terms: usize) -> Vec<String> {
+    if max_terms == 0 {
+        return Vec::new();
+    }
+    let trimmed = vocabulary_prompt.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // Strip standard Backtext / custom glossary prefixes if present
+    let body = trimmed
+        .strip_prefix("Glossar & Teilnehmer:")
+        .or_else(|| trimmed.strip_prefix("Fachbegriffe & Eigennamen:"))
+        .or_else(|| trimmed.strip_prefix("Fachglossar:"))
+        .or_else(|| trimmed.strip_prefix("Vocabulary:"))
+        .unwrap_or(trimmed);
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut terms: Vec<String> = Vec::new();
+    for raw in body.split(',') {
+        let mut hit_tail = false;
+        let candidate = if let Some((before_nl, _)) = raw.split_once(".\n") {
+            hit_tail = true;
+            before_nl
+        } else if let Some((before_dot, after_dot)) = raw.split_once(". ") {
+            let prefix_clean = before_dot.trim().to_ascii_lowercase();
+            let is_title_abbrev = matches!(
+                prefix_clean.as_str(),
+                "dr" | "prof" | "mr" | "mrs" | "ms" | "st" | "jr" | "sr"
+            );
+            if !is_title_abbrev && after_dot.split_whitespace().count() >= 2 {
+                hit_tail = true;
+                before_dot
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+
+        let clean = candidate
+            .trim()
+            .trim_end_matches('.')
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ':' | '(' | ')'))
+            .trim();
+        let char_len = clean.chars().count();
+        if (2..=50).contains(&char_len)
+            && clean.split_whitespace().count() <= 6
+            && seen.insert(clean.to_lowercase())
+        {
+            terms.push(clean.to_string());
+            if terms.len() >= max_terms {
+                break;
+            }
+        }
+        if hit_tail {
+            break;
+        }
+    }
+    terms
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Builds the Deepgram `nova-3` `/v1/listen` URL with language settings and up to 50
+/// RFC 3986 percent-encoded `keyterm=...` query parameters.
+pub fn build_deepgram_listen_url(language: &str, vocabulary_prompt: &str) -> String {
+    let lang_param = if language == "auto" {
+        "detect_language=true".to_string()
+    } else {
+        format!("language={}", percent_encode_query_value(language))
+    };
+    let mut url = format!(
+        "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&punctuate=true&diarize=true&utterances=true&{lang_param}"
+    );
+    for term in extract_deepgram_keyterms(vocabulary_prompt, DEEPGRAM_MAX_KEYTERMS) {
+        url.push_str("&keyterm=");
+        url.push_str(&percent_encode_query_value(&term));
+    }
+    url
+}
+
 async fn transcribe_deepgram(
     http: &reqwest::Client,
     wav_path: &Path,
+    vocabulary_prompt: &str,
     language: &str,
     api_key: &str,
 ) -> Result<Vec<TranscribedUtterance>> {
     let bytes = tokio::fs::read(wav_path).await?;
-    let lang_param = if language == "auto" {
-        "detect_language=true".to_string()
-    } else {
-        format!("language={language}")
-    };
-    let url = format!(
-        "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&punctuate=true&diarize=true&utterances=true&{lang_param}"
-    );
+    let url = build_deepgram_listen_url(language, vocabulary_prompt);
     let resp = http
         .post(&url)
         .header("Authorization", format!("Token {api_key}"))
@@ -2632,5 +2727,64 @@ mod tests {
     async fn stop_crispasr_server_if_idle_is_noop_when_no_server_running() {
         stop_crispasr_server().await;
         assert!(!stop_crispasr_server_if_idle(std::time::Duration::from_secs(0)).await);
+    }
+
+    #[test]
+    fn deepgram_keyterms_extracted_and_encoded_safely() {
+        let terms = extract_deepgram_keyterms(
+            "Glossar & Teilnehmer: Backtext, Cohere Transcribe, Luka.",
+            50,
+        );
+        assert_eq!(
+            terms,
+            vec![
+                "Backtext".to_string(),
+                "Cohere Transcribe".to_string(),
+                "Luka".to_string(),
+            ]
+        );
+
+        // Filters 1-char, >50-char, duplicates (CI), and rolling tail after ". ",
+        // while preserving dotted identifiers ("Node.js") and title abbreviations ("Dr. Müller").
+        let long_term = "A".repeat(51);
+        let noisy_prompt = format!(
+            "Glossar & Teilnehmer: X, Backtext, backtext, Dr. Müller, Node.js, {long_term}, R&D=100%, Müller. Dies ist ein laufender Satz."
+        );
+        let filtered = extract_deepgram_keyterms(&noisy_prompt, 50);
+        assert_eq!(
+            filtered,
+            vec![
+                "Backtext".to_string(),
+                "Dr. Müller".to_string(),
+                "Node.js".to_string(),
+                "R&D=100%".to_string(),
+                "Müller".to_string(),
+            ]
+        );
+
+        // Percent-encoding & cap at 50 terms in build_deepgram_listen_url
+        let url = build_deepgram_listen_url(
+            "de",
+            "Glossar & Teilnehmer: Backtext, Cohere Transcribe, R&D=100%, Müller.",
+        );
+        assert!(url.starts_with("https://api.deepgram.com/v1/listen?model=nova-3"));
+        assert!(url.contains("&language=de"));
+        assert!(url.contains("&keyterm=Backtext"));
+        assert!(url.contains("&keyterm=Cohere%20Transcribe"));
+        assert!(url.contains("&keyterm=R%26D%3D100%25"));
+        assert!(url.contains("&keyterm=M%C3%BCller"));
+
+        let auto_url = build_deepgram_listen_url("auto", "");
+        assert!(auto_url.contains("&detect_language=true"));
+        assert!(!auto_url.contains("&keyterm="));
+
+        // 60 distinct terms must be capped at 50 keyterm query params
+        let sixty_terms = (1..=60)
+            .map(|i| format!("Term{i:02}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let capped_url =
+            build_deepgram_listen_url("en", &format!("Glossar & Teilnehmer: {sixty_terms}."));
+        assert_eq!(capped_url.matches("&keyterm=").count(), 50);
     }
 }
