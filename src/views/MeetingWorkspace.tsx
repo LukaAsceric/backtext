@@ -34,6 +34,7 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
+  Loader2,
 } from 'lucide-react';
 import type {
   ChatScope,
@@ -45,8 +46,11 @@ import type {
   MeetingTemplate,
   Person,
   RecordingAudioLevel,
+  UserProfile,
 } from '../types';
 import { formatDurationMs, sourceBadgeLabel, t } from '../lib/i18n';
+import { resolveMeetingCompanies } from '../lib/peopleMatching';
+import { CompanyLogoBadge } from '../components/CompanyLogoBadge';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { RichNotepad } from '../components/RichNotepad';
 import { PersonCombobox } from '../components/PersonCombobox';
@@ -71,11 +75,15 @@ interface MeetingWorkspaceProps {
   defaultTemplateId: string;
   folders: MeetingFolder[];
   persons: Person[];
+  userProfile?: Pick<UserProfile, 'email' | 'organization'> | null;
+  faviconMap?: Record<string, string | null>;
   selectedDetail: MeetingDetail | null;
   recordingLevel: RecordingAudioLevel | null;
   jumpToTranscriptSignal?: { segmentId: string; nonce: number } | null;
   switchToEnhancedNonce?: number;
   busy: boolean;
+  enhancingMeetingId?: string | null;
+  onCancelMeetingAi?: (meetingId: string) => void;
   navCollapsed: boolean;
   onSetNavCollapsed: (collapsed: boolean) => void;
   onSelectMeeting: (id: string) => Promise<void>;
@@ -296,11 +304,15 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   defaultTemplateId,
   folders,
   persons,
+  userProfile = null,
+  faviconMap = {},
   selectedDetail,
   recordingLevel,
   jumpToTranscriptSignal,
   switchToEnhancedNonce,
   busy,
+  enhancingMeetingId = null,
+  onCancelMeetingAi,
   navCollapsed,
   onSetNavCollapsed,
   onSelectMeeting,
@@ -341,6 +353,20 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 }) => {
   const current = selectedDetail?.meeting ?? null;
   const isLive = current?.status === 'live';
+  const isEnhancingCurrent = Boolean(current && enhancingMeetingId === current.id);
+  const [enhancingSecs, setEnhancingSecs] = useState(0);
+
+  useEffect(() => {
+    if (!isEnhancingCurrent) {
+      setEnhancingSecs(0);
+      return;
+    }
+    setEnhancingSecs(0);
+    const id = window.setInterval(() => {
+      setEnhancingSecs((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isEnhancingCurrent, current?.id]);
 
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 1060 : false,
@@ -1030,6 +1056,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   {group.items.map((m) => {
                     const isChecked = selectedIds.includes(m.id);
                     const mFolders = folders.filter((f) => (m.folder_ids ?? []).includes(f.id));
+                    const mCompanies = resolveMeetingCompanies(m, persons, userProfile);
                     return (
                       <div
                         key={m.id}
@@ -1093,6 +1120,30 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                             </button>
                           </div>
                         </div>
+                        {mCompanies.length > 0 && (
+                          <div className="meeting-list-companies">
+                            {mCompanies.slice(0, 2).map((company, idx) => (
+                              <CompanyLogoBadge
+                                key={company.key}
+                                company={company}
+                                iconDataUrl={company.domain ? faviconMap[company.domain] : null}
+                                size={15}
+                                showName={idx === 0}
+                              />
+                            ))}
+                            {mCompanies.length > 2 && (
+                              <span
+                                className="meeting-company-overflow"
+                                title={mCompanies
+                                  .slice(2)
+                                  .map((c) => c.name)
+                                  .join(', ')}
+                              >
+                                +{mCompanies.length - 2}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--text-tertiary)' }}>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                             {new Date(m.started_at).toLocaleDateString(lang === 'de' ? 'de-DE' : 'en-US', {
@@ -1186,7 +1237,16 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     id="meeting-tab-enhanced"
                     className={`tab-btn ${activeTab === 'enhanced' ? 'active' : ''}`}
                     onClick={() => setActiveTab('enhanced')}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                   >
+                    {isEnhancingCurrent && (
+                      <Loader2
+                        size={11}
+                        className="spin-icon"
+                        style={{ color: 'var(--accent-sage)' }}
+                        aria-hidden="true"
+                      />
+                    )}
                     {t(lang, 'enhancedTab')}
                   </button>
                   <button
@@ -1208,9 +1268,39 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                 </div>
               </div>
 
-              {/* Right Recording Control */}
+              {/* Right Recording & AI Summary Controls */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {isLive ? (
+                {isEnhancingCurrent ? (
+                  <>
+                    <div
+                      id="meeting-enhancing-indicator"
+                      className="meeting-enhancing-pill"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      <Loader2 size={12} className="spin-icon" />
+                      <span>
+                        {lang === 'de' ? 'KI-Notizen werden erstellt…' : 'Generating AI notes…'}
+                      </span>
+                      {enhancingSecs > 0 && (
+                        <span className="mono-ts">{enhancingSecs}s</span>
+                      )}
+                    </div>
+                    {onCancelMeetingAi && (
+                      <button
+                        type="button"
+                        id="stop-meeting-ai-btn"
+                        className="btn btn-stop-ai"
+                        style={{ padding: '5px 10px', fontSize: 12 }}
+                        onClick={() => onCancelMeetingAi(current.id)}
+                        title={lang === 'de' ? 'KI-Zusammenfassung anhalten' : 'Stop AI summary'}
+                      >
+                        <Square size={11} fill="currentColor" />
+                        {lang === 'de' ? 'Anhalten' : 'Stop'}
+                      </button>
+                    )}
+                  </>
+                ) : isLive ? (
                   <>
                     <div className="live-meter-pill" title={activeRecLevel?.stt_status || 'Dual-Channel Aufnahme aktiv'}>
                       <span className="status-dot recording" />
@@ -1253,8 +1343,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       style={{ padding: '6px 12px', fontSize: 12.5 }}
                       disabled={busy}
                       onClick={async () => {
-                        await onStopMeeting(current.id);
                         setActiveTab('enhanced');
+                        await onStopMeeting(current.id);
                       }}
                     >
                       <Square size={12} />
@@ -1286,8 +1376,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       style={{ padding: '6px 10px', fontSize: 12.2, whiteSpace: 'nowrap' }}
                       disabled={busy}
                       onClick={async () => {
-                        await onEnhanceMeeting(current.id);
                         setActiveTab('enhanced');
+                        await onEnhanceMeeting(current.id);
                       }}
                     >
                       <Sparkles size={13} />
@@ -1885,7 +1975,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                         className="select-field"
                         style={{ width: 'auto', padding: '4px 9px', fontSize: 12.2 }}
                         value={current.template_id || 'general'}
-                        disabled={busy}
+                        disabled={busy || isEnhancingCurrent}
                         onChange={async (e) => {
                           const nextTpl = e.target.value;
                           await onSetMeetingTemplate(
@@ -2245,18 +2335,99 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                           </div>
                         )}
                       <div className="granola-enhanced-sheet">
-                        <FormattedMarkdown
-                          text={
-                            previewRevision?.enhanced_markdown ||
-                            current.enhanced_markdown ||
-                            current.prep_brief ||
-                            (lang === 'de'
-                              ? 'Noch keine KI-Notizen generiert. Klicke oben auf **Beenden** oder **Mit KI verdichten**.'
-                              : 'No AI notes generated yet. Click **Finish** or **Enhance with AI** above.')
-                          }
-                          transcript={selectedDetail.transcript}
-                          onJumpToTranscript={handleJumpToTranscript}
-                        />
+                        {isEnhancingCurrent ? (
+                          <div
+                            id="meeting-summary-skeleton"
+                            className="meeting-summary-skeleton"
+                            role="status"
+                            aria-live="polite"
+                          >
+                            <div className="meeting-summary-skeleton-header">
+                              <div className="meeting-summary-skeleton-status">
+                                <Loader2 size={15} className="spin-icon" style={{ color: 'var(--accent-sage)' }} />
+                                <div>
+                                  <div className="meeting-summary-skeleton-title">
+                                    {lang === 'de'
+                                      ? 'KI-Zusammenfassung wird erstellt…'
+                                      : 'Generating AI summary…'}
+                                    {enhancingSecs > 0 && (
+                                      <span className="mono-ts" style={{ marginLeft: 8 }}>
+                                        {enhancingSecs}s
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="meeting-summary-skeleton-sub">
+                                    {enhancingSecs >= 5
+                                      ? lang === 'de'
+                                        ? 'Verdichtet Transkript, eigene Stichpunkte & Screen-Captures in dein Template…'
+                                        : 'Synthesizing transcript, rough notes & screen captures into your template…'
+                                      : lang === 'de'
+                                        ? 'Analysiert Gesprächsverlauf, Teilnehmer & Kontext…'
+                                        : 'Analyzing conversation, participants & context…'}
+                                  </div>
+                                </div>
+                              </div>
+                              {onCancelMeetingAi && (
+                                <button
+                                  type="button"
+                                  id="meeting-skeleton-stop-btn"
+                                  className="chat-stop-inline-btn"
+                                  onClick={() => onCancelMeetingAi(current.id)}
+                                >
+                                  <Square size={10} fill="currentColor" />
+                                  <span>{lang === 'de' ? 'Anhalten' : 'Stop'}</span>
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="skeleton-doc-body" aria-hidden="true">
+                              <div className="skeleton-bar skeleton-h2" style={{ width: '44%' }} />
+                              <div className="skeleton-bar skeleton-line" style={{ width: '96%' }} />
+                              <div className="skeleton-bar skeleton-line" style={{ width: '84%' }} />
+
+                              <div className="skeleton-section">
+                                <div className="skeleton-bar skeleton-h3" style={{ width: '32%' }} />
+                                <div className="skeleton-bullet-row">
+                                  <span className="skeleton-dot" />
+                                  <div className="skeleton-bar skeleton-line" style={{ width: '88%' }} />
+                                </div>
+                                <div className="skeleton-bullet-row">
+                                  <span className="skeleton-dot" />
+                                  <div className="skeleton-bar skeleton-line" style={{ width: '76%' }} />
+                                </div>
+                                <div className="skeleton-bullet-row">
+                                  <span className="skeleton-dot" />
+                                  <div className="skeleton-bar skeleton-line" style={{ width: '82%' }} />
+                                </div>
+                              </div>
+
+                              <div className="skeleton-section">
+                                <div className="skeleton-bar skeleton-h3" style={{ width: '28%' }} />
+                                <div className="skeleton-action-card">
+                                  <span className="skeleton-checkbox" />
+                                  <div className="skeleton-bar skeleton-line" style={{ width: '68%' }} />
+                                </div>
+                                <div className="skeleton-action-card">
+                                  <span className="skeleton-checkbox" />
+                                  <div className="skeleton-bar skeleton-line" style={{ width: '54%' }} />
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <FormattedMarkdown
+                            text={
+                              previewRevision?.enhanced_markdown ||
+                              current.enhanced_markdown ||
+                              current.prep_brief ||
+                              (lang === 'de'
+                                ? 'Noch keine KI-Notizen generiert. Klicke oben auf **Beenden** oder **Mit KI verdichten**.'
+                                : 'No AI notes generated yet. Click **Finish** or **Enhance with AI** above.')
+                            }
+                            transcript={selectedDetail.transcript}
+                            onJumpToTranscript={handleJumpToTranscript}
+                          />
+                        )}
                       </div>
                     </div>
                   )}

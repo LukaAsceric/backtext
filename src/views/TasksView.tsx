@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Calendar,
+  Camera,
   Check,
   CheckCircle2,
   CheckSquare,
   ExternalLink,
+  Loader2,
   RefreshCw,
   RotateCcw,
   Search,
@@ -13,6 +15,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  User,
   X,
 } from 'lucide-react';
 import type { ContextTask, Language, Meeting } from '../types';
@@ -29,20 +32,29 @@ import {
 
 interface TasksViewProps {
   lang: Language;
+  currentUserName?: string | null;
+  currentUserEmail?: string | null;
   meetings: Meeting[];
   contextTasks: ContextTask[];
   initialFilter?: TaskStatusFilter;
   navNonce?: number;
   onToggleMeetingActionItem: (meetingId: string, actionId: string) => Promise<void>;
+  onDeleteMeetingActionItem?: (meetingId: string, actionId: string) => Promise<void>;
   onUpdateContextTaskStatus: (
     id: string,
     status: 'accepted' | 'completed' | 'dismissed',
   ) => Promise<void>;
   onDeleteContextTask: (id: string) => Promise<void>;
+  onLoadContextTaskScreenshot?: (id: string) => Promise<string | null>;
   onLoadDismissedContextTasks: () => Promise<ContextTask[]>;
   onScanContextTasks: () => Promise<{ created: number; completed: number } | void>;
   onOpenMeeting: (meetingId: string) => void;
   onOpenSettings: () => void;
+}
+
+function isSafeRasterScreenshotUrl(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  return /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(raw.trim());
 }
 
 function formatTimestamp(raw: string | null | undefined, lang: Language): string {
@@ -57,13 +69,17 @@ function formatTimestamp(raw: string | null | undefined, lang: Language): string
 
 export const TasksView: React.FC<TasksViewProps> = ({
   lang,
+  currentUserName,
+  currentUserEmail,
   meetings,
   contextTasks,
   initialFilter,
   navNonce,
   onToggleMeetingActionItem,
+  onDeleteMeetingActionItem,
   onUpdateContextTaskStatus,
   onDeleteContextTask,
+  onLoadContextTaskScreenshot,
   onLoadDismissedContextTasks,
   onScanContextTasks,
   onOpenMeeting,
@@ -71,6 +87,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
 }) => {
   const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>(initialFilter ?? 'open');
   const [sourceFilter, setSourceFilter] = useState<TaskSourceFilter>('all');
+  const [assignedToMeOnly, setAssignedToMeOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [dismissedTasks, setDismissedTasks] = useState<ContextTask[] | null>(null);
@@ -78,6 +95,9 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  const [screenshotCache, setScreenshotCache] = useState<Record<string, string | null>>({});
+  const [loadingScreenshotId, setLoadingScreenshotId] = useState<string | null>(null);
+  const [screenshotLightboxOpen, setScreenshotLightboxOpen] = useState(false);
 
   useEffect(() => {
     if (initialFilter) {
@@ -122,8 +142,8 @@ export const TasksView: React.FC<TasksViewProps> = ({
   }, [contextTasks, dismissedTasks]);
 
   const allItems = useMemo(
-    () => buildUnifiedTasks(meetings, mergedContextTasks),
-    [meetings, mergedContextTasks],
+    () => buildUnifiedTasks(meetings, mergedContextTasks, currentUserName, currentUserEmail),
+    [meetings, mergedContextTasks, currentUserName, currentUserEmail],
   );
 
   const counts = useMemo(() => {
@@ -131,18 +151,22 @@ export const TasksView: React.FC<TasksViewProps> = ({
     let suggested = 0;
     let completed = 0;
     let dismissed = 0;
+    let total = 0;
     for (const it of allItems) {
+      if (assignedToMeOnly && !it.assignedToMe) continue;
+      total += 1;
       if (it.status === 'open') open += 1;
       else if (it.status === 'suggested') suggested += 1;
       else if (it.status === 'completed') completed += 1;
       else if (it.status === 'dismissed') dismissed += 1;
     }
-    return { open, suggested, completed, dismissed, all: allItems.length };
-  }, [allItems]);
+    return { open, suggested, completed, dismissed, all: total };
+  }, [allItems, assignedToMeOnly]);
 
   const filteredItems = useMemo(
-    () => filterUnifiedTasks(allItems, statusFilter, sourceFilter, searchQuery),
-    [allItems, statusFilter, sourceFilter, searchQuery],
+    () =>
+      filterUnifiedTasks(allItems, statusFilter, sourceFilter, searchQuery, assignedToMeOnly),
+    [allItems, statusFilter, sourceFilter, searchQuery, assignedToMeOnly],
   );
 
   useEffect(() => {
@@ -159,6 +183,60 @@ export const TasksView: React.FC<TasksViewProps> = ({
     () => filteredItems.find((i) => i.key === selectedKey) ?? null,
     [filteredItems, selectedKey],
   );
+
+  // Lazy-load context task screenshot when selecting a context task that has one stored
+  const selectedContextTaskId = selectedItem?.origin === 'context' ? selectedItem.contextTaskId : undefined;
+  const selectedHasScreenshot = Boolean(selectedItem?.origin === 'context' && selectedItem.hasScreenshot);
+
+  useEffect(() => {
+    setScreenshotLightboxOpen(false);
+    if (
+      !selectedContextTaskId ||
+      !selectedHasScreenshot ||
+      !onLoadContextTaskScreenshot ||
+      selectedContextTaskId in screenshotCache
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setLoadingScreenshotId(selectedContextTaskId);
+    onLoadContextTaskScreenshot(selectedContextTaskId)
+      .then((dataUrl) => {
+        if (cancelled) return;
+        setScreenshotCache((prev) => ({
+          ...prev,
+          [selectedContextTaskId]: isSafeRasterScreenshotUrl(dataUrl) ? dataUrl : null,
+        }));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setScreenshotCache((prev) => ({ ...prev, [selectedContextTaskId]: null }));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingScreenshotId((curr) => (curr === selectedContextTaskId ? null : curr));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedContextTaskId, selectedHasScreenshot, onLoadContextTaskScreenshot, screenshotCache]);
+
+  // Close screenshot lightbox on Escape
+  useEffect(() => {
+    if (!screenshotLightboxOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setScreenshotLightboxOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [screenshotLightboxOpen]);
+
+  const selectedScreenshotUrl =
+    selectedContextTaskId && selectedHasScreenshot ? screenshotCache[selectedContextTaskId] ?? null : null;
 
   const handleToggleComplete = async (item: UnifiedTaskItem) => {
     setBusyKey(item.key);
@@ -197,15 +275,29 @@ export const TasksView: React.FC<TasksViewProps> = ({
     }
   };
 
-  const handleDeleteContext = async (item: UnifiedTaskItem) => {
-    if (!item.contextTaskId) return;
+  const canDeleteItem = (item: UnifiedTaskItem): boolean =>
+    (item.origin === 'context' && Boolean(item.contextTaskId)) ||
+    (item.origin === 'meeting' &&
+      Boolean(item.meetingId && item.actionId && onDeleteMeetingActionItem));
+
+  const handleDeleteTask = async (item: UnifiedTaskItem) => {
+    if (!canDeleteItem(item)) return;
     setBusyKey(item.key);
     try {
-      await onDeleteContextTask(item.contextTaskId);
-      if (dismissedTasks !== null) {
-        setDismissedTasks((prev) =>
-          prev ? prev.filter((d) => d.id !== item.contextTaskId) : prev,
-        );
+      if (item.origin === 'context' && item.contextTaskId) {
+        await onDeleteContextTask(item.contextTaskId);
+        if (dismissedTasks !== null) {
+          setDismissedTasks((prev) =>
+            prev ? prev.filter((d) => d.id !== item.contextTaskId) : prev,
+          );
+        }
+      } else if (
+        item.origin === 'meeting' &&
+        item.meetingId &&
+        item.actionId &&
+        onDeleteMeetingActionItem
+      ) {
+        await onDeleteMeetingActionItem(item.meetingId, item.actionId);
       }
     } finally {
       setBusyKey(null);
@@ -311,6 +403,22 @@ export const TasksView: React.FC<TasksViewProps> = ({
         </div>
 
         <div className="tasks-toolbar-right">
+          <button
+            type="button"
+            id="tasks-filter-assigned-me"
+            aria-pressed={assignedToMeOnly}
+            className={`mini-btn tasks-assigned-toggle ${assignedToMeOnly ? 'active-choice' : ''}`}
+            onClick={() => setAssignedToMeOnly((prev) => !prev)}
+            title={
+              lang === 'de'
+                ? 'Nur Aufgaben anzeigen, die mir zugewiesen sind'
+                : 'Show only tasks assigned to me'
+            }
+          >
+            <User size={12} />
+            <span>{lang === 'de' ? 'Mir zugewiesen' : 'Assigned to me'}</span>
+          </button>
+
           <div className="tasks-source-pills">
             {(
               [
@@ -429,6 +537,14 @@ export const TasksView: React.FC<TasksViewProps> = ({
                             : item.sourceApp || (lang === 'de' ? 'Kontext' : 'Context')}
                         </span>
                         {item.dueHint && <span className="pill pill-ochre">{item.dueHint}</span>}
+                        {item.origin === 'context' && item.hasScreenshot && (
+                          <span
+                            className="mono-ts tasks-row-shot-badge"
+                            title={lang === 'de' ? 'Screenshot gespeichert' : 'Screenshot attached'}
+                          >
+                            <Camera size={11} />
+                          </span>
+                        )}
                         {item.status === 'suggested' && typeof item.confidence === 'number' && (
                           <span className="mono-ts">{Math.round(item.confidence * 100)} %</span>
                         )}
@@ -440,28 +556,43 @@ export const TasksView: React.FC<TasksViewProps> = ({
                       </div>
                     </div>
 
-                    {item.status === 'suggested' && (
-                      <div className="tasks-row-quick-actions" onClick={(e) => e.stopPropagation()}>
+                    <div className="tasks-row-actions" onClick={(e) => e.stopPropagation()}>
+                      {item.status === 'suggested' && (
+                        <div className="tasks-row-quick-actions">
+                          <button
+                            type="button"
+                            className="mini-btn active-choice"
+                            disabled={busy}
+                            title={lang === 'de' ? 'Übernehmen' : 'Accept'}
+                            onClick={() => void handleContextTransition(item, 'accepted')}
+                          >
+                            <Check size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={busy}
+                            title={lang === 'de' ? 'Verwerfen' : 'Dismiss'}
+                            onClick={() => void handleContextTransition(item, 'dismissed')}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      )}
+                      {canDeleteItem(item) && (
                         <button
                           type="button"
-                          className="mini-btn active-choice"
+                          className="tasks-row-delete-btn"
+                          data-delete-task-key={item.key}
                           disabled={busy}
-                          title={lang === 'de' ? 'Übernehmen' : 'Accept'}
-                          onClick={() => void handleContextTransition(item, 'accepted')}
+                          title={lang === 'de' ? 'Aufgabe löschen' : 'Delete task'}
+                          aria-label={lang === 'de' ? 'Aufgabe löschen' : 'Delete task'}
+                          onClick={() => void handleDeleteTask(item)}
                         >
-                          <Check size={12} />
+                          <Trash2 size={13} />
                         </button>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          disabled={busy}
-                          title={lang === 'de' ? 'Verwerfen' : 'Dismiss'}
-                          onClick={() => void handleContextTransition(item, 'dismissed')}
-                        >
-                          <X size={12} />
-                        </button>
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -587,13 +718,13 @@ export const TasksView: React.FC<TasksViewProps> = ({
                   </button>
                 )}
 
-                {selectedItem.origin === 'context' && (
+                {canDeleteItem(selectedItem) && (
                   <button
                     type="button"
                     id="task-detail-delete-btn"
                     className="btn"
                     disabled={busyKey === selectedItem.key}
-                    onClick={() => void handleDeleteContext(selectedItem)}
+                    onClick={() => void handleDeleteTask(selectedItem)}
                   >
                     <Trash2 size={13} />
                     {lang === 'de' ? 'Löschen' : 'Delete'}
@@ -727,6 +858,43 @@ export const TasksView: React.FC<TasksViewProps> = ({
                 </div>
               )}
 
+              {selectedItem.origin === 'context' && selectedItem.hasScreenshot && (
+                <div className="tasks-detail-section" id="task-detail-screenshot">
+                  <div className="tasks-detail-section-label">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <Camera size={12} />
+                      {lang === 'de' ? 'Kontext-Screenshot' : 'Context Screenshot'}
+                    </span>
+                  </div>
+                  {loadingScreenshotId === selectedItem.contextTaskId ? (
+                    <div className="task-screenshot-loading">
+                      <Loader2 size={14} className="spin-icon" />
+                      <span>{lang === 'de' ? 'Lade Screenshot…' : 'Loading screenshot…'}</span>
+                    </div>
+                  ) : selectedScreenshotUrl ? (
+                    <button
+                      type="button"
+                      id="task-detail-screenshot-btn"
+                      className="task-screenshot-thumb-btn"
+                      onClick={() => setScreenshotLightboxOpen(true)}
+                      title={lang === 'de' ? 'Screenshot vergrößern' : 'Enlarge screenshot'}
+                    >
+                      <img
+                        src={selectedScreenshotUrl}
+                        alt={selectedItem.sourceWindowTitle || selectedItem.task}
+                        className="task-screenshot-thumb-img"
+                      />
+                    </button>
+                  ) : (
+                    <div className="mono-ts">
+                      {lang === 'de'
+                        ? 'Kein Screenshot verfügbar.'
+                        : 'Screenshot unavailable.'}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {selectedItem.status === 'completed' && (
                 <div className="tasks-detail-section" id="task-completion-provenance">
                   <div className="tasks-detail-section-label">
@@ -763,6 +931,56 @@ export const TasksView: React.FC<TasksViewProps> = ({
           )}
         </aside>
       </div>
+
+      {screenshotLightboxOpen && selectedScreenshotUrl && selectedItem && (
+        <div
+          id="task-screenshot-lightbox"
+          className="lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={selectedItem.sourceWindowTitle || selectedItem.task}
+          onClick={() => setScreenshotLightboxOpen(false)}
+        >
+          <div className="lightbox-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="lightbox-header">
+              <div style={{ minWidth: 0 }}>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 13.5,
+                    color: '#fff',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {selectedItem.sourceApp || (lang === 'de' ? 'Kontext-Screenshot' : 'Context Screenshot')}
+                  {selectedItem.sourceWindowTitle ? ` · ${selectedItem.sourceWindowTitle}` : ''}
+                </div>
+                <div className="mono-ts" style={{ color: 'rgba(255,255,255,0.68)' }}>
+                  {formatTimestamp(selectedItem.createdAt, lang)}
+                </div>
+              </div>
+              <button
+                type="button"
+                id="task-screenshot-lightbox-close"
+                className="lightbox-close-btn"
+                onClick={() => setScreenshotLightboxOpen(false)}
+                aria-label={lang === 'de' ? 'Schließen' : 'Close'}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="lightbox-stage">
+              <img
+                src={selectedScreenshotUrl}
+                alt={selectedItem.sourceWindowTitle || selectedItem.task}
+                className="lightbox-image"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

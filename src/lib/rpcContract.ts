@@ -152,6 +152,10 @@ export interface RpcContract {
     args: { meetingId: string; actionId: string };
     result: MeetingDetail;
   };
+  delete_action_item: {
+    args: { meetingId: string; actionId: string };
+    result: MeetingDetail;
+  };
   assign_speaker: {
     args: {
       meetingId: string;
@@ -470,6 +474,18 @@ export interface RpcContract {
   purge_expired_context_tasks: {
     args: EmptyRpcArgs;
     result: { purged: number; tasks: ContextTask[] };
+  };
+  get_context_task_screenshot: {
+    args: { id: string };
+    result: { image_data_url: string | null };
+  };
+  cancel_ai_run: {
+    args: { scope?: 'chat' | 'meeting' | 'all' | string; targetId?: string | null };
+    result: { cancelled: boolean };
+  };
+  get_company_favicons: {
+    args: { domains: string[] };
+    result: { icons: Record<string, string | null> };
   };
 }
 

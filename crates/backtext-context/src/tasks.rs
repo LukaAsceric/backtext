@@ -843,6 +843,7 @@ pub fn calibrate_and_validate_proposal(
         completion_source: None,
         completion_evidence: None,
         completion_app: None,
+        has_screenshot: false,
     };
 
     Some((task, task_emb))

@@ -48,12 +48,14 @@ import {
   getRadialPageTemplates,
   getRadialSliceIndex,
   isRadialCancelCapDelta,
+  isRadialConfirmCapDelta,
   MAX_RADIAL_SLICES,
   RADIAL_HUB_RADIUS,
   RADIAL_INNER_RADIUS,
   RADIAL_VIEWBOX_SIZE,
 } from '../components/RadialDictationHud';
 import { VoiceTypingWebPill } from '../components/VoiceTypingWebPill';
+import { RecipesStudioView } from '../views/RecipesStudioView';
 import { SettingsView } from '../views/SettingsView';
 
 const ALL_PERMS: PermissionStatus = {
@@ -1023,6 +1025,7 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     const onSaveAiSettings = vi.fn<(settings: AiProviderSettings) => Promise<void>>(async () => {});
     const onSetGlobalShortcut = vi.fn(async (spec: string) => spec);
     const onSetVoiceTypingContextShortcut = vi.fn(async (spec: string) => spec);
+    const onOpenPolishTemplates = vi.fn();
 
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1085,6 +1088,7 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
           onDeleteCalendarFeed={async () => {}}
           onSyncCalendars={async () => {}}
           onOpenGranolaImport={vi.fn()}
+          onOpenPolishTemplates={onOpenPolishTemplates}
           onToggleAutostart={async () => {}}
           onCheckUpdates={async () => ({
             current_version: '1.8.9',
@@ -1196,12 +1200,13 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     });
     expect(onSetVoiceTypingContextShortcut).toHaveBeenCalledWith('');
 
-    // 3. Switch to AI Polish sub-tab and verify Dictation Thinking-Effort picker + multi-template CRUD
+    // 3. Switch to AI Polish sub-tab: Thinking-Effort picker stays, while Polish Templates live in Recipes & Templates
     const polishTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish');
     act(() => {
       polishTabBtn?.click();
     });
-    expect(container.querySelector('#vt-polish-templates-section')).not.toBeNull();
+    expect(container.querySelector('#vt-polish-templates-section')).toBeNull();
+    expect(container.querySelector('#vt-polish-templates-link-row')).not.toBeNull();
     expect(container.querySelector('#vt-reasoning-effort-picker')).not.toBeNull();
     const vtEffortMedBtn = container.querySelector<HTMLButtonElement>('#vt-effort-medium');
     await act(async () => {
@@ -1213,81 +1218,14 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
       }),
     );
 
-    // Create a new template
-    const addTplBtn = container.querySelector<HTMLButtonElement>('#add-vt-template-btn');
-    act(() => {
-      addTplBtn?.click();
-    });
-    const newNameInput = container.querySelector<HTMLInputElement>('#new-vt-template-name');
-    const newPromptInput = container.querySelector<HTMLTextAreaElement>('#new-vt-template-prompt');
-    const newForm = container.querySelector<HTMLFormElement>('#new-vt-template-form');
-    expect(newNameInput).not.toBeNull();
-    expect(newPromptInput).not.toBeNull();
-    act(() => {
-      setFieldValue(newNameInput!, 'E-Mail');
-      setFieldValue(newPromptInput!, 'Formuliere eine kurze, höfliche E-Mail.');
-    });
-    await act(async () => {
-      newForm?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        voice_typing_templates: expect.arrayContaining([
-          expect.objectContaining({
-            name: 'E-Mail',
-            prompt: 'Formuliere eine kurze, höfliche E-Mail.',
-          }),
-        ]),
-      }),
+    const openStudioBtn = container.querySelector<HTMLButtonElement>(
+      '#open-polish-templates-studio-btn',
     );
-
-    // Edit an existing template
-    const editCleanBtn = container.querySelector<HTMLButtonElement>('#edit-vt-template-clean');
+    expect(openStudioBtn).not.toBeNull();
     act(() => {
-      editCleanBtn?.click();
+      openStudioBtn?.click();
     });
-    const editNameInput = container.querySelector<HTMLInputElement>('#edit-vt-template-name');
-    const editPromptInput = container.querySelector<HTMLTextAreaElement>('#edit-vt-template-prompt');
-    act(() => {
-      setFieldValue(editNameInput!, 'Präzise');
-      setFieldValue(editPromptInput!, 'Straffe den Text auf das Wesentliche.');
-    });
-    const saveEditBtn = container.querySelector<HTMLButtonElement>('#save-edit-vt-template-btn');
-    await act(async () => {
-      saveEditBtn?.click();
-    });
-    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        voice_typing_templates: expect.arrayContaining([
-          expect.objectContaining({
-            id: 'clean',
-            name: 'Präzise',
-            prompt: 'Straffe den Text auf das Wesentliche.',
-          }),
-        ]),
-      }),
-    );
-
-    // Delete a template
-    const deleteBulletsBtn = container.querySelector<HTMLButtonElement>(
-      '#delete-vt-template-bullets',
-    );
-    await act(async () => {
-      deleteBulletsBtn?.click();
-    });
-    const lastAfterDelete = onSaveAiSettings.mock.calls.at(-1)?.[0] as AiProviderSettings;
-    expect(lastAfterDelete.voice_typing_templates?.some((t) => t.id === 'bullets')).toBe(false);
-
-    // Reset back to default templates (Klar, Professionell, Stichpunkte, Englisch)
-    const resetBtn = container.querySelector<HTMLButtonElement>('#reset-vt-templates-btn');
-    await act(async () => {
-      resetBtn?.click();
-    });
-    expect(onSaveAiSettings).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        voice_typing_templates: DEFAULT_DICTATION_POLISH_TEMPLATES,
-      }),
-    );
+    expect(onOpenPolishTemplates).toHaveBeenCalledTimes(1);
 
     // 4. Switch to AI tab: Thinking-Effort picker is hidden for pure API provider, appears for codex_cli
     const aiTabBtn = container.querySelector<HTMLButtonElement>('#settings-tab-ai');
@@ -1456,3 +1394,192 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
   });
 });
 
+describe('RecipesStudioView Feinschliff-Templates & 3-Band Radial HUD Center', () => {
+  it('supports full CRUD and default reset for voice typing polish templates inside Recipes & Templates', async () => {
+    let currentSettings: AiProviderSettings = {
+      ...BASE_AI_SETTINGS,
+      voice_typing_templates: [...DEFAULT_DICTATION_POLISH_TEMPLATES],
+      voice_typing_polish_style: 'clean',
+    };
+    const onSaveAiSettings = vi.fn(async (next: AiProviderSettings) => {
+      currentSettings = next;
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const renderStudio = () => {
+      act(() => {
+        root.render(
+          <RecipesStudioView
+            lang="de"
+            initialTab="polish"
+            recipes={[]}
+            templates={[]}
+            defaultTemplateId="general"
+            aiSettings={currentSettings}
+            onSaveAiSettings={onSaveAiSettings}
+            onSaveRecipe={async () => {}}
+            onDeleteRecipe={async () => {}}
+            onRunRecipeInToday={async () => {}}
+            onSaveTemplate={async () => {}}
+            onDeleteTemplate={async () => {}}
+            onResetTemplate={async () => {}}
+            onSetDefaultTemplate={async () => {}}
+          />,
+        );
+      });
+    };
+
+    renderStudio();
+    expect(container.querySelector('#studio-tab-polish')?.classList.contains('active')).toBe(true);
+    expect(container.querySelector('#vt-polish-templates-section')).not.toBeNull();
+
+    // Create a new polish template
+    act(() => {
+      container.querySelector<HTMLButtonElement>('#add-vt-template-btn')?.click();
+    });
+    const nameInput = container.querySelector<HTMLInputElement>('#polish-template-name-input')!;
+    const promptInput = container.querySelector<HTMLTextAreaElement>('#polish-template-prompt-input')!;
+    const form = container.querySelector<HTMLFormElement>('#vt-polish-template-form')!;
+    act(() => {
+      setFieldValue(nameInput, 'E-Mail');
+      setFieldValue(promptInput, 'Formuliere eine kurze, höfliche E-Mail.');
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    renderStudio();
+    expect(currentSettings.voice_typing_templates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'E-Mail',
+          prompt: 'Formuliere eine kurze, höfliche E-Mail.',
+        }),
+      ]),
+    );
+
+    // Edit an existing template ('clean')
+    act(() => {
+      container.querySelector<HTMLElement>('#vt-template-row-clean')?.click();
+    });
+    act(() => {
+      setFieldValue(
+        container.querySelector<HTMLInputElement>('#polish-template-name-input')!,
+        'Präzise',
+      );
+      setFieldValue(
+        container.querySelector<HTMLTextAreaElement>('#polish-template-prompt-input')!,
+        'Straffe den Text auf das Wesentliche.',
+      );
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLFormElement>('#vt-polish-template-form')
+        ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    renderStudio();
+    expect(currentSettings.voice_typing_templates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'clean',
+          name: 'Präzise',
+          prompt: 'Straffe den Text auf das Wesentliche.',
+        }),
+      ]),
+    );
+
+    // Delete 'bullets' template
+    act(() => {
+      container.querySelector<HTMLElement>('#vt-template-row-bullets')?.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('#delete-vt-template-bullets')?.click();
+    });
+    renderStudio();
+    expect(currentSettings.voice_typing_templates?.some((t) => t.id === 'bullets')).toBe(false);
+
+    // Restore default templates
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('#reset-vt-templates-btn')?.click();
+    });
+    renderStudio();
+    expect(currentSettings.voice_typing_templates).toEqual(DEFAULT_DICTATION_POLISH_TEMPLATES);
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('renders 3-band Radial HUD center (top green Ok, live mic bars, bottom Esc) reacting to voice_typing_audio_level', async () => {
+    expect(isRadialConfirmCapDelta(0, -30)).toBe(true);
+    expect(isRadialConfirmCapDelta(0, 0)).toBe(false);
+    expect(isRadialConfirmCapDelta(0, 30)).toBe(false);
+
+    let eventHandler: ((ev: { event: string; payload: unknown }) => void) | null = null;
+    subscribeBacktextEventsMock.mockImplementation((cb) => {
+      eventHandler = cb;
+      return () => {
+        eventHandler = null;
+      };
+    });
+    callRpcMock.mockImplementation(async (method: string) => {
+      if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+      if (method === 'get_ai_settings') {
+        return {
+          ...BASE_AI_SETTINGS,
+          voice_typing_hud_detail: 'radial',
+          voice_typing_trigger_mode: 'toggle',
+        };
+      }
+      return { ok: true };
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(<DictationHud />);
+    });
+    await flushMicrotasks();
+
+    // Verify 3 distinct bands inside the active center circle
+    const okBtn = container.querySelector<HTMLButtonElement>('#hud-radial-confirm-btn');
+    const micViz = container.querySelector<HTMLDivElement>('#hud-radial-mic-visualizer');
+    const escBtn = container.querySelector<HTMLButtonElement>('#hud-radial-cancel-btn');
+    expect(okBtn).not.toBeNull();
+    expect(okBtn?.textContent).toContain('Ok');
+    expect(micViz).not.toBeNull();
+    expect(escBtn).not.toBeNull();
+    expect(escBtn?.textContent).toContain('Esc');
+
+    // Measure quiet bar height, then push high live mic audio level event and verify bars grow
+    const barsBefore = Array.from(
+      micViz!.querySelectorAll<HTMLSpanElement>('.dictation-radial-mic-bar'),
+    ).map((el) => Number.parseFloat(el.style.height));
+    expect(barsBefore).toHaveLength(5);
+
+    act(() => {
+      eventHandler?.({
+        event: 'voice_typing_audio_level',
+        payload: { level: 0.72 },
+      });
+    });
+    await flushMicrotasks();
+
+    const barsLoud = Array.from(
+      micViz!.querySelectorAll<HTMLSpanElement>('.dictation-radial-mic-bar'),
+    ).map((el) => Number.parseFloat(el.style.height));
+    expect(Math.max(...barsLoud)).toBeGreaterThan(Math.max(...barsBefore));
+
+    // Clicking top green Ok button submits/finishes dictation
+    await act(async () => {
+      okBtn?.click();
+    });
+    expect(callRpcMock).toHaveBeenCalledWith('toggle_voice_typing', { mode: 'system' });
+
+    act(() => root.unmount());
+    container.remove();
+  });
+});

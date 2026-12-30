@@ -1958,6 +1958,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                         let (done_tx, done_rx) =
                             tokio::sync::oneshot::channel::<DictationCaptureResult>();
                         let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
+                        let (level_tx, level_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
 
                         tokio::spawn(async move {
                             let started = std::time::Instant::now();
@@ -1987,6 +1988,13 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                                 Ok(Some(line)) => {
                                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
                                                         match v["type"].as_str() {
+                                                            Some("level") => {
+                                                                if let Some(rms) = v["rms"].as_f64() {
+                                                                    if rms.is_finite() {
+                                                                        let _ = level_tx.send((rms as f32).clamp(0.0, 1.0));
+                                                                    }
+                                                                }
+                                                            }
                                                             Some("preview") => {
                                                                 if let Some(wp) = v["wav_path"].as_str() {
                                                                     let elapsed_ms = v["elapsed_ms"]
@@ -2014,6 +2022,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                                                     simulated_text: None,
                                                                     error: v["error"].as_str().map(|s| s.to_string()),
                                                                 };
+                                                                drop(level_tx);
                                                                 drop(preview_tx);
                                                                 let _ = done_tx.send(res);
                                                                 return;
@@ -2032,6 +2041,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                 }
                             }
 
+                            drop(level_tx);
                             drop(preview_tx);
                             let mut final_res = DictationCaptureResult {
                                 wav_path: None,
@@ -2092,6 +2102,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
                         return Ok(DictationCaptureSession::new(stop_tx, done_rx)
                             .with_preview(preview_rx)
+                            .with_levels(level_rx)
                             .with_target_app(target_app)
                             .with_target_pid(target_pid));
                     }
@@ -2144,6 +2155,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();
         let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (level_tx, level_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
 
         tokio::spawn(async move {
             let started = std::time::Instant::now();
@@ -2160,18 +2172,28 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                         match line_res {
                             Ok(Some(line)) => {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                                    if v["type"].as_str() == Some("preview") {
-                                        if let Some(wp) = v["wav_path"].as_str() {
-                                            let elapsed_ms = v["elapsed_ms"]
-                                                .as_u64()
-                                                .unwrap_or(started.elapsed().as_millis() as u64);
-                                            let _ = preview_tx.send(
-                                                DictationPreviewEvent::AudioSnapshot {
-                                                    wav_path: wp.to_string(),
-                                                    elapsed_ms,
-                                                },
-                                            );
+                                    match v["type"].as_str() {
+                                        Some("level") => {
+                                            if let Some(rms) = v["rms"].as_f64() {
+                                                if rms.is_finite() {
+                                                    let _ = level_tx.send((rms as f32).clamp(0.0, 1.0));
+                                                }
+                                            }
                                         }
+                                        Some("preview") => {
+                                            if let Some(wp) = v["wav_path"].as_str() {
+                                                let elapsed_ms = v["elapsed_ms"]
+                                                    .as_u64()
+                                                    .unwrap_or(started.elapsed().as_millis() as u64);
+                                                let _ = preview_tx.send(
+                                                    DictationPreviewEvent::AudioSnapshot {
+                                                        wav_path: wp.to_string(),
+                                                        elapsed_ms,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -2180,6 +2202,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                     }
                 }
             }
+            drop(level_tx);
             drop(preview_tx);
             let mut final_res = DictationCaptureResult {
                 wav_path: None,
@@ -2212,6 +2235,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
         Ok(DictationCaptureSession::new(stop_tx, done_rx)
             .with_preview(preview_rx)
+            .with_levels(level_rx)
             .with_target_app(fallback_target_app)
             .with_target_pid(fallback_target_pid))
     }

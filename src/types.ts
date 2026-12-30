@@ -612,6 +612,7 @@ export interface ContextTask {
   completion_source?: string | null;
   completion_evidence?: string | null;
   completion_app?: string | null;
+  has_screenshot?: boolean;
 }
 
 export interface RecordingAudioLevel {
@@ -790,7 +791,12 @@ export type BacktextRealtimeEvent =
       payload: { meeting_id: string; participant: MeetingParticipant };
     }
   | { event: 'meeting_summarized'; payload: { meeting_id: string; executive_summary: string } }
+  | {
+      event: 'meeting_action_item_deleted';
+      payload: { meeting_id: string; action_id: string };
+    }
   | { event: 'voice_typing_state_changed'; payload: VoiceTypingStatePayload }
+  | { event: 'voice_typing_audio_level'; payload: { level: number } }
   | {
       event: 'meeting_notes_updated';
       payload: { meeting_id: string; enhanced_markdown: string };

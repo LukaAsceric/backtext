@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 pub(crate) const SCHEMA_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
-pub const LATEST_SCHEMA_VERSION: u32 = 5;
+pub const LATEST_SCHEMA_VERSION: u32 = 6;
 
 struct Migration {
     version: u32,
@@ -35,6 +35,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "0005_context_task_completion_provenance",
         apply: apply_v5_context_task_completion,
+    },
+    Migration {
+        version: 6,
+        name: "0006_context_task_screenshot",
+        apply: apply_v6_context_task_screenshot,
     },
 ];
 
@@ -122,6 +127,14 @@ fn apply_v5_context_task_completion(conn: &Connection) -> Result<()> {
     ] {
         exec_idempotent_alter(conn, sql)?;
     }
+    Ok(())
+}
+
+fn apply_v6_context_task_screenshot(conn: &Connection) -> Result<()> {
+    exec_idempotent_alter(
+        conn,
+        "ALTER TABLE context_tasks ADD COLUMN screenshot_data_url TEXT",
+    )?;
     Ok(())
 }
 
@@ -331,19 +344,20 @@ mod tests {
             .is_ok();
         assert!(has_cal_desc_col);
 
-        // Migration v5 must add completion provenance columns cleanly to `context_tasks`.
+        // Migration v5/v6 must add completion provenance & screenshot columns cleanly to `context_tasks`.
         for col in [
             "completed_at",
             "completion_source",
             "completion_evidence",
             "completion_app",
+            "screenshot_data_url",
         ] {
             let exists: bool = conn
                 .prepare("SELECT name FROM pragma_table_info('context_tasks') WHERE name = ?1")
                 .unwrap()
                 .query_row([col], |r| r.get::<_, String>(0))
                 .is_ok();
-            assert!(exists, "missing v5 column context_tasks.{col}");
+            assert!(exists, "missing v5/v6 column context_tasks.{col}");
         }
     }
 

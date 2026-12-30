@@ -112,6 +112,7 @@ export const DictationHud: React.FC = () => {
   ]);
   const [radialSelectedId, setRadialSelectedId] = useState<string | null>(null);
   const [radialSessionKey, setRadialSessionKey] = useState<number>(0);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const lastActivePolishModeRef = useRef<'router' | 'local_ollama'>('router');
   const captionRef = useRef<HTMLDivElement | null>(null);
@@ -186,11 +187,17 @@ export const DictationHud: React.FC = () => {
     const unsubHidden = subscribeHudHidden(() => {
       setHudVisible(false);
       setBusyAction(false);
+      setAudioLevel(0);
       setState((prev) => (prev.active ? { ...prev, active: false } : prev));
     });
 
     const unsub = subscribeBacktextEvents((ev) => {
-      if (ev.event === 'voice_typing_state_changed') {
+      if (ev.event === 'voice_typing_audio_level') {
+        const payload = ev.payload as { level?: number };
+        if (typeof payload?.level === 'number' && Number.isFinite(payload.level)) {
+          setAudioLevel(Math.max(0, Math.min(1, payload.level)));
+        }
+      } else if (ev.event === 'voice_typing_state_changed') {
         const payload = ev.payload as VoiceTypingStatePayload;
         if (payload.mode === 'system') {
           setHudVisible(true);
@@ -201,12 +208,14 @@ export const DictationHud: React.FC = () => {
             // Fresh dictation session started — reset timer, preview & radial selection to Center (raw)
             setLiveText('');
             setElapsedSec(0);
+            setAudioLevel(0);
             setRadialSelectedId(null);
             setRadialSessionKey((k) => k + 1);
             refreshMetadata();
           } else if (payload.active && typeof payload.text === 'string') {
             setLiveText(payload.text);
           } else if (!payload.active) {
+            setAudioLevel(0);
             if (payload.status === 'Abgebrochen') {
               setLiveText('');
             } else if (typeof payload.text === 'string' && payload.text.trim().length > 0) {
@@ -366,6 +375,7 @@ export const DictationHud: React.FC = () => {
           templates={templates}
           selectedTemplateId={radialSelectedId}
           triggerMode={triggerMode}
+          audioLevel={audioLevel}
           busyAction={busyAction}
           sessionKey={radialSessionKey}
           onSelectTemplate={handleSelectRadialTemplate}
@@ -391,6 +401,9 @@ export const DictationHud: React.FC = () => {
             ? 'Eingefügt'
             : 'Fertig';
 
+  const minimalBarWeights = [0.55, 1.0, 0.78, 0.48];
+  const minimalLiveAudio = audioLevel > 0.015;
+
   if (hudDetail === 'minimal') {
     return (
       <div className="dictation-hud-root is-minimal" id="global-dictation-hud">
@@ -406,11 +419,21 @@ export const DictationHud: React.FC = () => {
               {withScreenContext && (
                 <ScanEye size={13} className="dictation-radial-context-icon" aria-label="Screen-Kontext aktiv" />
               )}
-              <span className="dictation-hud-wave" aria-hidden="true">
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
+              <span
+                className={`dictation-hud-wave ${minimalLiveAudio ? 'is-live-audio' : ''}`}
+                aria-hidden="true"
+              >
+                {minimalBarWeights.map((weight, idx) => {
+                  const boosted = Math.pow(Math.min(1, audioLevel * 1.45), 0.72);
+                  const px = Math.round(4 + boosted * weight * 12);
+                  return (
+                    <span
+                      key={idx}
+                      className="dictation-hud-wave-bar"
+                      style={minimalLiveAudio ? { height: `${px}px` } : undefined}
+                    />
+                  );
+                })}
               </span>
             </>
           ) : isProcessing ? (

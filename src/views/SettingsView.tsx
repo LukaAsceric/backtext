@@ -15,7 +15,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCcw,
   ScanEye,
   Settings,
   Shield,
@@ -32,7 +31,6 @@ import type {
   CalendarFeedConfig,
   DaemonTelemetry,
   DictationEntry,
-  DictationPolishTemplate,
   Language,
   McpAuditEntry,
   McpClientConfigSnippets,
@@ -50,7 +48,6 @@ import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { ShortcutTriggerPicker } from '../components/ShortcutTriggerPicker';
-import { DEFAULT_DICTATION_POLISH_TEMPLATES } from '../components/RadialDictationHud';
 import {
   CustomLlmEndpointsSection,
   type CustomLlmEndpointDraft,
@@ -116,6 +113,7 @@ interface SettingsViewProps {
   onScanContextTasks?: () => Promise<{ created: number; completed: number } | number | void>;
   onOpenGranolaImport: () => void;
   onOpenSetupGuide?: () => void;
+  onOpenPolishTemplates?: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleHideDockIcon?: (hidden: boolean) => Promise<void>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
@@ -318,6 +316,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onScanContextTasks,
   onOpenGranolaImport,
   onOpenSetupGuide,
+  onOpenPolishTemplates,
   onToggleAutostart,
   onToggleHideDockIcon,
   onCheckUpdates,
@@ -399,13 +398,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [vtContextFeedback, setVtContextFeedback] = useState<{ ok: boolean; msg: string } | null>(
     null,
   );
-  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
-  const [templateDraftName, setTemplateDraftName] = useState('');
-  const [templateDraftPrompt, setTemplateDraftPrompt] = useState('');
-  const [showNewTemplateForm, setShowNewTemplateForm] = useState(false);
-  const [newTemplateName, setNewTemplateName] = useState('');
-  const [newTemplatePrompt, setNewTemplatePrompt] = useState('');
-  const [templateFeedback, setTemplateFeedback] = useState<string | null>(null);
 
   const [feedName, setFeedName] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
@@ -757,79 +749,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       : aiForm.voice_typing_hud_detail === 'radial'
         ? 'radial'
         : 'minimal';
-
-  const polishTemplates: DictationPolishTemplate[] = Array.isArray(aiForm.voice_typing_templates)
-    ? aiForm.voice_typing_templates
-    : [...DEFAULT_DICTATION_POLISH_TEMPLATES];
-
-  const showTempTemplateFeedback = (msg: string) => {
-    setTemplateFeedback(msg);
-    window.setTimeout(() => setTemplateFeedback(null), 1800);
-  };
-
-  const handleAddPolishTemplate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const name = newTemplateName.trim();
-    const prompt = newTemplatePrompt.trim();
-    if (!name || !prompt) return;
-    const slugBase = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 24);
-    let candidateId = `tpl-${slugBase || 'custom'}`;
-    let suffix = 2;
-    while (polishTemplates.some((t) => t.id === candidateId)) {
-      candidateId = `tpl-${slugBase || 'custom'}-${suffix++}`;
-    }
-    const nextTemplates = [...polishTemplates, { id: candidateId, name, prompt }];
-    await saveAiPatch({ voice_typing_templates: nextTemplates });
-    setNewTemplateName('');
-    setNewTemplatePrompt('');
-    setShowNewTemplateForm(false);
-    showTempTemplateFeedback(lang === 'de' ? 'Template angelegt' : 'Template created');
-  };
-
-  const handleSaveEditedTemplate = async (tplId: string) => {
-    const name = templateDraftName.trim();
-    const prompt = templateDraftPrompt.trim();
-    if (!name || !prompt) return;
-    const nextTemplates = polishTemplates.map((t) =>
-      t.id === tplId ? { ...t, name, prompt } : t,
-    );
-    await saveAiPatch({ voice_typing_templates: nextTemplates });
-    setEditingTemplateId(null);
-    showTempTemplateFeedback(lang === 'de' ? 'Template gespeichert' : 'Template saved');
-  };
-
-  const handleDeletePolishTemplate = async (tplId: string) => {
-    const nextTemplates = polishTemplates.filter((t) => t.id !== tplId);
-    const patch: Partial<AiProviderSettings> = { voice_typing_templates: nextTemplates };
-    if (aiForm.voice_typing_polish_style === tplId) {
-      patch.voice_typing_polish_style = nextTemplates[0]?.id ?? 'clean';
-    }
-    if (tplId === 'custom') {
-      patch.voice_typing_custom_prompt = '';
-    }
-    await saveAiPatch(patch);
-    if (editingTemplateId === tplId) {
-      setEditingTemplateId(null);
-    }
-    showTempTemplateFeedback(lang === 'de' ? 'Template gelöscht' : 'Template deleted');
-  };
-
-  const handleResetPolishTemplates = async () => {
-    const defaults = [...DEFAULT_DICTATION_POLISH_TEMPLATES];
-    await saveAiPatch({
-      voice_typing_templates: defaults,
-      voice_typing_polish_style: defaults[0].id,
-      voice_typing_custom_prompt: '',
-    });
-    setEditingTemplateId(null);
-    showTempTemplateFeedback(
-      lang === 'de' ? 'Standard-Templates wiederhergestellt' : 'Default templates restored',
-    );
-  };
 
   const currentVtSpec = aiForm.voice_typing_shortcut || 'Alt+Shift+D';
   const currentVtContextSpec = aiForm.voice_typing_context_shortcut ?? 'Alt+Shift+C';
@@ -3048,301 +2967,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     )}
 
-                    {/* Multi-template Polish Manager (powers Radial HUD slices + Detailed HUD pills) */}
+                    {/* Polish Templates now live centrally under Recipes & Templates */}
                     <div
-                      id="vt-polish-templates-section"
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8,
-                        paddingTop: 10,
-                        borderTop: '1px solid var(--border-subtle)',
-                      }}
+                      id="vt-polish-templates-link-row"
+                      className="settings-row-split"
+                      style={{ marginTop: 4 }}
                     >
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <div>
-                          <strong style={{ fontSize: 12.6 }}>
-                            {lang === 'de'
-                              ? 'Feinschliff-Templates (Radialmenü & Detailliert-HUD)'
-                              : 'Polish Templates (Radial Menu & Detailed HUD)'}
-                          </strong>
-                          <div className="mono-ts" style={{ marginTop: 2 }}>
-                            {lang === 'de'
-                              ? 'Bis zu 6 Templates pro Ring-Seite (Zentrum = Nur Transkribieren). Per Scrollrad wählst du direkt aus — ab 7 Templates blättert das Scrollrad durch die Seiten.'
-                              : 'Up to 6 templates per ring page (Center = transcribe only). Use the scroll wheel to select directly — with 7+ templates, scrolling flips pages.'}
-                          </div>
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {templateFeedback && (
-                            <span id="vt-template-feedback" className="pill pill-sage">
-                              {templateFeedback}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            id="reset-vt-templates-btn"
-                            className="mini-btn"
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                            onClick={() => void handleResetPolishTemplates()}
-                            title={
-                              lang === 'de'
-                                ? 'Standard-Templates (Klar, Professionell, Stichpunkte, Englisch) wiederherstellen'
-                                : 'Restore default templates (Clean, Professional, Bullets, English)'
-                            }
-                          >
-                            <RotateCcw size={11} />
-                            {lang === 'de' ? 'Standard' : 'Reset'}
-                          </button>
-                          <button
-                            type="button"
-                            id="add-vt-template-btn"
-                            className="mini-btn active-choice"
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                            onClick={() => {
-                              setShowNewTemplateForm((prev) => !prev);
-                              setEditingTemplateId(null);
-                            }}
-                          >
-                            <Plus size={12} />
-                            {lang === 'de' ? 'Neues Template' : 'New Template'}
-                          </button>
+                      <div>
+                        <strong style={{ fontSize: 12.6 }}>
+                          {lang === 'de' ? 'Feinschliff-Templates' : 'Polish Templates'}
+                        </strong>
+                        <div className="mono-ts" style={{ marginTop: 2 }}>
+                          {lang === 'de'
+                            ? 'Feinschliff-Templates für Radial- & Detailliert-HUD verwaltest du jetzt zentral unter Recipes & Templates.'
+                            : 'Manage voice typing polish templates for the Radial & Detailed HUD centrally in Recipes & Templates.'}
                         </div>
                       </div>
-
-                      {showNewTemplateForm && (
-                        <form
-                          id="new-vt-template-form"
-                          onSubmit={handleAddPolishTemplate}
-                          style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 8,
-                            padding: 10,
-                            borderRadius: 10,
-                            background: 'var(--bg-surface-subtle)',
-                            border: '1px solid var(--border-subtle)',
-                          }}
+                      {onOpenPolishTemplates && (
+                        <button
+                          type="button"
+                          id="open-polish-templates-studio-btn"
+                          className="btn"
+                          onClick={onOpenPolishTemplates}
+                          style={{ whiteSpace: 'nowrap' }}
                         >
-                          <input
-                            id="new-vt-template-name"
-                            className="input-field"
-                            value={newTemplateName}
-                            onChange={(e) => setNewTemplateName(e.target.value)}
-                            placeholder={
-                              lang === 'de'
-                                ? 'Name (z. B. E-Mail, Slack, KI-Prompt, Jira-Ticket)'
-                                : 'Name (e.g. Email, Slack, AI Prompt, Ticket)'
-                            }
-                            maxLength={32}
-                            required
-                          />
-                          <textarea
-                            id="new-vt-template-prompt"
-                            className="textarea-field"
-                            rows={3}
-                            style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
-                            value={newTemplatePrompt}
-                            onChange={(e) => setNewTemplatePrompt(e.target.value)}
-                            placeholder={
-                              lang === 'de'
-                                ? 'Prompt-Anweisung, z. B.: Formuliere das Diktat als höfliche, prägnante geschäftliche E-Mail mit Betreffzeile.'
-                                : 'Prompt instruction, e.g.: Rewrite dictation as a concise, friendly Slack message.'
-                            }
-                            required
-                          />
-                          <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              onClick={() => {
-                                setShowNewTemplateForm(false);
-                                setNewTemplateName('');
-                                setNewTemplatePrompt('');
-                              }}
-                            >
-                              {lang === 'de' ? 'Abbrechen' : 'Cancel'}
-                            </button>
-                            <button
-                              type="submit"
-                              id="save-new-vt-template-btn"
-                              className="mini-btn active-choice"
-                              disabled={!newTemplateName.trim() || !newTemplatePrompt.trim()}
-                            >
-                              {lang === 'de' ? 'Template speichern' : 'Save template'}
-                            </button>
-                          </div>
-                        </form>
-                      )}
-
-                      {polishTemplates.length === 0 ? (
-                        <div className="mono-ts" style={{ padding: '6px 0' }}>
-                          {lang === 'de'
-                            ? 'Noch keine Feinschliff-Templates vorhanden (im Radialmenü wird nur transkribiert).'
-                            : 'No polish templates configured yet (Radial HUD will transcribe only).'}
-                        </div>
-                      ) : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          {polishTemplates.map((tpl, idx) => {
-                            const isDefaultStyle =
-                              (aiForm.voice_typing_polish_style || 'clean') === tpl.id;
-                            const isEditing = editingTemplateId === tpl.id;
-                            return (
-                              <div
-                                key={tpl.id}
-                                id={`vt-template-row-${tpl.id}`}
-                                className="transcript-row"
-                                style={{ padding: '8px 10px' }}
-                              >
-                                {isEditing ? (
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                    <input
-                                      id="edit-vt-template-name"
-                                      className="input-field"
-                                      value={templateDraftName}
-                                      onChange={(e) => setTemplateDraftName(e.target.value)}
-                                      maxLength={32}
-                                    />
-                                    <textarea
-                                      id="edit-vt-template-prompt"
-                                      className="textarea-field"
-                                      rows={3}
-                                      style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}
-                                      value={templateDraftPrompt}
-                                      onChange={(e) => setTemplateDraftPrompt(e.target.value)}
-                                    />
-                                    <div
-                                      style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}
-                                    >
-                                      <button
-                                        type="button"
-                                        className="mini-btn"
-                                        onClick={() => setEditingTemplateId(null)}
-                                      >
-                                        {lang === 'de' ? 'Abbrechen' : 'Cancel'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        id="save-edit-vt-template-btn"
-                                        className="mini-btn active-choice"
-                                        disabled={
-                                          !templateDraftName.trim() || !templateDraftPrompt.trim()
-                                        }
-                                        onClick={() => void handleSaveEditedTemplate(tpl.id)}
-                                      >
-                                        {lang === 'de' ? 'Speichern' : 'Save'}
-                                      </button>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div
-                                    className="transcript-meta"
-                                    style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'flex-start' }}
-                                  >
-                                    <div style={{ minWidth: 0, flex: 1 }}>
-                                      <div
-                                        style={{
-                                          display: 'flex',
-                                          alignItems: 'center',
-                                          gap: 6,
-                                          flexWrap: 'wrap',
-                                        }}
-                                      >
-                                        <strong style={{ fontSize: 12.8 }}>{tpl.name}</strong>
-                                        {isDefaultStyle && currentPolishMode !== 'off' && (
-                                          <span className="pill pill-sage">
-                                            <CheckCircle2 size={10} />
-                                            {lang === 'de' ? 'Standard' : 'Default'}
-                                          </span>
-                                        )}
-                                        {idx >= 8 && (
-                                          <span className="pill">
-                                            {lang === 'de' ? 'Nur Detailliert-HUD' : 'Detailed HUD only'}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div
-                                        className="mono-ts"
-                                        style={{
-                                          marginTop: 2,
-                                          whiteSpace: 'normal',
-                                          lineHeight: 1.38,
-                                        }}
-                                      >
-                                        {tpl.prompt}
-                                      </div>
-                                    </div>
-                                    <div
-                                      style={{
-                                        display: 'flex',
-                                        gap: 5,
-                                        alignItems: 'center',
-                                        flexShrink: 0,
-                                      }}
-                                    >
-                                      {!isDefaultStyle && currentPolishMode !== 'off' && (
-                                        <button
-                                          type="button"
-                                          id={`vt-polish-style-${tpl.id}`}
-                                          className="mini-btn"
-                                          onClick={() =>
-                                            void saveAiPatch({ voice_typing_polish_style: tpl.id })
-                                          }
-                                        >
-                                          {lang === 'de' ? 'Standard' : 'Set default'}
-                                        </button>
-                                      )}
-                                      <button
-                                        type="button"
-                                        id={`edit-vt-template-${tpl.id}`}
-                                        className="mini-btn"
-                                        title={
-                                          lang === 'de'
-                                            ? 'Template bearbeiten'
-                                            : 'Edit template'
-                                        }
-                                        aria-label={
-                                          lang === 'de'
-                                            ? 'Template bearbeiten'
-                                            : 'Edit template'
-                                        }
-                                        onClick={() => {
-                                          setShowNewTemplateForm(false);
-                                          setEditingTemplateId(tpl.id);
-                                          setTemplateDraftName(tpl.name);
-                                          setTemplateDraftPrompt(tpl.prompt);
-                                        }}
-                                      >
-                                        <Pencil size={12} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        id={`delete-vt-template-${tpl.id}`}
-                                        className="mini-btn"
-                                        title={
-                                          lang === 'de' ? 'Template löschen' : 'Delete template'
-                                        }
-                                        aria-label={
-                                          lang === 'de' ? 'Template löschen' : 'Delete template'
-                                        }
-                                        onClick={() => void handleDeletePolishTemplate(tpl.id)}
-                                      >
-                                        <Trash2 size={12} />
-                                      </button>
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
+                          <Sparkles size={13} />
+                          {lang === 'de' ? 'In Recipes & Templates öffnen' : 'Open in Recipes & Templates'}
+                        </button>
                       )}
                     </div>
                   </section>

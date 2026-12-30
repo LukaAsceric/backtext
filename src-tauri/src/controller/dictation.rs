@@ -304,6 +304,7 @@ impl AppController {
             };
 
         let preview_rx_opt = session.take_preview_rx();
+        let level_rx_opt = session.take_level_rx();
         let displaced = {
             let mut guard = self.active_dictation.lock();
             let old = guard.take();
@@ -321,6 +322,7 @@ impl AppController {
                 meeting_mute_mode,
                 session,
                 preview_handle: None,
+                level_handle: None,
             });
             *self.dictation_started_at.lock() = Some(press_started_at);
             old
@@ -328,6 +330,9 @@ impl AppController {
         if let Some(old) = displaced {
             if let Some(old_handle) = old.preview_handle {
                 old_handle.abort();
+            }
+            if let Some(old_level) = old.level_handle {
+                old_level.abort();
             }
             if let Some(old_ctx) = old.screen_context_handle {
                 old_ctx.abort();
@@ -476,6 +481,29 @@ impl AppController {
             }
         }
 
+        if let Some(mut level_rx) = level_rx_opt {
+            let ctrl = self.clone();
+            let level_handle = tokio::spawn(async move {
+                while let Some(mut level) = level_rx.recv().await {
+                    while let Ok(newer) = level_rx.try_recv() {
+                        level = newer;
+                    }
+                    if ctrl.active_dictation.lock().is_none() {
+                        break;
+                    }
+                    ctrl.events.publish(BacktextEvent::VoiceTypingAudioLevel {
+                        level: level.clamp(0.0, 1.0),
+                    });
+                }
+            });
+            let mut guard = self.active_dictation.lock();
+            if let Some(ref mut st) = *guard {
+                st.level_handle = Some(level_handle);
+            } else {
+                level_handle.abort();
+            }
+        }
+
         self.events.publish(BacktextEvent::VoiceTypingStateChanged {
             active: true,
             mode: mode_clean,
@@ -603,12 +631,16 @@ impl AppController {
             meeting_mute_mode,
             session,
             preview_handle,
+            level_handle,
             ..
         }) = taken
         else {
             return Ok(false);
         };
         if let Some(handle) = preview_handle {
+            handle.abort();
+        }
+        if let Some(handle) = level_handle {
             handle.abort();
         }
         if let Some(handle) = screen_context_handle {
@@ -660,12 +692,16 @@ impl AppController {
             meeting_mute_mode,
             session,
             preview_handle,
+            level_handle,
             ..
         }) = taken
         else {
             anyhow::bail!("Keine aktive Diktat-Aufnahme gefunden.");
         };
         if let Some(handle) = preview_handle {
+            handle.abort();
+        }
+        if let Some(handle) = level_handle {
             handle.abort();
         }
 
@@ -795,6 +831,12 @@ impl AppController {
         };
         if !entry.cleaned_text.is_empty() {
             self.storage.insert_dictation_entry(&entry)?;
+            if let Some(ref ctx_img) = screen_context
+                .as_ref()
+                .and_then(|c| c.image_data_url.clone())
+            {
+                self.cache_recent_context_screenshot(&entry.id, ctx_img.clone());
+            }
             let ctrl_tasks = self.clone();
             let dict_input = backtext_context::TaskSourceInput {
                 id: entry.id.clone(),

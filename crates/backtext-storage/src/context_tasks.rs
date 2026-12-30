@@ -36,6 +36,7 @@ fn row_to_context_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextTask>
         completion_source: row.get(24)?,
         completion_evidence: row.get(25)?,
         completion_app: row.get(26)?,
+        has_screenshot: row.get::<_, i64>(27).unwrap_or(0) != 0,
     })
 }
 
@@ -44,7 +45,8 @@ const CONTEXT_TASK_COLUMNS: &str =
     direction, extraction_mode, rationale, evidence_quote, source_kind, source_app,
     source_window_title, source_url, source_snapshot_id, source_episode_id,
     fingerprint_hash, notified_at, created_at, updated_at, expires_at,
-    completed_at, completion_source, completion_evidence, completion_app";
+    completed_at, completion_source, completion_evidence, completion_app,
+    (screenshot_data_url IS NOT NULL AND screenshot_data_url != '') AS has_screenshot";
 
 impl StorageEngine {
     pub fn upsert_context_task(&self, task: &ContextTask, embedding: &[f32]) -> Result<()> {
@@ -396,6 +398,36 @@ impl StorageEngine {
             let _ = delete_memory_docs_in_conn(&conn, &[format!("context_task:{task_id}")]);
         }
         Ok(deleted > 0)
+    }
+
+    /// Stores a privacy-scrubbed screenshot data URL on an existing context task.
+    /// Rejects non-raster data URIs so only safe local raster images are persisted.
+    pub fn set_context_task_screenshot(&self, task_id: &str, image_data_url: &str) -> Result<bool> {
+        let trimmed = image_data_url.trim();
+        let allowed = trimmed.starts_with("data:image/jpeg;base64,")
+            || trimmed.starts_with("data:image/png;base64,")
+            || trimmed.starts_with("data:image/webp;base64,");
+        if !allowed || trimmed.len() > 4 * 1024 * 1024 {
+            return Ok(false);
+        }
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE context_tasks SET screenshot_data_url = ?1 WHERE id = ?2",
+            params![trimmed, task_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Lazily fetches the stored screenshot data URL for a single context task.
+    pub fn get_context_task_screenshot(&self, task_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let data_url = conn
+            .prepare_cached("SELECT screenshot_data_url FROM context_tasks WHERE id = ?1")?
+            .query_row(params![task_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        Ok(data_url)
     }
 
     /// Checks whether a newly derived task duplicates an existing context task or matches a
