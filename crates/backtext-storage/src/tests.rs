@@ -1567,3 +1567,405 @@ fn hide_dock_icon_persists_in_kv_settings() {
     store.set_hide_dock_icon(false).unwrap();
     assert!(!store.get_hide_dock_icon().unwrap());
 }
+
+#[test]
+fn schema_v6_migrates_legacy_v5_vocabulary_preserving_rows_and_defaults() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(migrations::SCHEMA_SQL).unwrap();
+    conn.pragma_update(None, "user_version", 5u32).unwrap();
+    conn.execute(
+        "INSERT INTO custom_vocabulary (id, term, phonetic_hint, category, project_tag, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            "voc_legacy_1",
+            "Backtext",
+            Some("Bäck-Text"),
+            "Produkt",
+            Some("core"),
+            "2026-01-15T10:00:00Z"
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 5);
+    let ver = migrations::apply_schema_migrations(&conn).unwrap();
+    assert_eq!(ver, 6);
+    assert_eq!(migrations::LATEST_SCHEMA_VERSION, 6);
+    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 6);
+    // Re-running migrations at v6 must stay idempotent
+    assert_eq!(migrations::apply_schema_migrations(&conn).unwrap(), 6);
+
+    let store = StorageEngine {
+        db_path: PathBuf::from(":memory:"),
+        conn: Arc::new(Mutex::new(conn)),
+        secrets: SecretVault::open_ephemeral(),
+        db_encrypted: false,
+    };
+
+    let all = store.list_vocabulary().unwrap();
+    assert_eq!(all.len(), 1);
+    let row = store.get_vocabulary_by_id("voc_legacy_1").unwrap().unwrap();
+    assert_eq!(row.id, "voc_legacy_1");
+    assert_eq!(row.term, "Backtext");
+    assert_eq!(row.phonetic_hint.as_deref(), Some("Bäck-Text"));
+    assert_eq!(row.category, "Produkt");
+    assert_eq!(row.project_tag.as_deref(), Some("core"));
+    assert!(row.misspellings.is_empty());
+    assert_eq!(row.source, "manual");
+    assert_eq!(row.use_count, 0);
+    assert!(row.last_used_at.is_none());
+}
+
+#[test]
+fn vocabulary_upsert_merges_misspellings_tracks_usage_and_removes_single_misspelling() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+
+    // 1. Insert manual entry with initial misspelling
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_tekto_1".into(),
+            term: "Tekto".into(),
+            phonetic_hint: Some("Tek-to".into()),
+            category: "Produkt".into(),
+            project_tag: Some("alpha".into()),
+            misspellings: vec!["tech toe".into()],
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+
+    let found_ci = store
+        .find_vocabulary_by_term_ci("  tekto  ")
+        .unwrap()
+        .expect("case-insensitive lookup must find Tekto");
+    assert_eq!(found_ci.id, "voc_tekto_1");
+    assert_eq!(found_ci.misspellings, vec!["tech toe"]);
+    assert_eq!(found_ci.source, "manual");
+
+    // 2. Upsert by term (different id + lowercase + auto_dictation) merges misspellings,
+    //    avoids duplicates, and preserves manual source & metadata
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_tekto_2".into(),
+            term: "tekto".into(),
+            phonetic_hint: None,
+            category: "Auto".into(),
+            project_tag: None,
+            misspellings: vec!["Tecto".into(), "TECH TOE".into(), "Tekto".into()],
+            source: "auto_dictation".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+
+    let tekto_rows: Vec<_> = store
+        .list_vocabulary()
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.term.eq_ignore_ascii_case("tekto"))
+        .collect();
+    assert_eq!(
+        tekto_rows.len(),
+        1,
+        "Case-insensitive term conflict must merge instead of duplicating"
+    );
+    let merged = &tekto_rows[0];
+    assert_eq!(merged.id, "voc_tekto_1");
+    assert_eq!(merged.term, "Tekto");
+    assert_eq!(merged.source, "manual");
+    assert_eq!(merged.phonetic_hint.as_deref(), Some("Tek-to"));
+    assert_eq!(merged.category, "Produkt");
+    assert_eq!(merged.project_tag.as_deref(), Some("alpha"));
+    assert_eq!(merged.misspellings, vec!["tech toe", "Tecto"]);
+
+    // 3. Record usage increments use_count once per distinct id and sets last_used_at
+    store
+        .record_vocabulary_usage(&["voc_tekto_1".into(), "voc_tekto_1".into()])
+        .unwrap();
+    let after_usage = store.get_vocabulary_by_id("voc_tekto_1").unwrap().unwrap();
+    assert_eq!(after_usage.use_count, 1);
+    assert!(after_usage.last_used_at.is_some());
+
+    // 4. Remove single misspelling (case-insensitively) preserves remaining misspellings
+    assert!(store
+        .remove_vocabulary_misspelling("voc_tekto_1", "tecto")
+        .unwrap());
+    assert!(!store
+        .remove_vocabulary_misspelling("voc_tekto_1", "tecto")
+        .unwrap());
+    assert!(!store
+        .remove_vocabulary_misspelling("voc_missing", "tech toe")
+        .unwrap());
+    let after_remove = store.get_vocabulary_by_id("voc_tekto_1").unwrap().unwrap();
+    assert_eq!(after_remove.misspellings, vec!["tech toe"]);
+
+    // 5. Explicit edit by id replaces fields (including misspellings & source) while preserving usage stats
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_tekto_1".into(),
+            term: "Tekto AI".into(),
+            phonetic_hint: None,
+            category: "Unternehmen".into(),
+            project_tag: None,
+            misspellings: vec!["Tekko".into()],
+            source: "auto_jargon".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    let edited = store.get_vocabulary_by_id("voc_tekto_1").unwrap().unwrap();
+    assert_eq!(edited.term, "Tekto AI");
+    assert_eq!(edited.phonetic_hint, None);
+    assert_eq!(edited.category, "Unternehmen");
+    assert_eq!(edited.project_tag, None);
+    assert_eq!(edited.misspellings, vec!["Tekko"]);
+    assert_eq!(edited.source, "auto_jargon");
+    assert_eq!(edited.use_count, 1);
+    assert!(edited.last_used_at.is_some());
+}
+
+#[test]
+fn vocabulary_enforces_max_entries_limit_and_unicode_ci_uniqueness() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+
+    // Auto-dictation entry promoted to manual on case-insensitive Unicode conflict ("überblick" -> "Überblick")
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_uni_1".into(),
+            term: "überblick".into(),
+            phonetic_hint: None,
+            category: "Fachbegriff".into(),
+            project_tag: None,
+            misspellings: vec!["uberblick".into()],
+            source: "auto_dictation".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_uni_2".into(),
+            term: "Überblick".into(),
+            phonetic_hint: Some("Ü-ber-blick".into()),
+            category: "Glossar".into(),
+            project_tag: None,
+            misspellings: vec!["ueberblick".into()],
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    let uni = store
+        .find_vocabulary_by_term_ci("ÜBERBLICK")
+        .unwrap()
+        .expect("Unicode case-insensitive lookup must find Überblick");
+    assert_eq!(uni.id, "voc_uni_1");
+    assert_eq!(uni.term, "Überblick");
+    assert_eq!(uni.source, "manual");
+    assert_eq!(uni.misspellings, vec!["uberblick", "ueberblick"]);
+
+    // Renaming another entry by id to collide case-insensitively with an existing term fails cleanly
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_other".into(),
+            term: "BacktextTerm".into(),
+            phonetic_hint: None,
+            category: "Fachbegriff".into(),
+            project_tag: None,
+            misspellings: vec![],
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    let rename_conflict = store.upsert_vocabulary(&VocabularyEntry {
+        id: "voc_other".into(),
+        term: "überblick".into(),
+        phonetic_hint: None,
+        category: "Fachbegriff".into(),
+        project_tag: None,
+        misspellings: vec![],
+        source: "manual".into(),
+        use_count: 0,
+        last_used_at: None,
+        created_at: now,
+    });
+    assert!(
+        rename_conflict.is_err(),
+        "Renaming by id to an existing term (CI) must fail instead of duplicating"
+    );
+
+    // Fill up to MAX_VOCABULARY_ENTRIES
+    let existing_count = store.list_vocabulary().unwrap().len();
+    for i in existing_count..MAX_VOCABULARY_ENTRIES {
+        store
+            .upsert_vocabulary(&VocabularyEntry {
+                id: format!("voc_cap_{i}"),
+                term: format!("TermCap{i}"),
+                phonetic_hint: None,
+                category: "Test".into(),
+                project_tag: None,
+                misspellings: vec![],
+                source: "manual".into(),
+                use_count: 0,
+                last_used_at: None,
+                created_at: now,
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        store.list_vocabulary().unwrap().len(),
+        MAX_VOCABULARY_ENTRIES
+    );
+
+    // Brand-new entry beyond MAX_VOCABULARY_ENTRIES must be rejected
+    let overflow = store.upsert_vocabulary(&VocabularyEntry {
+        id: "voc_overflow".into(),
+        term: "OverflowTerm".into(),
+        phonetic_hint: None,
+        category: "Test".into(),
+        project_tag: None,
+        misspellings: vec![],
+        source: "manual".into(),
+        use_count: 0,
+        last_used_at: None,
+        created_at: now,
+    });
+    assert!(overflow.is_err());
+
+    // Merging into an existing term or updating by id still succeeds at capacity
+    store
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_merge_at_cap".into(),
+            term: "überblick".into(),
+            phonetic_hint: None,
+            category: "Test".into(),
+            project_tag: None,
+            misspellings: vec!["ueber blick".into()],
+            source: "auto_dictation".into(),
+            use_count: 0,
+            last_used_at: None,
+            created_at: now,
+        })
+        .unwrap();
+    assert_eq!(
+        store.list_vocabulary().unwrap().len(),
+        MAX_VOCABULARY_ENTRIES
+    );
+}
+
+#[test]
+fn cloud_sync_roundtrips_vocabulary_misspellings_and_source() {
+    let master = StorageEngine::open_in_memory().unwrap();
+    let created = DateTime::parse_from_rfc3339("2026-06-01T08:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let last_used = DateTime::parse_from_rfc3339("2026-06-15T14:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    master
+        .upsert_vocabulary(&VocabularyEntry {
+            id: "voc_k8s_sync".into(),
+            term: "Kubernetes".into(),
+            phonetic_hint: Some("Ku-ber-ne-tes".into()),
+            category: "Infrastruktur".into(),
+            project_tag: Some("cloud".into()),
+            misspellings: vec!["Kubernetis".into()],
+            source: "auto_dictation".into(),
+            use_count: 3,
+            last_used_at: Some(last_used),
+            created_at: created,
+        })
+        .unwrap();
+
+    let settings = CloudSyncSettings {
+        enabled: true,
+        include_profile: true,
+        include_meetings: false,
+        include_persons: false,
+        include_tasks: false,
+        include_recipes: false,
+        include_dictations: false,
+        include_context_snapshots: false,
+        include_clipboard: false,
+        ..Default::default()
+    };
+
+    let snap = master
+        .export_cloud_sync_snapshot(&settings, "1.9.15", "MacBook Pro")
+        .unwrap();
+
+    let replica = StorageEngine::open_in_memory_replica().unwrap();
+    replica.import_cloud_sync_snapshot(&snap).unwrap();
+
+    let synced = replica
+        .get_vocabulary_by_id("voc_k8s_sync")
+        .unwrap()
+        .expect("Synced vocabulary entry must exist in replica");
+    assert_eq!(synced.term, "Kubernetes");
+    assert_eq!(synced.phonetic_hint.as_deref(), Some("Ku-ber-ne-tes"));
+    assert_eq!(synced.category, "Infrastruktur");
+    assert_eq!(synced.project_tag.as_deref(), Some("cloud"));
+    assert_eq!(synced.misspellings, vec!["Kubernetis"]);
+    assert_eq!(synced.source, "auto_dictation");
+    assert_eq!(synced.use_count, 3);
+    assert_eq!(synced.last_used_at, Some(last_used));
+
+    // Legacy JSON without the 4 new vocabulary fields must deserialize with defaults and import cleanly
+    let legacy_payload_json = r#"{
+        "vocabulary": [
+            {
+                "id": "voc_legacy_wire",
+                "term": "SQLCipher",
+                "phonetic_hint": "SQL Cipher",
+                "category": "Sicherheit",
+                "project_tag": "core",
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        ]
+    }"#;
+    let legacy_payload: CloudSyncPayload = serde_json::from_str(legacy_payload_json).unwrap();
+    assert_eq!(legacy_payload.vocabulary.len(), 1);
+    assert!(legacy_payload.vocabulary[0].misspellings.is_empty());
+    assert_eq!(legacy_payload.vocabulary[0].source, "manual");
+    assert_eq!(legacy_payload.vocabulary[0].use_count, 0);
+    assert!(legacy_payload.vocabulary[0].last_used_at.is_none());
+
+    let policy = settings.policy_projection();
+    let hash =
+        cloud_sync::compute_cloud_sync_hash(CLOUD_SYNC_FORMAT_VERSION, &policy, &legacy_payload)
+            .unwrap();
+    let legacy_snap = CloudSyncSnapshot {
+        format_version: CLOUD_SYNC_FORMAT_VERSION,
+        app_version: "1.9.14".into(),
+        exported_at: Utc::now(),
+        device_name: "Legacy Mac".into(),
+        content_hash: hash,
+        policy,
+        counts: legacy_payload.counts(),
+        payload: legacy_payload,
+    };
+    let legacy_replica = StorageEngine::open_in_memory_replica().unwrap();
+    legacy_replica
+        .import_cloud_sync_snapshot(&legacy_snap)
+        .unwrap();
+    let imported_legacy = legacy_replica
+        .get_vocabulary_by_id("voc_legacy_wire")
+        .unwrap()
+        .unwrap();
+    assert_eq!(imported_legacy.term, "SQLCipher");
+    assert!(imported_legacy.misspellings.is_empty());
+    assert_eq!(imported_legacy.source, "manual");
+    assert_eq!(imported_legacy.use_count, 0);
+    assert!(imported_legacy.last_used_at.is_none());
+}

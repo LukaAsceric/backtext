@@ -2,8 +2,114 @@ use crate::search::{decode_f32_vec, delete_memory_docs_in_conn, encode_f32_vec};
 use crate::{parse_dt, secrets, StorageEngine};
 use anyhow::Result;
 use backtext_core::*;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashSet;
+
+fn collapse_vocab_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_vocabulary_source(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "manual".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn latest_dt(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn vocabulary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VocabularyEntry> {
+    let misspellings_str: String = row
+        .get::<_, Option<String>>(5)?
+        .unwrap_or_else(|| "[]".to_string());
+    let source = row
+        .get::<_, Option<String>>(6)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "manual".to_string());
+    let use_count = row.get::<_, Option<i64>>(7)?.unwrap_or(0).max(0) as u32;
+    let last_used_at = row
+        .get::<_, Option<String>>(8)?
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| parse_dt(&s));
+    Ok(VocabularyEntry {
+        id: row.get(0)?,
+        term: row.get(1)?,
+        phonetic_hint: row.get(2)?,
+        category: row.get(3)?,
+        project_tag: row.get(4)?,
+        misspellings: serde_json::from_str(&misspellings_str).unwrap_or_default(),
+        source,
+        use_count,
+        last_used_at,
+        created_at: parse_dt(&row.get::<_, String>(9)?),
+    })
+}
+
+fn list_vocabulary_in_conn(conn: &rusqlite::Connection) -> Result<Vec<VocabularyEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, term, phonetic_hint, category, project_tag,
+                misspellings_json, source, use_count, last_used_at, created_at
+         FROM custom_vocabulary
+         ORDER BY term ASC",
+    )?;
+    let items = stmt
+        .query_map([], vocabulary_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(items)
+}
+
+fn get_vocabulary_by_id_in_conn(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<VocabularyEntry>> {
+    let opt = conn
+        .query_row(
+            "SELECT id, term, phonetic_hint, category, project_tag,
+                    misspellings_json, source, use_count, last_used_at, created_at
+             FROM custom_vocabulary
+             WHERE id = ?1",
+            params![id],
+            vocabulary_from_row,
+        )
+        .optional()?;
+    Ok(opt)
+}
+
+fn find_vocabulary_by_term_ci_in_conn(
+    conn: &rusqlite::Connection,
+    term: &str,
+) -> Result<Option<VocabularyEntry>> {
+    let trimmed = term.trim();
+    let clean = collapse_vocab_whitespace(trimmed);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let needle = clean.to_lowercase();
+    let all = list_vocabulary_in_conn(conn)?;
+    if let Some(exact) = all.iter().find(|e| e.term.trim() == trimmed) {
+        return Ok(Some(exact.clone()));
+    }
+    if let Some(collapsed_exact) = all
+        .iter()
+        .find(|e| collapse_vocab_whitespace(&e.term) == clean)
+    {
+        return Ok(Some(collapsed_exact.clone()));
+    }
+    Ok(all
+        .into_iter()
+        .find(|e| collapse_vocab_whitespace(&e.term).to_lowercase() == needle))
+}
 
 impl StorageEngine {
     // -------------------------------------------------------------------------
@@ -131,62 +237,234 @@ impl StorageEngine {
 
     pub fn list_vocabulary(&self) -> Result<Vec<VocabularyEntry>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, term, phonetic_hint, category, project_tag, created_at
-             FROM custom_vocabulary ORDER BY term ASC",
-        )?;
-        let items = stmt
-            .query_map([], |row| {
-                Ok(VocabularyEntry {
-                    id: row.get(0)?,
-                    term: row.get(1)?,
-                    phonetic_hint: row.get(2)?,
-                    category: row.get(3)?,
-                    project_tag: row.get(4)?,
-                    misspellings: Vec::new(),
-                    source: "manual".into(),
-                    use_count: 0,
-                    last_used_at: None,
-                    created_at: parse_dt(&row.get::<_, String>(5)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(items)
+        list_vocabulary_in_conn(&conn)
+    }
+
+    pub fn get_vocabulary_by_id(&self, id: &str) -> Result<Option<VocabularyEntry>> {
+        let conn = self.conn.lock();
+        get_vocabulary_by_id_in_conn(&conn, id)
+    }
+
+    pub fn find_vocabulary_by_term_ci(&self, term: &str) -> Result<Option<VocabularyEntry>> {
+        let conn = self.conn.lock();
+        find_vocabulary_by_term_ci_in_conn(&conn, term)
     }
 
     pub fn upsert_vocabulary(&self, entry: &VocabularyEntry) -> Result<()> {
+        let clean_term = collapse_vocab_whitespace(&entry.term);
+        if clean_term.is_empty() {
+            anyhow::bail!("Vocabulary term must not be empty");
+        }
+        let clean_id = entry.id.trim();
+        let incoming_source = normalize_vocabulary_source(&entry.source);
         let conn = self.conn.lock();
-        let updated = conn.execute(
-            "UPDATE custom_vocabulary
-             SET term = ?2, phonetic_hint = ?3, category = ?4, project_tag = ?5
-             WHERE id = ?1",
+        let tx = conn.unchecked_transaction()?;
+
+        if !clean_id.is_empty() {
+            if let Some(existing) = get_vocabulary_by_id_in_conn(&tx, clean_id)? {
+                if clean_term != existing.term {
+                    let clean_lower = clean_term.to_lowercase();
+                    if let Some(conflict) =
+                        list_vocabulary_in_conn(&tx)?.into_iter().find(|other| {
+                            other.id != existing.id
+                                && collapse_vocab_whitespace(&other.term).to_lowercase()
+                                    == clean_lower
+                        })
+                    {
+                        anyhow::bail!(
+                            "Begriff '{}' existiert bereits im Wörterbuch.",
+                            conflict.term
+                        );
+                    }
+                }
+                let normalized_misspellings =
+                    normalize_misspellings(&clean_term, &entry.misspellings);
+                let misspellings_json = serde_json::to_string(&normalized_misspellings)?;
+                let use_count = existing.use_count.max(entry.use_count);
+                let last_used_at = latest_dt(existing.last_used_at, entry.last_used_at);
+                tx.execute(
+                    "UPDATE custom_vocabulary
+                     SET term = ?2,
+                         phonetic_hint = ?3,
+                         category = ?4,
+                         project_tag = ?5,
+                         misspellings_json = ?6,
+                         source = ?7,
+                         use_count = ?8,
+                         last_used_at = ?9
+                     WHERE id = ?1",
+                    params![
+                        existing.id,
+                        clean_term,
+                        entry.phonetic_hint,
+                        entry.category,
+                        entry.project_tag,
+                        misspellings_json,
+                        incoming_source,
+                        use_count as i64,
+                        last_used_at.map(|d| d.to_rfc3339()),
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(());
+            }
+        }
+
+        if let Some(existing) = find_vocabulary_by_term_ci_in_conn(&tx, &clean_term)? {
+            let promoted_to_manual = existing.source != "manual" && incoming_source == "manual";
+            let merged_term = if promoted_to_manual {
+                clean_term.clone()
+            } else {
+                existing.term.clone()
+            };
+            let merged_source = if existing.source == "manual" || promoted_to_manual {
+                "manual".to_string()
+            } else {
+                existing.source.clone()
+            };
+            let mut combined_misspellings = existing.misspellings.clone();
+            combined_misspellings.extend(entry.misspellings.iter().cloned());
+            let merged_misspellings = normalize_misspellings(&merged_term, &combined_misspellings);
+            let misspellings_json = serde_json::to_string(&merged_misspellings)?;
+
+            let merged_phonetic = entry
+                .phonetic_hint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or(existing.phonetic_hint);
+            let merged_project = entry
+                .project_tag
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or(existing.project_tag);
+            let merged_category = if (incoming_source != "manual"
+                || entry.category.trim().is_empty())
+                && !existing.category.trim().is_empty()
+            {
+                existing.category
+            } else {
+                entry.category.clone()
+            };
+            let use_count = existing.use_count.max(entry.use_count);
+            let last_used_at = latest_dt(existing.last_used_at, entry.last_used_at);
+
+            tx.execute(
+                "UPDATE custom_vocabulary
+                 SET term = ?2,
+                     phonetic_hint = ?3,
+                     category = ?4,
+                     project_tag = ?5,
+                     misspellings_json = ?6,
+                     source = ?7,
+                     use_count = ?8,
+                     last_used_at = ?9
+                 WHERE id = ?1",
+                params![
+                    existing.id,
+                    merged_term,
+                    merged_phonetic,
+                    merged_category,
+                    merged_project,
+                    misspellings_json,
+                    merged_source,
+                    use_count as i64,
+                    last_used_at.map(|d| d.to_rfc3339()),
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+
+        if clean_id.is_empty() {
+            anyhow::bail!("Vocabulary id must not be empty");
+        }
+        let current_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM custom_vocabulary", [], |r| r.get(0))?;
+        if current_count as usize >= MAX_VOCABULARY_ENTRIES {
+            anyhow::bail!("Wörterbuch-Limit von {MAX_VOCABULARY_ENTRIES} Einträgen erreicht.");
+        }
+
+        let normalized_misspellings = normalize_misspellings(&clean_term, &entry.misspellings);
+        let misspellings_json = serde_json::to_string(&normalized_misspellings)?;
+        tx.execute(
+            "INSERT INTO custom_vocabulary (
+                id, term, phonetic_hint, category, project_tag,
+                misspellings_json, source, use_count, last_used_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                entry.id,
-                entry.term,
+                clean_id,
+                clean_term,
                 entry.phonetic_hint,
                 entry.category,
                 entry.project_tag,
+                misspellings_json,
+                incoming_source,
+                entry.use_count as i64,
+                entry.last_used_at.map(|d| d.to_rfc3339()),
+                entry.created_at.to_rfc3339(),
             ],
         )?;
-        if updated == 0 {
-            conn.execute(
-                "INSERT INTO custom_vocabulary (id, term, phonetic_hint, category, project_tag, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(term) DO UPDATE SET
-                    phonetic_hint = excluded.phonetic_hint,
-                    category = excluded.category,
-                    project_tag = excluded.project_tag",
-                params![
-                    entry.id,
-                    entry.term,
-                    entry.phonetic_hint,
-                    entry.category,
-                    entry.project_tag,
-                    entry.created_at.to_rfc3339()
-                ],
-            )?;
-        }
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn record_vocabulary_usage(&self, entry_ids: &[String]) -> Result<()> {
+        if entry_ids.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let unique_ids: Vec<&str> = entry_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && seen.insert(*s))
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(());
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE custom_vocabulary
+                 SET use_count = use_count + 1,
+                     last_used_at = ?2
+                 WHERE id = ?1",
+            )?;
+            for id in unique_ids {
+                stmt.execute(params![id, now_str])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_vocabulary_misspelling(&self, entry_id: &str, misspelling: &str) -> Result<bool> {
+        let target = collapse_vocab_whitespace(misspelling).to_lowercase();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let Some(existing) = get_vocabulary_by_id_in_conn(&tx, entry_id)? else {
+            return Ok(false);
+        };
+        let filtered: Vec<String> = existing
+            .misspellings
+            .iter()
+            .filter(|m| collapse_vocab_whitespace(m).to_lowercase() != target)
+            .cloned()
+            .collect();
+        if filtered.len() == existing.misspellings.len() {
+            return Ok(false);
+        }
+        let misspellings_json = serde_json::to_string(&filtered)?;
+        tx.execute(
+            "UPDATE custom_vocabulary SET misspellings_json = ?2 WHERE id = ?1",
+            params![entry_id, misspellings_json],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn delete_vocabulary(&self, id: &str) -> Result<()> {

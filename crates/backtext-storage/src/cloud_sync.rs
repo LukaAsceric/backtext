@@ -688,16 +688,29 @@ impl StorageEngine {
 
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO custom_vocabulary (id, term, phonetic_hint, category, project_tag, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO custom_vocabulary (
+                    id, term, phonetic_hint, category, project_tag,
+                    misspellings_json, source, use_count, last_used_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             for v in &payload.vocabulary {
+                let normalized_misspellings = normalize_misspellings(&v.term, &v.misspellings);
+                let misspellings_json = serde_json::to_string(&normalized_misspellings)?;
+                let source = if v.source.trim().is_empty() {
+                    "manual"
+                } else {
+                    v.source.trim()
+                };
                 stmt.execute(params![
                     v.id,
                     v.term,
                     v.phonetic_hint,
                     v.category,
                     v.project_tag,
+                    misspellings_json,
+                    source,
+                    v.use_count as i64,
+                    v.last_used_at.map(|d| d.to_rfc3339()),
                     v.created_at.to_rfc3339(),
                 ])?;
             }
