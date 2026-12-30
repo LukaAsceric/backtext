@@ -49,6 +49,7 @@ interface RecipeChatBarProps {
   streamingText?: string | null;
   busy: boolean;
   onExecute: (input: string, recipeSlug?: string) => Promise<void>;
+  onCancel?: () => void;
   onEscape?: () => void;
 }
 
@@ -71,6 +72,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   streamingText,
   busy,
   onExecute,
+  onCancel,
   onEscape,
 }) => {
   const [input, setInput] = useState('');
@@ -311,6 +313,10 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
     setPendingPrompt({ text: val, slug });
     try {
       await onExecute(val, slug);
+    } catch (err) {
+      if (!String(err).includes('AI_RUN_CANCELLED')) {
+        throw err;
+      }
     } finally {
       setPendingPrompt(null);
     }
@@ -664,6 +670,18 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                   <Loader2 size={11} className="spin-icon" />
                   {lang === 'de' ? 'backtext AI · antwortet…' : 'backtext AI · streaming…'}
                 </span>
+                {onCancel && (
+                  <button
+                    type="button"
+                    id="chat-stream-stop-btn"
+                    className="chat-stop-inline-btn"
+                    onClick={onCancel}
+                    title={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
+                  >
+                    <Square size={10} fill="currentColor" />
+                    <span>{lang === 'de' ? 'Anhalten' : 'Stop'}</span>
+                  </button>
+                )}
               </div>
               <FormattedMarkdown
                 text={streamingText}
@@ -692,9 +710,23 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                     <span />
                   </span>
                 </span>
-                {thinkingSecs > 0 && (
-                  <span className="mono-ts">{thinkingSecs}s</span>
-                )}
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  {thinkingSecs > 0 && (
+                    <span className="mono-ts">{thinkingSecs}s</span>
+                  )}
+                  {onCancel && (
+                    <button
+                      type="button"
+                      id="chat-stream-stop-btn"
+                      className="chat-stop-inline-btn"
+                      onClick={onCancel}
+                      title={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
+                    >
+                      <Square size={10} fill="currentColor" />
+                      <span>{lang === 'de' ? 'Anhalten' : 'Stop'}</span>
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="chat-thinking-hint">
                 {thinkingSecs >= 4
@@ -923,27 +955,40 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                 {!dictating && !dictationStatus && hoverContextSlot}
               </div>
 
-              <button
-                type="submit"
-                id="recipe-chat-submit"
-                className={`hover-send-circle ${isWaitingForAi ? 'busy' : ''} ${
-                  dictating || input.trim() ? 'ready' : ''
-                }`}
-                disabled={isWaitingForAi || (!dictating && !input.trim())}
-                title={
-                  dictating
-                    ? lang === 'de'
-                      ? 'Diktat übernehmen (Enter)'
-                      : 'Finish dictation (Enter)'
-                    : t(lang, 'send')
-                }
-              >
-                {isWaitingForAi ? (
-                  <Loader2 size={15} className="spin-icon" />
-                ) : (
-                  <ArrowUp size={16} strokeWidth={2.2} />
-                )}
-              </button>
+              {isWaitingForAi && onCancel ? (
+                <button
+                  type="button"
+                  id="recipe-chat-stop-btn"
+                  className="hover-send-circle stop ready"
+                  onClick={onCancel}
+                  title={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
+                  aria-label={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
+                >
+                  <Square size={12} fill="currentColor" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  id="recipe-chat-submit"
+                  className={`hover-send-circle ${isWaitingForAi ? 'busy' : ''} ${
+                    dictating || input.trim() ? 'ready' : ''
+                  }`}
+                  disabled={isWaitingForAi || (!dictating && !input.trim())}
+                  title={
+                    dictating
+                      ? lang === 'de'
+                        ? 'Diktat übernehmen (Enter)'
+                        : 'Finish dictation (Enter)'
+                      : t(lang, 'send')
+                  }
+                >
+                  {isWaitingForAi ? (
+                    <Loader2 size={15} className="spin-icon" />
+                  ) : (
+                    <ArrowUp size={16} strokeWidth={2.2} />
+                  )}
+                </button>
+              )}
             </div>
           </div>
         ) : (
@@ -1041,25 +1086,38 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               {dictating ? <Square size={12} /> : <Mic size={14} />}
             </button>
 
-            <button
-              type="submit"
-              id="recipe-chat-submit"
-              className={`composer-send-btn ${isWaitingForAi ? 'busy' : ''}`}
-              disabled={isWaitingForAi || (!dictating && !input.trim())}
-              title={
-                dictating
-                  ? lang === 'de'
-                    ? 'Diktat übernehmen (Enter)'
-                    : 'Insert dictation (Enter)'
-                  : isWaitingForAi
+            {isWaitingForAi && onCancel ? (
+              <button
+                type="button"
+                id="recipe-chat-stop-btn"
+                className="composer-send-btn stop"
+                onClick={onCancel}
+                title={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
+                aria-label={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
+              >
+                <Square size={12} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                id="recipe-chat-submit"
+                className={`composer-send-btn ${isWaitingForAi ? 'busy' : ''}`}
+                disabled={isWaitingForAi || (!dictating && !input.trim())}
+                title={
+                  dictating
                     ? lang === 'de'
-                      ? 'Verarbeitet…'
-                      : 'Processing…'
-                    : t(lang, 'send')
-              }
-            >
-              {isWaitingForAi ? <Loader2 size={14} className="spin-icon" /> : <Send size={14} />}
-            </button>
+                      ? 'Diktat übernehmen (Enter)'
+                      : 'Insert dictation (Enter)'
+                    : isWaitingForAi
+                      ? lang === 'de'
+                        ? 'Verarbeitet…'
+                        : 'Processing…'
+                      : t(lang, 'send')
+                }
+              >
+                {isWaitingForAi ? <Loader2 size={14} className="spin-icon" /> : <Send size={14} />}
+              </button>
+            )}
           </div>
         )}
       </form>

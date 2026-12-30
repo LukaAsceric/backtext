@@ -215,6 +215,17 @@ export async function setNativeHideDockIcon(hidden: boolean): Promise<boolean> {
   return res.hidden;
 }
 
+export async function setNativeWindowZoom(scale: number): Promise<number> {
+  const clamped = Math.max(0.75, Math.min(1.5, Math.round(scale * 100) / 100));
+  if (isTauriRuntime()) {
+    return await invoke<number>('set_window_zoom', { scale: clamped });
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.zoom = String(clamped);
+  }
+  return clamped;
+}
+
 export async function setNativeGlobalShortcut(shortcut: string): Promise<string> {
   if (isTauriRuntime()) {
     return await invoke<string>('set_global_shortcut', { shortcut });

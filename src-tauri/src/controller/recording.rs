@@ -1262,36 +1262,51 @@ impl AppController {
         self.events
             .publish(BacktextEvent::CaptureStatusChanged(CaptureStatus::Active));
 
-        // Optional provider-agnostic LLM Transcript Polish (uses the user's configured standard
-        // LLM + custom glossary + participant names — zero audio upload, independent of OpenRouter).
+        // Optional provider-agnostic LLM Transcript Polish + AI Summary (both cancellable via cancel_ai_run;
+        // recording is already stopped & persisted as Completed above so cancellation leaves the meeting intact).
+        let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("meeting:{meeting_id}"));
         let ai_settings = self.storage.get_ai_settings().unwrap_or_default();
+        let mut cancelled_by_user = false;
         if ai_settings.llm_transcript_polish {
-            match self
-                .ai
-                .polish_meeting_transcript(&self.storage, meeting_id)
-                .await
-            {
-                Ok(updated) if updated > 0 => {
-                    tracing::info!(
-                        "LLM transcript polish refined {updated} segments for meeting {meeting_id}"
-                    );
+            let polish_fut = self.ai.polish_meeting_transcript(&self.storage, meeting_id);
+            tokio::select! {
+                biased;
+                _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                    cancelled_by_user = true;
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("LLM transcript polish skipped for {meeting_id}: {e}");
+                polish_res = polish_fut => {
+                    match polish_res {
+                        Ok(updated) if updated > 0 => {
+                            tracing::info!(
+                                "LLM transcript polish refined {updated} segments for meeting {meeting_id}"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!("LLM transcript polish skipped for {meeting_id}: {e}");
+                        }
+                    }
                 }
             }
         }
 
-        let res = self
-            .ai
-            .enhance_meeting_summary(&self.storage, meeting_id)
-            .await?;
-        self.events.publish(BacktextEvent::MeetingSummarized {
-            meeting_id: meeting_id.to_string(),
-            executive_summary: res.executive_summary,
-            updated_title: Some(res.title),
-        });
+        if !cancelled_by_user {
+            let summary_fut = self.ai.enhance_meeting_summary(&self.storage, meeting_id);
+            tokio::select! {
+                biased;
+                _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                    tracing::info!("AI summary generation cancelled by user for meeting {meeting_id}");
+                }
+                summary_res = summary_fut => {
+                    let res = summary_res?;
+                    self.events.publish(BacktextEvent::MeetingSummarized {
+                        meeting_id: meeting_id.to_string(),
+                        executive_summary: res.executive_summary,
+                        updated_title: Some(res.title),
+                    });
+                }
+            }
+        }
 
         self.storage
             .get_meeting_detail(meeting_id)?
@@ -1326,10 +1341,16 @@ impl AppController {
     }
 
     pub async fn enhance_meeting(&self, meeting_id: &str) -> Result<EnhancedMeetingResult> {
-        let res = self
-            .ai
-            .enhance_meeting_summary(&self.storage, meeting_id)
-            .await?;
+        let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("meeting:{meeting_id}"));
+        let enhance_fut = self.ai.enhance_meeting_summary(&self.storage, meeting_id);
+        let res = tokio::select! {
+            biased;
+            _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                tracing::info!("enhance_meeting cancelled by user for meeting {meeting_id}");
+                anyhow::bail!("{}", super::AI_RUN_CANCELLED_ERR);
+            }
+            out = enhance_fut => out?,
+        };
         self.events.publish(BacktextEvent::MeetingSummarized {
             meeting_id: meeting_id.to_string(),
             executive_summary: res.executive_summary.clone(),
@@ -1515,7 +1536,7 @@ pub(super) fn finalize_recording_wide_diarization(
         }
     }
 
-    let speaker_indices: Vec<usize> = if let Some(assigned) = neural_assignments {
+    let mut speaker_indices: Vec<usize> = if let Some(assigned) = neural_assignments {
         assigned
     } else {
         let max_speakers = if rt.calendar_attendees.len() == 1 {
@@ -1535,7 +1556,7 @@ pub(super) fn finalize_recording_wide_diarization(
         return Ok(0);
     }
 
-    let num_speakers = speaker_indices
+    let mut num_speakers = speaker_indices
         .iter()
         .copied()
         .max()
@@ -1546,6 +1567,126 @@ pub(super) fn finalize_recording_wide_diarization(
         .iter()
         .map(|(_, email)| email.clone())
         .collect();
+
+    // Post-clustering conservative merge guard: if two clusters share a very similar voiceprint
+    // centroid (e.g. same speaker shifted by room/mic acoustics), merge them before attribution.
+    if num_speakers > 1 {
+        let mut cluster_centroids: Vec<Option<(Vec<f32>, &'static str, f32)>> =
+            vec![None; num_speakers];
+        for (spk_idx, slot) in cluster_centroids.iter_mut().enumerate() {
+            if let Some(nc) = neural_centroids.get(&spk_idx) {
+                let mut v = nc.clone();
+                l2_normalize(&mut v);
+                *slot = Some((v, VOICEPRINT_MODEL_NEURAL, 10.0));
+                continue;
+            }
+            let mut n_sum = vec![0.0f32; EMBEDDING_DIM];
+            let mut n_w = 0.0f32;
+            let mut d_sum = vec![0.0f32; EMBEDDING_DIM];
+            let mut d_w = 0.0f32;
+            for (utt, &assigned_idx) in rt.raw_system_utterances.iter().zip(speaker_indices.iter())
+            {
+                if assigned_idx != spk_idx || utt.voiceprint.len() != EMBEDDING_DIM {
+                    continue;
+                }
+                let norm_sq: f32 = utt.voiceprint.iter().map(|x| x * x).sum();
+                if norm_sq <= 0.05 {
+                    continue;
+                }
+                let dur = utt.wall_end_ms.saturating_sub(utt.wall_start_ms).max(400);
+                let w = (dur as f32 / 1000.0).clamp(0.5, 10.0);
+                if normalize_voiceprint_model(&utt.voiceprint_model) == VOICEPRINT_MODEL_NEURAL {
+                    n_w += w;
+                    for (c, &val) in n_sum.iter_mut().zip(utt.voiceprint.iter()) {
+                        *c += val * w;
+                    }
+                } else {
+                    d_w += w;
+                    for (c, &val) in d_sum.iter_mut().zip(utt.voiceprint.iter()) {
+                        *c += val * w;
+                    }
+                }
+            }
+            if n_w > 0.0 {
+                l2_normalize(&mut n_sum);
+                *slot = Some((n_sum, VOICEPRINT_MODEL_NEURAL, n_w));
+            } else if d_w > 0.0 {
+                l2_normalize(&mut d_sum);
+                *slot = Some((d_sum, VOICEPRINT_MODEL_DSP, d_w));
+            }
+        }
+
+        let mut parent: Vec<usize> = (0..num_speakers).collect();
+        fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for i in 0..num_speakers {
+            for j in (i + 1)..num_speakers {
+                if let (Some((va, ma, _)), Some((vb, mb, _))) =
+                    (&cluster_centroids[i], &cluster_centroids[j])
+                {
+                    if ma == mb {
+                        let merge_thresh =
+                            backtext_meeting::ModelThresholds::for_model(ma).post_cluster_merge;
+                        if cosine_similarity(va, vb) >= merge_thresh {
+                            let ra = find_root(&mut parent, i);
+                            let rb = find_root(&mut parent, j);
+                            if ra != rb {
+                                let (keep, drop_idx) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                                parent[drop_idx] = keep;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        let mut next_compact = 0usize;
+        for idx in &mut speaker_indices {
+            let root = find_root(&mut parent, *idx);
+            let compact = *remap.entry(root).or_insert_with(|| {
+                let c = next_compact;
+                next_compact += 1;
+                c
+            });
+            *idx = compact;
+        }
+        if next_compact < num_speakers {
+            tracing::info!(
+                "Conservative diarization merge collapsed {} clusters -> {} for meeting {}",
+                num_speakers,
+                next_compact,
+                meeting_id
+            );
+            let mut merged_neural: HashMap<usize, (Vec<f32>, f32)> = HashMap::new();
+            for (old_idx, vec) in neural_centroids.drain() {
+                let root = find_root(&mut parent, old_idx);
+                if let Some(&new_idx) = remap.get(&root) {
+                    let weight = cluster_centroids
+                        .get(old_idx)
+                        .and_then(|c| c.as_ref().map(|(_, _, w)| *w))
+                        .unwrap_or(1.0);
+                    let entry = merged_neural
+                        .entry(new_idx)
+                        .or_insert_with(|| (vec![0.0f32; EMBEDDING_DIM], 0.0));
+                    for (acc, v) in entry.0.iter_mut().zip(vec.iter()) {
+                        *acc += v * weight;
+                    }
+                    entry.1 += weight;
+                }
+            }
+            for (new_idx, (mut sum, _)) in merged_neural {
+                l2_normalize(&mut sum);
+                neural_centroids.insert(new_idx, sum);
+            }
+            num_speakers = next_compact;
+        }
+    }
 
     // Resolve each detected speaker cluster against known voiceprints, visual hints, or clean labels
     struct ResolvedSpeaker {
@@ -1638,10 +1779,10 @@ pub(super) fn finalize_recording_wide_diarization(
 
         // 1. Automatically match saved voiceprints strictly within matching model space
         if let Some((ref centroid, centroid_model)) = best_centroid {
-            let is_neural = centroid_model == VOICEPRINT_MODEL_NEURAL;
-            let person_thresh = if is_neural { 0.52 } else { 0.68 };
-            let self_thresh = if is_neural { 0.56 } else { 0.73 };
-            let reinforce_thresh = if is_neural { 0.68 } else { 0.80 };
+            let thresh = backtext_meeting::ModelThresholds::for_model(centroid_model);
+            let person_thresh = thresh.stabilized_person;
+            let self_thresh = thresh.stabilized_self;
+            let reinforce_thresh = thresh.reinforce_person;
 
             let person_hit = storage
                 .match_voiceprint_for_model(

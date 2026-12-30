@@ -519,8 +519,8 @@ impl StorageEngine {
 
     /// Matches an embedding strictly against enrolled Person voiceprints from the SAME model
     /// family (`wespeaker_v2` neural embeddings OR `dsp_v1` legacy DSP embeddings), enforcing
-    /// model-calibrated calendar priors and runner-up margin guards so neural and DSP spaces
-    /// never cross-contaminate.
+    /// gallery-size-calibrated thresholds, strict runner-up margin guards, and bounded calendar
+    /// priors so hit precision stays high even with many saved speaker profiles.
     pub fn match_voiceprint_for_model(
         &self,
         sample_embedding: &[f32],
@@ -535,19 +535,18 @@ impl StorageEngine {
         }
         let target_model = normalize_voiceprint_model(model);
         let is_neural = target_model == VOICEPRINT_MODEL_NEURAL;
-        let cal_boost = if is_neural { 0.04_f32 } else { 0.05_f32 };
-        let high_conf_bypass = if is_neural { 0.72_f32 } else { 0.84_f32 };
-        let min_margin = if is_neural { 0.06_f32 } else { 0.035_f32 };
+        let cal_boost = if is_neural { 0.025_f32 } else { 0.03_f32 };
+        let base_margin = if is_neural { 0.08_f32 } else { 0.05_f32 };
+        let strict_min_margin = if is_neural { 0.045_f32 } else { 0.03_f32 };
+        let very_high_conf = if is_neural { 0.86_f32 } else { 0.92_f32 };
 
         let candidates = self.list_person_voiceprints()?;
-        let mut best: Option<(Person, f32)> = None;
+        let mut eligible_gallery_count: usize = 0;
+        let mut best: Option<(Person, f32, f32)> = None; // (person, boosted_sim, raw_sim)
         let mut second_best_sim: f32 = -1.0;
 
         for (person, vp) in candidates {
             if normalize_voiceprint_model(&person.voiceprint_model) != target_model {
-                continue;
-            }
-            if excluded_person_ids.iter().any(|id| id == &person.id) {
                 continue;
             }
             if vp.len() != sample_embedding.len() {
@@ -557,8 +556,13 @@ impl StorageEngine {
             if vp_norm <= 0.05 {
                 continue;
             }
-            let mut sim = cosine_similarity(sample_embedding, &vp);
-            // Calendar attendee prior boost when person is invited to the call
+            eligible_gallery_count += 1;
+            if excluded_person_ids.iter().any(|id| id == &person.id) {
+                continue;
+            }
+            let raw_sim = cosine_similarity(sample_embedding, &vp);
+            let mut sim = raw_sim;
+            // Small calendar attendee prior boost only when raw acoustic similarity is already plausible
             if let Some(ref email) = person.email {
                 if calendar_emails
                     .iter()
@@ -567,22 +571,42 @@ impl StorageEngine {
                     sim = (sim + cal_boost).min(0.99);
                 }
             }
-            if best.as_ref().map(|(_, b)| sim > *b).unwrap_or(true) {
-                if let Some((_, prev_best)) = best {
+            if best.as_ref().map(|(_, b, _)| sim > *b).unwrap_or(true) {
+                if let Some((_, prev_best, _)) = best {
                     second_best_sim = second_best_sim.max(prev_best);
                 }
-                best = Some((person, sim));
+                best = Some((person, sim, raw_sim));
             } else {
                 second_best_sim = second_best_sim.max(sim);
             }
         }
 
-        if let Some((person, best_sim)) = best {
-            if best_sim >= threshold {
-                // Guard against ambiguous near-ties between two different enrolled profiles
+        // With many enrolled profiles (large gallery), raise required similarity & margin smoothly
+        // to control false-accept rates as candidate collisions increase.
+        let gallery_bonus = if eligible_gallery_count >= 5 {
+            let factor = ((eligible_gallery_count as f32) / 3.0).ln().max(0.0);
+            (factor * 0.018).min(0.055)
+        } else {
+            0.0
+        };
+        let margin_bonus = if eligible_gallery_count >= 5 {
+            let factor = ((eligible_gallery_count as f32) / 3.0).ln().max(0.0);
+            (factor * 0.012).min(0.035)
+        } else {
+            0.0
+        };
+        let effective_threshold = (threshold + gallery_bonus).min(0.93);
+        let effective_margin = base_margin + margin_bonus;
+        let raw_floor = (effective_threshold - 0.02).max(0.0);
+
+        if let Some((person, best_sim, raw_sim)) = best {
+            if best_sim >= effective_threshold && raw_sim >= raw_floor {
+                let gap = best_sim - second_best_sim;
+                // Never bypass runner-up separation completely: even very high cosine scores must
+                // still maintain a meaningful lead over the next-closest stored voiceprint.
                 let clear_margin = second_best_sim < 0.0
-                    || best_sim >= high_conf_bypass
-                    || (best_sim - second_best_sim) >= min_margin;
+                    || gap >= effective_margin
+                    || (best_sim >= very_high_conf && gap >= strict_min_margin);
                 if clear_margin {
                     return Ok(Some((person, best_sim)));
                 }

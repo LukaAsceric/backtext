@@ -368,12 +368,19 @@ pub(crate) async fn process_ambient_window_tick(
         }
     }
 
+    let ai_cfg_for_tick = controller.storage.get_ai_settings().ok();
+    let tasks_enabled_for_tick = ai_cfg_for_tick
+        .as_ref()
+        .map(|c| c.context_tasks_enabled)
+        .unwrap_or(false);
+
     let mut ocr_triggered = false;
+    let mut captured_ocr_image: Option<String> = None;
     if should_run_ocr {
         ocr_triggered = true;
         match controller
             .sensors
-            .capture_window_screenshot_ocr(false)
+            .capture_window_screenshot_ocr(tasks_enabled_for_tick)
             .await
         {
             Ok(shot) if shot.ok && !shot.ocr_text.trim().is_empty() => {
@@ -384,6 +391,7 @@ pub(crate) async fn process_ambient_window_tick(
                     visible_text = shot.ocr_text;
                 }
                 dhash_u64 = shot.dhash_u64;
+                captured_ocr_image = shot.image_data_url;
                 extraction_method = ExtractionMethod::VisionOcr;
             }
             Ok(_) => {
@@ -461,8 +469,8 @@ pub(crate) async fn process_ambient_window_tick(
                         app_name: snapshot.app_name.clone(),
                         window_title: snapshot.window_title.clone(),
                     });
-                let ai_cfg_opt = controller.storage.get_ai_settings().ok();
-                if let Some(ai_cfg) = ai_cfg_opt.as_ref() {
+                let ai_cfg_opt = ai_cfg_for_tick.as_ref();
+                if let Some(ai_cfg) = ai_cfg_opt {
                     if ai_cfg.context_tasks_enabled {
                         let task_input = backtext_context::TaskSourceInput {
                             id: snapshot.id.clone(),
@@ -484,6 +492,33 @@ pub(crate) async fn process_ambient_window_tick(
                         .is_some();
                         let completion_hit = ai_cfg.context_tasks_auto_complete
                             && backtext_context::has_completion_signal(&snapshot.extracted_text);
+                        if preq_hit
+                            && snapshot.redacted_secrets_count == 0
+                            && !obs.is_private_browsing
+                            && !obs.is_secure_field_focused
+                        {
+                            let task_img = if let Some(img) = captured_ocr_image.take() {
+                                Some(img)
+                            } else if perms.screen_capture_granted
+                                && !matches!(
+                                    controller.current_capture_status(),
+                                    CaptureStatus::RecordingMeeting { .. }
+                                )
+                            {
+                                controller
+                                    .sensors
+                                    .capture_window_screenshot_ocr(true)
+                                    .await
+                                    .ok()
+                                    .filter(|s| s.ok)
+                                    .and_then(|s| s.image_data_url)
+                            } else {
+                                None
+                            };
+                            if let Some(img) = task_img {
+                                controller.cache_recent_context_screenshot(&snapshot.id, img);
+                            }
+                        }
                         if preq_hit || completion_hit {
                             state.last_task_checked_snapshot_id = Some(snapshot.id.clone());
                             state.pending_task_snapshots.retain(|s| {
@@ -525,7 +560,7 @@ pub(crate) async fn process_ambient_window_tick(
                 });
 
                 // Upgrade vector embedding asynchronously if Ollama/OpenAI neural embeddings are enabled
-                if let Some(ai_cfg) = ai_cfg_opt.as_ref() {
+                if let Some(ai_cfg) = ai_cfg_opt {
                     if ai_cfg.embedding_provider != "local_hybrid" {
                         let emb = backtext_ai::compute_embedding_256(
                             controller.ai.http_client(),
@@ -582,7 +617,7 @@ pub(crate) async fn process_ambient_window_tick(
                     prev_snap.clone().filter(|s| s.id == previous_snapshot_id)
                 {
                     snap_for_tasks.dwell_ms = state.focus_dwell_ms;
-                    if let Ok(ai_cfg) = controller.storage.get_ai_settings() {
+                    if let Some(ai_cfg) = ai_cfg_for_tick.as_ref() {
                         if ai_cfg.context_tasks_enabled {
                             let task_input = backtext_context::TaskSourceInput {
                                 id: snap_for_tasks.id.clone(),
@@ -607,6 +642,37 @@ pub(crate) async fn process_ambient_window_tick(
                                 && backtext_context::has_completion_signal(
                                     &snap_for_tasks.extracted_text,
                                 );
+                            if preq_hit
+                                && snap_for_tasks.redacted_secrets_count == 0
+                                && !obs.is_private_browsing
+                                && !obs.is_secure_field_focused
+                                && controller
+                                    .get_cached_context_screenshot(&snap_for_tasks.id)
+                                    .is_none()
+                            {
+                                let task_img = if let Some(img) = captured_ocr_image.take() {
+                                    Some(img)
+                                } else if perms.screen_capture_granted
+                                    && !matches!(
+                                        controller.current_capture_status(),
+                                        CaptureStatus::RecordingMeeting { .. }
+                                    )
+                                {
+                                    controller
+                                        .sensors
+                                        .capture_window_screenshot_ocr(true)
+                                        .await
+                                        .ok()
+                                        .filter(|s| s.ok)
+                                        .and_then(|s| s.image_data_url)
+                                } else {
+                                    None
+                                };
+                                if let Some(img) = task_img {
+                                    controller
+                                        .cache_recent_context_screenshot(&snap_for_tasks.id, img);
+                                }
+                            }
                             if preq_hit || completion_hit {
                                 state.last_task_checked_snapshot_id =
                                     Some(previous_snapshot_id.clone());

@@ -383,58 +383,62 @@ struct PendingSpeakerCandidate {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ModelThresholds {
-    direct_person: f32,
-    direct_self: f32,
-    reinforce_person: f32,
-    spawn_person: f32,
-    spawn_self: f32,
-    stabilized_person: f32,
-    stabilized_self: f32,
-    cluster_spawn_clear: f32,
-    cluster_spawn_ambiguous: f32,
-    cluster_spawn_long: f32,
-    cluster_cand_match: f32,
-    cluster_reinforce: f32,
-    cluster_clear_pending: f32,
+pub struct ModelThresholds {
+    pub direct_person: f32,
+    pub direct_self: f32,
+    pub reinforce_person: f32,
+    pub spawn_person: f32,
+    pub spawn_self: f32,
+    pub stabilized_person: f32,
+    pub stabilized_self: f32,
+    pub cluster_spawn_clear: f32,
+    pub cluster_spawn_ambiguous: f32,
+    pub cluster_spawn_long: f32,
+    pub cluster_cand_match: f32,
+    pub cluster_reinforce: f32,
+    pub cluster_clear_pending: f32,
+    pub post_cluster_merge: f32,
 }
 
 impl ModelThresholds {
-    fn for_model(model: &str) -> Self {
+    pub fn for_model(model: &str) -> Self {
         if normalize_voiceprint_model(model) == VOICEPRINT_MODEL_NEURAL {
             // WeSpeaker ResNet34-LM calibrated cosine thresholds:
-            // same speaker across calls/mics: ~0.55..0.85, distinct speakers: ~-0.10..0.35
+            // Higher voiceprint match precision for large speaker galleries + conservative
+            // clustering to prevent over-splitting a single speaker across mic/room shifts.
             Self {
-                direct_person: 0.58,
-                direct_self: 0.62,
-                reinforce_person: 0.68,
-                spawn_person: 0.56,
-                spawn_self: 0.60,
-                stabilized_person: 0.52,
-                stabilized_self: 0.56,
-                cluster_spawn_clear: 0.36,
-                cluster_spawn_ambiguous: 0.48,
-                cluster_spawn_long: 0.42,
-                cluster_cand_match: 0.48,
-                cluster_reinforce: 0.48,
-                cluster_clear_pending: 0.56,
+                direct_person: 0.68,
+                direct_self: 0.72,
+                reinforce_person: 0.78,
+                spawn_person: 0.66,
+                spawn_self: 0.70,
+                stabilized_person: 0.63,
+                stabilized_self: 0.67,
+                cluster_spawn_clear: 0.30,
+                cluster_spawn_ambiguous: 0.42,
+                cluster_spawn_long: 0.36,
+                cluster_cand_match: 0.50,
+                cluster_reinforce: 0.50,
+                cluster_clear_pending: 0.54,
+                post_cluster_merge: 0.72,
             }
         } else {
             // Legacy pure-Rust DSP MFCC+pitch calibrated thresholds
             Self {
-                direct_person: 0.72,
-                direct_self: 0.75,
-                reinforce_person: 0.84,
-                spawn_person: 0.70,
-                spawn_self: 0.74,
-                stabilized_person: 0.68,
-                stabilized_self: 0.73,
-                cluster_spawn_clear: 0.50,
-                cluster_spawn_ambiguous: 0.64,
-                cluster_spawn_long: 0.56,
-                cluster_cand_match: 0.60,
-                cluster_reinforce: 0.66,
-                cluster_clear_pending: 0.70,
+                direct_person: 0.80,
+                direct_self: 0.83,
+                reinforce_person: 0.88,
+                spawn_person: 0.78,
+                spawn_self: 0.82,
+                stabilized_person: 0.76,
+                stabilized_self: 0.80,
+                cluster_spawn_clear: 0.44,
+                cluster_spawn_ambiguous: 0.58,
+                cluster_spawn_long: 0.50,
+                cluster_cand_match: 0.62,
+                cluster_reinforce: 0.68,
+                cluster_clear_pending: 0.68,
+                post_cluster_merge: 0.84,
             }
         }
     }
@@ -1002,7 +1006,7 @@ impl SpeakerAttributionSession {
             } else if let Some(ref mut cand) = self.pending_candidate {
                 if cand.voiceprint_model == vp_model {
                     let cand_sim = cosine_similarity(voice_embedding, &cand.centroid);
-                    if cand_sim >= thresh.cluster_cand_match && cand_sim > best_sim + 0.04 {
+                    if cand_sim >= thresh.cluster_cand_match && cand_sim > best_sim + 0.06 {
                         let promoted =
                             update_voiceprint_centroid(&cand.centroid, cand.hits, voice_embedding);
                         spawn_centroid = Some(promoted);
@@ -2072,15 +2076,15 @@ mod tests {
 
         let mut session = SpeakerAttributionSession::new(mtg2_id, "Luka", vec![]);
 
-        // Utterance 1 from Thomas (noisy single snippet: sim ~ 0.69 < 0.70 -> spawns SPK_1 initially)
+        // Utterance 1 from Thomas (borderline noisy DSP snippet: sim ~ 0.77 < 0.78 -> spawns SPK_1 initially)
         let mut noisy_1 = thomas_vp.clone();
-        noisy_1[5] = 0.74;
-        noisy_1[6] = 0.74;
+        noisy_1[5] = 0.58;
+        noisy_1[6] = 0.58;
         l2_normalize(&mut noisy_1);
         let sim1 = cosine_similarity(&noisy_1, &thomas_vp);
         assert!(
-            sim1 < 0.70 && sim1 > 0.60,
-            "Expected borderline noisy sim, got {sim1:.3}"
+            sim1 < 0.78 && sim1 > 0.72,
+            "Expected borderline noisy DSP sim < 0.78, got {sim1:.3}"
         );
 
         let (seg1, part1) = session
@@ -2100,16 +2104,16 @@ mod tests {
         store.save_meeting(&m2_upd).unwrap();
         assert_eq!(seg1.speaker_label, "SPK_1");
 
-        // Utterance 2 from Thomas (individually sim ~ 0.69 < 0.72, sim to SPK_1 ~ 0.74 >= 0.66;
-        // averaging cancels independent noise so centroid hits ~0.74 >= 0.68 -> Stage 4b promotes!)
+        // Utterance 2 from Thomas (individually sim ~ 0.77 < 0.80; averaging cancels independent
+        // noise so centroid hits ~0.815 >= 0.76 -> Stage 4b promotes retroactively!)
         let mut noisy_2b = thomas_vp.clone();
-        noisy_2b[5] = 0.74;
-        noisy_2b[7] = 0.74;
+        noisy_2b[5] = 0.58;
+        noisy_2b[7] = 0.58;
         l2_normalize(&mut noisy_2b);
         let sim2 = cosine_similarity(&noisy_2b, &thomas_vp);
         assert!(
-            sim2 < 0.72 && sim2 > 0.60,
-            "Expected borderline sim2 < 0.72, got {sim2:.3}"
+            sim2 < 0.80 && sim2 > 0.72,
+            "Expected borderline sim2 < 0.80, got {sim2:.3}"
         );
 
         let (seg2, part2) = session
@@ -2195,16 +2199,39 @@ mod tests {
         };
         store.save_meeting(&mtg).unwrap();
 
-        let mut session = SpeakerAttributionSession::new(mtg_id, "Luka", vec![]);
+        // 1. Borderline weak neural probe (~0.62) must stay unidentified under conservative thresholds
+        let mut session_weak = SpeakerAttributionSession::new(mtg_id, "Luka", vec![]);
+        let mut weak_probe = elena_neural.clone();
+        weak_probe[88] = 1.25;
+        l2_normalize(&mut weak_probe);
+        let weak_sim = cosine_similarity(&weak_probe, &elena_neural);
+        assert!(
+            weak_sim > 0.58 && weak_sim < 0.65,
+            "Expected weak neural probe ~0.62, got {weak_sim:.3}"
+        );
+        let (_, weak_part) = session_weak
+            .attribute_segment_with_model(
+                &store,
+                AudioChannel::System,
+                0,
+                3000,
+                "Kurzer Satz mit schwacher Ähnlichkeit.",
+                &weak_probe,
+                VOICEPRINT_MODEL_NEURAL,
+                None,
+            )
+            .unwrap();
+        assert_eq!(weak_part.display_name, "Sprecher 1");
 
-        // Cross-microphone neural probe scoring ~0.63 (below DSP's 0.72, solidly above WeSpeaker's 0.58!)
+        // 2. High-confidence cross-mic neural probe scoring ~0.74 (below DSP's 0.80, solidly above neural 0.68)
+        let mut session = SpeakerAttributionSession::new(mtg_id, "Luka", vec![]);
         let mut elena_cross_mic = elena_neural.clone();
-        elena_cross_mic[88] = 1.2;
+        elena_cross_mic[88] = 0.90;
         l2_normalize(&mut elena_cross_mic);
         let sim = cosine_similarity(&elena_cross_mic, &elena_neural);
         assert!(
-            sim > 0.58 && sim < 0.70,
-            "Expected realistic cross-mic WeSpeaker sim ~0.63, got {sim:.3}"
+            sim > 0.70 && sim < 0.78,
+            "Expected high-confidence cross-mic WeSpeaker sim ~0.74, got {sim:.3}"
         );
 
         let (seg, part) = session

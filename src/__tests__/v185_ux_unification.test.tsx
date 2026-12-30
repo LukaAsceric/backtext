@@ -10,7 +10,6 @@ import type {
   ChatThreadSummary,
   DaemonTelemetry,
   Meeting,
-  MemorySearchHit,
   PermissionStatus,
   Person,
   PrivacyShieldState,
@@ -273,11 +272,11 @@ describe('Unified Company-Grouped Kontakte View', () => {
 });
 
 describe('UnifiedCommandDock (Variant C)', () => {
-  it('opens from quiet floating pill, switches between Chat & Search, clears scope, and lists threads', async () => {
+  it('opens from quiet floating pill without search UI, clears scope, lists threads, and cancels running chat AI', async () => {
     const onOpenChange = vi.fn();
-    const onModeChange = vi.fn();
     const onClearScope = vi.fn();
     const onOpenMeeting = vi.fn();
+    const onCancelChat = vi.fn();
     const threads: ChatThreadSummary[] = [
       {
         thread_id: 'global:workspace',
@@ -287,38 +286,23 @@ describe('UnifiedCommandDock (Variant C)', () => {
         last_message_at: '2026-12-04T09:30:00Z',
       },
     ];
-    const searchHits: MemorySearchHit[] = [
-      {
-        id: 'meeting:mtg_q4',
-        source_kind: 'meeting',
-        title: 'Q4 Produktplanung',
-        snippet: 'Kontakte vereinfachen',
-        timestamp: '2026-12-04T09:00:00Z',
-        score: 0.95,
-        project_tag: null,
-        metadata: { meeting_id: 'mtg_q4' },
-      },
-    ];
 
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
 
-    // 1. Collapsed quiet pill state
+    // 1. Collapsed quiet pill state (no search trigger button)
     act(() => {
       root.render(
         <UnifiedCommandDock
           lang="de"
           open={false}
           onOpenChange={onOpenChange}
-          mode="chat"
-          onModeChange={onModeChange}
           scopeLabel="Q4 Produktplanung"
           isScoped={true}
           onClearScope={onClearScope}
           meetingId="mtg_q4"
           onOpenMeeting={onOpenMeeting}
-          onOpenContext={vi.fn()}
           recipes={[]}
           messages={[]}
           threads={threads}
@@ -328,33 +312,31 @@ describe('UnifiedCommandDock (Variant C)', () => {
           onDeleteThread={async () => {}}
           busy={false}
           onExecuteChat={async () => {}}
-          onSearchMemory={async () => searchHits}
+          onCancelChat={onCancelChat}
         />,
       );
     });
 
     expect(container.querySelector('#unified-command-dock-pill')).not.toBeNull();
+    expect(container.querySelector('#unified-dock-search-trigger')).toBeNull();
     expect(container.querySelector('#unified-dock-pill-scope')?.textContent).toContain('Q4 Produktplanung');
     act(() => {
       container.querySelector<HTMLButtonElement>('#unified-dock-open-chat-btn')?.click();
     });
     expect(onOpenChange).toHaveBeenCalledWith(true);
 
-    // 2. Expanded Chat state with Scope clear & Thread popover
+    // 2. Expanded Chat state with Scope clear, Thread popover, and zero search UI
     act(() => {
       root.render(
         <UnifiedCommandDock
           lang="de"
           open={true}
           onOpenChange={onOpenChange}
-          mode="chat"
-          onModeChange={onModeChange}
           scopeLabel="Q4 Produktplanung"
           isScoped={true}
           onClearScope={onClearScope}
           meetingId="mtg_q4"
           onOpenMeeting={onOpenMeeting}
-          onOpenContext={vi.fn()}
           recipes={[]}
           messages={[]}
           threads={threads}
@@ -364,12 +346,14 @@ describe('UnifiedCommandDock (Variant C)', () => {
           onDeleteThread={async () => {}}
           busy={false}
           onExecuteChat={async () => {}}
-          onSearchMemory={async () => searchHits}
+          onCancelChat={onCancelChat}
         />,
       );
     });
 
     expect(container.querySelector('#unified-command-sheet')).not.toBeNull();
+    expect(container.querySelector('#unified-dock-tab-search')).toBeNull();
+    expect(container.querySelector('#unified-dock-search-input')).toBeNull();
     act(() => {
       container.querySelector<HTMLButtonElement>('#unified-dock-clear-scope-btn')?.click();
     });
@@ -382,19 +366,16 @@ describe('UnifiedCommandDock (Variant C)', () => {
       'Was steht heute an?',
     );
 
-    // 3. Expanded Search mode executes hybrid search and opens matching meeting
+    // 3. Busy chat state surfaces Stop buttons in both thinking bubble and composer
     act(() => {
       root.render(
         <UnifiedCommandDock
           lang="de"
           open={true}
           onOpenChange={onOpenChange}
-          mode="search"
-          onModeChange={onModeChange}
           scopeLabel="Gesamter Workspace"
           isScoped={false}
           onOpenMeeting={onOpenMeeting}
-          onOpenContext={vi.fn()}
           recipes={[]}
           messages={[]}
           threads={threads}
@@ -402,28 +383,22 @@ describe('UnifiedCommandDock (Variant C)', () => {
           onSelectThread={async () => {}}
           onNewThread={vi.fn()}
           onDeleteThread={async () => {}}
-          busy={false}
+          busy={true}
+          streamingText="Erste Antwort-Zeile…"
           onExecuteChat={async () => {}}
-          onSearchMemory={async () => searchHits}
+          onCancelChat={onCancelChat}
         />,
       );
     });
 
-    const searchInput = container.querySelector<HTMLInputElement>('#unified-dock-search-input');
-    expect(searchInput).not.toBeNull();
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-      setter?.call(searchInput, 'Kontakte');
-      searchInput?.dispatchEvent(new Event('input', { bubbles: true }));
-      searchInput?.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-
-    const hitBtn = container.querySelector<HTMLButtonElement>('.unified-dock-hit-row');
-    expect(hitBtn?.textContent).toContain('Q4 Produktplanung');
+    const composerStopBtn = container.querySelector<HTMLButtonElement>('#recipe-chat-stop-btn');
+    const inlineStopBtn = container.querySelector<HTMLButtonElement>('#chat-stream-stop-btn');
+    expect(composerStopBtn).not.toBeNull();
+    expect(inlineStopBtn).not.toBeNull();
     act(() => {
-      hitBtn?.click();
+      composerStopBtn?.click();
     });
-    expect(onOpenMeeting).toHaveBeenCalledWith('mtg_q4');
+    expect(onCancelChat).toHaveBeenCalledTimes(1);
 
     act(() => root.unmount());
     container.remove();

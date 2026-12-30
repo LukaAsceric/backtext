@@ -1,4 +1,5 @@
 import type { ContextTask, Language, Meeting } from '../types';
+import { isActionAssignedToUser } from './todayActions';
 
 export type TaskStatusFilter = 'open' | 'suggested' | 'completed' | 'dismissed' | 'all';
 export type TaskSourceFilter = 'all' | 'meeting' | 'context';
@@ -9,6 +10,7 @@ export interface UnifiedTaskItem {
   status: 'open' | 'suggested' | 'completed' | 'dismissed';
   task: string;
   owner: string;
+  assignedToMe: boolean;
   requester: string | null;
   dueHint: string | null;
   projectTag: string | null;
@@ -32,6 +34,7 @@ export interface UnifiedTaskItem {
   confidence?: number;
   direction?: string;
   extractionMode?: string;
+  hasScreenshot?: boolean;
   // Completion provenance
   completedAt: string | null;
   completionSource: string | null;
@@ -57,17 +60,26 @@ export function isSafeHttpUrl(raw: string | null | undefined): string | null {
 export function buildUnifiedTasks(
   meetings: Meeting[],
   contextTasks: ContextTask[],
+  currentUserName?: string | null,
+  currentUserEmail?: string | null,
 ): UnifiedTaskItem[] {
   const items: UnifiedTaskItem[] = [];
 
   for (const m of meetings) {
+    const selfAliases = (m.participants ?? [])
+      .filter((p) => p.is_self)
+      .map((p) => p.display_name)
+      .filter(Boolean);
+
     for (const a of m.action_items ?? []) {
+      const owner = a.owner || 'Ich';
       items.push({
         key: `mtg:${m.id}:${a.id}`,
         origin: 'meeting',
         status: a.completed ? 'completed' : 'open',
         task: a.task,
-        owner: a.owner || 'Ich',
+        owner,
+        assignedToMe: isActionAssignedToUser(owner, currentUserName, selfAliases, currentUserEmail),
         requester: null,
         dueHint: a.due_hint ?? null,
         projectTag: m.project_tag ?? null,
@@ -97,12 +109,16 @@ export function buildUnifiedTasks(
             ? 'dismissed'
             : 'open';
 
+    const owner = ct.owner || 'Ich';
     items.push({
       key: `ctx:${ct.id}`,
       origin: 'context',
       status: mappedStatus,
       task: ct.task,
-      owner: ct.owner || 'Ich',
+      owner,
+      assignedToMe:
+        !ct.owner?.trim() ||
+        isActionAssignedToUser(owner, currentUserName, [], currentUserEmail),
       requester: ct.requester ?? null,
       dueHint: ct.due_hint ?? null,
       projectTag: ct.project_tag ?? null,
@@ -119,6 +135,7 @@ export function buildUnifiedTasks(
       confidence: ct.confidence,
       direction: ct.direction,
       extractionMode: ct.extraction_mode,
+      hasScreenshot: Boolean(ct.has_screenshot),
       completedAt: ct.completed_at ?? null,
       completionSource: ct.completion_source ?? (mappedStatus === 'completed' ? 'manual' : null),
       completionEvidence: ct.completion_evidence ?? null,
@@ -149,9 +166,11 @@ export function filterUnifiedTasks(
   statusFilter: TaskStatusFilter,
   sourceFilter: TaskSourceFilter,
   query: string,
+  assignedToMeOnly = false,
 ): UnifiedTaskItem[] {
   const q = query.trim().toLowerCase();
   return items.filter((item) => {
+    if (assignedToMeOnly && !item.assignedToMe) return false;
     if (statusFilter !== 'all' && item.status !== statusFilter) return false;
     if (sourceFilter !== 'all' && item.origin !== sourceFilter) return false;
     if (!q) return true;

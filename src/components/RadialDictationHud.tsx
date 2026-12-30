@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AlignLeft,
   Briefcase,
+  Check,
   CheckCircle2,
   Code2,
   Feather,
@@ -32,11 +33,20 @@ export const RADIAL_OUTER_RADIUS = 132;
 export const RADIAL_COMPASS_RADIUS = 51;
 export const RADIAL_CORNER_RADIUS = 12;
 export const RADIAL_HUB_RADIUS = 46;
+export const RADIAL_CONFIRM_CAP_Y_MAX = -18;
 export const RADIAL_CANCEL_CAP_Y_MIN = 18;
 
 /**
+ * Returns `true` when pointer delta `(dx, dy)` relative to ring center hits the top
+ * green confirmation cap (`Ok`, upper ~26 px inside the 92 px center hub).
+ */
+export function isRadialConfirmCapDelta(dx: number, dy: number): boolean {
+  return Math.hypot(dx, dy) <= RADIAL_HUB_RADIUS && dy <= RADIAL_CONFIRM_CAP_Y_MAX;
+}
+
+/**
  * Returns `true` when pointer delta `(dx, dy)` relative to ring center hits the bottom
- * Split-Hub cancel cap ("Boden-Kalotte", lower ~28 px inside the 92 px center hub).
+ * Split-Hub cancel cap ("Boden-Kalotte", lower ~26 px inside the 92 px center hub).
  */
 export function isRadialCancelCapDelta(dx: number, dy: number): boolean {
   return Math.hypot(dx, dy) <= RADIAL_HUB_RADIUS && dy >= RADIAL_CANCEL_CAP_Y_MIN;
@@ -337,6 +347,8 @@ export interface RadialDictationHudProps {
   templates: readonly DictationPolishTemplate[];
   selectedTemplateId: string | null;
   triggerMode: 'toggle' | 'hold';
+  /** Normalized live microphone RMS amplitude (`0..1`) streamed during active dictation. */
+  audioLevel?: number;
   busyAction?: boolean;
   /** Optional counter incremented on each fresh dictation session to replay the entrance bloom. */
   sessionKey?: number;
@@ -350,7 +362,8 @@ type VisualPhase = 'entering' | 'active' | 'processing' | 'done' | 'cancelled' |
 
 /**
  * Tactile Frosted Ring Dictation HUD (`340 × 340`) spawned centered under the cursor.
- * - Center Hub (default): pure transcription (`selectedTemplateId === null`) or screen-context mode.
+ * - Center Hub (active): 3-band circle — top green `Ok` confirm cap, middle minimalist real-mic
+ *   input visualizer + status label, bottom `Esc` cancel cap.
  * - Outer Ring: up to 6 C¹-rounded frosted arc capsules per page with GPU hover lift and a 60fps
  *   magnetic compass indicator hugging the center hub.
  * - Scroll wheel:
@@ -363,6 +376,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   templates,
   selectedTemplateId,
   triggerMode,
+  audioLevel = 0,
   busyAction = false,
   sessionKey = 0,
   onSelectTemplate,
@@ -371,6 +385,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
   onCancel,
 }) => {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [isConfirmHovered, setIsConfirmHovered] = useState<boolean>(false);
   const [isCancelHovered, setIsCancelHovered] = useState<boolean>(false);
   const [currentPage, setCurrentPage] = useState<number>(0);
   const [pageBloomKey, setPageBloomKey] = useState<number>(0);
@@ -459,6 +474,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     if (justStarted) {
       setCurrentPage(0);
       setHoveredId(null);
+      setIsConfirmHovered(false);
       setIsCancelHovered(false);
       setPulseState(null);
       wheelLockDeltaRef.current = null;
@@ -481,6 +497,7 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
       setVisualPhase((curr) => (curr === 'entering' ? curr : 'active'));
       return undefined;
     }
+    setIsConfirmHovered(false);
     setIsCancelHovered(false);
     if (isProcessing) {
       setVisualPhase('processing');
@@ -735,9 +752,11 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
 
       lastPointerDeltaRef.current = { dx, dy };
 
+      const overConfirm = isRadialConfirmCapDelta(dx, dy);
       const overCancel = isRadialCancelCapDelta(dx, dy);
+      setIsConfirmHovered((prev) => (prev === overConfirm ? prev : overConfirm));
       setIsCancelHovered((prev) => (prev === overCancel ? prev : overCancel));
-      if (overCancel) {
+      if (overConfirm || overCancel) {
         setHoveredId((prev) => (prev === null ? prev : null));
         if (triggerMode === 'hold' && selectedTemplateId !== null) {
           onSelectTemplate(null, { source: 'pointer', page: safePage });
@@ -819,26 +838,17 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
             ? 'Eingefügt'
             : 'Fertig';
 
-  const centerSubLabel = state.active
-    ? selectedTemplate
-      ? triggerMode === 'hold'
-        ? 'Loslassen'
-        : 'Einfügen ↵'
-      : hoveredTemplate
-        ? triggerMode === 'hold'
-          ? 'Loslassen'
-          : 'Auswählen'
-        : triggerMode === 'hold'
-          ? withScreenContext
-            ? 'Screen aktiv'
-            : 'Standard'
-          : 'Standard'
-    : isDone && selectedTemplate
+  const centerSubLabel =
+    !state.active && isDone && selectedTemplate
       ? truncateSliceLabel(selectedTemplate.name, 14)
       : null;
 
   const hasHoveredSlice = state.active && hoveredId !== null;
   const centerActiveHighlight = state.active && !activeFocusTemplate;
+  const normalizedLevel = Math.max(0, Math.min(1, Number.isFinite(audioLevel) ? audioLevel : 0));
+  // Subtle non-linear boost so normal conversational speech produces lively minimalist bars
+  const shapedLevel = normalizedLevel > 0.01 ? Math.pow(Math.min(1, normalizedLevel * 1.45), 0.7) : 0;
+  const micBarWeights = [0.44, 0.82, 1.0, 0.78, 0.4];
 
   return (
     <div
@@ -933,89 +943,127 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
         />
       </svg>
 
-      {/* Center Hub: Split-Hub with top confirm zone & bottom Boden-Kalotte cancel cap (`Esc`) */}
+      {/* Center Hub: 3-Band active circle (Top green Ok / Middle real-mic visualizer / Bottom Esc) */}
       <div
         id="hud-radial-center"
         role="radio"
         aria-checked={selectedTemplateId === null}
-        className={`dictation-radial-center ${stateClass} ${state.active ? 'is-split' : ''} ${centerActiveHighlight ? 'is-center-active' : ''} ${selectedTemplateId === null ? 'is-raw' : 'is-polished'} ${isCancelHovered ? 'is-cancel-hovered' : ''}`}
+        className={`dictation-radial-center ${stateClass} ${state.active ? 'is-split is-three-band' : ''} ${centerActiveHighlight ? 'is-center-active' : ''} ${selectedTemplateId === null ? 'is-raw' : 'is-polished'} ${isConfirmHovered ? 'is-confirm-hovered' : ''} ${isCancelHovered ? 'is-cancel-hovered' : ''}`}
       >
-        <button
-          type="button"
-          id="hud-radial-confirm-btn"
-          className="dictation-radial-center-top"
-          onMouseDown={(e) => e.preventDefault()}
-          onMouseEnter={() => {
-            setIsCancelHovered(false);
-            if (!wheelLockDeltaRef.current) {
-              setHoveredId(null);
-              if (state.active && triggerMode === 'hold' && selectedTemplateId !== null) {
-                onSelectTemplate(null, { source: 'pointer', page: safePage });
+        {state.active ? (
+          <>
+            <button
+              type="button"
+              id="hud-radial-confirm-btn"
+              className={`dictation-radial-center-confirm-cap ${isConfirmHovered ? 'is-hovered' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => {
+                setIsCancelHovered(false);
+                setIsConfirmHovered(true);
+                if (!wheelLockDeltaRef.current) {
+                  setHoveredId(null);
+                  if (triggerMode === 'hold' && selectedTemplateId !== null) {
+                    onSelectTemplate(null, { source: 'pointer', page: safePage });
+                  }
+                }
+              }}
+              onMouseLeave={() => setIsConfirmHovered(false)}
+              onClick={handleCenterClick}
+              disabled={busyAction}
+              title={
+                selectedTemplate
+                  ? `${selectedTemplate.name} anwenden & einfügen (Enter)`
+                  : 'Diktat bestätigen & einfügen (Enter)'
               }
-            }
-          }}
-          onClick={handleCenterClick}
-          disabled={busyAction || !state.active}
-          title={
-            selectedTemplate
-              ? `${selectedTemplate.name} anwenden & einfügen`
-              : 'Nur transkribieren & einfügen'
-          }
-        >
-          <div className="dictation-radial-center-icon">
-            {state.active ? (
-              activeFocusTemplate ? (
-                renderTemplateIcon(pickTemplateIconKind(activeFocusTemplate), 15, 'dictation-radial-sparkle')
-              ) : withScreenContext ? (
-                <ScanEye size={15} className="dictation-radial-context-icon" />
+              aria-label="Diktat bestätigen"
+            >
+              <Check size={10} strokeWidth={2.6} />
+              <span>Ok</span>
+            </button>
+
+            <div
+              id="hud-radial-mic-band"
+              className="dictation-radial-center-middle"
+              onMouseEnter={() => {
+                setIsConfirmHovered(false);
+                setIsCancelHovered(false);
+                if (!wheelLockDeltaRef.current) {
+                  setHoveredId(null);
+                  if (triggerMode === 'hold' && selectedTemplateId !== null) {
+                    onSelectTemplate(null, { source: 'pointer', page: safePage });
+                  }
+                }
+              }}
+            >
+              <span
+                id="hud-radial-mic-visualizer"
+                data-audio-level={normalizedLevel.toFixed(2)}
+                className={`dictation-radial-mic-bars ${withScreenContext ? 'is-context' : ''} ${shapedLevel === 0 ? 'is-idle' : 'is-live'}`}
+                aria-hidden="true"
+              >
+                {micBarWeights.map((weight, idx) => {
+                  const basePx = 3.5 + (idx === 2 ? 1.5 : idx === 1 || idx === 3 ? 0.8 : 0);
+                  const heightPx = Math.min(18, basePx + shapedLevel * weight * 13.5);
+                  return (
+                    <span
+                      key={idx}
+                      className="dictation-radial-mic-bar"
+                      style={{
+                        height: `${heightPx.toFixed(1)}px`,
+                        opacity: shapedLevel > 0 ? Math.min(1, 0.55 + shapedLevel * 0.45) : undefined,
+                      }}
+                    />
+                  );
+                })}
+              </span>
+              <span className="dictation-radial-center-label" id="hud-dictation-status">
+                {centerPrimaryLabel}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              id="hud-radial-cancel-btn"
+              className={`dictation-radial-center-cancel-cap ${isCancelHovered ? 'is-hovered' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => {
+                setHoveredId(null);
+                setIsConfirmHovered(false);
+                setIsCancelHovered(true);
+              }}
+              onMouseLeave={() => setIsCancelHovered(false)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCancel();
+              }}
+              disabled={busyAction}
+              title="Diktat abbrechen (Esc)"
+              aria-label="Diktat abbrechen"
+            >
+              <X size={10} />
+              <span>Esc</span>
+            </button>
+          </>
+        ) : (
+          <div className="dictation-radial-center-top">
+            <div className="dictation-radial-center-icon">
+              {isProcessing ? (
+                <Loader2 size={17} className="dictation-hud-spin" />
+              ) : isCancelled ? (
+                <X size={17} className="dictation-hud-icon-muted" />
+              ) : isError ? (
+                <AlertCircle size={17} className="dictation-hud-icon-error" />
               ) : (
-                <span className="dictation-hud-wave" aria-hidden="true">
-                  <span className="dictation-hud-wave-bar" />
-                  <span className="dictation-hud-wave-bar" />
-                  <span className="dictation-hud-wave-bar" />
-                  <span className="dictation-hud-wave-bar" />
-                </span>
-              )
-            ) : isProcessing ? (
-              <Loader2 size={17} className="dictation-hud-spin" />
-            ) : isCancelled ? (
-              <X size={17} className="dictation-hud-icon-muted" />
-            ) : isError ? (
-              <AlertCircle size={17} className="dictation-hud-icon-error" />
-            ) : (
-              <CheckCircle2 size={17} className="dictation-hud-icon-done" />
-            )}
+                <CheckCircle2 size={17} className="dictation-hud-icon-done" />
+              )}
+            </div>
+
+            <span className="dictation-radial-center-label" id="hud-dictation-status">
+              {centerPrimaryLabel}
+            </span>
+
+            {centerSubLabel && <span className="dictation-radial-center-sub">{centerSubLabel}</span>}
           </div>
-
-          <span className="dictation-radial-center-label" id="hud-dictation-status">
-            {centerPrimaryLabel}
-          </span>
-
-          {centerSubLabel && <span className="dictation-radial-center-sub">{centerSubLabel}</span>}
-        </button>
-
-        {state.active && (
-          <button
-            type="button"
-            id="hud-radial-cancel-btn"
-            className={`dictation-radial-center-cancel-cap ${isCancelHovered ? 'is-hovered' : ''}`}
-            onMouseDown={(e) => e.preventDefault()}
-            onMouseEnter={() => {
-              setHoveredId(null);
-              setIsCancelHovered(true);
-            }}
-            onMouseLeave={() => setIsCancelHovered(false)}
-            onClick={(e) => {
-              e.stopPropagation();
-              onCancel();
-            }}
-            disabled={busyAction}
-            title="Diktat abbrechen (Esc)"
-            aria-label="Diktat abbrechen"
-          >
-            <X size={10} />
-            <span>Esc</span>
-          </button>
         )}
       </div>
 

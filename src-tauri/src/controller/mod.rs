@@ -1,5 +1,6 @@
 mod cloud_sync;
 mod dictation;
+mod favicons;
 mod recording;
 mod rpc;
 #[cfg(test)]
@@ -34,8 +35,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+pub const AI_RUN_CANCELLED_ERR: &str = "AI_RUN_CANCELLED";
 
 /// Max buffered full-meeting PCM (~45 min @ 16 kHz ≈ 172 MB f32) for post-recording neural speaker diarization.
 pub(super) const MAX_FULL_DIARIZATION_SAMPLES: usize = 16_000 * 60 * 45;
@@ -155,9 +158,28 @@ pub(super) struct ActiveDictationState {
     pub(super) meeting_mute_mode: String,
     pub(super) session: DictationCaptureSession,
     pub(super) preview_handle: Option<tokio::task::JoinHandle<()>>,
+    pub(super) level_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(super) type ActiveRecorderHandle = (tokio::sync::oneshot::Sender<()>, Arc<AtomicBool>);
+pub(super) type ActiveAiRunsMap = HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>;
+
+pub(super) struct AiRunCancelGuard {
+    runs: Arc<Mutex<ActiveAiRunsMap>>,
+    key: String,
+    run_id: u64,
+}
+
+impl Drop for AiRunCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = self.runs.lock();
+        if let Some((active_id, _)) = guard.get(&self.key) {
+            if *active_id == self.run_id {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppController {
@@ -182,6 +204,10 @@ pub struct AppController {
     pub(super) cloud_sync_in_flight: Arc<AtomicBool>,
     pub(super) telemetry_probes_refreshed_at: Arc<Mutex<std::time::Instant>>,
     pub(super) ollama_models_cache: Arc<Mutex<Option<CachedOllamaModels>>>,
+    pub(super) active_ai_runs: Arc<Mutex<ActiveAiRunsMap>>,
+    pub(super) next_ai_run_id: Arc<AtomicU64>,
+    pub(super) recent_context_screenshots: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    pub(super) favicon_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 pub(super) struct CachedOllamaModels {
@@ -546,9 +572,119 @@ impl AppController {
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
             telemetry_probes_refreshed_at: Arc::new(Mutex::new(std::time::Instant::now())),
             ollama_models_cache: Arc::new(Mutex::new(None)),
+            active_ai_runs: Arc::new(Mutex::new(HashMap::new())),
+            next_ai_run_id: Arc::new(AtomicU64::new(1)),
+            recent_context_screenshots: Arc::new(Mutex::new(
+                std::collections::VecDeque::with_capacity(16),
+            )),
+            favicon_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         ctrl.sync_ocr_custom_words();
         Ok(ctrl)
+    }
+
+    pub(super) fn register_ai_run(
+        &self,
+        key: &str,
+    ) -> (AiRunCancelGuard, tokio::sync::watch::Receiver<bool>) {
+        let run_id = self.next_ai_run_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        {
+            let mut guard = self.active_ai_runs.lock();
+            if let Some((_, prev_tx)) = guard.insert(key.to_string(), (run_id, tx)) {
+                let _ = prev_tx.send(true);
+            }
+        }
+        (
+            AiRunCancelGuard {
+                runs: self.active_ai_runs.clone(),
+                key: key.to_string(),
+                run_id,
+            },
+            rx,
+        )
+    }
+
+    pub(super) async fn wait_for_ai_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub fn cancel_ai_run(&self, scope: &str, target_id: Option<&str>) -> bool {
+        let guard = self.active_ai_runs.lock();
+        let mut cancelled_any = false;
+        let clean_target = target_id.map(str::trim).filter(|s| !s.is_empty());
+        for (key, (_, tx)) in guard.iter() {
+            let matches = match (scope, clean_target) {
+                ("all", _) => true,
+                ("chat", Some(tid)) => key == &format!("chat:{tid}"),
+                ("chat", None) => key.starts_with("chat:"),
+                ("meeting", Some(mid)) => key == &format!("meeting:{mid}"),
+                ("meeting", None) => key.starts_with("meeting:"),
+                (other, Some(id)) => key == &format!("{other}:{id}"),
+                (other, None) => key.starts_with(&format!("{other}:")),
+            };
+            if matches {
+                let _ = tx.send(true);
+                cancelled_any = true;
+            }
+        }
+        cancelled_any
+    }
+
+    pub fn cache_recent_context_screenshot(&self, key: &str, data_url: String) {
+        let trimmed = data_url.trim();
+        let allowed = trimmed.starts_with("data:image/jpeg;base64,")
+            || trimmed.starts_with("data:image/png;base64,")
+            || trimmed.starts_with("data:image/webp;base64,");
+        if !allowed || trimmed.len() > 4 * 1024 * 1024 {
+            return;
+        }
+        let mut cache = self.recent_context_screenshots.lock();
+        cache.retain(|(k, _)| k != key);
+        if cache.len() >= 16 {
+            cache.pop_front();
+        }
+        cache.push_back((key.to_string(), trimmed.to_string()));
+    }
+
+    pub fn get_cached_context_screenshot(&self, key: &str) -> Option<String> {
+        self.recent_context_screenshots
+            .lock()
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn clear_recent_context_screenshots(&self) {
+        self.recent_context_screenshots.lock().clear();
+    }
+
+    pub async fn get_company_favicons(
+        &self,
+        domains: Vec<String>,
+    ) -> HashMap<String, Option<String>> {
+        let cache_dir = self
+            .storage
+            .db_path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("favicons"))
+            .unwrap_or_else(|| std::env::temp_dir().join("backtext-favicons"));
+        favicons::resolve_company_favicons(
+            self.ai.http_client(),
+            &self.favicon_cache,
+            &cache_dir,
+            domains,
+        )
+        .await
     }
 
     pub fn sync_ocr_custom_words(&self) {
@@ -1021,6 +1157,26 @@ impl AppController {
             .ok_or_else(|| anyhow::anyhow!("Meeting not found"))
     }
 
+    pub fn delete_action_item(&self, meeting_id: &str, action_id: &str) -> Result<MeetingDetail> {
+        let mut detail = self
+            .storage
+            .get_meeting_detail(meeting_id)?
+            .ok_or_else(|| anyhow::anyhow!("Meeting not found"))?;
+        let before = detail.meeting.action_items.len();
+        detail.meeting.action_items.retain(|a| a.id != action_id);
+        if detail.meeting.action_items.len() != before {
+            self.storage.save_meeting(&detail.meeting)?;
+            self.events
+                .publish(BacktextEvent::MeetingActionItemDeleted {
+                    meeting_id: meeting_id.to_string(),
+                    action_id: action_id.to_string(),
+                });
+        }
+        self.storage
+            .get_meeting_detail(meeting_id)?
+            .ok_or_else(|| anyhow::anyhow!("Meeting not found"))
+    }
+
     pub fn auto_complete_meeting_action_item(
         &self,
         meeting_id: &str,
@@ -1222,7 +1378,31 @@ impl AppController {
                 .ai
                 .derive_context_tasks_hybrid(&self.storage, &inputs, allow_llm)
                 .await?;
-            for task in &saved {
+            for task in &mut saved {
+                let cached_img = task
+                    .source_snapshot_id
+                    .as_deref()
+                    .and_then(|sid| self.get_cached_context_screenshot(sid))
+                    .or_else(|| {
+                        if task.source_kind == "dictation" {
+                            inputs
+                                .iter()
+                                .rev()
+                                .find(|inp| inp.source_kind_hint.as_deref() == Some("dictation"))
+                                .and_then(|inp| self.get_cached_context_screenshot(&inp.id))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(img) = cached_img {
+                    if self
+                        .storage
+                        .set_context_task_screenshot(&task.id, &img)
+                        .unwrap_or(false)
+                    {
+                        task.has_screenshot = true;
+                    }
+                }
                 self.events
                     .publish(BacktextEvent::ContextTaskUpdated(Box::new(task.clone())));
             }

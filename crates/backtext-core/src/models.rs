@@ -1197,6 +1197,8 @@ pub struct ContextTask {
     pub completion_evidence: Option<String>,
     #[serde(default)]
     pub completion_app: Option<String>,
+    #[serde(default)]
+    pub has_screenshot: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

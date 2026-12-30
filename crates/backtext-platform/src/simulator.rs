@@ -230,6 +230,7 @@ impl PlatformSensors for SimulatorPlatformSensors {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();
         let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (level_tx, level_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
 
         tokio::spawn(async move {
             let started = std::time::Instant::now();
@@ -237,13 +238,17 @@ impl PlatformSensors for SimulatorPlatformSensors {
                 "Bitte fasse die wichtigsten Entscheidungen und offenen Action Items kompakt zusammen.";
             let words: Vec<&str> = full_sentence.split_whitespace().collect();
             let mut idx = 0usize;
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(320));
+            let mut tick_count = 0u32;
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(80));
 
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     _ = tick.tick() => {
-                        if idx < words.len() {
+                        tick_count = tick_count.wrapping_add(1);
+                        let phase = (tick_count as f32 * 0.45).sin().abs();
+                        let _ = level_tx.send((0.18 + phase * 0.62).clamp(0.0, 1.0));
+                        if tick_count.is_multiple_of(4) && idx < words.len() {
                             idx += 1;
                             let partial = words[..idx].join(" ");
                             let _ = preview_tx.send(DictationPreviewEvent::SimulatedPartial {
@@ -254,6 +259,7 @@ impl PlatformSensors for SimulatorPlatformSensors {
                     }
                 }
             }
+            drop(level_tx);
             drop(preview_tx);
 
             let dur_ms = started.elapsed().as_millis().max(600) as u64;
@@ -266,7 +272,9 @@ impl PlatformSensors for SimulatorPlatformSensors {
             });
         });
 
-        Ok(DictationCaptureSession::new(stop_tx, done_rx).with_preview(preview_rx))
+        Ok(DictationCaptureSession::new(stop_tx, done_rx)
+            .with_preview(preview_rx)
+            .with_levels(level_rx))
     }
 
     async fn paste_text_at_cursor(&self, _text: &str) -> Result<bool> {
