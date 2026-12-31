@@ -1592,6 +1592,9 @@ fn hide_dock_icon_persists_in_kv_settings() {
 fn schema_v7_migrates_legacy_v5_vocabulary_preserving_rows_and_defaults() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(migrations::SCHEMA_SQL).unwrap();
+    // Every real v5 database already has the v3 `context_tasks` table that v6 extends.
+    conn.execute_batch("CREATE TABLE context_tasks (id TEXT PRIMARY KEY)")
+        .unwrap();
     conn.pragma_update(None, "user_version", 5u32).unwrap();
     conn.execute(
         "INSERT INTO custom_vocabulary (id, term, phonetic_hint, category, project_tag, created_at)
