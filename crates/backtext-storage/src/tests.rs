@@ -2006,7 +2006,7 @@ fn cloud_sync_roundtrips_vocabulary_misspellings_and_source() {
     assert_eq!(synced.source, "auto_dictation");
     // Usage counters stay on the desktop.
     assert_eq!(synced.use_count, 0);
-    assert_eq!(synced.last_used_at, Some(last_used));
+    assert_eq!(synced.last_used_at, None);
 
     // Legacy JSON without the 4 new vocabulary fields must deserialize with defaults and import cleanly
     let legacy_payload_json = r#"{
