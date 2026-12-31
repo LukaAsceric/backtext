@@ -973,7 +973,7 @@ impl AppController {
             active: false,
             mode,
             status: status_label,
-            text: Some(visible_text).filter(|_| !is_secure_field),
+            text: (!is_secure_field).then_some(visible_text),
             target_app: Some(target_app),
             with_screen_context,
         });

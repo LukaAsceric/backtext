@@ -147,6 +147,14 @@ impl Default for UserProfile {
     }
 }
 
+fn is_default_vocabulary_source(source: &str) -> bool {
+    source == "manual"
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
 fn default_vocabulary_source() -> String {
     "manual".to_string()
 }
@@ -158,13 +166,17 @@ pub struct VocabularyEntry {
     pub phonetic_hint: Option<String>,
     pub category: String,
     pub project_tag: Option<String>,
-    #[serde(default)]
+    // Defaults are omitted so cloud-sync hashes stay compatible with replicas older than schema v7.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub misspellings: Vec<String>,
-    #[serde(default = "default_vocabulary_source")]
+    #[serde(
+        default = "default_vocabulary_source",
+        skip_serializing_if = "is_default_vocabulary_source"
+    )]
     pub source: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub use_count: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }

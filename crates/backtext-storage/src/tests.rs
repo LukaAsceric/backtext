@@ -2004,7 +2004,8 @@ fn cloud_sync_roundtrips_vocabulary_misspellings_and_source() {
     assert_eq!(synced.project_tag.as_deref(), Some("cloud"));
     assert_eq!(synced.misspellings, vec!["Kubernetis"]);
     assert_eq!(synced.source, "auto_dictation");
-    assert_eq!(synced.use_count, 3);
+    // Usage counters stay on the desktop.
+    assert_eq!(synced.use_count, 0);
     assert_eq!(synced.last_used_at, Some(last_used));
 
     // Legacy JSON without the 4 new vocabulary fields must deserialize with defaults and import cleanly

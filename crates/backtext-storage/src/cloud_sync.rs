@@ -124,6 +124,11 @@ fn sanitize_and_sort_payload(
     if policy.include_profile {
         out.profile = payload.profile.clone().map(sanitize_profile_for_sync);
         out.vocabulary = payload.vocabulary.clone();
+        for entry in &mut out.vocabulary {
+            // Usage counters are local-only and must not trigger a new push after every dictation.
+            entry.use_count = 0;
+            entry.last_used_at = None;
+        }
         out.vocabulary.sort_by(|a, b| a.id.cmp(&b.id));
         out.learned_preferences = payload
             .learned_preferences
@@ -1080,6 +1085,38 @@ impl StorageEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vocabulary_projection_stays_v1_compatible_and_ignores_local_usage() {
+        let mut entry: VocabularyEntry = serde_json::from_value(serde_json::json!({
+            "id": "voc_1", "term": "Backtext", "phonetic_hint": null, "category": "Produkt",
+            "project_tag": null, "created_at": "2026-12-30T10:00:00Z"
+        }))
+        .unwrap();
+        let policy = CloudSyncPolicyProjection {
+            include_profile: true,
+            ..CloudSyncSettings::default().policy_projection()
+        };
+        let hash = |e: &VocabularyEntry| {
+            let payload = sanitize_and_sort_payload(
+                &CloudSyncPayload {
+                    vocabulary: vec![e.clone()],
+                    ..Default::default()
+                },
+                &policy,
+            );
+            // Replicas older than schema v7 know none of these keys and would hash differently.
+            let json = serde_json::to_value(&payload.vocabulary[0]).unwrap();
+            for key in ["misspellings", "source", "use_count", "last_used_at"] {
+                assert!(json.get(key).is_none(), "{key} must be omitted");
+            }
+            compute_cloud_sync_hash(CLOUD_SYNC_FORMAT_VERSION, &policy, &payload).unwrap()
+        };
+        let before = hash(&entry);
+        entry.use_count = 7;
+        entry.last_used_at = Some(Utc::now());
+        assert_eq!(before, hash(&entry));
+    }
 
     fn sample_meeting(id: &str, started_at: DateTime<Utc>, title: &str) -> Meeting {
         Meeting {
