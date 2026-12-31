@@ -8110,3 +8110,189 @@ html.window-hidden .skeleton-bar {
   max-height: 220px;
   object-fit: cover;
 }
+
+/* --- Voice Typing: styles, dictionary & replacements --- */
+.vt-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.vt-row-title {
+  display: block;
+  font-size: 13px;
+}
+
+.vt-row-hint {
+  display: block;
+  margin-top: 2px;
+}
+
+.vt-note {
+  margin: 0;
+}
+
+.vt-inline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-ochre-soft);
+  color: var(--text-primary);
+  font-size: 12.6px;
+}
+
+.vt-style-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.vt-style-row.is-disabled {
+  opacity: 0.5;
+}
+
+.vt-style-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.vt-style-options {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.vt-style-option {
+  appearance: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 10px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.2px;
+  cursor: pointer;
+}
+
+.vt-style-option:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.vt-style-option.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.vt-style-option:disabled {
+  cursor: default;
+}
+
+.vt-style-preview {
+  margin: 0;
+  font-family: var(--font-editorial);
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.vt-grow {
+  flex: 1;
+  min-width: 160px;
+}
+
+.vt-form-error {
+  margin: 0;
+  font-size: 12.4px;
+  color: var(--accent-terracotta);
+}
+
+.vt-search {
+  position: relative;
+  max-width: 340px;
+}
+
+.vt-search svg {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-tertiary);
+}
+
+.vt-search .input-field {
+  padding-left: 30px;
+}
+
+.vt-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.vt-replacement-form {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.vt-replacement-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.vt-replacement-text {
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vocab-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vocab-label-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.vocab-label-term {
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.vocab-misspelling {
+  font-size: 11.6px;
+  color: var(--text-tertiary);
+  text-decoration: line-through;
+  text-decoration-color: var(--accent-terracotta);
+}
+
+.hud-auto-word-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

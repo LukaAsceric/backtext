@@ -16,6 +16,7 @@ import type {
   UpdateCheckResult,
   UpdateInstallProgressPayload,
   UserProfile,
+  VocabularyUpsert,
   VoiceTypingStatePayload,
 } from './types';
 import {
@@ -711,6 +712,16 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       });
       setGlobalMessages(msgs);
     }
+  };
+
+  const handleUpsertVocabulary = async (entry: VocabularyUpsert) => {
+    const vocabulary = await callRpc('upsert_vocabulary', entry);
+    setData((prev) => (prev ? { ...prev, vocabulary } : prev));
+  };
+
+  const handleDeleteVocabulary = async (id: string) => {
+    const vocabulary = await callRpc('delete_vocabulary', { id });
+    setData((prev) => (prev ? { ...prev, vocabulary } : prev));
   };
 
   const handleToggleSystemVoiceTyping = async (withScreenContext = false) => {
@@ -1565,19 +1576,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               const telemetry = await callRpc('get_daemon_telemetry');
               setData((prev) => (prev ? { ...prev, profile: saved, telemetry } : prev));
             }}
-            onAddVocabulary={async (term, phoneticHint, category, projectTag) => {
-              const vocabulary = await callRpc('upsert_vocabulary', {
-                term,
-                phoneticHint,
-                category,
-                projectTag,
-              });
-              setData((prev) => (prev ? { ...prev, vocabulary } : prev));
-            }}
-            onDeleteVocabulary={async (id) => {
-              const vocabulary = await callRpc('delete_vocabulary', { id });
-              setData((prev) => (prev ? { ...prev, vocabulary } : prev));
-            }}
+            onUpsertVocabulary={handleUpsertVocabulary}
+            onDeleteVocabulary={handleDeleteVocabulary}
             onToggleLearnedPref={async (id, isActive) => {
               const learned_preferences = await callRpc(
                 'toggle_learned_preference',
@@ -1616,6 +1616,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             ollamaModels={data.ollama_models}
             calendarFeeds={data.calendar_feeds}
             dictations={data.dictations ?? []}
+            vocabulary={data.vocabulary}
+            onUpsertVocabulary={handleUpsertVocabulary}
+            onDeleteVocabulary={handleDeleteVocabulary}
             voiceTypingActive={Boolean(voiceTypingState?.active)}
             updateInfo={updateInfo}
             updateProgress={updateProgress}

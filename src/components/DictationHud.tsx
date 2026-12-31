@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
-import type { DictationPolishTemplate, VoiceTypingStatePayload } from '../types';
+import { AlertCircle, BookOpen, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
+import type {
+  DictationPolishTemplate,
+  DictationWordAutoAddedPayload,
+  VoiceTypingStatePayload,
+} from '../types';
 import {
   callRpc,
   isTauriRuntime,
@@ -114,6 +118,8 @@ export const DictationHud: React.FC = () => {
   const [radialSessionKey, setRadialSessionKey] = useState<number>(0);
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [busyAction, setBusyAction] = useState<boolean>(false);
+  const [autoWord, setAutoWord] = useState<DictationWordAutoAddedPayload | null>(null);
+  const dictationActiveRef = useRef<boolean>(false);
   const lastActivePolishModeRef = useRef<'router' | 'local_ollama'>('router');
   const captionRef = useRef<HTMLDivElement | null>(null);
 
@@ -186,6 +192,8 @@ export const DictationHud: React.FC = () => {
 
     const unsubHidden = subscribeHudHidden(() => {
       setHudVisible(false);
+      setAutoWord(null);
+      dictationActiveRef.current = false;
       setBusyAction(false);
       setAudioLevel(0);
       setState((prev) => (prev.active ? { ...prev, active: false } : prev));
@@ -201,6 +209,8 @@ export const DictationHud: React.FC = () => {
         const payload = ev.payload as VoiceTypingStatePayload;
         if (payload.mode === 'system') {
           setHudVisible(true);
+          setAutoWord(null);
+          dictationActiveRef.current = payload.active;
           setState(payload);
           setBusyAction(false);
 
@@ -224,6 +234,13 @@ export const DictationHud: React.FC = () => {
             // Note: while processing ("Transkribiert & bereinigt…"), payload.text is null,
             // so we intentionally keep the latest liveText and radial highlight visible with zero flicker.
           }
+        }
+      } else if (ev.event === 'dictation_word_auto_added') {
+        // A running dictation always wins over the toast.
+        if (!dictationActiveRef.current) {
+          syncThemeFromStorage();
+          setAutoWord(ev.payload as DictationWordAutoAddedPayload);
+          setHudVisible(true);
         }
       } else if (ev.event === 'daemon_telemetry_updated') {
         const tel = ev.payload as {
@@ -325,6 +342,25 @@ export const DictationHud: React.FC = () => {
     }
   }, [busyAction, state.active]);
 
+  const handleUndoAutoWord = useCallback(async () => {
+    if (!autoWord) return;
+    setAutoWord(null);
+    if (isTauriRuntime()) setHudVisible(false);
+    try {
+      await callRpc('undo_auto_added_vocabulary', {
+        entryId: autoWord.entry_id,
+        term: autoWord.term,
+        addedMisspellingOnly: autoWord.added_misspelling_only ?? null,
+      });
+    } catch {
+      // Keep the undo reachable if it did not go through.
+      if (!dictationActiveRef.current) {
+        setAutoWord(autoWord);
+        setHudVisible(true);
+      }
+    }
+  }, [autoWord]);
+
   // Keyboard shortcuts when the HUD window is visibly active
   useEffect(() => {
     if (!hudVisible || !state.active) return;
@@ -343,6 +379,36 @@ export const DictationHud: React.FC = () => {
 
   if (!hudVisible) {
     return null;
+  }
+
+  if (autoWord) {
+    return (
+      <div className="dictation-hud-root is-minimal" id="global-dictation-hud">
+        <div
+          id="hud-auto-word-toast"
+          className="dictation-hud-pill-minimal done"
+          role="status"
+          aria-live="polite"
+        >
+          <BookOpen size={13} className="dictation-hud-icon-done" aria-hidden="true" />
+          <span
+            className="dictation-hud-minimal-label hud-auto-word-label"
+            title={`„${autoWord.term}“ gelernt`}
+          >
+            „{autoWord.term}“ gelernt
+          </span>
+          <button
+            type="button"
+            id="hud-undo-auto-word-btn"
+            className="dictation-hud-btn-ghost"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleUndoAutoWord()}
+          >
+            Rückgängig
+          </button>
+        </div>
+      </div>
+    );
   }
 
   const isProcessing = !state.active && state.status.includes('Transkribiert');

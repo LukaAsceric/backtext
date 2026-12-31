@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   Bell,
+  BookOpen,
   Calendar,
   CheckCircle2,
   CheckSquare,
@@ -41,12 +42,15 @@ import type {
   UpdateCheckResult,
   UpdateInstallProgressPayload,
   UserProfile,
+  VocabularyEntry,
+  VocabularyUpsert,
   WhisperModelInfo,
 } from '../types';
 import { McpAndPrivacyView } from './McpAndPrivacyView';
 import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
+import { DictationStylesSection } from '../components/DictationStylesSection';
 import { ShortcutTriggerPicker } from '../components/ShortcutTriggerPicker';
 import {
   CustomLlmEndpointsSection,
@@ -77,6 +81,9 @@ interface SettingsViewProps {
   ollamaModels: string[];
   calendarFeeds: CalendarFeedConfig[];
   dictations: DictationEntry[];
+  vocabulary?: VocabularyEntry[];
+  onUpsertVocabulary?: (entry: VocabularyUpsert) => Promise<void>;
+  onDeleteVocabulary?: (id: string) => Promise<void>;
   voiceTypingActive: boolean;
   updateInfo: UpdateCheckResult | null;
   updateProgress: UpdateInstallProgressPayload | null;
@@ -284,6 +291,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   ollamaModels,
   calendarFeeds,
   dictations,
+  vocabulary = [],
+  onUpsertVocabulary,
+  onDeleteVocabulary,
   voiceTypingActive,
   updateInfo: externalUpdateInfo,
   updateProgress,
@@ -355,7 +365,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'ai');
   const [aiSubTab, setAiSubTab] = useState<'router' | 'keys' | 'subscriptions'>('router');
-  const [shortcutsSubTab, setShortcutsSubTab] = useState<'triggers' | 'polish'>('triggers');
+  const [shortcutsSubTab, setShortcutsSubTab] = useState<'triggers' | 'polish' | 'styles'>(
+    'triggers',
+  );
   const [meetingsSubTab, setMeetingsSubTab] = useState<'recording' | 'calendar'>('recording');
   const [systemSubTab, setSystemSubTab] = useState<'updates' | 'permissions'>('updates');
 
@@ -419,7 +431,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!initialSubTab) return;
     if (initialSubTab === 'router' || initialSubTab === 'keys' || initialSubTab === 'subscriptions') {
       setAiSubTab(initialSubTab);
-    } else if (initialSubTab === 'triggers' || initialSubTab === 'polish') {
+    } else if (initialSubTab === 'triggers' || initialSubTab === 'polish' || initialSubTab === 'styles') {
       setShortcutsSubTab(initialSubTab);
     } else if (initialSubTab === 'recording' || initialSubTab === 'calendar') {
       setMeetingsSubTab(initialSubTab);
@@ -2263,7 +2275,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {lang === 'de' ? 'KI-Feinschliff & Verlauf' : 'AI Polish & History'}
                   {dictations.length > 0 && <span className="mono-ts">{dictations.length}</span>}
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="shortcuts-subtab-styles"
+                  aria-selected={shortcutsSubTab === 'styles'}
+                  className={`settings-subtab-btn ${shortcutsSubTab === 'styles' ? 'active' : ''}`}
+                  onClick={() => setShortcutsSubTab('styles')}
+                >
+                  <BookOpen size={13} />
+                  {lang === 'de' ? 'Stile & Wörterbuch' : 'Styles & Dictionary'}
+                </button>
               </div>
+
+              {shortcutsSubTab === 'styles' && (
+                <DictationStylesSection
+                  lang={lang}
+                  aiSettings={aiForm}
+                  vocabulary={vocabulary}
+                  onSaveAiPatch={saveAiPatch}
+                  onUpsertVocabulary={onUpsertVocabulary}
+                  onDeleteVocabulary={onDeleteVocabulary}
+                />
+              )}
 
               {shortcutsSubTab === 'triggers' && (
                 <div className="settings-stack">

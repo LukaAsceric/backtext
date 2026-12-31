@@ -128,7 +128,44 @@ export interface VocabularyEntry {
   phonetic_hint: string | null;
   category: string;
   project_tag: string | null;
+  misspellings?: string[];
+  source?: 'manual' | 'auto_dictation' | 'auto_jargon' | string;
+  use_count?: number;
+  last_used_at?: string | null;
   created_at: string;
+}
+
+/** Arguments of `upsert_vocabulary`; omitted optional fields keep their value when `id` is set. */
+export interface VocabularyUpsert {
+  id?: string;
+  term: string;
+  phoneticHint?: string | null;
+  category?: string;
+  projectTag?: string | null;
+  misspellings?: string[];
+  source?: string;
+}
+
+export type DictationStyle = 'auto' | 'formal' | 'casual' | 'very_casual' | 'excited';
+
+export interface DictationAppStyles {
+  email: DictationStyle;
+  work_chat: DictationStyle;
+  personal_chat: DictationStyle;
+  other: DictationStyle;
+}
+
+export interface DictationReplacement {
+  id: string;
+  trigger: string;
+  replacement: string;
+}
+
+export interface DictationWordAutoAddedPayload {
+  entry_id: string;
+  term: string;
+  replaced_from?: string | null;
+  added_misspelling_only?: string | null;
 }
 
 export interface LearnedPreference {
@@ -551,6 +588,10 @@ export interface AiProviderSettings {
   voice_typing_polish_style?: string;
   voice_typing_custom_prompt?: string;
   voice_typing_templates?: DictationPolishTemplate[];
+  voice_typing_smart_context?: boolean;
+  voice_typing_auto_add_words?: boolean;
+  voice_typing_app_styles?: DictationAppStyles;
+  voice_typing_replacements?: DictationReplacement[];
   default_meeting_template_id?: string;
   openai_api_key_set: boolean;
   anthropic_api_key_set: boolean;
@@ -797,6 +838,7 @@ export type BacktextRealtimeEvent =
     }
   | { event: 'voice_typing_state_changed'; payload: VoiceTypingStatePayload }
   | { event: 'voice_typing_audio_level'; payload: { level: number } }
+  | { event: 'dictation_word_auto_added'; payload: DictationWordAutoAddedPayload }
   | {
       event: 'meeting_notes_updated';
       payload: { meeting_id: string; enhanced_markdown: string };

@@ -17,8 +17,11 @@ import type {
   LearnedPreference,
   UserProfile,
   VocabularyEntry,
+  VocabularyUpsert,
 } from '../types';
 import { t } from '../lib/i18n';
+import { parseMisspellings, vocabularyTermError } from '../lib/vocabulary';
+import { VocabularyLabel } from '../components/DictationStylesSection';
 
 interface PersonalizationViewProps {
   lang: Language;
@@ -28,7 +31,7 @@ interface PersonalizationViewProps {
   learnedPreferences: LearnedPreference[];
   onSaveProfile: (profile: UserProfile) => Promise<void>;
   onEnrollSelfVoiceprint: () => Promise<void>;
-  onAddVocabulary: (term: string, hint: string, category: string, projectTag: string) => Promise<void>;
+  onUpsertVocabulary: (entry: VocabularyUpsert) => Promise<void>;
   onDeleteVocabulary: (id: string) => Promise<void>;
   onToggleLearnedPref: (id: string, isActive: boolean) => Promise<void>;
   onAddLearnedPref: (category: string, factText: string) => Promise<void>;
@@ -74,7 +77,7 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
   learnedPreferences,
   onSaveProfile,
   onEnrollSelfVoiceprint,
-  onAddVocabulary,
+  onUpsertVocabulary,
   onDeleteVocabulary,
   onToggleLearnedPref,
   onAddLearnedPref,
@@ -85,6 +88,8 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
   const [projectsInput, setProjectsInput] = useState(profile.active_projects.join(', '));
   const [vocTerm, setVocTerm] = useState('');
   const [vocHint, setVocHint] = useState('');
+  const [vocWrong, setVocWrong] = useState('');
+  const [vocError, setVocError] = useState<string | null>(null);
   const [vocProj, setVocProj] = useState('backtext');
   const [vocSearch, setVocSearch] = useState('');
   const [savedBanner, setSavedBanner] = useState(false);
@@ -151,7 +156,8 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
       (v) =>
         v.term.toLowerCase().includes(q) ||
         (v.phonetic_hint ?? '').toLowerCase().includes(q) ||
-        (v.project_tag ?? '').toLowerCase().includes(q),
+        (v.project_tag ?? '').toLowerCase().includes(q) ||
+        (v.misspellings ?? []).some((m) => m.toLowerCase().includes(q)),
     );
   }, [vocabulary, vocSearch]);
 
@@ -656,9 +662,29 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!vocTerm.trim()) return;
-              await onAddVocabulary(vocTerm.trim(), vocHint.trim(), 'Produkt / Fachbegriff', vocProj.trim());
-              setVocTerm('');
-              setVocHint('');
+              const misspellings = parseMisspellings(vocWrong);
+              const error = [vocTerm, ...misspellings]
+                .map((s) => vocabularyTermError(s, lang))
+                .find(Boolean);
+              if (error) {
+                setVocError(error);
+                return;
+              }
+              try {
+                await onUpsertVocabulary({
+                  term: vocTerm.trim(),
+                  phoneticHint: vocHint.trim(),
+                  category: 'Produkt / Fachbegriff',
+                  projectTag: vocProj.trim(),
+                  misspellings,
+                });
+                setVocTerm('');
+                setVocHint('');
+                setVocWrong('');
+                setVocError(null);
+              } catch (err) {
+                setVocError(err instanceof Error ? err.message : String(err));
+              }
             }}
             className="pers-inline-form"
           >
@@ -678,6 +704,14 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
             />
             <input
               className="input-field"
+              id="glossary-misspellings-input"
+              style={{ flex: 1, minWidth: 150 }}
+              value={vocWrong}
+              onChange={(e) => setVocWrong(e.target.value)}
+              placeholder={lang === 'de' ? 'Falsch erkannt als (optional)' : 'Misheard as (optional)'}
+            />
+            <input
+              className="input-field"
               style={{ width: 135, flexShrink: 0 }}
               value={vocProj}
               onChange={(e) => setVocProj(e.target.value)}
@@ -688,6 +722,12 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
               {lang === 'de' ? 'Hinzufügen' : 'Add'}
             </button>
           </form>
+
+          {vocError && (
+            <p className="vt-form-error" role="alert">
+              {vocError}
+            </p>
+          )}
 
           {vocabulary.length > 4 && (
             <div style={{ position: 'relative', maxWidth: 340 }}>
@@ -722,17 +762,7 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
             ) : (
               filteredVocabulary.map((v) => (
                 <div key={v.id} className="glossary-item-row">
-                  <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <strong style={{ fontSize: 13.5 }}>{v.term}</strong>
-                      {v.project_tag && (
-                        <span className="pill pill-neutral">{v.project_tag}</span>
-                      )}
-                    </div>
-                    {v.phonetic_hint && (
-                      <span className="mono-ts">„{v.phonetic_hint}“</span>
-                    )}
-                  </div>
+                  <VocabularyLabel entry={v} lang={lang} />
                   <button
                     type="button"
                     className="mini-btn"

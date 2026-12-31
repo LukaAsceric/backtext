@@ -36,6 +36,7 @@ import type {
   UpdateCheckResult,
   UserProfile,
   VocabularyEntry,
+  VocabularyUpsert,
   WhisperModelInfo,
 } from '../types';
 
@@ -338,12 +339,11 @@ export interface RpcContract {
     result: { result: unknown; telemetry: DaemonTelemetry };
   };
   upsert_vocabulary: {
-    args: {
-      term: string;
-      phoneticHint?: string | null;
-      category?: string;
-      projectTag?: string | null;
-    };
+    args: VocabularyUpsert;
+    result: VocabularyEntry[];
+  };
+  undo_auto_added_vocabulary: {
+    args: { entryId: string; term?: string; addedMisspellingOnly?: string | null };
     result: VocabularyEntry[];
   };
   delete_vocabulary: { args: { id: string }; result: VocabularyEntry[] };

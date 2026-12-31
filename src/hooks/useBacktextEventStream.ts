@@ -312,6 +312,9 @@ export function useBacktextEventStream({
               }
             : prev,
         );
+      } else if (ev.event === 'dictation_word_auto_added') {
+        // While hidden, `subscribeMainWindowShown` refreshes everything on the next open.
+        if (!document.hidden) void refreshBootstrap();
       } else if (ev.event === 'voice_typing_state_changed') {
         const p = ev.payload as VoiceTypingStatePayload;
         setVoiceTypingState(p);
