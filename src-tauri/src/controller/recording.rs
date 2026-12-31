@@ -92,6 +92,25 @@ pub(super) fn merge_utterance_text(prev: &str, next: &str) -> String {
 }
 
 impl AppController {
+    /// Applies dictionary misspellings to freshly transcribed meeting utterances and tracks usage.
+    pub(super) fn correct_transcribed_misspellings(
+        &self,
+        utterances: &mut [backtext_ai::TranscribedUtterance],
+        vocab: &[VocabularyEntry],
+    ) {
+        let mut matched: Vec<String> = Vec::new();
+        for utt in utterances {
+            let res = apply_vocabulary_misspellings(&utt.text, vocab);
+            if !res.matched_entry_ids.is_empty() {
+                utt.text = res.text;
+                matched.extend(res.matched_entry_ids);
+            }
+        }
+        if let Err(err) = self.storage.record_vocabulary_usage(&matched) {
+            tracing::debug!("Vocabulary usage update skipped: {err}");
+        }
+    }
+
     /// Finds a scheduled (`MeetingStatus::Scheduled`, unrecorded) meeting in storage ONLY if its
     /// date and start time strictly match `now` within the `[-10 min, +15 min]` tolerance window
     /// (and the meeting has not already ended and is not an all-day / >6h calendar blocker).
@@ -778,7 +797,7 @@ impl AppController {
             if !spans.is_empty() {
                 let (chunk_vp, chunk_vp_model) = extract_best_voiceprint_256(samples, *sr, false);
                 let sys_prompt = build_rolling_stt_prompt(&vocab_prompt, &sys_tail_snapshot);
-                let utterances = transcribe_wav_file(
+                let mut utterances = transcribe_wav_file(
                     self.ai.http_client(),
                     sys_path,
                     &sys_prompt,
@@ -787,6 +806,7 @@ impl AppController {
                     self.storage.secrets(),
                 )
                 .await?;
+                self.correct_transcribed_misspellings(&mut utterances, &vocab);
 
                 let chunk_base_ms = {
                     let mut sessions = self.live_sessions.lock();
@@ -953,7 +973,8 @@ impl AppController {
                     if let Some(p) = temp_clean_path {
                         let _ = std::fs::remove_file(p);
                     }
-                    let utterances = utterances?;
+                    let mut utterances = utterances?;
+                    self.correct_transcribed_misspellings(&mut utterances, &vocab);
 
                     let chunk_dur_ms = ((effective_samples.len() as u64).saturating_mul(1000))
                         / (sr.max(1) as u64);

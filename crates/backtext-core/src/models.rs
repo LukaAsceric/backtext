@@ -147,6 +147,18 @@ impl Default for UserProfile {
     }
 }
 
+fn is_default_vocabulary_source(source: &str) -> bool {
+    source == "manual"
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+fn default_vocabulary_source() -> String {
+    "manual".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VocabularyEntry {
     pub id: String,
@@ -154,6 +166,18 @@ pub struct VocabularyEntry {
     pub phonetic_hint: Option<String>,
     pub category: String,
     pub project_tag: Option<String>,
+    // Defaults are omitted so cloud-sync hashes stay compatible with replicas older than schema v7.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub misspellings: Vec<String>,
+    #[serde(
+        default = "default_vocabulary_source",
+        skip_serializing_if = "is_default_vocabulary_source"
+    )]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub use_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -859,6 +883,59 @@ pub fn legacy_v1_default_dictation_polish_templates() -> Vec<DictationPolishTemp
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationStyle {
+    #[default]
+    Auto,
+    Formal,
+    Casual,
+    VeryCasual,
+    Excited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationAppCategory {
+    Email,
+    WorkChat,
+    PersonalChat,
+    CodeTerminal,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DictationAppStyles {
+    #[serde(default)]
+    pub email: DictationStyle,
+    #[serde(default)]
+    pub work_chat: DictationStyle,
+    #[serde(default)]
+    pub personal_chat: DictationStyle,
+    #[serde(default)]
+    pub other: DictationStyle,
+}
+
+impl DictationAppStyles {
+    pub fn style_for(&self, category: DictationAppCategory) -> DictationStyle {
+        match category {
+            DictationAppCategory::Email => self.email,
+            DictationAppCategory::WorkChat => self.work_chat,
+            DictationAppCategory::PersonalChat => self.personal_chat,
+            DictationAppCategory::CodeTerminal => DictationStyle::Auto,
+            DictationAppCategory::Other => self.other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictationReplacement {
+    pub id: String,
+    pub trigger: String,
+    pub replacement: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiProviderSettings {
     pub stt_provider: String,
@@ -926,6 +1003,14 @@ pub struct AiProviderSettings {
     pub voice_typing_custom_prompt: String,
     #[serde(default = "default_dictation_polish_templates")]
     pub voice_typing_templates: Vec<DictationPolishTemplate>,
+    #[serde(default = "default_voice_typing_smart_context")]
+    pub voice_typing_smart_context: bool,
+    #[serde(default = "default_voice_typing_auto_add_words")]
+    pub voice_typing_auto_add_words: bool,
+    #[serde(default)]
+    pub voice_typing_app_styles: DictationAppStyles,
+    #[serde(default)]
+    pub voice_typing_replacements: Vec<DictationReplacement>,
     pub openai_api_key_set: bool,
     pub anthropic_api_key_set: bool,
     pub gemini_api_key_set: bool,
@@ -1076,6 +1161,14 @@ fn default_voice_typing_polish_style() -> String {
     "clean".to_string()
 }
 
+fn default_voice_typing_smart_context() -> bool {
+    true
+}
+
+fn default_voice_typing_auto_add_words() -> bool {
+    true
+}
+
 fn default_context_tasks_enabled() -> bool {
     true
 }
@@ -1140,6 +1233,10 @@ impl Default for AiProviderSettings {
             voice_typing_polish_style: default_voice_typing_polish_style(),
             voice_typing_custom_prompt: String::new(),
             voice_typing_templates: default_dictation_polish_templates(),
+            voice_typing_smart_context: default_voice_typing_smart_context(),
+            voice_typing_auto_add_words: default_voice_typing_auto_add_words(),
+            voice_typing_app_styles: DictationAppStyles::default(),
+            voice_typing_replacements: Vec::new(),
             openai_api_key_set: false,
             anthropic_api_key_set: false,
             gemini_api_key_set: false,

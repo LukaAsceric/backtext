@@ -374,6 +374,10 @@ pub fn builtin_vocabulary() -> Vec<VocabularyEntry> {
             phonetic_hint: Some("bäck-text".into()),
             category: "Produkt".into(),
             project_tag: Some("backtext".into()),
+            misspellings: Vec::new(),
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
             created_at: now,
         },
         VocabularyEntry {
@@ -382,6 +386,10 @@ pub fn builtin_vocabulary() -> Vec<VocabularyEntry> {
             phonetic_hint: Some("Screen Capture Kit".into()),
             category: "macOS API".into(),
             project_tag: Some("backtext".into()),
+            misspellings: Vec::new(),
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
             created_at: now,
         },
         VocabularyEntry {
@@ -390,6 +398,10 @@ pub fn builtin_vocabulary() -> Vec<VocabularyEntry> {
             phonetic_hint: Some("M-C-P".into()),
             category: "KI-Protokoll".into(),
             project_tag: Some("AI Agent Workflows".into()),
+            misspellings: Vec::new(),
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
             created_at: now,
         },
         VocabularyEntry {
@@ -398,6 +410,10 @@ pub fn builtin_vocabulary() -> Vec<VocabularyEntry> {
             phonetic_hint: Some("D-Hash".into()),
             category: "Algorithmus".into(),
             project_tag: Some("backtext".into()),
+            misspellings: Vec::new(),
+            source: "manual".into(),
+            use_count: 0,
+            last_used_at: None,
             created_at: now,
         },
     ]

@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-ai"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "anyhow",
  "backtext-context",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-context"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "backtext-core",
  "chrono",
@@ -394,9 +394,10 @@ dependencies = [
 
 [[package]]
 name = "backtext-core"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "chrono",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -405,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-desktop"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -441,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-mcp"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "anyhow",
  "backtext-context",
@@ -455,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-meeting"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "anyhow",
  "backtext-context",
@@ -472,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-platform"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -490,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-storage"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -511,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "backtext-sync-server"
-version = "1.9.15"
+version = "1.9.16"
 dependencies = [
  "anyhow",
  "axum",

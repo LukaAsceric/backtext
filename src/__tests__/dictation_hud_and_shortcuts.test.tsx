@@ -1020,6 +1020,63 @@ describe('DictationHud detail modes, Radial HUD & VoiceTypingWebPill', () => {
   });
 });
 
+describe('DictationHud auto-learned word toast', () => {
+  it.each(['minimal', 'radial', 'detailed'] as const)(
+    'shows undo in %s mode and yields to a new dictation',
+    async (detail) => {
+      isTauriRuntimeMock.mockReturnValue(true);
+      callRpcMock.mockImplementation(async (method: string) => {
+        if (method === 'get_daemon_telemetry') return BASE_TELEMETRY;
+        if (method === 'get_ai_settings') {
+          return { ...BASE_AI_SETTINGS, voice_typing_hud_detail: detail };
+        }
+        return null;
+      });
+      let emit: (ev: { event: string; payload: unknown }) => void = () => {};
+      subscribeBacktextEventsMock.mockImplementation((cb) => {
+        emit = cb;
+        return () => {};
+      });
+      const learned = {
+        event: 'dictation_word_auto_added',
+        payload: { entry_id: 'voc_1', term: 'Siobhan', added_misspelling_only: 'Schiwon' },
+      };
+      const recording = {
+        event: 'voice_typing_state_changed',
+        payload: { active: true, mode: 'system', status: 'Aufnahme', text: null },
+      };
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      act(() => root.render(<DictationHud />));
+      await flushMicrotasks();
+      expect(container.innerHTML).toBe('');
+
+      act(() => emit(learned));
+      expect(container.querySelector('#hud-auto-word-toast')?.textContent).toContain('Siobhan');
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('#hud-undo-auto-word-btn')?.click();
+      });
+      expect(callRpcMock).toHaveBeenCalledWith('undo_auto_added_vocabulary', {
+        entryId: 'voc_1',
+        term: 'Siobhan',
+        addedMisspellingOnly: 'Schiwon',
+      });
+      expect(container.querySelector('#hud-auto-word-toast')).toBeNull();
+
+      act(() => emit(learned));
+      act(() => emit(recording));
+      expect(container.querySelector('#hud-auto-word-toast')).toBeNull();
+      expect(container.innerHTML).not.toBe('');
+      act(() => emit(learned));
+      expect(container.querySelector('#hud-auto-word-toast')).toBeNull();
+
+      act(() => root.unmount());
+      container.remove();
+    },
+  );
+});
+
 describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish Template Manager', () => {
   it('supports Minimal/Radial/Detailed HUD detail, configures Hover & Context-Dictation shortcuts, and manages custom polish templates', async () => {
     const onSaveAiSettings = vi.fn<(settings: AiProviderSettings) => Promise<void>>(async () => {});
@@ -1199,6 +1256,16 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
       clearCtxBtn?.click();
     });
     expect(onSetVoiceTypingContextShortcut).toHaveBeenCalledWith('');
+
+    act(() => container.querySelector<HTMLButtonElement>('#shortcuts-subtab-styles')?.click());
+    expect(container.querySelector('#vt-styles-section')).not.toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLInputElement>('#vt-smart-context-toggle')?.click();
+    });
+    expect(onSaveAiSettings.mock.lastCall?.[0]).toMatchObject({
+      voice_typing_smart_context: false,
+      llm_provider: BASE_AI_SETTINGS.llm_provider,
+    });
 
     // 3. Switch to AI Polish sub-tab: Thinking-Effort picker stays, while Polish Templates live in Recipes & Templates
     const polishTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish');
