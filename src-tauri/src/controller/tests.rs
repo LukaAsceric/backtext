@@ -176,6 +176,63 @@ fn recording_wide_diarization_splits_two_speaker_podcast_in_storage() {
 }
 
 #[test]
+fn deleting_a_live_meeting_declines_the_running_call() {
+    let tmp_dir = TempDirGuard::new("bt_delete_live_decline");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+
+    // Deleting some other, already finished meeting says nothing about the running call.
+    let live = ctrl
+        .start_live_meeting(None, Some("Teams Call".into()), None)
+        .unwrap();
+    ctrl.delete_meeting("mtg_arch_sync").unwrap();
+    let (status, declined) = ctrl.take_capture_status_and_decline();
+    assert!(matches!(status, CaptureStatus::RecordingMeeting { .. }));
+    assert!(!declined);
+
+    // Discarding the live recording must keep the detector from starting it again.
+    ctrl.delete_meeting(&live.meeting.id).unwrap();
+    let (status, declined) = ctrl.take_capture_status_and_decline();
+    assert!(matches!(status, CaptureStatus::Active));
+    assert!(declined);
+    assert!(!ctrl.take_capture_status_and_decline().1, "reported once");
+}
+
+/// Regression: the decline used to be reported while the stop was still draining audio and the
+/// status still said `RecordingMeeting`. The daemon then re-activated its detector, which dropped
+/// the decline, and restarted the recording a few seconds later.
+#[tokio::test]
+async fn manual_stop_reports_decline_only_once_recording_status_is_cleared() {
+    let tmp_dir = TempDirGuard::new("bt_stop_decline");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let live = ctrl
+        .start_live_meeting(None, Some("Teams Call".into()), None)
+        .unwrap();
+
+    let stopper = ctrl.clone();
+    let id = live.meeting.id.clone();
+    let stop = tokio::spawn(async move { stopper.stop_and_summarize_meeting(&id).await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (status, declined) = ctrl.take_capture_status_and_decline();
+        let recording = matches!(status, CaptureStatus::RecordingMeeting { .. });
+        assert_ne!(
+            recording, declined,
+            "decline and cleared status belong together"
+        );
+        if declined {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "decline never reported"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    stop.abort();
+}
+
+#[test]
 fn resuming_transcribed_meeting_appends_timestamps_and_preserves_prior_transcript() {
     let tmp_dir = TempDirGuard::new("bt_resume_test");
     let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();

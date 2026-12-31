@@ -160,11 +160,19 @@ pub enum DetectorTransition {
     },
 }
 
+/// A call the user chose not to record (recording stopped manually or discarded).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclinedCall {
+    /// First tick without a call signal; `None` while the declined call is still running.
+    pub quiet_since: Option<DateTime<Utc>>,
+}
+
 pub struct MeetingDetector {
     pub phase: DetectorPhase,
     pub candidate_hold_secs: i64,
     pub cooldown_grace_secs: i64,
-    pub suppress_auto_until: Option<DateTime<Utc>>,
+    /// While set, auto-start stays off until the declined call has ended.
+    pub declined_call: Option<DeclinedCall>,
     pub auto_end_armed: bool,
     pub observed_meeting_app: bool,
 }
@@ -175,7 +183,7 @@ impl Default for MeetingDetector {
             phase: DetectorPhase::Idle,
             candidate_hold_secs: 3,
             cooldown_grace_secs: 30,
-            suppress_auto_until: None,
+            declined_call: None,
             auto_end_armed: false,
             observed_meeting_app: false,
         }
@@ -245,11 +253,20 @@ impl MeetingDetector {
 
         match self.phase.clone() {
             DetectorPhase::Idle => {
-                if let Some(until) = self.suppress_auto_until {
-                    if now < until {
-                        return DetectorTransition::None;
+                if let Some(declined) = self.declined_call.as_mut() {
+                    // Same notion of "the call is over" as for ending a recording: no meeting app
+                    // for `cooldown_grace_secs`. A bare open microphone does not count as a call.
+                    let call_running = signal.detected_meeting_app.is_some()
+                        || (signal.microphone_in_use && signal.has_call_controls_ui);
+                    if call_running {
+                        declined.quiet_since = None;
+                    } else {
+                        let quiet_since = *declined.quiet_since.get_or_insert(now);
+                        if (now - quiet_since).num_seconds() >= self.cooldown_grace_secs {
+                            self.declined_call = None;
+                        }
                     }
-                    self.suppress_auto_until = None;
+                    return DetectorTransition::None;
                 }
                 if is_live_signal {
                     self.phase = DetectorPhase::Candidate {
@@ -330,7 +347,7 @@ impl MeetingDetector {
     }
 
     pub fn mark_active(&mut self, meeting_id: String, started_at: DateTime<Utc>) {
-        self.suppress_auto_until = None;
+        self.declined_call = None;
         self.phase = DetectorPhase::Active {
             meeting_id,
             started_at,
@@ -343,11 +360,10 @@ impl MeetingDetector {
         self.observed_meeting_app = false;
     }
 
-    pub fn mark_manually_stopped(&mut self, now: DateTime<Utc>, suppress_secs: i64) {
-        self.phase = DetectorPhase::Idle;
-        self.auto_end_armed = false;
-        self.observed_meeting_app = false;
-        self.suppress_auto_until = Some(now + chrono::Duration::seconds(suppress_secs));
+    /// The user does not want the running call recorded: no auto-start until that call is over.
+    pub fn mark_call_declined(&mut self) {
+        self.mark_idle();
+        self.declined_call = Some(DeclinedCall::default());
     }
 }
 
@@ -1446,7 +1462,7 @@ mod tests {
             phase: DetectorPhase::Idle,
             candidate_hold_secs: 3,
             cooldown_grace_secs: 30,
-            suppress_auto_until: None,
+            declined_call: None,
             auto_end_armed: false,
             observed_meeting_app: false,
         };
@@ -1494,7 +1510,7 @@ mod tests {
             phase: DetectorPhase::Idle,
             candidate_hold_secs: 3,
             cooldown_grace_secs: 25,
-            suppress_auto_until: None,
+            declined_call: None,
             auto_end_armed: false,
             observed_meeting_app: false,
         };
@@ -1636,7 +1652,7 @@ mod tests {
             phase: DetectorPhase::Idle,
             candidate_hold_secs: 3,
             cooldown_grace_secs: 20,
-            suppress_auto_until: None,
+            declined_call: None,
             auto_end_armed: false,
             observed_meeting_app: false,
         };

@@ -494,25 +494,61 @@ fn end_resets_state_so_next_call_starts_cleanly() {
     ));
 }
 
+/// Regression: a manual stop only held for 90 s, after which the same call was recorded again.
 #[test]
-fn manual_stop_suppresses_auto_restart_until_window_passes() {
+fn declined_call_is_never_recorded_again_while_it_is_running() {
     let t0 = fixed_now();
     let mut det = detector_with_active_teams_call(t0);
     let stop = t0 + Duration::seconds(30);
-    det.mark_manually_stopped(stop, 90);
+    det.mark_call_declined();
     assert!(!det.observed_meeting_app);
     assert!(!det.auto_end_armed);
 
-    // Teams is still open, but the user just stopped: no restart inside the window.
-    assert_eq!(
-        det.evaluate_tick(stop + Duration::seconds(89), &teams_call(), &[], true),
-        DetectorTransition::None
-    );
-    assert_eq!(det.phase, DetectorPhase::Idle);
+    for secs in (4..=2 * 3600).step_by(4) {
+        assert_eq!(
+            det.evaluate_tick(stop + Duration::seconds(secs), &teams_call(), &[], true),
+            DetectorTransition::None,
+            "restarted {secs}s after the user declined"
+        );
+        assert_eq!(det.phase, DetectorPhase::Idle);
+    }
+}
+
+#[test]
+fn next_call_is_detected_after_declined_call_ended() {
+    let t0 = fixed_now();
+    let mut det = detector_with_active_teams_call(t0);
+    det.mark_call_declined();
+
+    // A dropout shorter than the grace period is still the declined call.
+    let drop = t0 + Duration::seconds(60);
+    det.evaluate_tick(drop, &quiet(), &[], true);
+    det.evaluate_tick(drop + Duration::seconds(29), &quiet(), &[], true);
+    for secs in [30, 40] {
+        assert_eq!(
+            det.evaluate_tick(drop + Duration::seconds(secs), &teams_call(), &[], true),
+            DetectorTransition::None
+        );
+    }
+
+    // Another app that merely keeps the microphone open does not prolong the declined call.
+    let mic_only = signal(true, None, None, false);
+    let hang_up = t0 + Duration::seconds(300);
+    det.evaluate_tick(hang_up, &mic_only, &[], true);
+    det.evaluate_tick(hang_up + Duration::seconds(30), &mic_only, &[], true);
     assert!(matches!(
-        det.evaluate_tick(stop + Duration::seconds(90), &teams_call(), &[], true),
+        det.evaluate_tick(hang_up + Duration::seconds(34), &teams_call(), &[], true),
         DetectorTransition::CandidateDetected { .. }
     ));
+}
+
+#[test]
+fn manual_start_lifts_the_declined_state() {
+    let t0 = fixed_now();
+    let mut det = detector_with_active_teams_call(t0);
+    det.mark_call_declined();
+    det.mark_active("mtg_manual".into(), t0 + Duration::seconds(40));
+    assert!(det.declined_call.is_none());
 }
 
 #[test]

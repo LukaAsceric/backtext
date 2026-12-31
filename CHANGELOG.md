@@ -2,6 +2,11 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.17 — Abgelehnte Aufzeichnungen bleiben aus
+
+- **Kein automatischer Neustart mehr:** Wer eine laufende Aufzeichnung stoppt oder das Meeting löscht, wird für diesen Anruf nicht erneut aufgezeichnet. Bisher konnte die Aufnahme nach wenigen Sekunden, spätestens nach 90 Sekunden wieder anlaufen.
+- **Das nächste Meeting wird wieder erkannt:** Die automatische Erkennung ist zurück, sobald der abgelehnte Anruf mindestens 30 Sekunden beendet ist. Manuell starten geht jederzeit.
+
 ## v1.9.16 — Voice-Typing-Stile, Smart Context, Wörterbuch & automatisches Lernen
 
 - **Stile je App:** Diktate passen sich E-Mail, Work-Chat, privatem Chat und allen anderen Apps an (Auto, Formell, Locker, Sehr locker, Begeistert). Code-Editoren und Terminals behalten ihre technische Schreibweise.
