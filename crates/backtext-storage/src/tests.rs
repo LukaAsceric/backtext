@@ -1345,9 +1345,29 @@ fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
         completion_source: None,
         completion_evidence: None,
         completion_app: None,
+        has_screenshot: false,
     };
     let emb = embed_text_local_256(&t1.task);
     store.upsert_context_task(&t1, &emb).unwrap();
+    assert_eq!(store.get_context_task_screenshot(&t1.id).unwrap(), None);
+    assert!(store
+        .set_context_task_screenshot(&t1.id, "data:image/jpeg;base64,/9j/4AAQSkZJRg==")
+        .unwrap());
+    assert_eq!(
+        store
+            .get_context_task_screenshot(&t1.id)
+            .unwrap()
+            .as_deref(),
+        Some("data:image/jpeg;base64,/9j/4AAQSkZJRg==")
+    );
+    // Reject SVG/remote URLs
+    assert!(!store
+        .set_context_task_screenshot(&t1.id, "data:image/svg+xml;base64,PHN2Zz4=")
+        .unwrap());
+    let listed_with_shot = store.list_context_tasks(None, 10).unwrap();
+    assert!(listed_with_shot
+        .iter()
+        .any(|t| t.id == t1.id && t.has_screenshot));
 
     // Unnotified lookup honors min_confidence and mark_context_tasks_notified sets notified_at
     let unnotified = store.list_unnotified_context_tasks(0.88, 10).unwrap();
@@ -1569,7 +1589,7 @@ fn hide_dock_icon_persists_in_kv_settings() {
 }
 
 #[test]
-fn schema_v6_migrates_legacy_v5_vocabulary_preserving_rows_and_defaults() {
+fn schema_v7_migrates_legacy_v5_vocabulary_preserving_rows_and_defaults() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(migrations::SCHEMA_SQL).unwrap();
     conn.pragma_update(None, "user_version", 5u32).unwrap();
@@ -1589,11 +1609,11 @@ fn schema_v6_migrates_legacy_v5_vocabulary_preserving_rows_and_defaults() {
 
     assert_eq!(migrations::read_schema_version(&conn).unwrap(), 5);
     let ver = migrations::apply_schema_migrations(&conn).unwrap();
-    assert_eq!(ver, 6);
-    assert_eq!(migrations::LATEST_SCHEMA_VERSION, 6);
-    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 6);
-    // Re-running migrations at v6 must stay idempotent
-    assert_eq!(migrations::apply_schema_migrations(&conn).unwrap(), 6);
+    assert_eq!(ver, 7);
+    assert_eq!(migrations::LATEST_SCHEMA_VERSION, 7);
+    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 7);
+    // Re-running migrations at v7 must stay idempotent
+    assert_eq!(migrations::apply_schema_migrations(&conn).unwrap(), 7);
 
     let store = StorageEngine {
         db_path: PathBuf::from(":memory:"),
@@ -2031,4 +2051,182 @@ fn cloud_sync_roundtrips_vocabulary_misspellings_and_source() {
     assert_eq!(imported_legacy.source, "manual");
     assert_eq!(imported_legacy.use_count, 0);
     assert!(imported_legacy.last_used_at.is_none());
+}
+
+#[test]
+fn voiceprint_gallery_scaling_and_runner_up_margin_prevent_false_matches() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let dim = 64usize;
+
+    // Enroll 15 distinct neural voiceprint profiles (triggers gallery-size threshold & margin scaling)
+    for i in 0..15usize {
+        let mut emb = vec![0.0f32; dim];
+        emb[i] = 1.0;
+        let person = Person {
+            id: format!("per_gal_{i}"),
+            full_name: format!("Speaker {i}"),
+            email: None,
+            company: None,
+            role_notes: String::new(),
+            voiceprint_samples: 3,
+            voiceprint_confidence: 0.9,
+            voiceprint_model: VOICEPRINT_MODEL_NEURAL.to_string(),
+            meeting_count: 1,
+            open_commitments: vec![],
+            last_seen_at: Some(Utc::now()),
+        };
+        store.upsert_person(&person).unwrap();
+        store
+            .save_person_voiceprint_with_model(&person.id, &emb, VOICEPRINT_MODEL_NEURAL, 3, 0.9)
+            .unwrap();
+    }
+
+    // 1. Borderline probe scoring ~0.69 against Speaker 0 (above single-speaker 0.68,
+    //    but below 15-profile scaled threshold ~0.709) -> must be rejected!
+    let mut borderline = vec![0.0f32; dim];
+    borderline[0] = 0.69;
+    borderline[40] = (1.0f32 - 0.69 * 0.69).sqrt();
+    assert!(
+        store
+            .match_voiceprint_for_model(&borderline, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.68)
+            .unwrap()
+            .is_none(),
+        "Large-gallery scaling must reject weak 0.69 probe when 15 profiles are enrolled"
+    );
+
+    // 2. High-similarity ambiguous probe with tiny runner-up margin must be rejected even at > 0.88 similarity
+    let mut close_a = vec![0.0f32; dim];
+    close_a[50] = 0.995;
+    close_a[51] = (1.0f32 - 0.995 * 0.995).sqrt();
+    let mut close_b = vec![0.0f32; dim];
+    close_b[50] = 0.995;
+    close_b[51] = -(1.0f32 - 0.995 * 0.995).sqrt();
+    for (id, name, emb) in [
+        ("per_close_a", "Close Alpha", close_a),
+        ("per_close_b", "Close Beta", close_b),
+    ] {
+        store
+            .upsert_person(&Person {
+                id: id.into(),
+                full_name: name.into(),
+                email: None,
+                company: None,
+                role_notes: String::new(),
+                voiceprint_samples: 3,
+                voiceprint_confidence: 0.9,
+                voiceprint_model: VOICEPRINT_MODEL_NEURAL.to_string(),
+                meeting_count: 1,
+                open_commitments: vec![],
+                last_seen_at: Some(Utc::now()),
+            })
+            .unwrap();
+        store
+            .save_person_voiceprint_with_model(id, &emb, VOICEPRINT_MODEL_NEURAL, 3, 0.9)
+            .unwrap();
+    }
+    let mut ambiguous_high = vec![0.0f32; dim];
+    ambiguous_high[50] = 0.999;
+    ambiguous_high[51] = 0.04;
+    let norm = (ambiguous_high[50].powi(2) + ambiguous_high[51].powi(2)).sqrt();
+    ambiguous_high[50] /= norm;
+    ambiguous_high[51] /= norm;
+    assert!(
+        store
+            .match_voiceprint_for_model(&ambiguous_high, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.68)
+            .unwrap()
+            .is_none(),
+        "Ambiguous high-similarity probe with tiny runner-up margin must be rejected"
+    );
+
+    // 3. Strong, unambiguous probe (~0.94 to Speaker 2) matches Speaker 2 cleanly
+    let mut clear_probe = vec![0.0f32; dim];
+    clear_probe[2] = 0.94;
+    clear_probe[41] = (1.0f32 - 0.94 * 0.94).sqrt();
+    let matched = store
+        .match_voiceprint_for_model(&clear_probe, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.68)
+        .unwrap()
+        .expect("Clear high-confidence probe should match Speaker 2");
+    assert_eq!(matched.0.id, "per_gal_2");
+}
+
+#[test]
+fn context_task_screenshot_persists_raster_and_rejects_svg() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+    let task = ContextTask {
+        id: "ctx_shot_test".into(),
+        task: "Check deployment logs".into(),
+        owner: "Ich".into(),
+        requester: None,
+        due_hint: None,
+        project_tag: None,
+        status: "accepted".into(),
+        confidence: 0.92,
+        direction: "direct_request_to_me".into(),
+        extraction_mode: "hybrid_llm".into(),
+        rationale: "Direct ping".into(),
+        evidence_quote: "Please check deployment logs".into(),
+        source_kind: "chat".into(),
+        source_app: "Slack".into(),
+        source_window_title: "#ops".into(),
+        source_url: None,
+        source_snapshot_id: Some("snap_ops_1".into()),
+        source_episode_id: None,
+        fingerprint_hash: "fp_shot_test".into(),
+        notified_at: None,
+        created_at: now,
+        updated_at: now,
+        expires_at: None,
+        completed_at: None,
+        completion_source: None,
+        completion_evidence: None,
+        completion_app: None,
+        has_screenshot: false,
+    };
+    store.upsert_context_task(&task, &[]).unwrap();
+
+    // SVG data URLs must be rejected without persisting
+    assert!(!store
+        .set_context_task_screenshot(&task.id, "data:image/svg+xml;base64,PHN2Zy8+")
+        .unwrap());
+    assert!(store
+        .get_context_task_screenshot(&task.id)
+        .unwrap()
+        .is_none());
+
+    // Valid PNG data URL persists and surfaces has_screenshot=true
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+    assert!(store.set_context_task_screenshot(&task.id, png).unwrap());
+    assert_eq!(
+        store
+            .get_context_task_screenshot(&task.id)
+            .unwrap()
+            .as_deref(),
+        Some(png)
+    );
+    let listed = store.list_context_tasks(None, 20).unwrap();
+    let loaded = listed.iter().find(|t| t.id == task.id).unwrap();
+    assert!(loaded.has_screenshot);
+}
+
+/// v1.9.15 shipped schema v6 (context-task screenshots), so installed databases must still
+/// receive the vocabulary columns via v7.
+#[test]
+fn schema_v7_upgrades_shipped_v6_database_without_vocabulary_columns() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(migrations::SCHEMA_SQL).unwrap();
+    conn.execute_batch("ALTER TABLE context_tasks ADD COLUMN screenshot_data_url TEXT")
+        .ok();
+    conn.pragma_update(None, "user_version", 6u32).unwrap();
+
+    migrations::apply_schema_migrations(&conn).unwrap();
+
+    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 7);
+    conn.query_row(
+        "SELECT COUNT(misspellings_json) + COUNT(source) + COUNT(use_count) + COUNT(last_used_at)
+         FROM custom_vocabulary",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap();
 }

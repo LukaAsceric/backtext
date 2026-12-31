@@ -163,6 +163,7 @@ pub struct DictationCaptureSession {
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     done_rx: Option<tokio::sync::oneshot::Receiver<DictationCaptureResult>>,
     preview_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>>,
+    level_rx: Option<tokio::sync::mpsc::UnboundedReceiver<f32>>,
     target_app: Option<String>,
     target_pid: Option<i32>,
 }
@@ -176,6 +177,7 @@ impl DictationCaptureSession {
             stop_tx: Some(stop_tx),
             done_rx: Some(done_rx),
             preview_rx: None,
+            level_rx: None,
             target_app: None,
             target_pid: None,
         }
@@ -186,6 +188,11 @@ impl DictationCaptureSession {
         preview_rx: tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>,
     ) -> Self {
         self.preview_rx = Some(preview_rx);
+        self
+    }
+
+    pub fn with_levels(mut self, level_rx: tokio::sync::mpsc::UnboundedReceiver<f32>) -> Self {
+        self.level_rx = Some(level_rx);
         self
     }
 
@@ -211,6 +218,10 @@ impl DictationCaptureSession {
         &mut self,
     ) -> Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>> {
         self.preview_rx.take()
+    }
+
+    pub fn take_level_rx(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<f32>> {
+        self.level_rx.take()
     }
 
     pub async fn stop_and_finish(mut self) -> DictationCaptureResult {

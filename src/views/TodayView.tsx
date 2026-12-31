@@ -20,13 +20,20 @@ import type {
   Language,
   Meeting,
   PermissionStatus,
+  Person,
+  UserProfile,
 } from '../types';
 import { t } from '../lib/i18n';
 import { filterTodayActionItems } from '../lib/todayActions';
+import { resolveMeetingCompanies } from '../lib/peopleMatching';
+import { CompanyLogoBadge } from '../components/CompanyLogoBadge';
 
 interface TodayViewProps {
   lang: Language;
   currentUserName?: string | null;
+  userProfile?: Pick<UserProfile, 'email' | 'organization'> | null;
+  persons?: Person[];
+  faviconMap?: Record<string, string | null>;
   permissions: PermissionStatus;
   telemetry: DaemonTelemetry;
   meetings: Meeting[];
@@ -98,6 +105,9 @@ function formatCompactMeetingTime(iso: string, lang: Language): string {
 export const TodayView: React.FC<TodayViewProps> = ({
   lang,
   currentUserName,
+  userProfile = null,
+  persons = [],
+  faviconMap = {},
   permissions,
   telemetry,
   meetings,
@@ -337,6 +347,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 );
                 const timeLabel = formatCompactMeetingTime(m.started_at, lang);
                 const participantCount = m.participants.length;
+                const companies = resolveMeetingCompanies(m, persons, userProfile);
                 return (
                   <div
                     key={m.id}
@@ -373,6 +384,30 @@ export const TodayView: React.FC<TodayViewProps> = ({
                                 ? 'Aufgezeichnet'
                                 : 'Recorded'}
                         </span>
+                        {companies.length > 0 && (
+                          <span className="meeting-company-strip">
+                            {companies.slice(0, 2).map((company, idx) => (
+                              <CompanyLogoBadge
+                                key={company.key}
+                                company={company}
+                                iconDataUrl={company.domain ? faviconMap[company.domain] : null}
+                                size={16}
+                                showName={idx === 0}
+                              />
+                            ))}
+                            {companies.length > 2 && (
+                              <span
+                                className="meeting-company-overflow"
+                                title={companies
+                                  .slice(2)
+                                  .map((c) => c.name)
+                                  .join(', ')}
+                              >
+                                +{companies.length - 2}
+                              </span>
+                            )}
+                          </span>
+                        )}
                         {m.detected_app && (
                           <span className="mono-ts">{m.detected_app}</span>
                         )}

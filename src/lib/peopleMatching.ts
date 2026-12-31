@@ -1,5 +1,5 @@
 import { parseContactFromEmail } from './emailParser';
-import type { Meeting, Person } from '../types';
+import type { Meeting, Person, UserProfile } from '../types';
 
 export interface CompanySummary {
   key: string;
@@ -10,11 +10,19 @@ export interface CompanySummary {
   lastMeetingAt: string | null;
 }
 
+export interface MeetingCompanyInfo {
+  key: string;
+  name: string;
+  domain: string | null;
+}
+
+const DEFAULT_PLACEHOLDER_ORGS = new Set(['independent studio', 'personal', 'privat', 'private']);
+
 function norm(value: string | null | undefined): string {
   return (value ?? '').trim().toLowerCase();
 }
 
-function extractCorporateDomain(email: string | null | undefined): string | null {
+export function extractCorporateDomain(email: string | null | undefined): string | null {
   const cleaned = norm(email);
   const at = cleaned.indexOf('@');
   if (at < 0) return null;
@@ -37,6 +45,109 @@ export function resolvePersonCompany(person: Person): string | null {
     if (derived) return derived;
   }
   return null;
+}
+
+/**
+ * Resolves unique external partner companies for a meeting based on non-self participants
+ * and linked contacts, automatically excluding the user's own organization/domain.
+ */
+export function resolveMeetingCompanies(
+  meeting: Meeting,
+  persons: Person[],
+  userProfile?: Pick<UserProfile, 'email' | 'organization'> | null,
+): MeetingCompanyInfo[] {
+  if (!meeting.participants || meeting.participants.length === 0) return [];
+
+  const personById = new Map<string, Person>();
+  const personByEmail = new Map<string, Person>();
+  const personByName = new Map<string, Person>();
+  for (const person of persons) {
+    personById.set(person.id, person);
+    const e = norm(person.email);
+    if (e) personByEmail.set(e, person);
+    const n = norm(person.full_name);
+    if (n) personByName.set(n, person);
+  }
+
+  const selfDomains = new Set<string>();
+  const selfCompanyKeys = new Set<string>();
+
+  const profileDom = extractCorporateDomain(userProfile?.email);
+  if (profileDom) {
+    selfDomains.add(profileDom);
+    const derivedOrg = norm(parseContactFromEmail(userProfile!.email!).company);
+    if (derivedOrg) selfCompanyKeys.add(derivedOrg);
+  }
+  const profileOrg = norm(userProfile?.organization);
+  if (profileOrg && !DEFAULT_PLACEHOLDER_ORGS.has(profileOrg)) {
+    selfCompanyKeys.add(profileOrg);
+  }
+
+  for (const pt of meeting.participants) {
+    if (!pt.is_self) continue;
+    const matchedSelf =
+      (pt.person_id ? personById.get(pt.person_id) : undefined) ??
+      (pt.email ? personByEmail.get(norm(pt.email)) : undefined);
+    const dom = extractCorporateDomain(pt.email) ?? extractCorporateDomain(matchedSelf?.email);
+    if (dom) {
+      selfDomains.add(dom);
+      const derivedOrg = norm(parseContactFromEmail(`user@${dom}`).company);
+      if (derivedOrg) selfCompanyKeys.add(derivedOrg);
+    }
+    const selfComp = norm(matchedSelf ? resolvePersonCompany(matchedSelf) : null);
+    if (selfComp && !DEFAULT_PLACEHOLDER_ORGS.has(selfComp)) {
+      selfCompanyKeys.add(selfComp);
+    }
+  }
+
+  const companies = new Map<string, MeetingCompanyInfo>();
+  for (const pt of meeting.participants) {
+    if (pt.is_self) continue;
+    const matchedPerson =
+      (pt.person_id ? personById.get(pt.person_id) : undefined) ??
+      (pt.email ? personByEmail.get(norm(pt.email)) : undefined) ??
+      (pt.display_name ? personByName.get(norm(pt.display_name)) : undefined);
+
+    const domain =
+      extractCorporateDomain(pt.email) ?? extractCorporateDomain(matchedPerson?.email) ?? null;
+    const name =
+      (matchedPerson ? resolvePersonCompany(matchedPerson) : null) ??
+      (pt.email ? parseContactFromEmail(pt.email).company || null : null);
+
+    if (!name && !domain) continue;
+    const cleanName = (name ?? domain ?? '').trim();
+    const key = norm(cleanName) || domain || '';
+    if (!key) continue;
+
+    if (domain && selfDomains.has(domain)) continue;
+    if (selfCompanyKeys.has(key)) continue;
+
+    const existing = companies.get(key);
+    if (!existing) {
+      companies.set(key, { key, name: cleanName, domain });
+    } else if (!existing.domain && domain) {
+      existing.domain = domain;
+    }
+  }
+
+  return Array.from(companies.values());
+}
+
+/**
+ * Collects unique corporate domains across all meetings for batched favicon resolution.
+ */
+export function collectMeetingCompanyDomains(
+  meetings: Meeting[],
+  persons: Person[],
+  userProfile?: Pick<UserProfile, 'email' | 'organization'> | null,
+): string[] {
+  const domains = new Set<string>();
+  for (const m of meetings) {
+    for (const c of resolveMeetingCompanies(m, persons, userProfile)) {
+      if (c.domain) domains.add(c.domain);
+    }
+  }
+  return Array.from(domains);
 }
 
 /**

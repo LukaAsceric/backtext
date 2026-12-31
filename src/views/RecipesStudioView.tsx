@@ -10,16 +10,28 @@ import {
   Sparkles,
   Search,
   Save,
+  Mic,
 } from 'lucide-react';
-import type { Language, MeetingTemplate, Recipe } from '../types';
+import type {
+  AiProviderSettings,
+  DictationPolishTemplate,
+  Language,
+  MeetingTemplate,
+  Recipe,
+} from '../types';
+import { DEFAULT_DICTATION_POLISH_TEMPLATES } from '../components/RadialDictationHud';
 import type { MeetingTemplateDraft } from './MeetingWorkspace';
+
+export type RecipesStudioTab = 'recipes' | 'templates' | 'polish';
 
 interface RecipesStudioViewProps {
   lang: Language;
-  initialTab?: 'recipes' | 'templates';
+  initialTab?: RecipesStudioTab;
   recipes: Recipe[];
   templates: MeetingTemplate[];
   defaultTemplateId: string;
+  aiSettings?: AiProviderSettings;
+  onSaveAiSettings?: (settings: AiProviderSettings) => Promise<void>;
   onSaveRecipe: (recipe: Recipe) => Promise<void>;
   onDeleteRecipe: (id: string) => Promise<void>;
   onRunRecipeInToday: (slug: string) => Promise<void>;
@@ -61,6 +73,11 @@ const EMPTY_TPL_DRAFT: MeetingTemplateDraft = {
     'Erstelle eine kompakte Zusammenfassung (max. 200 Wörter):\n\n### Kurzüberblick\nMax. 2 Sätze zum Kernziel.\n\n### Kernpunkte\n- 3 bis 5 knappe Stichpunkte mit [MM:SS]-Belegen.\n\n### Entscheidungen & Nächste Schritte\nNur konkrete Beschlüsse und Aufgaben.',
 };
 
+const EMPTY_POLISH_DRAFT: { id?: string; name: string; prompt: string } = {
+  name: '',
+  prompt: '',
+};
+
 const SCOPE_LABELS: Record<'all' | Recipe['scope'], { de: string; en: string }> = {
   all: { de: 'Alle', en: 'All' },
   single_meeting: { de: 'Meeting', en: 'Meeting' },
@@ -74,6 +91,8 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
   recipes,
   templates,
   defaultTemplateId,
+  aiSettings,
+  onSaveAiSettings,
   onSaveRecipe,
   onDeleteRecipe,
   onRunRecipeInToday,
@@ -82,9 +101,10 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
   onResetTemplate,
   onSetDefaultTemplate,
 }) => {
-  const [studioTab, setStudioTab] = useState<'recipes' | 'templates'>(initialTab);
+  const [studioTab, setStudioTab] = useState<RecipesStudioTab>(initialTab);
   const [recipeSearch, setRecipeSearch] = useState('');
   const [templateSearch, setTemplateSearch] = useState('');
+  const [polishSearch, setPolishSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | Recipe['scope']>('all');
 
   const [selectedRecipeId, setSelectedRecipeId] = useState<string | 'new'>('new');
@@ -97,6 +117,25 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
   const [editingTpl, setEditingTpl] = useState<MeetingTemplateDraft>(EMPTY_TPL_DRAFT);
   const [editingBuiltin, setEditingBuiltin] = useState(false);
   const [tplSavedBanner, setTplSavedBanner] = useState<string | null>(null);
+
+  const polishTemplates: DictationPolishTemplate[] = useMemo(
+    () =>
+      Array.isArray(aiSettings?.voice_typing_templates)
+        ? aiSettings.voice_typing_templates
+        : [...DEFAULT_DICTATION_POLISH_TEMPLATES],
+    [aiSettings?.voice_typing_templates],
+  );
+  const defaultPolishStyle = aiSettings?.voice_typing_polish_style || 'clean';
+  const [selectedPolishId, setSelectedPolishId] = useState<string | 'new'>(
+    () => polishTemplates[0]?.id ?? 'new',
+  );
+  const [polishDraft, setPolishDraft] = useState<{ id?: string; name: string; prompt: string }>(
+    () =>
+      polishTemplates[0]
+        ? { id: polishTemplates[0].id, name: polishTemplates[0].name, prompt: polishTemplates[0].prompt }
+        : EMPTY_POLISH_DRAFT,
+  );
+  const [polishSavedBanner, setPolishSavedBanner] = useState<string | null>(null);
 
   useEffect(() => {
     setStudioTab(initialTab);
@@ -244,6 +283,132 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
   const selectedTemplateObj =
     selectedTplId !== 'new' ? templates.find((t) => t.id === selectedTplId) : undefined;
 
+  useEffect(() => {
+    if (selectedPolishId !== 'new') {
+      const found = polishTemplates.find((p) => p.id === selectedPolishId);
+      if (found) {
+        setPolishDraft({ id: found.id, name: found.name, prompt: found.prompt });
+      } else if (polishTemplates.length > 0) {
+        setSelectedPolishId(polishTemplates[0].id);
+        setPolishDraft({
+          id: polishTemplates[0].id,
+          name: polishTemplates[0].name,
+          prompt: polishTemplates[0].prompt,
+        });
+      } else {
+        setSelectedPolishId('new');
+        setPolishDraft({ ...EMPTY_POLISH_DRAFT });
+      }
+    }
+  }, [polishTemplates, selectedPolishId]);
+
+  const visiblePolishTemplates = useMemo(() => {
+    const q = polishSearch.trim().toLowerCase();
+    if (!q) return polishTemplates;
+    return polishTemplates.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.prompt.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q),
+    );
+  }, [polishTemplates, polishSearch]);
+
+  const showTempPolishFeedback = (msg: string) => {
+    setPolishSavedBanner(msg);
+    window.setTimeout(() => setPolishSavedBanner(null), 2000);
+  };
+
+  const savePolishPatch = async (patch: Partial<AiProviderSettings>) => {
+    if (!aiSettings || !onSaveAiSettings) return;
+    await onSaveAiSettings({ ...aiSettings, ...patch });
+  };
+
+  const handleSelectPolishTemplate = (tpl: DictationPolishTemplate) => {
+    setSelectedPolishId(tpl.id);
+    setPolishDraft({ id: tpl.id, name: tpl.name, prompt: tpl.prompt });
+    setPolishSavedBanner(null);
+  };
+
+  const handleNewPolishTemplate = () => {
+    setSelectedPolishId('new');
+    setPolishDraft({ ...EMPTY_POLISH_DRAFT });
+    setPolishSavedBanner(null);
+  };
+
+  const handleSavePolishTemplateForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = polishDraft.name.trim();
+    const prompt = polishDraft.prompt.trim();
+    if (!name || !prompt || !aiSettings || !onSaveAiSettings) return;
+    if (polishDraft.id) {
+      const nextTemplates = polishTemplates.map((p) =>
+        p.id === polishDraft.id ? { ...p, name, prompt } : p,
+      );
+      await savePolishPatch({ voice_typing_templates: nextTemplates });
+      showTempPolishFeedback(lang === 'de' ? 'Gespeichert' : 'Saved');
+      return;
+    }
+    const slugBase = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    let candidateId = `tpl-${slugBase || 'custom'}`;
+    let suffix = 2;
+    while (polishTemplates.some((p) => p.id === candidateId)) {
+      candidateId = `tpl-${slugBase || 'custom'}-${suffix++}`;
+    }
+    const created: DictationPolishTemplate = { id: candidateId, name, prompt };
+    await savePolishPatch({ voice_typing_templates: [...polishTemplates, created] });
+    setSelectedPolishId(candidateId);
+    setPolishDraft({ id: candidateId, name, prompt });
+    showTempPolishFeedback(lang === 'de' ? 'Template angelegt' : 'Template created');
+  };
+
+  const handleDeletePolishTemplate = async (tplId: string) => {
+    if (!aiSettings || !onSaveAiSettings) return;
+    const nextTemplates = polishTemplates.filter((p) => p.id !== tplId);
+    const patch: Partial<AiProviderSettings> = { voice_typing_templates: nextTemplates };
+    if (defaultPolishStyle === tplId) {
+      patch.voice_typing_polish_style = nextTemplates[0]?.id ?? 'clean';
+    }
+    if (tplId === 'custom') {
+      patch.voice_typing_custom_prompt = '';
+    }
+    await savePolishPatch(patch);
+    if (nextTemplates[0]) {
+      setSelectedPolishId(nextTemplates[0].id);
+      setPolishDraft({
+        id: nextTemplates[0].id,
+        name: nextTemplates[0].name,
+        prompt: nextTemplates[0].prompt,
+      });
+    } else {
+      handleNewPolishTemplate();
+    }
+    showTempPolishFeedback(lang === 'de' ? 'Template gelöscht' : 'Template deleted');
+  };
+
+  const handleResetPolishTemplates = async () => {
+    if (!aiSettings || !onSaveAiSettings) return;
+    const defaults = [...DEFAULT_DICTATION_POLISH_TEMPLATES];
+    await savePolishPatch({
+      voice_typing_templates: defaults,
+      voice_typing_polish_style: defaults[0].id,
+      voice_typing_custom_prompt: '',
+    });
+    setSelectedPolishId(defaults[0].id);
+    setPolishDraft({ id: defaults[0].id, name: defaults[0].name, prompt: defaults[0].prompt });
+    showTempPolishFeedback(
+      lang === 'de' ? 'Standard-Templates wiederhergestellt' : 'Default templates restored',
+    );
+  };
+
+  const selectedPolishObj =
+    selectedPolishId !== 'new'
+      ? polishTemplates.find((p) => p.id === selectedPolishId)
+      : undefined;
+
   return (
     <div className="page-container">
       <header className="page-header">
@@ -271,6 +436,17 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
           >
             <LayoutTemplate size={13} style={{ marginRight: 5, verticalAlign: 'middle' }} />
             {lang === 'de' ? `Templates (${templates.length})` : `Templates (${templates.length})`}
+          </button>
+          <button
+            type="button"
+            id="studio-tab-polish"
+            className={`tab-btn ${studioTab === 'polish' ? 'active' : ''}`}
+            onClick={() => setStudioTab('polish')}
+          >
+            <Mic size={13} style={{ marginRight: 5, verticalAlign: 'middle' }} />
+            {lang === 'de'
+              ? `Feinschliff (${polishTemplates.length})`
+              : `Polish (${polishTemplates.length})`}
           </button>
         </div>
       </header>
@@ -733,6 +909,220 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
                         await onDeleteTemplate(editingTpl.id!);
                         handleNewTemplate();
                       }}
+                    >
+                      <Trash2 size={13} />
+                      {lang === 'de' ? 'Löschen' : 'Delete'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 3: Master-Detail Voice Typing Polish Templates (Feinschliff) */}
+      {studioTab === 'polish' && (
+        <div className="studio-master-detail" id="vt-polish-templates-section">
+          <aside className="surface-sheet studio-list-pane" id="polish-templates-list">
+            <div className="studio-list-toolbar">
+              <div className="studio-search-box">
+                <Search size={13} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
+                <input
+                  id="polish-templates-search-input"
+                  value={polishSearch}
+                  onChange={(e) => setPolishSearch(e.target.value)}
+                  placeholder={lang === 'de' ? 'Feinschliff suchen…' : 'Search polish templates…'}
+                />
+              </div>
+              <button
+                type="button"
+                id="add-vt-template-btn"
+                className="btn btn-primary"
+                style={{ padding: '6px 10px', fontSize: 12, flexShrink: 0 }}
+                onClick={handleNewPolishTemplate}
+              >
+                <Plus size={13} />
+                {lang === 'de' ? 'Neu' : 'New'}
+              </button>
+            </div>
+
+            <div className="studio-item-list">
+              {visiblePolishTemplates.map((tpl) => {
+                const isDefaultStyle = defaultPolishStyle === tpl.id;
+                const active = selectedPolishId === tpl.id;
+                return (
+                  <div
+                    key={tpl.id}
+                    id={`vt-template-row-${tpl.id}`}
+                    className={`studio-list-item ${active ? 'active' : ''}`}
+                    onClick={() => handleSelectPolishTemplate(tpl)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelectPolishTemplate(tpl);
+                      }
+                    }}
+                  >
+                    <div className="studio-list-item-top">
+                      <span className="studio-list-item-title">{tpl.name}</span>
+                      {isDefaultStyle && (
+                        <span className="pill pill-sage" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                          <CheckCircle2 size={10} />
+                          {lang === 'de' ? 'Standard' : 'Default'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="studio-list-item-desc">{tpl.prompt}</div>
+                  </div>
+                );
+              })}
+              {visiblePolishTemplates.length === 0 && (
+                <div style={{ padding: 14, fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+                  {lang === 'de'
+                    ? 'Noch keine Feinschliff-Templates vorhanden (im Radialmenü wird nur transkribiert).'
+                    : 'No polish templates configured yet (Radial HUD will transcribe only).'}
+                </div>
+              )}
+            </div>
+          </aside>
+
+          <section className="surface-sheet studio-editor-pane" id="polish-template-editor">
+            <div className="section-heading" style={{ marginBottom: 10 }}>
+              <span>
+                {selectedPolishObj
+                  ? selectedPolishObj.name
+                  : lang === 'de'
+                    ? 'Neues Feinschliff-Template'
+                    : 'New Polish Template'}
+              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {polishSavedBanner && (
+                  <span id="vt-template-feedback" className="pill pill-sage">
+                    {polishSavedBanner}
+                  </span>
+                )}
+                {selectedPolishObj && defaultPolishStyle !== selectedPolishObj.id && (
+                  <button
+                    type="button"
+                    id={`vt-polish-style-${selectedPolishObj.id}`}
+                    className="mini-btn"
+                    onClick={() => void savePolishPatch({ voice_typing_polish_style: selectedPolishObj.id })}
+                  >
+                    {lang === 'de' ? 'Als Standard setzen' : 'Set as Default'}
+                  </button>
+                )}
+                {selectedPolishObj && defaultPolishStyle === selectedPolishObj.id && (
+                  <span className="pill pill-sage">
+                    <CheckCircle2 size={11} />
+                    {lang === 'de' ? 'Standard-Stil' : 'Default Style'}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="settings-inline-callout" style={{ marginBottom: 12 }}>
+              {lang === 'de'
+                ? 'Feinschliff-Templates steuern das Voice-Typing-Radialmenü (bis zu 6 pro Seite, Zentrum = Nur Transkribieren) und das Detailliert-HUD.'
+                : 'Polish templates power the Voice Typing Radial Menu (up to 6 per page, center = transcribe only) and the Detailed HUD.'}
+            </div>
+
+            <form
+              id="vt-polish-template-form"
+              onSubmit={handleSavePolishTemplateForm}
+              style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <label style={{ fontSize: 12.5, fontWeight: 600 }}>
+                Name
+                <input
+                  id="polish-template-name-input"
+                  className="input-field"
+                  style={{ marginTop: 4 }}
+                  value={polishDraft.name}
+                  onChange={(e) => setPolishDraft({ ...polishDraft, name: e.target.value })}
+                  placeholder={
+                    lang === 'de'
+                      ? 'z. B. E-Mail, Slack, KI-Prompt, Jira-Ticket'
+                      : 'e.g. Email, Slack, AI Prompt, Ticket'
+                  }
+                  maxLength={32}
+                  required
+                />
+              </label>
+
+              <label style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {lang === 'de' ? 'Prompt-Anweisung' : 'Prompt Instructions'}
+                <textarea
+                  id="polish-template-prompt-input"
+                  className="textarea-field"
+                  style={{
+                    marginTop: 5,
+                    minHeight: 190,
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 12.2,
+                    lineHeight: 1.55,
+                  }}
+                  value={polishDraft.prompt}
+                  onChange={(e) => setPolishDraft({ ...polishDraft, prompt: e.target.value })}
+                  placeholder={
+                    lang === 'de'
+                      ? 'Formuliere das Diktat als höfliche, prägnante geschäftliche E-Mail mit Betreffzeile.'
+                      : 'Rewrite dictation as a concise, friendly Slack message.'
+                  }
+                  required
+                />
+              </label>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <button
+                  type="submit"
+                  id="save-vt-template-btn"
+                  className="btn btn-primary"
+                  disabled={!polishDraft.name.trim() || !polishDraft.prompt.trim() || !onSaveAiSettings}
+                >
+                  <Save size={14} />
+                  {polishDraft.id
+                    ? lang === 'de'
+                      ? 'Änderungen speichern'
+                      : 'Save Changes'
+                    : lang === 'de'
+                      ? 'Template erstellen'
+                      : 'Create Template'}
+                </button>
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    id="reset-vt-templates-btn"
+                    className="btn"
+                    onClick={() => void handleResetPolishTemplates()}
+                    title={
+                      lang === 'de'
+                        ? 'Standard-Templates (Klar, Professionell, Stichpunkte, Englisch) wiederherstellen'
+                        : 'Restore default templates (Clean, Professional, Bullets, English)'
+                    }
+                  >
+                    <RotateCcw size={13} />
+                    {lang === 'de' ? 'Standard wiederherstellen' : 'Restore Defaults'}
+                  </button>
+
+                  {selectedPolishObj && (
+                    <button
+                      type="button"
+                      id={`delete-vt-template-${selectedPolishObj.id}`}
+                      className="btn"
+                      style={{ color: 'var(--accent-terracotta)' }}
+                      onClick={() => void handleDeletePolishTemplate(selectedPolishObj.id)}
                     >
                       <Trash2 size={13} />
                       {lang === 'de' ? 'Löschen' : 'Delete'}

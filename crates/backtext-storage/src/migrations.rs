@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 pub(crate) const SCHEMA_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
-pub const LATEST_SCHEMA_VERSION: u32 = 6;
+pub const LATEST_SCHEMA_VERSION: u32 = 7;
 
 struct Migration {
     version: u32,
@@ -38,8 +38,13 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 6,
-        name: "0006_vocabulary_misspellings_and_provenance",
-        apply: apply_v6_vocabulary_misspellings,
+        name: "0006_context_task_screenshot",
+        apply: apply_v6_context_task_screenshot,
+    },
+    Migration {
+        version: 7,
+        name: "0007_vocabulary_misspellings_and_provenance",
+        apply: apply_v7_vocabulary_misspellings,
     },
 ];
 
@@ -130,7 +135,15 @@ fn apply_v5_context_task_completion(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn apply_v6_vocabulary_misspellings(conn: &Connection) -> Result<()> {
+fn apply_v6_context_task_screenshot(conn: &Connection) -> Result<()> {
+    exec_idempotent_alter(
+        conn,
+        "ALTER TABLE context_tasks ADD COLUMN screenshot_data_url TEXT",
+    )?;
+    Ok(())
+}
+
+fn apply_v7_vocabulary_misspellings(conn: &Connection) -> Result<()> {
     for sql in [
         "ALTER TABLE custom_vocabulary ADD COLUMN misspellings_json TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE custom_vocabulary ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
@@ -348,29 +361,30 @@ mod tests {
             .is_ok();
         assert!(has_cal_desc_col);
 
-        // Migration v5 must add completion provenance columns cleanly to `context_tasks`.
+        // Migration v5/v6 must add completion provenance & screenshot columns cleanly to `context_tasks`.
         for col in [
             "completed_at",
             "completion_source",
             "completion_evidence",
             "completion_app",
+            "screenshot_data_url",
         ] {
             let exists: bool = conn
                 .prepare("SELECT name FROM pragma_table_info('context_tasks') WHERE name = ?1")
                 .unwrap()
                 .query_row([col], |r| r.get::<_, String>(0))
                 .is_ok();
-            assert!(exists, "missing v5 column context_tasks.{col}");
+            assert!(exists, "missing v5/v6 column context_tasks.{col}");
         }
 
-        // Migration v6 must add misspelling & provenance columns cleanly to `custom_vocabulary`.
+        // Migration v7 must add misspelling & provenance columns cleanly to `custom_vocabulary`.
         for col in ["misspellings_json", "source", "use_count", "last_used_at"] {
             let exists: bool = conn
                 .prepare("SELECT name FROM pragma_table_info('custom_vocabulary') WHERE name = ?1")
                 .unwrap()
                 .query_row([col], |r| r.get::<_, String>(0))
                 .is_ok();
-            assert!(exists, "missing v6 column custom_vocabulary.{col}");
+            assert!(exists, "missing v7 column custom_vocabulary.{col}");
         }
     }
 

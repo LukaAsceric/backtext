@@ -179,6 +179,7 @@ export function isActionAssignedToUser(
   owner: string | null | undefined,
   userDisplayName?: string | null,
   extraSelfNames: string[] = [],
+  userEmail?: string | null,
 ): boolean {
   const trimmed = (owner ?? '').trim();
   if (!trimmed) return false;
@@ -186,7 +187,17 @@ export function isActionAssignedToUser(
   const fullSelfCandidates = new Set<string>();
   const firstNameCandidates = new Set<string>();
 
-  for (const candidate of [userDisplayName, ...extraSelfNames]) {
+  const normalizedEmail = (userEmail ?? '').trim().toLowerCase();
+  const emailCandidates: string[] = [];
+  if (normalizedEmail && normalizedEmail.includes('@')) {
+    fullSelfCandidates.add(normalizedEmail);
+    const localPart = normalizedEmail.slice(0, normalizedEmail.indexOf('@'));
+    if (localPart) {
+      emailCandidates.push(localPart.replace(/[._-]+/g, ' '));
+    }
+  }
+
+  for (const candidate of [userDisplayName, ...extraSelfNames, ...emailCandidates]) {
     const clean = (candidate ?? '').trim();
     if (!clean) continue;
     const words = normalizeWords(clean);
@@ -208,6 +219,9 @@ export function isActionAssignedToUser(
     .filter(Boolean);
 
   for (const seg of segments) {
+    if (normalizedEmail && seg.toLowerCase() === normalizedEmail) {
+      return true;
+    }
     const words = normalizeWords(seg);
     if (words.length === 0) continue;
     const joined = words.join(' ');

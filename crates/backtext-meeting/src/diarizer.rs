@@ -507,7 +507,7 @@ fn try_bipartition_indices(
 
     // Require BOTH clear acoustic gain AND bimodal separation (prevents 1-speaker false splits!)
     if (fisher >= min_fisher && cosine_gain >= min_gain)
-        || (between_sim < 0.62 && cosine_gain >= (min_gain * 0.85) && fisher >= 2.2)
+        || (between_sim < 0.56 && cosine_gain >= (min_gain * 0.90) && fisher >= 2.8)
     {
         Some((group_a, group_b))
     } else {
@@ -590,11 +590,11 @@ pub fn recluster_embeddings_session_normalized(
     while clusters.len() < max_speakers {
         let mut split_candidate: Option<(usize, Vec<usize>, Vec<usize>)> = None;
         let (req_fisher, req_gain) = if clusters.len() == 1 {
-            // Primary 1 -> 2 speaker split (e.g. 2-speaker podcast / call)
-            (3.4_f32, 0.055_f32)
+            // Primary 1 -> 2 speaker split (conservative enough to resist single-speaker variance)
+            (4.0_f32, 0.068_f32)
         } else {
             // Secondary 2 -> 3+ speaker splits require stronger evidence to avoid over-splitting
-            (5.0_f32, 0.095_f32)
+            (5.8_f32, 0.11_f32)
         };
 
         for (c_idx, members) in clusters.iter().enumerate() {

@@ -441,6 +441,36 @@ export function useBacktextEventStream({
               }
             : prev,
         );
+      } else if (ev.event === 'meeting_action_item_deleted') {
+        const payload = ev.payload as { meeting_id: string; action_id: string };
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                meetings: prev.meetings.map((m) =>
+                  m.id === payload.meeting_id
+                    ? {
+                        ...m,
+                        action_items: m.action_items.filter((a) => a.id !== payload.action_id),
+                      }
+                    : m,
+                ),
+              }
+            : prev,
+        );
+        setSelectedMeeting((prev) =>
+          prev && prev.meeting.id === payload.meeting_id
+            ? {
+                ...prev,
+                meeting: {
+                  ...prev.meeting,
+                  action_items: prev.meeting.action_items.filter(
+                    (a) => a.id !== payload.action_id,
+                  ),
+                },
+              }
+            : prev,
+        );
       } else if (ev.event === 'context_task_updated') {
         const updated = ev.payload as ContextTask;
         setData((prev) => {

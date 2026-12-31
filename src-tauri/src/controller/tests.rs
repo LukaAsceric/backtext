@@ -2506,3 +2506,98 @@ async fn ambient_vision_ocr_skips_when_user_idle_and_backs_off_static_screens_to
     assert_eq!(state.focus_dwell_ms, 96_000);
     assert_eq!(ocr_calls.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn delete_action_item_and_cancel_ai_run_rpc_work_end_to_end() {
+    let tmp = TempDirGuard::new("bt_test_v1915_ctrl");
+    let ctrl = AppController::open_at(tmp.0.join("test.db")).unwrap();
+
+    let mid = "mtg_del_action_1";
+    let mtg = Meeting {
+        id: mid.into(),
+        title: "Action Delete Test".into(),
+        calendar_event_id: None,
+        detected_app: "Zoom".into(),
+        project_tag: None,
+        started_at: Utc::now(),
+        ended_at: Some(Utc::now()),
+        status: MeetingStatus::Completed,
+        template_id: "general".into(),
+        prep_brief: None,
+        calendar_description: None,
+        raw_user_notes: String::new(),
+        executive_summary: String::new(),
+        enhanced_markdown: String::new(),
+        action_items: vec![
+            ActionItem {
+                id: "act_keep".into(),
+                owner: "Ich".into(),
+                task: "Keep me".into(),
+                due_hint: None,
+                completed: false,
+                completed_at: None,
+                completion_source: None,
+                completion_evidence: None,
+                completion_app: None,
+            },
+            ActionItem {
+                id: "act_drop".into(),
+                owner: "Elena".into(),
+                task: "Delete me".into(),
+                due_hint: None,
+                completed: false,
+                completed_at: None,
+                completion_source: None,
+                completion_evidence: None,
+                completion_app: None,
+            },
+        ],
+        participants: vec![],
+        transcript_count: 0,
+        screenshare_count: 0,
+        folder_ids: vec![],
+        series_key: None,
+        duration_ms: None,
+    };
+    ctrl.storage.save_meeting(&mtg).unwrap();
+
+    // Delete single meeting action item via RPC
+    let resp = ctrl
+        .dispatch_rpc(
+            "delete_action_item",
+            serde_json::json!({ "meetingId": mid, "actionId": "act_drop" }),
+        )
+        .await
+        .unwrap();
+    let detail: MeetingDetail = serde_json::from_value(resp).unwrap();
+    assert_eq!(detail.meeting.action_items.len(), 1);
+    assert_eq!(detail.meeting.action_items[0].id, "act_keep");
+
+    // Register two independent AI runs (chat vs meeting) and cancel only the chat run via RPC
+    let (_chat_guard, chat_rx) = ctrl.register_ai_run("chat:thread_a");
+    let (_mtg_guard, mtg_rx) = ctrl.register_ai_run("meeting:mtg_1");
+
+    let cancel_chat = ctrl
+        .dispatch_rpc(
+            "cancel_ai_run",
+            serde_json::json!({ "scope": "chat", "targetId": "thread_a" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_chat["cancelled"], serde_json::json!(true));
+    assert!(*chat_rx.borrow());
+    assert!(
+        !*mtg_rx.borrow(),
+        "Cancelling chat run must not cancel active meeting AI run"
+    );
+
+    let cancel_mtg = ctrl
+        .dispatch_rpc(
+            "cancel_ai_run",
+            serde_json::json!({ "scope": "meeting", "targetId": "mtg_1" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_mtg["cancelled"], serde_json::json!(true));
+    assert!(*mtg_rx.borrow());
+}

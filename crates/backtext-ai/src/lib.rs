@@ -5020,6 +5020,7 @@ mod tests {
             completion_source: None,
             completion_evidence: None,
             completion_app: None,
+            has_screenshot: false,
         };
         store.upsert_context_task(&ct, &vec![0.1; 256]).unwrap();
 

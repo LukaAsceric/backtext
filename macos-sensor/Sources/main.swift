@@ -4302,6 +4302,7 @@ func handleRecordDictation(outPath: String) {
 
     let startTime = Date()
     var lastLevelTime = Date.distantPast
+    var peakSinceLevel: Double = 0.0
     var lastPreviewTime = Date()
     var lastPreviewSampleCount: Int = 0
     var hadSpeechSincePreview = false
@@ -4312,7 +4313,7 @@ func handleRecordDictation(outPath: String) {
     while !isStopping() && Date().timeIntervalSince(startTime) < 300.0 {
         cond.lock()
         if !shouldStop {
-            cond.wait(until: Date().addingTimeInterval(0.04))
+            cond.wait(until: Date().addingTimeInterval(0.03))
         }
         let stoppedNow = shouldStop
         cond.unlock()
@@ -4322,18 +4323,24 @@ func handleRecordDictation(outPath: String) {
         let elapsedMs: Int = Int(now.timeIntervalSince(startTime) * 1000.0)
         let rms: Double = micRec.currentRms()
         let peakRms: Double = micRec.takePeakRms()
+        let instantLevel = max(rms, peakRms)
+        if instantLevel > peakSinceLevel {
+            peakSinceLevel = instantLevel
+        }
         if peakRms >= 0.010 || rms >= 0.010 {
             hadSpeechSincePreview = true
         }
-        if now.timeIntervalSince(lastLevelTime) >= 0.12 {
+        if now.timeIntervalSince(lastLevelTime) >= 0.06 {
+            let emittedLevel = min(1.0, max(rms, peakSinceLevel))
             let lvl: [String: Any] = [
                 "type": "level",
-                "rms": rms,
+                "rms": emittedLevel,
                 "elapsed_ms": elapsedMs,
                 "mic_active": micRec.isRunning,
                 "error": jsonNullable(micRec.errorMessage)
             ]
             JSONOut.emit(lvl)
+            peakSinceLevel = 0.0
             lastLevelTime = now
         }
 
@@ -4489,6 +4496,7 @@ func handleDictationDaemon() {
 
         let startTime = Date()
         var lastLevelTime = Date.distantPast
+        var peakSinceLevel: Double = 0.0
         var lastPreviewTime = Date()
         var lastPreviewSampleCount: Int = 0
         var hadSpeechSincePreview = false
@@ -4499,7 +4507,7 @@ func handleDictationDaemon() {
         while Date().timeIntervalSince(startTime) < 300.0 {
             cond.lock()
             if !activeStopRequested && !activeCancelRequested && !shouldQuit {
-                cond.wait(until: Date().addingTimeInterval(0.035))
+                cond.wait(until: Date().addingTimeInterval(0.03))
             }
             let stopNow = activeStopRequested || activeCancelRequested || shouldQuit
             wasCancelled = activeCancelRequested || shouldQuit
@@ -4510,18 +4518,24 @@ func handleDictationDaemon() {
             let elapsedMs: Int = Int(now.timeIntervalSince(startTime) * 1000.0)
             let rms: Double = micRec.currentRms()
             let peakRms: Double = micRec.takePeakRms()
+            let instantLevel = max(rms, peakRms)
+            if instantLevel > peakSinceLevel {
+                peakSinceLevel = instantLevel
+            }
             if peakRms >= 0.010 || rms >= 0.010 {
                 hadSpeechSincePreview = true
             }
-            if now.timeIntervalSince(lastLevelTime) >= 0.12 {
+            if now.timeIntervalSince(lastLevelTime) >= 0.06 {
+                let emittedLevel = min(1.0, max(rms, peakSinceLevel))
                 let levelPayload: [String: Any] = [
                     "type": "level",
-                    "rms": rms,
+                    "rms": emittedLevel,
                     "elapsed_ms": elapsedMs,
                     "mic_active": micRec.isRunning,
                     "error": jsonNullable(micRec.errorMessage)
                 ]
                 JSONOut.emit(levelPayload)
+                peakSinceLevel = 0.0
                 lastLevelTime = now
             }
 

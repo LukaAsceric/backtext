@@ -1,6 +1,7 @@
 pub mod controller;
 pub mod daemon_loop;
 pub mod http_server;
+pub mod hud_geometry;
 pub mod privacy_shield;
 pub mod shortcut_engine;
 pub mod updater;
@@ -167,6 +168,21 @@ fn set_dock_icon_hidden(
     Ok(hidden)
 }
 
+#[tauri::command]
+fn set_window_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<f64, String> {
+    if window.label() == "dictation" {
+        return Ok(1.0);
+    }
+    let clamped = if scale.is_finite() {
+        (scale * 100.0).round() / 100.0
+    } else {
+        1.0
+    }
+    .clamp(0.75, 1.5);
+    window.set_zoom(clamped).map_err(|e| e.to_string())?;
+    Ok(clamped)
+}
+
 /// Configures the floating Dictation HUD on macOS so that clicking polish pills or action buttons
 /// inside the HUD NEVER activates `backtext` or pulls the main window in front of the user's
 /// active target app (Word, Safari, Slack, Cursor, etc.).
@@ -239,12 +255,13 @@ fn show_macos_hud_without_activating(win: &tauri::WebviewWindow) {
     });
 }
 
-/// Physical screen center `(x, y)` and display scale factor of the currently open Radial HUD.
+/// Global top-left logical center `(x, y)` of the currently open Radial HUD plus the primary
+/// monitor's scale factor used by `tao` to encode `cursor_position()`.
 #[derive(Clone, Copy)]
 struct RadialHudOrigin {
-    center_phys_x: f64,
-    center_phys_y: f64,
-    scale: f64,
+    center_log_x: f64,
+    center_log_y: f64,
+    primary_scale: f64,
 }
 
 #[derive(Default)]
@@ -267,7 +284,7 @@ struct ShortcutBindings {
 }
 
 /// Applies the live OS cursor position relative to the open Radial HUD origin before finishing a
-/// Push-to-Talk dictation so Hover/Flick-to-Select works reliably across Spaces and past the rim.
+/// Push-to-Talk dictation so Hover/Flick-to-Select works reliably across Spaces, monitors & DPIs.
 fn resolve_radial_selection_at_cursor(app: &tauri::AppHandle, ctrl: &AppController) {
     let origin = app
         .try_state::<ShortcutBindings>()
@@ -279,10 +296,11 @@ fn resolve_radial_selection_at_cursor(app: &tauri::AppHandle, ctrl: &AppControll
         return;
     };
     if let Ok(cursor) = hud.cursor_position() {
-        let dx = cursor.x - origin.center_phys_x;
-        let dy = cursor.y - origin.center_phys_y;
-        let inner_radius_phys = 52.0 * origin.scale.max(1.0);
-        ctrl.apply_radial_cursor_selection_if_active(dx, dy, inner_radius_phys);
+        let (cx_log, cy_log) =
+            hud_geometry::cursor_physical_to_logical(cursor.x, cursor.y, origin.primary_scale);
+        let dx = cx_log - origin.center_log_x;
+        let dy = cy_log - origin.center_log_y;
+        ctrl.apply_radial_cursor_selection_if_active(dx, dy, 52.0);
     }
 }
 
@@ -1421,89 +1439,109 @@ pub fn run() {
                                             .map(|s| s.voice_typing_hud_detail)
                                             .unwrap_or_else(|| "minimal".to_string());
                                         let is_radial = hud_detail == "radial";
-                                        let (logical_w, logical_h) = match hud_detail.as_str() {
-                                            "detailed" => (504.0_f64, 172.0_f64),
-                                            "radial" => (340.0_f64, 340.0_f64),
-                                            _ => (268.0_f64, 56.0_f64),
-                                        };
+                                        let (logical_w, logical_h) =
+                                            hud_geometry::hud_logical_size(&hud_detail);
                                         let _ = hud.set_content_protected(true);
                                         let _ = hud.set_focusable(false);
                                         #[cfg(not(target_os = "macos"))]
                                         let _ = hud.set_always_on_top(true);
 
-                                        if is_radial {
-                                            if is_fresh_open {
-                                                let _ = hud.set_size(tauri::Size::Logical(
-                                                    tauri::LogicalSize::new(logical_w, logical_h),
-                                                ));
-                                                let cursor_opt = hud.cursor_position().ok();
-                                                let target_mon = cursor_opt
-                                                    .and_then(|cp| {
-                                                        hud.available_monitors().ok().and_then(
-                                                            |mons| {
-                                                                mons.into_iter().find(|m| {
-                                                                    let p = m.position();
-                                                                    let s = m.size();
-                                                                    let cx = cp.x as i32;
-                                                                    let cy = cp.y as i32;
-                                                                    cx >= p.x
-                                                                        && cx < p.x + s.width as i32
-                                                                        && cy >= p.y
-                                                                        && cy
-                                                                            < p.y + s.height as i32
-                                                                })
-                                                            },
-                                                        )
-                                                    })
-                                                    .or_else(|| {
-                                                        hud.primary_monitor().ok().flatten()
-                                                    });
+                                        if !is_radial {
+                                            if let Some(b) = app_handle_for_events
+                                                .try_state::<ShortcutBindings>()
+                                            {
+                                                *b.radial_origin.lock() = None;
+                                                if let Some(prev_task) =
+                                                    b.radial_pointer_task.lock().take()
+                                                {
+                                                    prev_task.abort();
+                                                }
+                                            }
+                                        }
 
-                                                if let Some(mon) = target_mon {
-                                                    let m_pos = mon.position();
-                                                    let m_size = mon.size();
-                                                    let scale = mon.scale_factor().max(1.0);
-                                                    let w_phys = (logical_w * scale).round() as i32;
-                                                    let h_phys = (logical_h * scale).round() as i32;
-                                                    let margin = (12.0 * scale).round() as i32;
-                                                    let (desired_cx, desired_cy) = if let Some(cp) =
-                                                        cursor_opt
-                                                    {
-                                                        (cp.x.round() as i32, cp.y.round() as i32)
-                                                    } else {
-                                                        (
-                                                            m_pos.x + m_size.width as i32 / 2,
-                                                            m_pos.y + m_size.height as i32 / 2,
-                                                        )
-                                                    };
-                                                    let min_x = m_pos.x + margin;
-                                                    let max_x = (m_pos.x + m_size.width as i32
-                                                        - w_phys
-                                                        - margin)
-                                                        .max(min_x);
-                                                    let min_y = m_pos.y + margin;
-                                                    let max_y = (m_pos.y + m_size.height as i32
-                                                        - h_phys
-                                                        - margin)
-                                                        .max(min_y);
-                                                    let x = (desired_cx - w_phys / 2)
-                                                        .clamp(min_x, max_x);
-                                                    let y = (desired_cy - h_phys / 2)
-                                                        .clamp(min_y, max_y);
-                                                    let _ = hud.set_position(
-                                                        tauri::Position::Physical(
-                                                            tauri::PhysicalPosition::new(x, y),
-                                                        ),
+                                        if is_fresh_open {
+                                            let primary_mon = hud.primary_monitor().ok().flatten();
+                                            let primary_scale = primary_mon
+                                                .as_ref()
+                                                .map(|m| m.scale_factor().max(1.0))
+                                                .unwrap_or(1.0);
+                                            let cursor_log = hud.cursor_position().ok().map(|cp| {
+                                                hud_geometry::cursor_physical_to_logical(
+                                                    cp.x,
+                                                    cp.y,
+                                                    primary_scale,
+                                                )
+                                            });
+                                            let monitor_to_area = |m: &tauri::Monitor| {
+                                                let s = m.scale_factor().max(1.0);
+                                                let pos = m.position().to_logical::<f64>(s);
+                                                let size = m.size().to_logical::<f64>(s);
+                                                let wa = m.work_area();
+                                                let wa_pos = wa.position.to_logical::<f64>(s);
+                                                let wa_size = wa.size.to_logical::<f64>(s);
+                                                hud_geometry::MonitorLogicalArea {
+                                                    bounds: hud_geometry::LogicalRect {
+                                                        x: pos.x,
+                                                        y: pos.y,
+                                                        width: size.width,
+                                                        height: size.height,
+                                                    },
+                                                    work_area: hud_geometry::LogicalRect {
+                                                        x: wa_pos.x,
+                                                        y: wa_pos.y,
+                                                        width: wa_size.width,
+                                                        height: wa_size.height,
+                                                    },
+                                                }
+                                            };
+                                            let mut monitor_areas: Vec<
+                                                hud_geometry::MonitorLogicalArea,
+                                            > = hud
+                                                .available_monitors()
+                                                .ok()
+                                                .map(|mons| {
+                                                    mons.iter().map(monitor_to_area).collect()
+                                                })
+                                                .unwrap_or_default();
+                                            if monitor_areas.is_empty() {
+                                                if let Some(ref pm) = primary_mon {
+                                                    monitor_areas.push(monitor_to_area(pm));
+                                                }
+                                            }
+                                            let target_area =
+                                                hud_geometry::select_monitor_for_cursor(
+                                                    &monitor_areas,
+                                                    cursor_log,
+                                                );
+
+                                            // Always size BEFORE positioning in Logical points so AppKit
+                                            // `setContentSize:` + `setFrameTopLeftPoint:` stay exact
+                                            // across mixed-DPI and negative-coordinate multi-monitor setups.
+                                            let _ = hud.set_size(tauri::Size::Logical(
+                                                tauri::LogicalSize::new(logical_w, logical_h),
+                                            ));
+
+                                            if let Some(area) = target_area {
+                                                let placement =
+                                                    hud_geometry::compute_dictation_hud_placement(
+                                                        &hud_detail,
+                                                        area,
+                                                        cursor_log,
                                                     );
+                                                let _ = hud.set_position(tauri::Position::Logical(
+                                                    tauri::LogicalPosition::new(
+                                                        placement.x,
+                                                        placement.y,
+                                                    ),
+                                                ));
+                                                if is_radial {
                                                     if let Some(b) = app_handle_for_events
-                                                        .try_state::<ShortcutBindings>(
-                                                    ) {
+                                                        .try_state::<ShortcutBindings>()
+                                                    {
                                                         let origin = RadialHudOrigin {
-                                                            center_phys_x: x as f64
-                                                                + (w_phys as f64 / 2.0),
-                                                            center_phys_y: y as f64
-                                                                + (h_phys as f64 / 2.0),
-                                                            scale,
+                                                            center_log_x: placement.center_x,
+                                                            center_log_y: placement.center_y,
+                                                            primary_scale,
                                                         };
                                                         *b.radial_origin.lock() = Some(origin);
                                                         if let Some(prev_task) =
@@ -1511,8 +1549,8 @@ pub fn run() {
                                                         {
                                                             prev_task.abort();
                                                         }
-                                                        // Stream global OS cursor deltas at ~60fps so macOS background
-                                                        // non-activating WKWebView gets instant live hover without clicking.
+                                                        // Stream global OS cursor deltas at ~60fps in logical points so
+                                                        // macOS non-activating WKWebView gets instant live hover on any monitor/DPI.
                                                         let ptr_app = app_handle_for_events.clone();
                                                         let ptr_task = tauri::async_runtime::spawn(
                                                             async move {
@@ -1541,16 +1579,18 @@ pub fn run() {
                                                                     if let Ok(cp) =
                                                                         win.cursor_position()
                                                                     {
-                                                                        let s =
-                                                                            cur_origin.scale.max(1.0);
-                                                                        let dx = (cp.x
+                                                                        let (cx_log, cy_log) =
+                                                                            hud_geometry::cursor_physical_to_logical(
+                                                                                cp.x,
+                                                                                cp.y,
+                                                                                cur_origin.primary_scale,
+                                                                            );
+                                                                        let dx = cx_log
                                                                             - cur_origin
-                                                                                .center_phys_x)
-                                                                            / s;
-                                                                        let dy = (cp.y
+                                                                                .center_log_x;
+                                                                        let dy = cy_log
                                                                             - cur_origin
-                                                                                .center_phys_y)
-                                                                            / s;
+                                                                                .center_log_y;
                                                                         let q = (
                                                                             dx.round() as i32,
                                                                             dy.round() as i32,
@@ -1575,39 +1615,6 @@ pub fn run() {
                                                             Some(ptr_task);
                                                     }
                                                 }
-                                            }
-                                        } else {
-                                            if let Some(b) = app_handle_for_events
-                                                .try_state::<ShortcutBindings>()
-                                            {
-                                                *b.radial_origin.lock() = None;
-                                                if let Some(prev_task) =
-                                                    b.radial_pointer_task.lock().take()
-                                                {
-                                                    prev_task.abort();
-                                                }
-                                            }
-                                            let _ = hud.set_size(tauri::Size::Logical(
-                                                tauri::LogicalSize::new(logical_w, logical_h),
-                                            ));
-                                            if let Ok(Some(mon)) = hud.primary_monitor() {
-                                                let m_pos = mon.position();
-                                                let m_size = mon.size();
-                                                let scale = mon.scale_factor();
-                                                let w_size = tauri::PhysicalSize::new(
-                                                    (logical_w * scale) as u32,
-                                                    (logical_h * scale) as u32,
-                                                );
-                                                let x = m_pos.x
-                                                    + ((m_size.width as i32 - w_size.width as i32)
-                                                        / 2);
-                                                let y = m_pos.y + m_size.height as i32
-                                                    - w_size.height as i32
-                                                    - (84.0 * scale) as i32;
-                                                let _ =
-                                                    hud.set_position(tauri::Position::Physical(
-                                                        tauri::PhysicalPosition::new(x, y),
-                                                    ));
                                             }
                                         }
 
@@ -1679,10 +1686,13 @@ pub fn run() {
                                 BacktextEvent::NativeNotificationRequested { .. }
                                     | BacktextEvent::McpToolInvoked(_)
                             ) {
-                                // 1. Dictation HUD: only system voice-typing events or shortcut changes
+                                // 1. Dictation HUD: only system voice-typing events, live mic levels while open, or shortcut changes
                                 let send_to_dictation = match &ev {
                                     BacktextEvent::VoiceTypingStateChanged { mode, .. } => {
                                         mode == "system"
+                                    }
+                                    BacktextEvent::VoiceTypingAudioLevel { .. } => {
+                                        hud_session_open.load(Ordering::SeqCst)
                                     }
                                     BacktextEvent::DaemonTelemetryUpdated(tel) => {
                                         let next_meta = (
@@ -1724,22 +1734,24 @@ pub fn run() {
                                     }
                                 }
 
-                                // 3. Main window: suppress high-churn live-UI events while hidden in tray
-                                if let Some(main_win) =
-                                    app_handle_for_events.get_webview_window("main")
-                                {
-                                    let main_visible = main_win.is_visible().unwrap_or(true);
-                                    let suppress_while_hidden = matches!(
-                                        ev,
-                                        BacktextEvent::DaemonTelemetryUpdated(_)
-                                            | BacktextEvent::ContextDiagnosticLogged(_)
-                                            | BacktextEvent::RecordingAudioLevel { .. }
-                                            | BacktextEvent::ContextSnapshotCaptured { .. }
-                                            | BacktextEvent::ContextEpisodeUpdated(_)
-                                            | BacktextEvent::CalendarSynced { .. }
-                                    );
-                                    if main_visible || !suppress_while_hidden {
-                                        let _ = main_win.emit("backtext://event", &ev);
+                                // 3. Main window: never forward dictation mic levels; suppress high-churn live-UI events while hidden in tray
+                                if !matches!(ev, BacktextEvent::VoiceTypingAudioLevel { .. }) {
+                                    if let Some(main_win) =
+                                        app_handle_for_events.get_webview_window("main")
+                                    {
+                                        let main_visible = main_win.is_visible().unwrap_or(true);
+                                        let suppress_while_hidden = matches!(
+                                            ev,
+                                            BacktextEvent::DaemonTelemetryUpdated(_)
+                                                | BacktextEvent::ContextDiagnosticLogged(_)
+                                                | BacktextEvent::RecordingAudioLevel { .. }
+                                                | BacktextEvent::ContextSnapshotCaptured { .. }
+                                                | BacktextEvent::ContextEpisodeUpdated(_)
+                                                | BacktextEvent::CalendarSynced { .. }
+                                        );
+                                        if main_visible || !suppress_while_hidden {
+                                            let _ = main_win.emit("backtext://event", &ev);
+                                        }
                                     }
                                 }
                             }
@@ -1802,6 +1814,7 @@ pub fn run() {
             hide_hover_overlay,
             set_autostart_enabled,
             set_dock_icon_hidden,
+            set_window_zoom,
             set_global_shortcut,
             set_voice_typing_shortcut,
             set_voice_typing_context_shortcut,

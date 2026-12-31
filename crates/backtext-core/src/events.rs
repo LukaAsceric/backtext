@@ -32,6 +32,10 @@ pub enum BacktextEvent {
         meeting_id: String,
         action_item: ActionItem,
     },
+    MeetingActionItemDeleted {
+        meeting_id: String,
+        action_id: String,
+    },
     ContextEpisodeUpdated(ContextEpisode),
     ContextTaskUpdated(Box<ContextTask>),
     ContextSnapshotCaptured {
@@ -91,6 +95,9 @@ pub enum BacktextEvent {
         replaced_from: Option<String>,
         #[serde(default)]
         added_misspelling_only: Option<String>,
+    },
+    VoiceTypingAudioLevel {
+        level: f32,
     },
     MeetingNotesUpdated {
         meeting_id: String,

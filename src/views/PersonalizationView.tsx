@@ -232,15 +232,29 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
                 </label>
               </div>
 
-              <label style={{ fontSize: 12.5, fontWeight: 600 }}>
-                {lang === 'de' ? 'Rolle & Fokus' : 'Role & Focus'}
-                <input
-                  className="input-field"
-                  style={{ marginTop: 4 }}
-                  value={form.role}
-                  onChange={(e) => setForm({ ...form, role: e.target.value })}
-                />
-              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <label style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  {lang === 'de' ? 'E-Mail (optional)' : 'Email (optional)'}
+                  <input
+                    id="profile-email-input"
+                    type="email"
+                    className="input-field"
+                    style={{ marginTop: 4 }}
+                    value={form.email ?? ''}
+                    placeholder={lang === 'de' ? 'name@firma.de' : 'name@company.com'}
+                    onChange={(e) => setForm({ ...form, email: e.target.value })}
+                  />
+                </label>
+                <label style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  {lang === 'de' ? 'Rolle & Fokus' : 'Role & Focus'}
+                  <input
+                    className="input-field"
+                    style={{ marginTop: 4 }}
+                    value={form.role}
+                    onChange={(e) => setForm({ ...form, role: e.target.value })}
+                  />
+                </label>
+              </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <label style={{ fontSize: 12.5, fontWeight: 600 }}>
