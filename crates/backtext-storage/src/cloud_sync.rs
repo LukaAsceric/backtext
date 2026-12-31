@@ -1353,6 +1353,7 @@ mod tests {
                 completion_source: None,
                 completion_evidence: None,
                 completion_app: None,
+                has_screenshot: false,
             };
             self.upsert_context_task(&task, &[])
         }

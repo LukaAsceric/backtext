@@ -21,7 +21,7 @@ impl AppController {
             "get_bootstrap" => Ok(serde_json::to_value(self.bootstrap().await?)?),
             "get_daemon_telemetry" => Ok(serde_json::to_value(self.get_telemetry())?),
             "check_permissions" => Ok(serde_json::to_value(
-                self.sensors.check_permissions().await,
+                self.sensors.check_permissions_fresh().await,
             )?),
             "request_permission" => {
                 let kind = args
@@ -162,10 +162,22 @@ impl AppController {
                     .get("instruction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Strukturiere die Notizen prägnanter.");
-                let _ = self
-                    .ai
-                    .rewrite_meeting_notes(&self.storage, Some(&self.events), id, instruction)
-                    .await?;
+                let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("meeting:{id}"));
+                let rewrite_fut = self.ai.rewrite_meeting_notes(
+                    &self.storage,
+                    Some(&self.events),
+                    id,
+                    instruction,
+                );
+                tokio::select! {
+                    biased;
+                    _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                        anyhow::bail!("{}", super::AI_RUN_CANCELLED_ERR);
+                    }
+                    res = rewrite_fut => {
+                        let _ = res?;
+                    }
+                }
                 Ok(serde_json::to_value(self.storage.get_meeting_detail(id)?)?)
             }
             "save_meeting_template" => {
@@ -373,6 +385,11 @@ impl AppController {
                 let aid = args.get("actionId").and_then(|v| v.as_str()).unwrap_or("");
                 Ok(serde_json::to_value(self.toggle_action_item(mid, aid)?)?)
             }
+            "delete_action_item" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let aid = args.get("actionId").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(serde_json::to_value(self.delete_action_item(mid, aid)?)?)
+            }
             "assign_speaker" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let label = args
@@ -523,6 +540,12 @@ impl AppController {
                     "detail": detail
                 }))
             }
+            "delete_screenshare_frame" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let frame_id = args.get("frameId").and_then(|v| v.as_str()).unwrap_or("");
+                let detail = self.delete_screenshare_frame(mid, frame_id)?;
+                Ok(serde_json::to_value(detail)?)
+            }
             "add_meeting_participant" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let name = args
@@ -654,18 +677,34 @@ impl AppController {
                 let scope: Option<ChatScope> = args
                     .get("scope")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
-                let reply = self
-                    .ai
-                    .run_chat_or_recipe_with_thread_streaming(
-                        &self.storage,
-                        Some(&self.events),
-                        mid,
-                        input,
-                        slug,
-                        scope,
-                        thread_id,
-                    )
-                    .await?;
+                let effective_thread_id = thread_id
+                    .map(|s| s.to_string())
+                    .or_else(|| mid.map(|m| format!("meeting:{m}")))
+                    .unwrap_or_else(|| "global:workspace".to_string());
+                let (_ai_guard, mut cancel_rx) =
+                    self.register_ai_run(&format!("chat:{effective_thread_id}"));
+                let chat_fut = self.ai.run_chat_or_recipe_with_thread_streaming(
+                    &self.storage,
+                    Some(&self.events),
+                    mid,
+                    input,
+                    slug,
+                    scope,
+                    thread_id,
+                );
+                let reply = tokio::select! {
+                    biased;
+                    _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                        self.events.publish(BacktextEvent::ChatStreamDelta {
+                            thread_id: effective_thread_id,
+                            message_id: String::new(),
+                            delta: String::new(),
+                            done: true,
+                        });
+                        anyhow::bail!("{}", super::AI_RUN_CANCELLED_ERR);
+                    }
+                    res = chat_fut => res?,
+                };
                 Ok(serde_json::to_value(reply)?)
             }
             "toggle_voice_typing" => {
@@ -796,6 +835,7 @@ impl AppController {
                 let mins = args.get("minutes").and_then(|v| v.as_i64()).unwrap_or(15);
                 let deleted = self.storage.purge_recent_context(mins)?;
                 self.clear_context_diagnostics();
+                self.clear_recent_context_screenshots();
                 Ok(serde_json::json!({ "deleted": deleted }))
             }
             "list_context_diagnostics" => {
@@ -959,6 +999,17 @@ impl AppController {
                 self.events
                     .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
                 Ok(serde_json::json!({ "mode": mode }))
+            }
+            "set_hide_dock_icon" => {
+                let hidden = args
+                    .get("hidden")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.storage.set_hide_dock_icon(hidden)?;
+                let tel = self.update_telemetry(|t| t.hide_dock_icon = hidden);
+                self.events
+                    .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+                Ok(serde_json::json!({ "hidden": hidden }))
             }
             "list_ollama_models" => {
                 let settings = self.storage.get_ai_settings()?;
@@ -1804,6 +1855,33 @@ impl AppController {
                 }
                 self.storage.save_ai_settings(&settings)?;
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
+            }
+            "get_context_task_screenshot" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
+                let image_data_url = self.storage.get_context_task_screenshot(id)?;
+                Ok(serde_json::json!({ "image_data_url": image_data_url }))
+            }
+            "cancel_ai_run" => {
+                let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("all");
+                let target_id = args.get("targetId").and_then(|v| v.as_str());
+                let cancelled = self.cancel_ai_run(scope, target_id);
+                Ok(serde_json::json!({ "cancelled": cancelled }))
+            }
+            "get_company_favicons" => {
+                let domains: Vec<String> = args
+                    .get("domains")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let icons = self.get_company_favicons(domains).await;
+                Ok(serde_json::json!({ "icons": icons }))
             }
             _ => anyhow::bail!("Unknown RPC command: {cmd}"),
         }

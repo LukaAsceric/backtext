@@ -152,6 +152,10 @@ export interface RpcContract {
     args: { meetingId: string; actionId: string };
     result: MeetingDetail;
   };
+  delete_action_item: {
+    args: { meetingId: string; actionId: string };
+    result: MeetingDetail;
+  };
   assign_speaker: {
     args: {
       meetingId: string;
@@ -184,6 +188,10 @@ export interface RpcContract {
   capture_meeting_screenshare: {
     args: { meetingId: string; preferredApp?: string };
     result: { captured: boolean; detail: MeetingDetail | null };
+  };
+  delete_screenshare_frame: {
+    args: { meetingId: string; frameId: string };
+    result: MeetingDetail | null;
   };
   add_meeting_participant: {
     args: {
@@ -293,6 +301,10 @@ export interface RpcContract {
   set_voice_typing_trigger_mode: {
     args: { mode: 'toggle' | 'hold' | string };
     result: { mode: string };
+  };
+  set_hide_dock_icon: {
+    args: { hidden: boolean };
+    result: { hidden: boolean };
   };
   list_ollama_models: { args: EmptyRpcArgs; result: string[] };
   list_whisper_models: { args: EmptyRpcArgs; result: WhisperModelInfo[] };
@@ -462,6 +474,18 @@ export interface RpcContract {
   purge_expired_context_tasks: {
     args: EmptyRpcArgs;
     result: { purged: number; tasks: ContextTask[] };
+  };
+  get_context_task_screenshot: {
+    args: { id: string };
+    result: { image_data_url: string | null };
+  };
+  cancel_ai_run: {
+    args: { scope?: 'chat' | 'meeting' | 'all' | string; targetId?: string | null };
+    result: { cancelled: boolean };
+  };
+  get_company_favicons: {
+    args: { domains: string[] };
+    result: { icons: Record<string, string | null> };
   };
 }
 

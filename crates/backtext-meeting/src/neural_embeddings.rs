@@ -16,7 +16,11 @@ use backtext_core::{
 };
 use speakrs::inference::EmbeddingModel;
 use speakrs::models::{required_model_files, MODEL_REVISION};
-use speakrs::{ExecutionMode, ModelBundle, ModelManager, PipelineBuilder, RuntimeConfig};
+use speakrs::pipeline::ReconstructMethod;
+use speakrs::{
+    AhcConfig, ClusteringBackend, ClusteringConfig, ExecutionMode, ModelBundle, ModelManager,
+    PipelineBuilder, PipelineConfig, ResponsibilityInitialization, RuntimeConfig, VbxConfig,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -481,6 +485,29 @@ pub fn extract_best_voiceprint_from_wav(
     Ok((vp, model))
 }
 
+/// Builds a conservative `speakrs` diarization config (higher AHC merge cutoff, stronger VBx
+/// speaker KL regularization `fb=1.15`, and smoother frame reconstruction `epsilon=0.16`) so
+/// single-speaker timbre/room variations resist over-splitting while genuine speakers stay distinct.
+fn build_conservative_pipeline_config() -> PipelineConfig {
+    let ahc = AhcConfig::new(0.68).unwrap_or_default();
+    let vbx = VbxConfig::new(
+        0.07,
+        1.15,
+        20,
+        1e-4,
+        ResponsibilityInitialization::Smoothed(7.0),
+    )
+    .unwrap_or_default();
+    let clustering = ClusteringConfig::default()
+        .with_ahc(ahc)
+        .with_backend(ClusteringBackend::GaussianVbx(vbx));
+    PipelineConfig {
+        clustering,
+        reconstruct_method: ReconstructMethod::Smoothed { epsilon: 0.16 },
+        ..PipelineConfig::default()
+    }
+}
+
 /// Runs full-recording multi-speaker diarization directly in-process via `speakrs` v0.8.1
 /// (pyannote segmentation + WeSpeaker ResNet34 + PLDA + VBx), returning BOTH chronological
 /// speaker turns AND each cluster's genuine 256-dim L2-normalized WeSpeaker neural centroid!
@@ -501,19 +528,22 @@ pub fn run_inprocess_neural_diarization(
 
     let samples_16k = resample_to_16k(samples, sample_rate);
     let runtime = build_runtime_config();
+    let conservative_pipeline = build_conservative_pipeline_config();
 
     #[allow(unused_mut)]
     let mut active_mode = mode;
-    let mut pipeline = match PipelineBuilder::from_dir(&dir, mode)
-        .and_then(|b| b.runtime(runtime.clone()).build())
-    {
+    let mut pipeline = match PipelineBuilder::from_dir(&dir, mode).and_then(|b| {
+        b.runtime(runtime.clone())
+            .pipeline(conservative_pipeline.clone())
+            .build()
+    }) {
         Ok(p) => p,
         Err(err) => {
             #[cfg(target_os = "macos")]
             if mode != ExecutionMode::Cpu && are_models_cached_for_mode(ExecutionMode::Cpu) {
                 active_mode = ExecutionMode::Cpu;
                 PipelineBuilder::from_dir(&dir, ExecutionMode::Cpu)
-                    .and_then(|b| b.runtime(runtime).build())
+                    .and_then(|b| b.runtime(runtime).pipeline(conservative_pipeline).build())
                     .map_err(|e| anyhow::anyhow!("speakrs CPU fallback build failed: {e}"))?
             } else {
                 bail!("speakrs pipeline build failed ({mode}): {err}");

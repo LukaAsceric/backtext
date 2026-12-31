@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
 import type { DictationPolishTemplate, VoiceTypingStatePayload } from '../types';
-import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
+import {
+  callRpc,
+  isTauriRuntime,
+  subscribeBacktextEvents,
+  subscribeHudHidden,
+} from '../lib/ipc';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
   RadialDictationHud,
@@ -82,14 +87,18 @@ function readHudDetailFromStorage(): HudDetailMode {
  * - `detailed`: full floating caption card with live transcript preview, polish selector, and actions.
  */
 export const DictationHud: React.FC = () => {
-  const [state, setState] = useState<VoiceTypingStatePayload>({
-    active: true,
+  // In Tauri, the `dictation` window is pre-created hidden (`visible: false`). Stay completely
+  // unmounted with zero timers, animations, or GPU layers until a real dictation session begins.
+  // Outside Tauri (browser preview & unit tests), start visible so standalone rendering works.
+  const [hudVisible, setHudVisible] = useState<boolean>(() => !isTauriRuntime());
+  const [state, setState] = useState<VoiceTypingStatePayload>(() => ({
+    active: !isTauriRuntime(),
     mode: 'system',
     status: 'Diktat · Aktive App',
     text: null,
     target_app: null,
     with_screen_context: false,
-  });
+  }));
   const [liveText, setLiveText] = useState<string>('');
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [shortcutLabel, setShortcutLabel] = useState<string>('⌥⇧ D');
@@ -103,6 +112,7 @@ export const DictationHud: React.FC = () => {
   ]);
   const [radialSelectedId, setRadialSelectedId] = useState<string | null>(null);
   const [radialSessionKey, setRadialSessionKey] = useState<number>(0);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const lastActivePolishModeRef = useRef<'router' | 'local_ollama'>('router');
   const captionRef = useRef<HTMLDivElement | null>(null);
@@ -159,7 +169,10 @@ export const DictationHud: React.FC = () => {
   useEffect(() => {
     document.documentElement.classList.add('hud-window');
     document.body.classList.add('hud-window');
-    refreshMetadata();
+    syncThemeFromStorage();
+    if (!isTauriRuntime()) {
+      refreshMetadata();
+    }
 
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === 'backtext-theme') {
@@ -171,10 +184,23 @@ export const DictationHud: React.FC = () => {
     };
     window.addEventListener('storage', onStorage);
 
+    const unsubHidden = subscribeHudHidden(() => {
+      setHudVisible(false);
+      setBusyAction(false);
+      setAudioLevel(0);
+      setState((prev) => (prev.active ? { ...prev, active: false } : prev));
+    });
+
     const unsub = subscribeBacktextEvents((ev) => {
-      if (ev.event === 'voice_typing_state_changed') {
+      if (ev.event === 'voice_typing_audio_level') {
+        const payload = ev.payload as { level?: number };
+        if (typeof payload?.level === 'number' && Number.isFinite(payload.level)) {
+          setAudioLevel(Math.max(0, Math.min(1, payload.level)));
+        }
+      } else if (ev.event === 'voice_typing_state_changed') {
         const payload = ev.payload as VoiceTypingStatePayload;
         if (payload.mode === 'system') {
+          setHudVisible(true);
           setState(payload);
           setBusyAction(false);
 
@@ -182,12 +208,14 @@ export const DictationHud: React.FC = () => {
             // Fresh dictation session started — reset timer, preview & radial selection to Center (raw)
             setLiveText('');
             setElapsedSec(0);
+            setAudioLevel(0);
             setRadialSelectedId(null);
             setRadialSessionKey((k) => k + 1);
             refreshMetadata();
           } else if (payload.active && typeof payload.text === 'string') {
             setLiveText(payload.text);
           } else if (!payload.active) {
+            setAudioLevel(0);
             if (payload.status === 'Abgebrochen') {
               setLiveText('');
             } else if (typeof payload.text === 'string' && payload.text.trim().length > 0) {
@@ -215,6 +243,7 @@ export const DictationHud: React.FC = () => {
     });
 
     return () => {
+      unsubHidden();
       unsub();
       window.removeEventListener('storage', onStorage);
       document.documentElement.classList.remove('hud-window');
@@ -222,14 +251,14 @@ export const DictationHud: React.FC = () => {
     };
   }, []);
 
-  // Tick live recording timer while actively dictating
+  // Tick live recording timer only while the HUD is visibly recording
   useEffect(() => {
-    if (!state.active) return;
+    if (!hudVisible || !state.active) return;
     const id = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [state.active]);
+  }, [hudVisible, state.active]);
 
   // Keep live caption box smoothly scrolled to the newest dictated words
   useEffect(() => {
@@ -296,10 +325,10 @@ export const DictationHud: React.FC = () => {
     }
   }, [busyAction, state.active]);
 
-  // Keyboard shortcuts when the HUD window is focused (e.g. direct click or preview)
+  // Keyboard shortcuts when the HUD window is visibly active
   useEffect(() => {
+    if (!hudVisible || !state.active) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!state.active) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         void handleCancel();
@@ -310,7 +339,11 @@ export const DictationHud: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.active, handleCancel, handleInsert]);
+  }, [hudVisible, state.active, handleCancel, handleInsert]);
+
+  if (!hudVisible) {
+    return null;
+  }
 
   const isProcessing = !state.active && state.status.includes('Transkribiert');
   const isCancelled = !state.active && state.status === 'Abgebrochen';
@@ -342,6 +375,7 @@ export const DictationHud: React.FC = () => {
           templates={templates}
           selectedTemplateId={radialSelectedId}
           triggerMode={triggerMode}
+          audioLevel={audioLevel}
           busyAction={busyAction}
           sessionKey={radialSessionKey}
           onSelectTemplate={handleSelectRadialTemplate}
@@ -367,6 +401,9 @@ export const DictationHud: React.FC = () => {
             ? 'Eingefügt'
             : 'Fertig';
 
+  const minimalBarWeights = [0.55, 1.0, 0.78, 0.48];
+  const minimalLiveAudio = audioLevel > 0.015;
+
   if (hudDetail === 'minimal') {
     return (
       <div className="dictation-hud-root is-minimal" id="global-dictation-hud">
@@ -382,11 +419,21 @@ export const DictationHud: React.FC = () => {
               {withScreenContext && (
                 <ScanEye size={13} className="dictation-radial-context-icon" aria-label="Screen-Kontext aktiv" />
               )}
-              <span className="dictation-hud-wave" aria-hidden="true">
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
-                <span className="dictation-hud-wave-bar" />
+              <span
+                className={`dictation-hud-wave ${minimalLiveAudio ? 'is-live-audio' : ''}`}
+                aria-hidden="true"
+              >
+                {minimalBarWeights.map((weight, idx) => {
+                  const boosted = Math.pow(Math.min(1, audioLevel * 1.45), 0.72);
+                  const px = Math.round(4 + boosted * weight * 12);
+                  return (
+                    <span
+                      key={idx}
+                      className="dictation-hud-wave-bar"
+                      style={minimalLiveAudio ? { height: `${px}px` } : undefined}
+                    />
+                  );
+                })}
               </span>
             </>
           ) : isProcessing ? (

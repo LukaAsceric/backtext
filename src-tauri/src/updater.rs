@@ -65,19 +65,37 @@ fn has_local_signing_cert() -> bool {
     stdout.contains(PERSISTENT_SIGNING_IDENTITY)
 }
 
+/// Cached result for `is_persistent_signing_ready()` (`0` = uncached, `1` = false, `2` = true).
+/// Avoids re-running `/usr/bin/codesign --verify --deep --strict` (which hashes the entire `.app`
+/// bundle on disk) on every telemetry/bootstrap poll.
+#[cfg(target_os = "macos")]
+static PERSISTENT_SIGNING_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_os = "macos")]
+pub fn invalidate_persistent_signing_cache() {
+    PERSISTENT_SIGNING_CACHE.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Checks whether the app is either officially signed with an Apple
 /// `Developer ID Application` certificate OR has the local `backtext Local Signer`
 /// certificate installed so macOS TCC permissions survive in-app updates.
 pub fn is_persistent_signing_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if running_app_bundle_path()
+        match PERSISTENT_SIGNING_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let ready = running_app_bundle_path()
             .map(|p| is_app_developer_id_signed(&p))
             .unwrap_or(false)
-        {
-            return true;
-        }
-        has_local_signing_cert()
+            || has_local_signing_cert();
+        PERSISTENT_SIGNING_CACHE.store(
+            if ready { 2 } else { 1 },
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        ready
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -135,10 +153,12 @@ async fn codesign_app_bundle(app_path: &std::path::Path, identity: &str) -> Resu
 pub async fn ensure_persistent_signing_cert_and_sign_current() -> Result<Value> {
     #[cfg(target_os = "macos")]
     {
+        invalidate_persistent_signing_cache();
         if running_app_bundle_path()
             .map(|p| is_app_developer_id_signed(&p))
             .unwrap_or(false)
         {
+            PERSISTENT_SIGNING_CACHE.store(2, std::sync::atomic::Ordering::SeqCst);
             return Ok(serde_json::json!({
                 "ok": true,
                 "ready": true,
@@ -267,6 +287,7 @@ extendedKeyUsage = critical, codeSigning\n"
             resigned_app = true;
         }
 
+        invalidate_persistent_signing_cache();
         Ok(serde_json::json!({
             "ok": true,
             "ready": is_persistent_signing_ready(),

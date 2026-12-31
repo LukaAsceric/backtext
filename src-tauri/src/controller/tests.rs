@@ -2327,3 +2327,277 @@ async fn action_item_and_context_auto_completion_track_provenance_and_respect_op
     assert_eq!(m_item.completion_source.as_deref(), Some("manual"));
     assert!(m_item.completion_evidence.is_none());
 }
+
+#[tokio::test]
+async fn ambient_vision_ocr_skips_when_user_idle_and_backs_off_static_screens_to_48s() {
+    use crate::daemon_loop::{process_ambient_window_tick, AmbientTickState};
+    use backtext_platform::{
+        ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent,
+        DictationCaptureSession, DualAudioCaptureChunk, DualAudioStreamSession, PermissionStatus,
+        PlatformSensors, SafeClipboardObservation, WindowScreenshotOcr,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StaticScreenMockSensors {
+        inner: Arc<dyn PlatformSensors>,
+        ocr_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformSensors for StaticScreenMockSensors {
+        async fn check_permissions(&self) -> PermissionStatus {
+            self.inner.check_permissions().await
+        }
+        async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+            self.inner.request_permission(kind).await
+        }
+        async fn open_permission_settings(&self, kind: &str) -> Result<()> {
+            self.inner.open_permission_settings(kind).await
+        }
+        async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+            Ok(ActiveWindowObservation {
+                window_id: 2001,
+                app_bundle_id: "com.google.Chrome".into(),
+                app_name: "Google Chrome".into(),
+                window_title: "Static Dashboard — Analytics".into(),
+                browser_url: Some("https://analytics.example.com/overview".into()),
+                visible_text: "Short AX".into(),
+                dhash_u64: 0,
+                extraction_method: ExtractionMethod::Accessibility,
+                is_private_browsing: false,
+                is_secure_field_focused: false,
+                detected_screen_share_presenter: None,
+                detected_active_speaker_tile: None,
+            })
+        }
+        async fn capture_window_screenshot_ocr(
+            &self,
+            _include_image: bool,
+        ) -> Result<WindowScreenshotOcr> {
+            self.ocr_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(WindowScreenshotOcr {
+                ok: true,
+                app_name: Some("Google Chrome".into()),
+                window_title: Some("Static Dashboard — Analytics".into()),
+                ocr_text: "Quarterly revenue metrics dashboard showing stable conversion rates and retention trends across all regions.".into(),
+                dhash_hex: "1234567890abcdef".into(),
+                dhash_u64: 0x1234567890abcdef,
+                image_data_url: None,
+                share_mode: None,
+                presenter_hint: None,
+            })
+        }
+        async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+            self.inner.observe_audio_environment().await
+        }
+        async fn record_dual_audio_chunk(
+            &self,
+            out_dir: &str,
+            duration_secs: u64,
+        ) -> Result<DualAudioCaptureChunk> {
+            self.inner
+                .record_dual_audio_chunk(out_dir, duration_secs)
+                .await
+        }
+        async fn start_dual_audio_stream(
+            &self,
+            out_dir: &str,
+            chunk_secs: u64,
+        ) -> Result<DualAudioStreamSession> {
+            self.inner
+                .start_dual_audio_stream(out_dir, chunk_secs)
+                .await
+        }
+        async fn start_dictation_capture(
+            &self,
+            out_wav_path: &str,
+        ) -> Result<DictationCaptureSession> {
+            self.inner.start_dictation_capture(out_wav_path).await
+        }
+        async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+            self.inner.restore_app_focus(pid).await
+        }
+        async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
+            self.inner.paste_text_at_cursor(text).await
+        }
+        async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> Result<bool> {
+            self.inner.record_mic_wav(out_path, duration_secs).await
+        }
+        async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {
+            self.inner.upcoming_calendar_events().await
+        }
+        async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+            Ok(None)
+        }
+        async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> Result<String> {
+            self.inner.run_vision_ocr_on_image_path(image_path).await
+        }
+        async fn send_native_notification(&self, title: &str, body: &str) -> Result<()> {
+            self.inner.send_native_notification(title, body).await
+        }
+    }
+
+    let tmp_dir = TempDirGuard::new("backtext_ocr_backoff_test");
+    let mut ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let ocr_calls = Arc::new(AtomicUsize::new(0));
+    ctrl.sensors = Arc::new(StaticScreenMockSensors {
+        inner: ctrl.sensors.clone(),
+        ocr_calls: ocr_calls.clone(),
+    });
+
+    let active_perms = PermissionStatus {
+        platform: "macos".into(),
+        accessibility_granted: true,
+        screen_capture_granted: true,
+        microphone_granted: true,
+        calendar_granted: true,
+        idle_seconds: 0,
+        screen_locked: false,
+    };
+    let idle_perms = PermissionStatus {
+        idle_seconds: 20,
+        ..active_perms.clone()
+    };
+
+    let mut state = AmbientTickState::default();
+
+    // Tick 1 (4s): initial OCR runs and accepts snapshot
+    process_ambient_window_tick(&ctrl, &mut state, &active_perms, false).await;
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+
+    // Advance to 20s dwell (ticks 2..=5: 8s, 12s, 16s, 20s)
+    for _ in 0..4 {
+        process_ambient_window_tick(&ctrl, &mut state, &active_perms, false).await;
+    }
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+
+    // Tick 6 (24s) while user is idle (>= 12s) -> periodic Vision OCR is skipped!
+    process_ambient_window_tick(&ctrl, &mut state, &idle_perms, false).await;
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ctrl.list_context_diagnostics()[0].ocr_reason.as_deref(),
+        Some("skipped_user_idle")
+    );
+
+    // Advance to 48s while active -> periodic OCR runs once and sees identical frame (MergedDuplicate)
+    for _ in 0..5 {
+        process_ambient_window_tick(&ctrl, &mut state, &active_perms, false).await;
+    }
+    process_ambient_window_tick(&ctrl, &mut state, &active_perms, false).await;
+    assert_eq!(state.focus_dwell_ms, 48_000);
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.consecutive_ocr_duplicates, 1);
+
+    // Advance to 72s (normally a 24s OCR tick) -> backed off to 48s interval because screen was static!
+    for _ in 0..6 {
+        process_ambient_window_tick(&ctrl, &mut state, &active_perms, false).await;
+    }
+    assert_eq!(state.focus_dwell_ms, 72_000);
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        ctrl.list_context_diagnostics()[0].ocr_reason.as_deref(),
+        Some("waiting_backed_off_48s_interval")
+    );
+
+    // Advance to 96s (multiple of 48s) -> backed-off OCR refresh runs again
+    for _ in 0..6 {
+        process_ambient_window_tick(&ctrl, &mut state, &active_perms, false).await;
+    }
+    assert_eq!(state.focus_dwell_ms, 96_000);
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn delete_action_item_and_cancel_ai_run_rpc_work_end_to_end() {
+    let tmp = TempDirGuard::new("bt_test_v1915_ctrl");
+    let ctrl = AppController::open_at(tmp.0.join("test.db")).unwrap();
+
+    let mid = "mtg_del_action_1";
+    let mtg = Meeting {
+        id: mid.into(),
+        title: "Action Delete Test".into(),
+        calendar_event_id: None,
+        detected_app: "Zoom".into(),
+        project_tag: None,
+        started_at: Utc::now(),
+        ended_at: Some(Utc::now()),
+        status: MeetingStatus::Completed,
+        template_id: "general".into(),
+        prep_brief: None,
+        calendar_description: None,
+        raw_user_notes: String::new(),
+        executive_summary: String::new(),
+        enhanced_markdown: String::new(),
+        action_items: vec![
+            ActionItem {
+                id: "act_keep".into(),
+                owner: "Ich".into(),
+                task: "Keep me".into(),
+                due_hint: None,
+                completed: false,
+                completed_at: None,
+                completion_source: None,
+                completion_evidence: None,
+                completion_app: None,
+            },
+            ActionItem {
+                id: "act_drop".into(),
+                owner: "Elena".into(),
+                task: "Delete me".into(),
+                due_hint: None,
+                completed: false,
+                completed_at: None,
+                completion_source: None,
+                completion_evidence: None,
+                completion_app: None,
+            },
+        ],
+        participants: vec![],
+        transcript_count: 0,
+        screenshare_count: 0,
+        folder_ids: vec![],
+        series_key: None,
+        duration_ms: None,
+    };
+    ctrl.storage.save_meeting(&mtg).unwrap();
+
+    // Delete single meeting action item via RPC
+    let resp = ctrl
+        .dispatch_rpc(
+            "delete_action_item",
+            serde_json::json!({ "meetingId": mid, "actionId": "act_drop" }),
+        )
+        .await
+        .unwrap();
+    let detail: MeetingDetail = serde_json::from_value(resp).unwrap();
+    assert_eq!(detail.meeting.action_items.len(), 1);
+    assert_eq!(detail.meeting.action_items[0].id, "act_keep");
+
+    // Register two independent AI runs (chat vs meeting) and cancel only the chat run via RPC
+    let (_chat_guard, chat_rx) = ctrl.register_ai_run("chat:thread_a");
+    let (_mtg_guard, mtg_rx) = ctrl.register_ai_run("meeting:mtg_1");
+
+    let cancel_chat = ctrl
+        .dispatch_rpc(
+            "cancel_ai_run",
+            serde_json::json!({ "scope": "chat", "targetId": "thread_a" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_chat["cancelled"], serde_json::json!(true));
+    assert!(*chat_rx.borrow());
+    assert!(
+        !*mtg_rx.borrow(),
+        "Cancelling chat run must not cancel active meeting AI run"
+    );
+
+    let cancel_mtg = ctrl
+        .dispatch_rpc(
+            "cancel_ai_run",
+            serde_json::json!({ "scope": "meeting", "targetId": "mtg_1" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_mtg["cancelled"], serde_json::json!(true));
+    assert!(*mtg_rx.borrow());
+}

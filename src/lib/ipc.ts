@@ -108,6 +108,50 @@ export function subscribeHoverShown(handler: () => void): () => void {
   };
 }
 
+export function subscribeHudHidden(handler: () => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  listen('backtext://hud-hidden', () => {
+    if (!disposed) handler();
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlistenFn?.();
+    unlistenFn = null;
+  };
+}
+
+export function subscribeMainWindowShown(handler: () => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  listen('backtext://window-shown', () => {
+    if (!disposed) handler();
+  })
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlistenFn?.();
+    unlistenFn = null;
+  };
+}
+
 export function subscribeOpenMeeting(handler: (meetingId: string) => void): () => void {
   if (!isTauriRuntime()) return () => {};
   let disposed = false;
@@ -161,6 +205,25 @@ export async function setNativeAutostart(enabled: boolean): Promise<boolean> {
     return await invoke<boolean>('set_autostart_enabled', { enabled });
   }
   return enabled;
+}
+
+export async function setNativeHideDockIcon(hidden: boolean): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return await invoke<boolean>('set_dock_icon_hidden', { hidden });
+  }
+  const res = await callRpc('set_hide_dock_icon', { hidden });
+  return res.hidden;
+}
+
+export async function setNativeWindowZoom(scale: number): Promise<number> {
+  const clamped = Math.max(0.75, Math.min(1.5, Math.round(scale * 100) / 100));
+  if (isTauriRuntime()) {
+    return await invoke<number>('set_window_zoom', { scale: clamped });
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.zoom = String(clamped);
+  }
+  return clamped;
 }
 
 export async function setNativeGlobalShortcut(shortcut: string): Promise<string> {

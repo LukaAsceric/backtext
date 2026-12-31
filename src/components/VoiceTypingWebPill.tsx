@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, Mic, ScanEye, Sparkles, Square, X } from 'lucide-react';
 import type { AiProviderSettings, Language, VoiceTypingStatePayload } from '../types';
-import { callRpc } from '../lib/ipc';
+import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
   RadialDictationHud,
@@ -27,12 +27,27 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
 }) => {
   const [radialSelectedId, setRadialSelectedId] = useState<string | null>(null);
   const [radialSessionKey, setRadialSessionKey] = useState<number>(0);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
   useEffect(() => {
     if (voiceTypingState.active && !voiceTypingState.text) {
       setRadialSelectedId(null);
       setRadialSessionKey((k) => k + 1);
     }
+    if (!voiceTypingState.active) {
+      setAudioLevel(0);
+    }
   }, [voiceTypingState.active, voiceTypingState.text]);
+  useEffect(() => {
+    if (!voiceTypingState.active) return undefined;
+    return subscribeBacktextEvents((ev) => {
+      if (ev.event === 'voice_typing_audio_level') {
+        const p = ev.payload as { level?: number };
+        if (typeof p?.level === 'number' && Number.isFinite(p.level)) {
+          setAudioLevel(Math.max(0, Math.min(1, p.level)));
+        }
+      }
+    });
+  }, [voiceTypingState.active]);
   const hudDetail =
     aiSettings.voice_typing_hud_detail === 'detailed'
       ? 'detailed'
@@ -52,6 +67,7 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
           templates={templates}
           selectedTemplateId={radialSelectedId}
           triggerMode={aiSettings.voice_typing_trigger_mode === 'hold' ? 'hold' : 'toggle'}
+          audioLevel={audioLevel}
           sessionKey={radialSessionKey}
           onSelectTemplate={(templateId: string | null, meta?: RadialSelectMeta) => {
             setRadialSelectedId(templateId);

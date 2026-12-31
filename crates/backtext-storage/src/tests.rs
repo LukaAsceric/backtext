@@ -1345,9 +1345,29 @@ fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
         completion_source: None,
         completion_evidence: None,
         completion_app: None,
+        has_screenshot: false,
     };
     let emb = embed_text_local_256(&t1.task);
     store.upsert_context_task(&t1, &emb).unwrap();
+    assert_eq!(store.get_context_task_screenshot(&t1.id).unwrap(), None);
+    assert!(store
+        .set_context_task_screenshot(&t1.id, "data:image/jpeg;base64,/9j/4AAQSkZJRg==")
+        .unwrap());
+    assert_eq!(
+        store
+            .get_context_task_screenshot(&t1.id)
+            .unwrap()
+            .as_deref(),
+        Some("data:image/jpeg;base64,/9j/4AAQSkZJRg==")
+    );
+    // Reject SVG/remote URLs
+    assert!(!store
+        .set_context_task_screenshot(&t1.id, "data:image/svg+xml;base64,PHN2Zz4=")
+        .unwrap());
+    let listed_with_shot = store.list_context_tasks(None, 10).unwrap();
+    assert!(listed_with_shot
+        .iter()
+        .any(|t| t.id == t1.id && t.has_screenshot));
 
     // Unnotified lookup honors min_confidence and mark_context_tasks_notified sets notified_at
     let unnotified = store.list_unnotified_context_tasks(0.88, 10).unwrap();
@@ -1464,4 +1484,262 @@ fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
     assert!(reopened.completion_source.is_none());
     assert!(reopened.completion_evidence.is_none());
     assert!(reopened.completion_app.is_none());
+}
+
+#[test]
+fn delete_screenshare_frame_removes_row_and_search_index() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let mid = "mtg_del_frame_test";
+    store
+        .save_meeting(&Meeting {
+            id: mid.into(),
+            title: "Screen Deletion Test".into(),
+            calendar_event_id: None,
+            detected_app: "Microsoft Teams (PWA)".into(),
+            project_tag: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            status: MeetingStatus::Completed,
+            template_id: "general".into(),
+            prep_brief: None,
+            calendar_description: None,
+            raw_user_notes: String::new(),
+            executive_summary: String::new(),
+            enhanced_markdown: String::new(),
+            action_items: vec![],
+            participants: vec![],
+            transcript_count: 0,
+            screenshare_count: 0,
+            folder_ids: vec![],
+            series_key: None,
+            duration_ms: None,
+        })
+        .unwrap();
+
+    let f1 = ScreenShareFrame {
+        id: "frame_del_1".into(),
+        meeting_id: mid.into(),
+        captured_at_ms: 15_000,
+        presenter_name: Some("Geteilter Bildschirm — Microsoft Teams (PWA)".into()),
+        dhash_hex: "0000000000001234".into(),
+        image_data_url: Some("data:image/jpeg;base64,AAAA".into()),
+        ocr_text: "UniqueDeleteNeedle9911 Quartalszahlen".into(),
+        slide_title: "Quartalszahlen".into(),
+    };
+    let f2 = ScreenShareFrame {
+        id: "frame_keep_2".into(),
+        meeting_id: mid.into(),
+        captured_at_ms: 45_000,
+        presenter_name: Some("Geteilter Bildschirm — Microsoft Teams (PWA)".into()),
+        dhash_hex: "0000000000005678".into(),
+        image_data_url: Some("data:image/jpeg;base64,BBBB".into()),
+        ocr_text: "UniqueKeepNeedle8822 Roadmap".into(),
+        slide_title: "Roadmap".into(),
+    };
+    store.insert_screenshare_frame(&f1).unwrap();
+    store.insert_screenshare_frame(&f2).unwrap();
+
+    assert!(
+        store
+            .search_hybrid("UniqueDeleteNeedle9911", 5, Some("screenshare"), None, None)
+            .unwrap()
+            .iter()
+            .any(|h| h.id == "screenshare:frame_del_1"),
+        "Inserted screenshare OCR must be searchable before deletion"
+    );
+
+    assert!(store.delete_screenshare_frame(mid, "frame_del_1").unwrap());
+    assert!(!store.delete_screenshare_frame(mid, "frame_del_1").unwrap());
+    assert!(
+        !store
+            .delete_screenshare_frame("other_meeting", "frame_keep_2")
+            .unwrap(),
+        "Deleting with wrong meeting_id must not remove frame"
+    );
+
+    let detail = store.get_meeting_detail(mid).unwrap().unwrap();
+    assert_eq!(detail.screenshares.len(), 1);
+    assert_eq!(detail.screenshares[0].id, "frame_keep_2");
+    assert!(
+        !store
+            .search_hybrid("UniqueDeleteNeedle9911", 5, Some("screenshare"), None, None)
+            .unwrap()
+            .iter()
+            .any(|h| h.id == "screenshare:frame_del_1"),
+        "Deleted screenshare OCR must also be purged from search index"
+    );
+    assert!(
+        store
+            .search_hybrid("UniqueKeepNeedle8822", 5, Some("screenshare"), None, None)
+            .unwrap()
+            .iter()
+            .any(|h| h.id == "screenshare:frame_keep_2"),
+        "Remaining screenshare OCR must stay searchable"
+    );
+}
+
+#[test]
+fn hide_dock_icon_persists_in_kv_settings() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    assert!(!store.get_hide_dock_icon().unwrap());
+    store.set_hide_dock_icon(true).unwrap();
+    assert!(store.get_hide_dock_icon().unwrap());
+    store.set_hide_dock_icon(false).unwrap();
+    assert!(!store.get_hide_dock_icon().unwrap());
+}
+
+#[test]
+fn voiceprint_gallery_scaling_and_runner_up_margin_prevent_false_matches() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let dim = 64usize;
+
+    // Enroll 15 distinct neural voiceprint profiles (triggers gallery-size threshold & margin scaling)
+    for i in 0..15usize {
+        let mut emb = vec![0.0f32; dim];
+        emb[i] = 1.0;
+        let person = Person {
+            id: format!("per_gal_{i}"),
+            full_name: format!("Speaker {i}"),
+            email: None,
+            company: None,
+            role_notes: String::new(),
+            voiceprint_samples: 3,
+            voiceprint_confidence: 0.9,
+            voiceprint_model: VOICEPRINT_MODEL_NEURAL.to_string(),
+            meeting_count: 1,
+            open_commitments: vec![],
+            last_seen_at: Some(Utc::now()),
+        };
+        store.upsert_person(&person).unwrap();
+        store
+            .save_person_voiceprint_with_model(&person.id, &emb, VOICEPRINT_MODEL_NEURAL, 3, 0.9)
+            .unwrap();
+    }
+
+    // 1. Borderline probe scoring ~0.69 against Speaker 0 (above single-speaker 0.68,
+    //    but below 15-profile scaled threshold ~0.709) -> must be rejected!
+    let mut borderline = vec![0.0f32; dim];
+    borderline[0] = 0.69;
+    borderline[40] = (1.0f32 - 0.69 * 0.69).sqrt();
+    assert!(
+        store
+            .match_voiceprint_for_model(&borderline, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.68)
+            .unwrap()
+            .is_none(),
+        "Large-gallery scaling must reject weak 0.69 probe when 15 profiles are enrolled"
+    );
+
+    // 2. High-similarity ambiguous probe with tiny runner-up margin must be rejected even at > 0.88 similarity
+    let mut close_a = vec![0.0f32; dim];
+    close_a[50] = 0.995;
+    close_a[51] = (1.0f32 - 0.995 * 0.995).sqrt();
+    let mut close_b = vec![0.0f32; dim];
+    close_b[50] = 0.995;
+    close_b[51] = -(1.0f32 - 0.995 * 0.995).sqrt();
+    for (id, name, emb) in [
+        ("per_close_a", "Close Alpha", close_a),
+        ("per_close_b", "Close Beta", close_b),
+    ] {
+        store
+            .upsert_person(&Person {
+                id: id.into(),
+                full_name: name.into(),
+                email: None,
+                company: None,
+                role_notes: String::new(),
+                voiceprint_samples: 3,
+                voiceprint_confidence: 0.9,
+                voiceprint_model: VOICEPRINT_MODEL_NEURAL.to_string(),
+                meeting_count: 1,
+                open_commitments: vec![],
+                last_seen_at: Some(Utc::now()),
+            })
+            .unwrap();
+        store
+            .save_person_voiceprint_with_model(id, &emb, VOICEPRINT_MODEL_NEURAL, 3, 0.9)
+            .unwrap();
+    }
+    let mut ambiguous_high = vec![0.0f32; dim];
+    ambiguous_high[50] = 0.999;
+    ambiguous_high[51] = 0.04;
+    let norm = (ambiguous_high[50].powi(2) + ambiguous_high[51].powi(2)).sqrt();
+    ambiguous_high[50] /= norm;
+    ambiguous_high[51] /= norm;
+    assert!(
+        store
+            .match_voiceprint_for_model(&ambiguous_high, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.68)
+            .unwrap()
+            .is_none(),
+        "Ambiguous high-similarity probe with tiny runner-up margin must be rejected"
+    );
+
+    // 3. Strong, unambiguous probe (~0.94 to Speaker 2) matches Speaker 2 cleanly
+    let mut clear_probe = vec![0.0f32; dim];
+    clear_probe[2] = 0.94;
+    clear_probe[41] = (1.0f32 - 0.94 * 0.94).sqrt();
+    let matched = store
+        .match_voiceprint_for_model(&clear_probe, VOICEPRINT_MODEL_NEURAL, &[], &[], 0.68)
+        .unwrap()
+        .expect("Clear high-confidence probe should match Speaker 2");
+    assert_eq!(matched.0.id, "per_gal_2");
+}
+
+#[test]
+fn context_task_screenshot_persists_raster_and_rejects_svg() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+    let task = ContextTask {
+        id: "ctx_shot_test".into(),
+        task: "Check deployment logs".into(),
+        owner: "Ich".into(),
+        requester: None,
+        due_hint: None,
+        project_tag: None,
+        status: "accepted".into(),
+        confidence: 0.92,
+        direction: "direct_request_to_me".into(),
+        extraction_mode: "hybrid_llm".into(),
+        rationale: "Direct ping".into(),
+        evidence_quote: "Please check deployment logs".into(),
+        source_kind: "chat".into(),
+        source_app: "Slack".into(),
+        source_window_title: "#ops".into(),
+        source_url: None,
+        source_snapshot_id: Some("snap_ops_1".into()),
+        source_episode_id: None,
+        fingerprint_hash: "fp_shot_test".into(),
+        notified_at: None,
+        created_at: now,
+        updated_at: now,
+        expires_at: None,
+        completed_at: None,
+        completion_source: None,
+        completion_evidence: None,
+        completion_app: None,
+        has_screenshot: false,
+    };
+    store.upsert_context_task(&task, &[]).unwrap();
+
+    // SVG data URLs must be rejected without persisting
+    assert!(!store
+        .set_context_task_screenshot(&task.id, "data:image/svg+xml;base64,PHN2Zy8+")
+        .unwrap());
+    assert!(store
+        .get_context_task_screenshot(&task.id)
+        .unwrap()
+        .is_none());
+
+    // Valid PNG data URL persists and surfaces has_screenshot=true
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+    assert!(store.set_context_task_screenshot(&task.id, png).unwrap());
+    assert_eq!(
+        store
+            .get_context_task_screenshot(&task.id)
+            .unwrap()
+            .as_deref(),
+        Some(png)
+    );
+    let listed = store.list_context_tasks(None, 20).unwrap();
+    let loaded = listed.iter().find(|t| t.id == task.id).unwrap();
+    assert!(loaded.has_screenshot);
 }

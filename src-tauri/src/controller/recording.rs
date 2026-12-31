@@ -101,7 +101,7 @@ impl AppController {
         calendar_event_id: Option<&str>,
         detected_title: Option<&str>,
     ) -> Option<Meeting> {
-        let meetings = self.storage.list_meetings().ok()?;
+        let meetings = self.storage.list_scheduled_meetings().ok()?;
         let cal_id = calendar_event_id.map(str::trim).filter(|s| !s.is_empty());
         let title_low = detected_title.unwrap_or("").trim().to_lowercase();
 
@@ -477,9 +477,18 @@ impl AppController {
         const MAX_AUTO_SCREENSHARES_PER_MEETING: usize = 120;
         const MAX_MANUAL_SCREENSHARES_PER_MEETING: usize = 200;
 
+        let last_dhash = if force {
+            None
+        } else {
+            self.live_sessions
+                .lock()
+                .get(meeting_id)
+                .and_then(|rt| rt.screenshare_dedup.last_saved_dhash())
+        };
+
         let shot = self
             .sensors
-            .capture_meeting_screenshot_ocr(true, preferred_app, force)
+            .capture_meeting_screenshot_ocr_with_dhash(true, preferred_app, force, last_dhash)
             .await?;
         if !shot.ok || (shot.image_data_url.is_none() && shot.ocr_text.trim().len() < 6) {
             tracing::debug!(
@@ -595,42 +604,14 @@ impl AppController {
                 })
             });
 
-        let first_ocr_line = shot
-            .ocr_text
-            .lines()
-            .map(|l| l.trim())
-            .find(|l| l.chars().count() >= 4 && Some(*l) != presenter_banner);
+        let slide_title = pick_screenshare_slide_title(
+            &shot.ocr_text,
+            presenter_banner,
+            shot.window_title.as_deref(),
+        );
 
-        let slide_title = first_ocr_line
-            .or_else(|| {
-                shot.window_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("Geteilter Bildschirm")
-            .chars()
-            .take(72)
-            .collect::<String>();
-
-        let base_label = match (
-            shot.app_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            shot.window_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            (Some(app), Some(win)) => {
-                let short_win: String = win.chars().take(48).collect();
-                format!("{app} — {short_win}")
-            }
-            (Some(app), None) => app.to_string(),
-            (None, Some(win)) => win.chars().take(56).collect(),
-            (None, None) => "Screen-Capture".into(),
-        };
+        let base_label =
+            format_screenshare_source_label(shot.app_name.as_deref(), shot.window_title.as_deref());
 
         let source_label = match shot.share_mode.as_deref() {
             Some("local_window" | "local_display" | "local_active_window") => {
@@ -660,6 +641,23 @@ impl AppController {
         self.events
             .publish(BacktextEvent::ScreenShareCaptured(frame));
         Ok(true)
+    }
+
+    pub fn delete_screenshare_frame(
+        &self,
+        meeting_id: &str,
+        frame_id: &str,
+    ) -> Result<Option<MeetingDetail>> {
+        let removed = self
+            .storage
+            .delete_screenshare_frame(meeting_id, frame_id)?;
+        if removed {
+            let mut sessions = self.live_sessions.lock();
+            if let Some(rt) = sessions.get_mut(meeting_id) {
+                rt.screenshare_saved_count = rt.screenshare_saved_count.saturating_sub(1);
+            }
+        }
+        self.storage.get_meeting_detail(meeting_id)
     }
 
     async fn process_recorded_audio_pair(
@@ -1264,36 +1262,51 @@ impl AppController {
         self.events
             .publish(BacktextEvent::CaptureStatusChanged(CaptureStatus::Active));
 
-        // Optional provider-agnostic LLM Transcript Polish (uses the user's configured standard
-        // LLM + custom glossary + participant names — zero audio upload, independent of OpenRouter).
+        // Optional provider-agnostic LLM Transcript Polish + AI Summary (both cancellable via cancel_ai_run;
+        // recording is already stopped & persisted as Completed above so cancellation leaves the meeting intact).
+        let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("meeting:{meeting_id}"));
         let ai_settings = self.storage.get_ai_settings().unwrap_or_default();
+        let mut cancelled_by_user = false;
         if ai_settings.llm_transcript_polish {
-            match self
-                .ai
-                .polish_meeting_transcript(&self.storage, meeting_id)
-                .await
-            {
-                Ok(updated) if updated > 0 => {
-                    tracing::info!(
-                        "LLM transcript polish refined {updated} segments for meeting {meeting_id}"
-                    );
+            let polish_fut = self.ai.polish_meeting_transcript(&self.storage, meeting_id);
+            tokio::select! {
+                biased;
+                _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                    cancelled_by_user = true;
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("LLM transcript polish skipped for {meeting_id}: {e}");
+                polish_res = polish_fut => {
+                    match polish_res {
+                        Ok(updated) if updated > 0 => {
+                            tracing::info!(
+                                "LLM transcript polish refined {updated} segments for meeting {meeting_id}"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!("LLM transcript polish skipped for {meeting_id}: {e}");
+                        }
+                    }
                 }
             }
         }
 
-        let res = self
-            .ai
-            .enhance_meeting_summary(&self.storage, meeting_id)
-            .await?;
-        self.events.publish(BacktextEvent::MeetingSummarized {
-            meeting_id: meeting_id.to_string(),
-            executive_summary: res.executive_summary,
-            updated_title: Some(res.title),
-        });
+        if !cancelled_by_user {
+            let summary_fut = self.ai.enhance_meeting_summary(&self.storage, meeting_id);
+            tokio::select! {
+                biased;
+                _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                    tracing::info!("AI summary generation cancelled by user for meeting {meeting_id}");
+                }
+                summary_res = summary_fut => {
+                    let res = summary_res?;
+                    self.events.publish(BacktextEvent::MeetingSummarized {
+                        meeting_id: meeting_id.to_string(),
+                        executive_summary: res.executive_summary,
+                        updated_title: Some(res.title),
+                    });
+                }
+            }
+        }
 
         self.storage
             .get_meeting_detail(meeting_id)?
@@ -1328,10 +1341,16 @@ impl AppController {
     }
 
     pub async fn enhance_meeting(&self, meeting_id: &str) -> Result<EnhancedMeetingResult> {
-        let res = self
-            .ai
-            .enhance_meeting_summary(&self.storage, meeting_id)
-            .await?;
+        let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("meeting:{meeting_id}"));
+        let enhance_fut = self.ai.enhance_meeting_summary(&self.storage, meeting_id);
+        let res = tokio::select! {
+            biased;
+            _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                tracing::info!("enhance_meeting cancelled by user for meeting {meeting_id}");
+                anyhow::bail!("{}", super::AI_RUN_CANCELLED_ERR);
+            }
+            out = enhance_fut => out?,
+        };
         self.events.publish(BacktextEvent::MeetingSummarized {
             meeting_id: meeting_id.to_string(),
             executive_summary: res.executive_summary.clone(),
@@ -1517,7 +1536,7 @@ pub(super) fn finalize_recording_wide_diarization(
         }
     }
 
-    let speaker_indices: Vec<usize> = if let Some(assigned) = neural_assignments {
+    let mut speaker_indices: Vec<usize> = if let Some(assigned) = neural_assignments {
         assigned
     } else {
         let max_speakers = if rt.calendar_attendees.len() == 1 {
@@ -1537,7 +1556,7 @@ pub(super) fn finalize_recording_wide_diarization(
         return Ok(0);
     }
 
-    let num_speakers = speaker_indices
+    let mut num_speakers = speaker_indices
         .iter()
         .copied()
         .max()
@@ -1548,6 +1567,126 @@ pub(super) fn finalize_recording_wide_diarization(
         .iter()
         .map(|(_, email)| email.clone())
         .collect();
+
+    // Post-clustering conservative merge guard: if two clusters share a very similar voiceprint
+    // centroid (e.g. same speaker shifted by room/mic acoustics), merge them before attribution.
+    if num_speakers > 1 {
+        let mut cluster_centroids: Vec<Option<(Vec<f32>, &'static str, f32)>> =
+            vec![None; num_speakers];
+        for (spk_idx, slot) in cluster_centroids.iter_mut().enumerate() {
+            if let Some(nc) = neural_centroids.get(&spk_idx) {
+                let mut v = nc.clone();
+                l2_normalize(&mut v);
+                *slot = Some((v, VOICEPRINT_MODEL_NEURAL, 10.0));
+                continue;
+            }
+            let mut n_sum = vec![0.0f32; EMBEDDING_DIM];
+            let mut n_w = 0.0f32;
+            let mut d_sum = vec![0.0f32; EMBEDDING_DIM];
+            let mut d_w = 0.0f32;
+            for (utt, &assigned_idx) in rt.raw_system_utterances.iter().zip(speaker_indices.iter())
+            {
+                if assigned_idx != spk_idx || utt.voiceprint.len() != EMBEDDING_DIM {
+                    continue;
+                }
+                let norm_sq: f32 = utt.voiceprint.iter().map(|x| x * x).sum();
+                if norm_sq <= 0.05 {
+                    continue;
+                }
+                let dur = utt.wall_end_ms.saturating_sub(utt.wall_start_ms).max(400);
+                let w = (dur as f32 / 1000.0).clamp(0.5, 10.0);
+                if normalize_voiceprint_model(&utt.voiceprint_model) == VOICEPRINT_MODEL_NEURAL {
+                    n_w += w;
+                    for (c, &val) in n_sum.iter_mut().zip(utt.voiceprint.iter()) {
+                        *c += val * w;
+                    }
+                } else {
+                    d_w += w;
+                    for (c, &val) in d_sum.iter_mut().zip(utt.voiceprint.iter()) {
+                        *c += val * w;
+                    }
+                }
+            }
+            if n_w > 0.0 {
+                l2_normalize(&mut n_sum);
+                *slot = Some((n_sum, VOICEPRINT_MODEL_NEURAL, n_w));
+            } else if d_w > 0.0 {
+                l2_normalize(&mut d_sum);
+                *slot = Some((d_sum, VOICEPRINT_MODEL_DSP, d_w));
+            }
+        }
+
+        let mut parent: Vec<usize> = (0..num_speakers).collect();
+        fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for i in 0..num_speakers {
+            for j in (i + 1)..num_speakers {
+                if let (Some((va, ma, _)), Some((vb, mb, _))) =
+                    (&cluster_centroids[i], &cluster_centroids[j])
+                {
+                    if ma == mb {
+                        let merge_thresh =
+                            backtext_meeting::ModelThresholds::for_model(ma).post_cluster_merge;
+                        if cosine_similarity(va, vb) >= merge_thresh {
+                            let ra = find_root(&mut parent, i);
+                            let rb = find_root(&mut parent, j);
+                            if ra != rb {
+                                let (keep, drop_idx) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                                parent[drop_idx] = keep;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        let mut next_compact = 0usize;
+        for idx in &mut speaker_indices {
+            let root = find_root(&mut parent, *idx);
+            let compact = *remap.entry(root).or_insert_with(|| {
+                let c = next_compact;
+                next_compact += 1;
+                c
+            });
+            *idx = compact;
+        }
+        if next_compact < num_speakers {
+            tracing::info!(
+                "Conservative diarization merge collapsed {} clusters -> {} for meeting {}",
+                num_speakers,
+                next_compact,
+                meeting_id
+            );
+            let mut merged_neural: HashMap<usize, (Vec<f32>, f32)> = HashMap::new();
+            for (old_idx, vec) in neural_centroids.drain() {
+                let root = find_root(&mut parent, old_idx);
+                if let Some(&new_idx) = remap.get(&root) {
+                    let weight = cluster_centroids
+                        .get(old_idx)
+                        .and_then(|c| c.as_ref().map(|(_, _, w)| *w))
+                        .unwrap_or(1.0);
+                    let entry = merged_neural
+                        .entry(new_idx)
+                        .or_insert_with(|| (vec![0.0f32; EMBEDDING_DIM], 0.0));
+                    for (acc, v) in entry.0.iter_mut().zip(vec.iter()) {
+                        *acc += v * weight;
+                    }
+                    entry.1 += weight;
+                }
+            }
+            for (new_idx, (mut sum, _)) in merged_neural {
+                l2_normalize(&mut sum);
+                neural_centroids.insert(new_idx, sum);
+            }
+            num_speakers = next_compact;
+        }
+    }
 
     // Resolve each detected speaker cluster against known voiceprints, visual hints, or clean labels
     struct ResolvedSpeaker {
@@ -1640,10 +1779,10 @@ pub(super) fn finalize_recording_wide_diarization(
 
         // 1. Automatically match saved voiceprints strictly within matching model space
         if let Some((ref centroid, centroid_model)) = best_centroid {
-            let is_neural = centroid_model == VOICEPRINT_MODEL_NEURAL;
-            let person_thresh = if is_neural { 0.52 } else { 0.68 };
-            let self_thresh = if is_neural { 0.56 } else { 0.73 };
-            let reinforce_thresh = if is_neural { 0.68 } else { 0.80 };
+            let thresh = backtext_meeting::ModelThresholds::for_model(centroid_model);
+            let person_thresh = thresh.stabilized_person;
+            let self_thresh = thresh.stabilized_self;
+            let reinforce_thresh = thresh.reinforce_person;
 
             let person_hit = storage
                 .match_voiceprint_for_model(
@@ -1818,4 +1957,213 @@ pub(super) fn finalize_recording_wide_diarization(
     }
 
     Ok(num_speakers)
+}
+
+fn clean_meeting_window_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix('(') {
+        let Some(close_idx) = rest.find(')') else {
+            break;
+        };
+        let inner = &rest[..close_idx];
+        let is_badge = !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit() || b == b'+');
+        if !is_badge {
+            break;
+        }
+        s = rest[close_idx + 1..].trim_start();
+    }
+    s.trim().to_string()
+}
+
+fn is_meeting_ui_chrome_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.chars().count() < 4 {
+        return true;
+    }
+    let low = trimmed.to_lowercase();
+    let chrome_substrings = [
+        "suchen oder copilot",
+        "search or ask copilot",
+        "https://teams.",
+        "teams.cloud.microsoft",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "meet.google.com",
+        "jetzt besprechen",
+        "nachricht eingeben",
+        "type a message",
+        "ungelesen",
+        "steuerung anfordern",
+        "request control",
+        "inhalt an fenster anpassen",
+        "fit to frame",
+    ];
+    if chrome_substrings.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let exact_toolbar_words = [
+        "chat",
+        "personen",
+        "people",
+        "reagieren",
+        "react",
+        "ansicht",
+        "view",
+        "mehr",
+        "more",
+        "kamera",
+        "camera",
+        "mikro",
+        "mic",
+        "stumm",
+        "mute",
+        "teilen",
+        "share",
+        "verlassen",
+        "leave",
+        "auflegen",
+        "freigegeben",
+        "notizen",
+        "zusammenfassung",
+        "copilot",
+        "aktivität",
+        "activity",
+        "kalender",
+        "calendar",
+        "teams",
+        "anrufe",
+        "calls",
+        "onedrive",
+        "apps",
+        "kanäle",
+        "channels",
+    ];
+    if exact_toolbar_words.contains(&low.as_str()) {
+        return true;
+    }
+    // Pure call timer like "52:43" or "01:02:15"
+    if trimmed.contains(':')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b':' || b == b' ')
+    {
+        return true;
+    }
+    false
+}
+
+fn pick_screenshare_slide_title(
+    ocr_text: &str,
+    presenter_banner: Option<&str>,
+    window_title: Option<&str>,
+) -> String {
+    let first_ocr_line = ocr_text
+        .lines()
+        .map(str::trim)
+        .find(|l| Some(*l) != presenter_banner && !is_meeting_ui_chrome_line(l));
+
+    if let Some(line) = first_ocr_line {
+        return line.chars().take(72).collect();
+    }
+    if let Some(raw_win) = window_title {
+        let cleaned = clean_meeting_window_title(raw_win);
+        if !cleaned.is_empty() && !is_meeting_ui_chrome_line(&cleaned) {
+            return cleaned.chars().take(72).collect();
+        }
+    }
+    "Geteilter Bildschirm".to_string()
+}
+
+fn format_screenshare_source_label(app_name: Option<&str>, window_title: Option<&str>) -> String {
+    let app = app_name.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned_win = window_title
+        .map(clean_meeting_window_title)
+        .filter(|s| !s.is_empty());
+
+    match (app, cleaned_win.as_deref()) {
+        (Some(app), Some(win)) => {
+            let app_low = app.to_lowercase();
+            let win_low = win.to_lowercase();
+            if app_low == win_low
+                || app_low.starts_with(&win_low)
+                || win_low == "https://teams.cloud.microsoft"
+                || win_low == "teams.cloud.microsoft"
+            {
+                app.to_string()
+            } else {
+                let short_win: String = win.chars().take(48).collect();
+                format!("{app} — {short_win}")
+            }
+        }
+        (Some(app), None) => app.to_string(),
+        (None, Some(win)) => win.chars().take(56).collect(),
+        (None, None) => "Screen-Capture".into(),
+    }
+}
+
+#[cfg(test)]
+mod screenshare_label_tests {
+    use super::*;
+
+    #[test]
+    fn strips_unread_badge_prefixes_but_keeps_regular_parentheses() {
+        assert_eq!(
+            clean_meeting_window_title("(1) Chat | Stützer, Massimo | Microsoft Teams"),
+            "Chat | Stützer, Massimo | Microsoft Teams"
+        );
+        assert_eq!(
+            clean_meeting_window_title("(99+) Aktivität | Microsoft Teams"),
+            "Aktivität | Microsoft Teams"
+        );
+        assert_eq!(
+            clean_meeting_window_title("(WIP) Roadmap Q4"),
+            "(WIP) Roadmap Q4"
+        );
+    }
+
+    #[test]
+    fn skips_teams_search_bar_and_toolbar_chrome_for_slide_title() {
+        let ocr = "\
+Suchen oder Copilot fragen (T 9 E) BE 0365 MS-CI.
+52:43
+Chat
+Personen
+Reagieren
+Verlassen
+Q4 Projektplanung & Budgetübersicht
+Tabelle 1: Umsatzprognose";
+        assert_eq!(
+            pick_screenshare_slide_title(ocr, None, Some("Microsoft Teams (PWA)")),
+            "Q4 Projektplanung & Budgetübersicht"
+        );
+    }
+
+    #[test]
+    fn deduplicates_identical_app_and_window_title_labels() {
+        assert_eq!(
+            format_screenshare_source_label(
+                Some("Microsoft Teams (PWA)"),
+                Some("Microsoft Teams (PWA)")
+            ),
+            "Microsoft Teams (PWA)"
+        );
+        assert_eq!(
+            format_screenshare_source_label(Some("Microsoft Teams (PWA)"), Some("Microsoft Teams")),
+            "Microsoft Teams (PWA)"
+        );
+        assert_eq!(
+            format_screenshare_source_label(
+                Some("Microsoft Teams (PWA)"),
+                Some("https://teams.cloud.microsoft")
+            ),
+            "Microsoft Teams (PWA)"
+        );
+        assert_eq!(
+            format_screenshare_source_label(
+                Some("Microsoft Teams (PWA)"),
+                Some("(2) Weekly Architecture Review")
+            ),
+            "Microsoft Teams (PWA) — Weekly Architecture Review"
+        );
+    }
 }

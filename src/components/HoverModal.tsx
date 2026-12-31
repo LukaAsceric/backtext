@@ -22,6 +22,7 @@ interface HoverModalProps {
   busy: boolean;
   onClose: () => void;
   onExecute: (input: string, recipeSlug?: string) => Promise<void>;
+  onCancel?: () => void;
   aiSettings?: AiProviderSettings;
   ollamaModels?: string[];
   onSaveAiSettings?: (next: AiProviderSettings) => Promise<void>;
@@ -39,6 +40,7 @@ export const HoverModal: React.FC<HoverModalProps> = ({
   busy,
   onClose,
   onExecute,
+  onCancel,
   aiSettings,
   ollamaModels,
   onSaveAiSettings,
@@ -133,6 +135,7 @@ export const HoverModal: React.FC<HoverModalProps> = ({
         streamingText={streamingText}
         busy={busy}
         onExecute={onExecute}
+        onCancel={onCancel}
         onEscape={handleDismiss}
       />
     </div>

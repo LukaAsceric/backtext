@@ -23,24 +23,34 @@ import {
   handleTitlebarMouseDown,
   isTauriRuntime,
   setNativeAutostart,
+  setNativeHideDockIcon,
   setNativeGlobalShortcut,
   setNativeVoiceTypingContextShortcut,
   setNativeVoiceTypingShortcut,
   setNativeVoiceTypingTriggerMode,
+  setNativeWindowZoom,
+  subscribeHoverShown,
 } from './lib/ipc';
+import {
+  computeNextUiZoom,
+  loadStoredUiZoom,
+  resolveUiZoomKeyAction,
+  saveStoredUiZoom,
+} from './lib/uiZoom';
 import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
 import { useBacktextEventStream } from './hooks/useBacktextEventStream';
 import { TodayView } from './views/TodayView';
 import { TasksView } from './views/TasksView';
 import type { TaskStatusFilter } from './lib/tasksViewModel';
+import { collectMeetingCompanyDomains } from './lib/peopleMatching';
 import { MeetingWorkspace } from './views/MeetingWorkspace';
 import { ContextTimelineView } from './views/ContextTimelineView';
 import {
   PeopleAndProjectsView,
   type ActiveContactSelection,
 } from './views/PeopleAndProjectsView';
-import { RecipesStudioView } from './views/RecipesStudioView';
+import { RecipesStudioView, type RecipesStudioTab } from './views/RecipesStudioView';
 import { PersonalizationView } from './views/PersonalizationView';
 import { SettingsView, type SettingsTab } from './views/SettingsView';
 import { HoverModal } from './components/HoverModal';
@@ -81,7 +91,7 @@ export const App: React.FC = () => {
 const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }) => {
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('today');
-  const [recipesInitialTab, setRecipesInitialTab] = useState<'recipes' | 'templates'>('recipes');
+  const [recipesInitialTab, setRecipesInitialTab] = useState<RecipesStudioTab>('recipes');
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
   const [settingsInitialSubTab, setSettingsInitialSubTab] = useState<string | undefined>(undefined);
   const [settingsNavNonce, setSettingsNavNonce] = useState(0);
@@ -103,7 +113,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [globalMessages, setGlobalMessages] = useState<ChatMessage[]>([]);
   const [chatScope, setChatScope] = useState<{ scope: ChatScope; label: string } | null>(null);
   const [dockOpen, setDockOpen] = useState(false);
-  const [dockMode, setDockMode] = useState<'chat' | 'search'>('chat');
   const [dockThreads, setDockThreads] = useState<ChatThreadSummary[]>([]);
   const [workspaceThreadId, setWorkspaceThreadId] = useState<string>('global:workspace');
   const [dockThreadOverride, setDockThreadOverride] = useState<string | null>(null);
@@ -121,10 +130,77 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [streamingByThread, setStreamingByThread] = useState<Record<string, string>>({});
   const [hoverOpen, setHoverOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [chatBusy, setChatBusy] = useState(false);
+  const [enhancingMeetingId, setEnhancingMeetingId] = useState<string | null>(null);
+  const [faviconMap, setFaviconMap] = useState<Record<string, string | null>>({});
+  const requestedFaviconDomainsRef = useRef<Set<string>>(new Set());
+  const [uiZoom, setUiZoom] = useState<number>(() => loadStoredUiZoom());
+  const [zoomToastVisible, setZoomToastVisible] = useState(false);
+  const zoomToastTimerRef = useRef<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     (localStorage.getItem('backtext-theme') as 'light' | 'dark') || 'light',
   );
+
+  // Batch-load & cache real company favicons via Rust backend for external meeting partner domains
+  const dataMeetings = data?.meetings;
+  const dataPersons = data?.persons;
+  const dataProfile = data?.profile;
+  useEffect(() => {
+    if (isHoverStandalone || !dataMeetings || !dataPersons || !dataProfile) return;
+    const allDomains = collectMeetingCompanyDomains(dataMeetings, dataPersons, dataProfile);
+    const missing = allDomains.filter((d) => !requestedFaviconDomainsRef.current.has(d));
+    if (missing.length === 0) return;
+    for (const d of missing) {
+      requestedFaviconDomainsRef.current.add(d);
+    }
+    let cancelled = false;
+    callRpc('get_company_favicons', { domains: missing })
+      .then((res) => {
+        if (cancelled || !res?.icons) return;
+        setFaviconMap((prev) => ({ ...prev, ...res.icons }));
+      })
+      .catch(() => {
+        // Fallback silently to editorial monogram badges when offline/unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHoverStandalone, dataMeetings, dataPersons, dataProfile]);
+
+  // Persist & apply UI zoom level (Cmd/Ctrl + '+', '-', '0') across main & hover windows
+  useEffect(() => {
+    saveStoredUiZoom(uiZoom);
+    void setNativeWindowZoom(uiZoom);
+  }, [uiZoom]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const action = resolveUiZoomKeyAction(e);
+      if (!action) return;
+      if (document.querySelector('.shortcut-recorder-live')) return;
+      e.preventDefault();
+      setUiZoom((prev) => {
+        const next = computeNextUiZoom(prev, action);
+        setZoomToastVisible(true);
+        if (zoomToastTimerRef.current !== null) {
+          window.clearTimeout(zoomToastTimerRef.current);
+        }
+        zoomToastTimerRef.current = window.setTimeout(() => {
+          setZoomToastVisible(false);
+          zoomToastTimerRef.current = null;
+        }, 1400);
+        return next;
+      });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (zoomToastTimerRef.current !== null) {
+        window.clearTimeout(zoomToastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Reset temporary scope overrides smoothly when switching pages or active meeting
   useEffect(() => {
@@ -134,6 +210,19 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       setActiveContactContext(null);
     }
   }, [activeNav, selectedMeeting?.meeting.id]);
+
+  // Pause CSS animations automatically whenever the WebView document is hidden/occluded
+  useEffect(() => {
+    const syncVisibilityClass = () => {
+      document.documentElement.classList.toggle('window-hidden', document.hidden);
+    };
+    syncVisibilityClass();
+    document.addEventListener('visibilitychange', syncVisibilityClass);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibilityClass);
+      document.documentElement.classList.remove('window-hidden');
+    };
+  }, []);
 
   // Auto-open the interactive Setup Guide on first run (when steps are open) or when deferred via "Später"
   useEffect(() => {
@@ -170,6 +259,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   // Auto-adapt main navigation rail on half-screen / narrow desktop windows
   useEffect(() => {
+    if (isHoverStandalone) return;
     let lastCompact = window.innerWidth <= 1080;
     const onResize = () => {
       const compact = window.innerWidth <= 1080;
@@ -180,7 +270,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, []);
+  }, [isHoverStandalone]);
 
   // Silent non-blocking check for GitHub Releases shortly after startup
   useEffect(() => {
@@ -213,12 +303,35 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
   const selectedMeetingIdRef = useRef<string | undefined>(selectedMeeting?.meeting.id);
   const workspaceThreadIdRef = useRef<string>(workspaceThreadId);
+  const allPermissionsGrantedRef = useRef<boolean>(false);
+  const lastFocusPermCheckAtRef = useRef<number>(0);
   useEffect(() => {
     selectedMeetingIdRef.current = selectedMeeting?.meeting.id;
   }, [selectedMeeting?.meeting.id]);
   useEffect(() => {
     workspaceThreadIdRef.current = workspaceThreadId;
   }, [workspaceThreadId]);
+  useEffect(() => {
+    const p = data?.permissions;
+    allPermissionsGrantedRef.current = Boolean(
+      p?.accessibility_granted &&
+        p?.screen_capture_granted &&
+        p?.microphone_granted &&
+        p?.calendar_granted,
+    );
+  }, [data?.permissions]);
+
+  // Lightweight ambient refresh for background snapshot/episode/calendar updates:
+  // skips redundant chat thread & heavy meeting detail (transcript + base64 screenshares) fetches.
+  const refreshAmbientBootstrap = useCallback(async () => {
+    try {
+      const boot = await callRpc('get_bootstrap');
+      setData(boot);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
 
   const refreshBootstrap = useCallback(
     async (preferredMeetingId?: string) => {
@@ -229,46 +342,65 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           threadId: workspaceThreadIdRef.current,
         });
         setGlobalMessages(globalMsgs);
-        void refreshChatThreads();
 
-        const targetId =
-          preferredMeetingId ??
-          selectedMeetingIdRef.current ??
-          boot.meetings.find((m) => m.status === 'live')?.id ??
-          boot.meetings.find((m) => m.status === 'completed')?.id ??
-          boot.meetings[0]?.id;
-        if (targetId) {
-          const detail = await callRpc('get_meeting_detail', {
-            meetingId: targetId,
-          });
-          setSelectedMeeting(detail);
-        } else {
-          setSelectedMeeting(null);
+        // Standalone Hover overlay never displays thread lists or full meeting details
+        if (!isHoverStandalone) {
+          void refreshChatThreads();
+          const targetId =
+            preferredMeetingId ??
+            selectedMeetingIdRef.current ??
+            boot.meetings.find((m) => m.status === 'live')?.id ??
+            boot.meetings.find((m) => m.status === 'completed')?.id ??
+            boot.meetings[0]?.id;
+          if (targetId) {
+            const detail = await callRpc('get_meeting_detail', {
+              meetingId: targetId,
+            });
+            setSelectedMeeting(detail);
+          } else {
+            setSelectedMeeting(null);
+          }
         }
         setErrorMsg(null);
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     },
-    [refreshChatThreads],
+    [isHoverStandalone, refreshChatThreads],
   );
 
   useEffect(() => {
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
-  // Auto-recheck macOS permissions whenever the user returns from System Settings
+  // Refresh standalone Hover overlay on demand right when opened (since it stays asleep while hidden)
   useEffect(() => {
+    if (!isHoverStandalone) return;
+    return subscribeHoverShown(() => {
+      void refreshBootstrap();
+    });
+  }, [isHoverStandalone, refreshBootstrap]);
+
+  // Auto-recheck macOS permissions whenever the user returns from System Settings
+  // (immediate while any permission is missing; throttled to 30s once all are granted).
+  useEffect(() => {
+    if (isHoverStandalone) return;
     const onFocus = () => {
-      refreshPermissions();
+      const now = Date.now();
+      if (allPermissionsGrantedRef.current && now - lastFocusPermCheckAtRef.current < 30_000) {
+        return;
+      }
+      lastFocusPermCheckAtRef.current = now;
+      void refreshPermissions();
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [refreshPermissions]);
+  }, [isHoverStandalone, refreshPermissions]);
 
   useBacktextEventStream({
     isHoverStandalone,
     refreshBootstrap,
+    refreshAmbientBootstrap,
     setData,
     setSelectedMeeting,
     setStreamingByThread,
@@ -444,8 +576,33 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     setData((prev) => (prev ? { ...prev, templates } : prev));
   };
 
+  const isAiRunCancelledError = (err: unknown) =>
+    String(err instanceof Error ? err.message : err).includes('AI_RUN_CANCELLED');
+
+  const handleCancelChat = async (threadId: string) => {
+    setStreamingByThread((prev) => {
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+    try {
+      await callRpc('cancel_ai_run', { scope: 'chat', targetId: threadId });
+    } catch {
+      // Ignore if run already finished
+    }
+  };
+
+  const handleCancelMeetingAi = async (meetingId: string) => {
+    try {
+      await callRpc('cancel_ai_run', { scope: 'meeting', targetId: meetingId });
+    } catch {
+      // Ignore if run already finished
+    }
+  };
+
   const handleRunGlobalChat = async (input: string, recipeSlug?: string) => {
-    setBusy(true);
+    setChatBusy(true);
     try {
       await callRpc('run_chat_or_recipe', {
         input,
@@ -459,16 +616,24 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       setGlobalMessages(updated);
       await refreshChatThreads();
       await refreshBootstrap();
+    } catch (err) {
+      if (!isAiRunCancelledError(err)) {
+        throw err;
+      }
+      const updated = await callRpc('get_chat_messages', {
+        threadId: workspaceThreadId,
+      }).catch(() => null);
+      if (updated) setGlobalMessages(updated);
     } finally {
-      setBusy(false);
+      setChatBusy(false);
     }
   };
 
   const handleRunUnifiedChat = async (input: string, recipeSlug?: string) => {
-    setBusy(true);
+    setChatBusy(true);
+    const targetMeetingId = activeDockContext.meetingId ?? undefined;
+    const targetThreadId = activeDockThreadId;
     try {
-      const targetMeetingId = activeDockContext.meetingId ?? undefined;
-      const targetThreadId = activeDockThreadId;
       await callRpc('run_chat_or_recipe', {
         meetingId: targetMeetingId,
         input,
@@ -486,8 +651,20 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         await refreshBootstrap(targetMeetingId);
       }
       await refreshChatThreads();
+    } catch (err) {
+      if (!isAiRunCancelledError(err)) {
+        throw err;
+      }
+      if (targetMeetingId && useMeetingThread) {
+        await refreshBootstrap(targetMeetingId);
+      } else {
+        const updated = await callRpc('get_chat_messages', {
+          threadId: targetThreadId,
+        }).catch(() => null);
+        if (updated) setGlobalMessages(updated);
+      }
     } finally {
-      setBusy(false);
+      setChatBusy(false);
     }
   };
 
@@ -575,27 +752,37 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     );
   };
 
+  const zoomToastEl = zoomToastVisible ? (
+    <div id="ui-zoom-toast" className="ui-zoom-toast" role="status" aria-live="polite">
+      {Math.round(uiZoom * 100)} %
+    </div>
+  ) : null;
+
   if (isHoverStandalone) {
     return (
-      <HoverModal
-        open
-        standaloneWindow
-        lang={lang}
-        frontSnapshot={data.snapshots[0]}
-        recipes={data.recipes}
-        messages={globalMessages}
-        streamingText={globalStreamText}
-        busy={busy}
-        onClose={() => {}}
-        onExecute={handleRunGlobalChat}
-        aiSettings={data.ai_settings}
-        ollamaModels={data.ollama_models}
-        onSaveAiSettings={async (settings) => {
-          const saved = await callRpc('save_ai_settings', { settings });
-          setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
-        }}
-        onFetchProviderModels={(provider) => callRpc('list_provider_models', { provider })}
-      />
+      <>
+        <HoverModal
+          open
+          standaloneWindow
+          lang={lang}
+          frontSnapshot={data.snapshots[0]}
+          recipes={data.recipes}
+          messages={globalMessages}
+          streamingText={globalStreamText}
+          busy={chatBusy}
+          onClose={() => {}}
+          onExecute={handleRunGlobalChat}
+          onCancel={() => void handleCancelChat(workspaceThreadId)}
+          aiSettings={data.ai_settings}
+          ollamaModels={data.ollama_models}
+          onSaveAiSettings={async (settings) => {
+            const saved = await callRpc('save_ai_settings', { settings });
+            setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
+          }}
+          onFetchProviderModels={(provider) => callRpc('list_provider_models', { provider })}
+        />
+        {zoomToastEl}
+      </>
     );
   }
 
@@ -621,7 +808,10 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           meetings: data.meetings.length,
           episodes: data.episodes.length,
           persons: data.persons.length,
-          recipesAndTemplates: data.recipes.length + (data.templates?.length ?? 0),
+          recipesAndTemplates:
+            data.recipes.length +
+            (data.templates?.length ?? 0) +
+            (data.ai_settings.voice_typing_templates?.length ?? 0),
           contextTaskSuggestions: (data.context_tasks ?? []).filter(
             (t) => t.status === 'suggested',
           ).length,
@@ -645,6 +835,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           <TodayView
             lang={lang}
             currentUserName={data.profile.display_name}
+            userProfile={data.profile}
+            persons={data.persons}
+            faviconMap={faviconMap}
             permissions={data.permissions}
             telemetry={data.telemetry}
             meetings={data.meetings}
@@ -725,12 +918,33 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         {activeNav === 'tasks' && (
           <TasksView
             lang={lang}
+            currentUserName={data.profile.display_name}
+            currentUserEmail={data.profile.email}
             meetings={data.meetings}
             contextTasks={data.context_tasks ?? []}
             initialFilter={tasksInitialFilter}
             navNonce={tasksNavNonce}
             onToggleMeetingActionItem={async (meetingId, actionId) => {
               const detail = await callRpc('toggle_action_item', {
+                meetingId,
+                actionId,
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      meetings: prev.meetings.map((m) =>
+                        m.id === meetingId ? detail.meeting : m,
+                      ),
+                    }
+                  : prev,
+              );
+              if (selectedMeeting?.meeting.id === meetingId) {
+                setSelectedMeeting(detail);
+              }
+            }}
+            onDeleteMeetingActionItem={async (meetingId, actionId) => {
+              const detail = await callRpc('delete_action_item', {
                 meetingId,
                 actionId,
               });
@@ -755,6 +969,10 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onDeleteContextTask={async (id) => {
               const context_tasks = await callRpc('delete_context_task', { id });
               setData((prev) => (prev ? { ...prev, context_tasks } : prev));
+            }}
+            onLoadContextTaskScreenshot={async (id) => {
+              const res = await callRpc('get_context_task_screenshot', { id });
+              return res?.image_data_url ?? null;
             }}
             onLoadDismissedContextTasks={() =>
               callRpc('list_context_tasks', { status: 'dismissed', limit: 100 })
@@ -796,11 +1014,15 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             defaultTemplateId={defaultTemplateId}
             folders={data.folders ?? []}
             persons={data.persons}
+            userProfile={data.profile}
+            faviconMap={faviconMap}
             selectedDetail={selectedMeeting}
             recordingLevel={recordingLevel}
             jumpToTranscriptSignal={jumpToTranscriptSignal}
             switchToEnhancedNonce={switchToEnhancedNonce}
-            busy={busy}
+            busy={busy || enhancingMeetingId === selectedMeeting?.meeting.id}
+            enhancingMeetingId={enhancingMeetingId}
+            onCancelMeetingAi={handleCancelMeetingAi}
             navCollapsed={navCollapsed}
             onSetNavCollapsed={setNavCollapsed}
             onSelectMeeting={async (id) => {
@@ -880,6 +1102,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onStopMeeting={async (meetingId) => {
               setBusy(true);
+              setEnhancingMeetingId(meetingId);
               try {
                 const detail = await callRpc('stop_and_summarize_meeting', {
                   meetingId,
@@ -887,7 +1110,14 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 setSelectedMeeting(detail);
                 setRecordingLevel(null);
                 await refreshBootstrap(meetingId);
+              } catch (err) {
+                if (!isAiRunCancelledError(err)) {
+                  throw err;
+                }
+                setRecordingLevel(null);
+                await refreshBootstrap(meetingId);
               } finally {
+                setEnhancingMeetingId((prev) => (prev === meetingId ? null : prev));
                 setBusy(false);
               }
             }}
@@ -961,16 +1191,25 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               }
             }}
             onEnhanceMeeting={async (meetingId) => {
-              setBusy(true);
+              setEnhancingMeetingId(meetingId);
               try {
                 await callRpc('enhance_meeting', { meetingId });
                 await refreshBootstrap(meetingId);
+              } catch (err) {
+                if (!isAiRunCancelledError(err)) {
+                  throw err;
+                }
+                await refreshBootstrap(meetingId);
               } finally {
-                setBusy(false);
+                setEnhancingMeetingId((prev) => (prev === meetingId ? null : prev));
               }
             }}
             onSetMeetingTemplate={async (meetingId, templateId, regenerate) => {
-              setBusy(true);
+              if (regenerate) {
+                setEnhancingMeetingId(meetingId);
+              } else {
+                setBusy(true);
+              }
               try {
                 const res = await callRpc(
                   'set_meeting_template',
@@ -978,8 +1217,17 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 );
                 if (res.detail) setSelectedMeeting(res.detail);
                 setData((prev) => (prev ? { ...prev, meetings: res.meetings } : prev));
+              } catch (err) {
+                if (!isAiRunCancelledError(err)) {
+                  throw err;
+                }
+                await refreshBootstrap(meetingId);
               } finally {
-                setBusy(false);
+                if (regenerate) {
+                  setEnhancingMeetingId((prev) => (prev === meetingId ? null : prev));
+                } else {
+                  setBusy(false);
+                }
               }
             }}
             onSaveTemplate={async (template) => {
@@ -1045,7 +1293,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             onStartScopedChat={(scope, label) => {
               setChatScope({ scope, label });
               setScopeBroadened(false);
-              setDockMode('chat');
               setDockOpen(true);
             }}
             onToggleActionItem={async (meetingId, actionId) => {
@@ -1125,6 +1372,27 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 setSelectedMeeting(res.detail);
               }
               return res.captured;
+            }}
+            onDeleteScreenShare={async (meetingId, frameId) => {
+              const detail = await callRpc('delete_screenshare_frame', {
+                meetingId,
+                frameId,
+              });
+              if (detail) {
+                setSelectedMeeting(detail);
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        meetings: prev.meetings.map((m) =>
+                          m.id === meetingId
+                            ? { ...m, screenshare_count: detail.screenshares.length }
+                            : m,
+                        ),
+                      }
+                    : prev,
+                );
+              }
             }}
             onAddParticipant={async (meetingId, displayName, email, personId, company) => {
               const res = await callRpc(
@@ -1222,7 +1490,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 label: person.full_name,
               });
               setScopeBroadened(false);
-              setDockMode('chat');
               setDockOpen(true);
             }}
             onChatWithCompany={(companyName, meetingIds) => {
@@ -1231,7 +1498,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 label: companyName,
               });
               setScopeBroadened(false);
-              setDockMode('chat');
               setDockOpen(true);
             }}
             onOpenMeeting={async (id) => {
@@ -1251,6 +1517,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             recipes={data.recipes}
             templates={data.templates ?? []}
             defaultTemplateId={defaultTemplateId}
+            aiSettings={data.ai_settings}
+            onSaveAiSettings={async (settings) => {
+              const saved = await callRpc('save_ai_settings', { settings });
+              setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
+            }}
             onSaveRecipe={async (recipe: Recipe) => {
               const recipes = await callRpc('save_recipe', { recipe });
               setData((prev) => (prev ? { ...prev, recipes } : prev));
@@ -1536,10 +1807,20 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onOpenGranolaImport={() => setGranolaImportOpen(true)}
             onOpenSetupGuide={() => setSetupGuideOpen(true)}
+            onOpenPolishTemplates={() => {
+              setRecipesInitialTab('polish');
+              setActiveNav('recipes');
+            }}
             onToggleAutostart={async (enabled) => {
               const active = await setNativeAutostart(enabled);
               setData((prev) =>
                 prev ? { ...prev, telemetry: { ...prev.telemetry, autostart_enabled: active } } : prev,
+              );
+            }}
+            onToggleHideDockIcon={async (hidden) => {
+              const active = await setNativeHideDockIcon(hidden);
+              setData((prev) =>
+                prev ? { ...prev, telemetry: { ...prev.telemetry, hide_dock_icon: active } } : prev,
               );
             }}
             onCheckUpdates={async () => {
@@ -1695,8 +1976,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         lang={lang}
         open={dockOpen}
         onOpenChange={setDockOpen}
-        mode={dockMode}
-        onModeChange={setDockMode}
         scopeLabel={activeDockContext.label}
         isScoped={activeDockContext.isScoped}
         onClearScope={() => {
@@ -1723,7 +2002,6 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           setSelectedMeeting(detail);
           setActiveNav('meetings');
         }}
-        onOpenContext={() => setActiveNav('context')}
         onApplyToNotes={
           activeDockContext.meetingId
             ? async (markdown) => {
@@ -1747,9 +2025,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         onNewThread={handleNewDockThread}
         onDeleteThread={handleDeleteDockThread}
         streamingText={dockStreamText}
-        busy={busy}
+        busy={chatBusy}
         onExecuteChat={handleRunUnifiedChat}
-        onSearchMemory={(query) => callRpc('search_memory', { query })}
+        onCancelChat={() => void handleCancelChat(activeDockThreadId)}
         aiSettings={data.ai_settings}
         ollamaModels={data.ollama_models}
         onSaveAiSettings={async (settings) => {
@@ -1767,9 +2045,10 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         recipes={data.recipes}
         messages={globalMessages}
         streamingText={globalStreamText}
-        busy={busy}
+        busy={chatBusy}
         onClose={() => setHoverOpen(false)}
         onExecute={handleRunGlobalChat}
+        onCancel={() => void handleCancelChat(workspaceThreadId)}
         aiSettings={data.ai_settings}
         ollamaModels={data.ollama_models}
         onSaveAiSettings={async (settings) => {
@@ -1891,6 +2170,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         onOpenGranolaImport={() => setGranolaImportOpen(true)}
         onStartAdhocMeeting={handleStartAdhocMeeting}
       />
+
+      {zoomToastEl}
     </div>
   );
 };

@@ -2295,7 +2295,16 @@ async fn run_subscription_cli_once(
 ) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let cli_workdir = {
+    struct CliTempDirGuard(Option<std::path::PathBuf>);
+    impl Drop for CliTempDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    let cli_workdir_guard = {
         let dir =
             std::env::temp_dir().join(format!("backtext_cli_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir)?;
@@ -2304,8 +2313,9 @@ async fn run_subscription_cli_once(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
-        Some(dir)
+        CliTempDirGuard(Some(dir))
     };
+    let cli_workdir = cli_workdir_guard.0.as_ref();
 
     let combined_prompt = if system_prompt.trim().is_empty() {
         user_prompt.to_string()
@@ -2316,7 +2326,7 @@ async fn run_subscription_cli_once(
     let mut cmd = tokio::process::Command::new(bin_path);
     cmd.env("PATH", augmented_cli_path_env());
     cmd.env("NO_COLOR", "1");
-    if let Some(ref dir) = cli_workdir {
+    if let Some(dir) = cli_workdir {
         cmd.current_dir(dir);
     }
     if provider == "claude_cli" {
@@ -2339,7 +2349,7 @@ async fn run_subscription_cli_once(
     cmd.kill_on_drop(true);
 
     let codex_out_file = if provider == "codex_cli" {
-        cli_workdir.as_ref().map(|d| d.join("codex_out.txt"))
+        cli_workdir.map(|d| d.join("codex_out.txt"))
     } else {
         None
     };
@@ -2428,9 +2438,7 @@ async fn run_subscription_cli_once(
     };
 
     let outcome = tokio::time::timeout(Duration::from_secs(120), run_fut).await;
-    if let Some(ref dir) = cli_workdir {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    drop(cli_workdir_guard);
     match outcome {
         Ok(res) => res,
         Err(_) => bail!("Zeitüberschreitung nach 120 Sekunden."),

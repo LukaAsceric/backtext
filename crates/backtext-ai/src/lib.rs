@@ -9,9 +9,9 @@ pub use providers::{
 pub use stt::{
     delete_nemotron_model, detect_crispasr_binary_path, detect_whisper_cli_path,
     detect_whisper_server_path, download_nemotron_model, download_whisper_model,
-    list_nemotron_models, list_whisper_models, stop_crispasr_server, stop_whisper_server,
-    stt_readiness_status, transcribe_pcm_slices_via_openrouter, transcribe_wav_file,
-    TranscribedUtterance,
+    list_nemotron_models, list_whisper_models, stop_crispasr_server, stop_crispasr_server_if_idle,
+    stop_whisper_server, stt_readiness_status, transcribe_pcm_slices_via_openrouter,
+    transcribe_wav_file, TranscribedUtterance,
 };
 pub use stt_catalog::{
     add_custom_gguf_model, list_crispasr_backends, refresh_remote_stt_catalog,
@@ -4112,6 +4112,7 @@ mod tests {
             completion_source: None,
             completion_evidence: None,
             completion_app: None,
+            has_screenshot: false,
         };
         store.upsert_context_task(&ct, &vec![0.1; 256]).unwrap();
 

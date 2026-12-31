@@ -1,5 +1,9 @@
 #![cfg(target_os = "macos")]
 
+use crate::cache::{
+    is_self_app_identity, ActiveWindowObservationCache, CachedStaticPermissions,
+    FrontmostWindowProbe,
+};
 use crate::traits::*;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -9,7 +13,9 @@ use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -38,6 +44,8 @@ extern "C" {
     fn CFGetTypeID(cf: *const c_void) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
     fn CFStringCreateWithBytes(
         alloc: *const c_void,
         bytes: *const u8,
@@ -63,6 +71,7 @@ extern "C" {
         key_callbacks: *const c_void,
         value_callbacks: *const c_void,
     ) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -86,6 +95,8 @@ extern "C" {
     fn CGPreflightPostEventAccess() -> u8;
     fn CGRequestPostEventAccess() -> u8;
     fn CGEventSourceCreate(state_id: i32) -> *const c_void;
+    fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
         virtual_key: u16,
@@ -118,11 +129,145 @@ extern "C" {
     );
 }
 
+const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_VK_ANSI_V: u16 = 9;
 const K_VK_RETURN: u16 = 36;
+const K_CG_INPUT_EVENT_TYPES: [u32; 6] = [
+    1,  // kCGEventLeftMouseDown
+    3,  // kCGEventRightMouseDown
+    5,  // kCGEventMouseMoved
+    10, // kCGEventKeyDown
+    12, // kCGEventFlagsChanged
+    22, // kCGEventScrollWheel
+];
+
+fn in_process_idle_seconds() -> u64 {
+    let mut min_idle = f64::INFINITY;
+    unsafe {
+        for ev_type in K_CG_INPUT_EVENT_TYPES {
+            let secs = CGEventSourceSecondsSinceLastEventType(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                ev_type,
+            );
+            if secs.is_finite() && secs >= 0.0 && secs < min_idle {
+                min_idle = secs;
+            }
+        }
+    }
+    if !min_idle.is_finite() || min_idle > 86_400.0 {
+        0
+    } else {
+        min_idle as u64
+    }
+}
+
+fn in_process_screen_locked() -> bool {
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return false;
+        }
+        let key = cfstring_new("CGSSessionScreenIsLocked");
+        let mut locked = false;
+        if !key.is_null() {
+            let val = CFDictionaryGetValue(dict, key);
+            if !val.is_null() && CFGetTypeID(val) == CFBooleanGetTypeID() {
+                locked = CFBooleanGetValue(val) != 0;
+            }
+            CFRelease(key);
+        }
+        CFRelease(dict);
+        locked
+    }
+}
+
+unsafe fn nsstring_to_rust(ns_str: *mut objc2::runtime::AnyObject) -> Option<String> {
+    if ns_str.is_null() {
+        return None;
+    }
+    let ptr: *const c_char = objc2::msg_send![ns_str, UTF8String];
+    if ptr.is_null() {
+        return None;
+    }
+    CStr::from_ptr(ptr).to_str().ok().map(|s| s.to_string())
+}
+
+fn in_process_pasteboard_change_count() -> Option<i64> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let cls = objc2::runtime::AnyClass::get(c"NSPasteboard")?;
+        let pb: *mut objc2::runtime::AnyObject = objc2::msg_send![cls, generalPasteboard];
+        if pb.is_null() {
+            return None;
+        }
+        let count: isize = objc2::msg_send![pb, changeCount];
+        Some(count as i64)
+    })
+}
+
+fn in_process_low_power_mode() -> bool {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let Some(cls) = objc2::runtime::AnyClass::get(c"NSProcessInfo") else {
+            return false;
+        };
+        let info: *mut objc2::runtime::AnyObject = objc2::msg_send![cls, processInfo];
+        if info.is_null() {
+            return false;
+        }
+        let sel = objc2::sel!(isLowPowerModeEnabled);
+        let responds: bool = objc2::msg_send![info, respondsToSelector: sel];
+        if !responds {
+            return false;
+        }
+        let enabled: bool = objc2::msg_send![info, isLowPowerModeEnabled];
+        enabled
+    })
+}
+
+fn in_process_frontmost_app_identity_on_main() -> Option<(i32, String, String)> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let ws_cls = objc2::runtime::AnyClass::get(c"NSWorkspace")?;
+        let ws: *mut objc2::runtime::AnyObject = objc2::msg_send![ws_cls, sharedWorkspace];
+        if ws.is_null() {
+            return None;
+        }
+        let front_app: *mut objc2::runtime::AnyObject = objc2::msg_send![ws, frontmostApplication];
+        if front_app.is_null() {
+            return None;
+        }
+        let pid: i32 = objc2::msg_send![front_app, processIdentifier];
+        let bid_obj: *mut objc2::runtime::AnyObject = objc2::msg_send![front_app, bundleIdentifier];
+        let name_obj: *mut objc2::runtime::AnyObject = objc2::msg_send![front_app, localizedName];
+        let bundle_id = nsstring_to_rust(bid_obj).unwrap_or_else(|| "unknown".to_string());
+        let app_name = nsstring_to_rust(name_obj).unwrap_or_default();
+        Some((pid, bundle_id, app_name))
+    })
+}
+
+extern "C" fn frontmost_identity_main_trampoline(ctx: *mut c_void) {
+    let tx = unsafe {
+        *Box::from_raw(ctx.cast::<std::sync::mpsc::SyncSender<Option<(i32, String, String)>>>())
+    };
+    let _ = tx.send(in_process_frontmost_app_identity_on_main());
+}
+
+fn in_process_frontmost_app_identity() -> Option<(i32, String, String)> {
+    if unsafe { pthread_main_np() } != 0 {
+        return in_process_frontmost_app_identity_on_main();
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(i32, String, String)>>(1);
+    let ctx = Box::into_raw(Box::new(tx));
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of_mut!(_dispatch_main_q),
+            ctx.cast(),
+            frontmost_identity_main_trampoline,
+        );
+    }
+    rx.recv_timeout(Duration::from_millis(150)).ok().flatten()
+}
 
 fn in_process_restore_app_focus_on_main(target_pid: i32) -> bool {
     objc2::rc::autoreleasepool(|_| unsafe {
@@ -591,6 +736,56 @@ fn read_frontmost_ax_in_process(pid: i32) -> (String, String, bool) {
     }
 }
 
+/// Lightweight 2-attribute AX check (`AXFocusedWindow -> AXTitle` and `AXFocusedUIElement -> AXRole`)
+/// used to detect window/tab switches or focused password fields without traversing the full AX tree.
+fn read_frontmost_title_and_secure_fast(pid: i32) -> (String, bool) {
+    if pid <= 0 || !in_process_ax_trusted() {
+        return (String::new(), false);
+    }
+    unsafe {
+        let app_el = AXUIElementCreateApplication(pid);
+        if app_el.is_null() {
+            return (String::new(), false);
+        }
+        let mut title = String::new();
+        let mut secure_focused = false;
+
+        let win_key = cfstring_new("AXFocusedWindow");
+        if !win_key.is_null() {
+            let mut win_ref: *const c_void = std::ptr::null();
+            if AXUIElementCopyAttributeValue(app_el, win_key, &mut win_ref) == 0
+                && !win_ref.is_null()
+            {
+                title = ax_copy_string_attr(win_ref, "AXTitle").unwrap_or_default();
+                CFRelease(win_ref);
+            }
+            CFRelease(win_key);
+        }
+
+        let foc_key = cfstring_new("AXFocusedUIElement");
+        if !foc_key.is_null() {
+            let mut foc_ref: *const c_void = std::ptr::null();
+            if AXUIElementCopyAttributeValue(app_el, foc_key, &mut foc_ref) == 0
+                && !foc_ref.is_null()
+            {
+                let role = ax_copy_string_attr(foc_ref, "AXRole");
+                if role.as_deref() == Some("AXSecureTextField")
+                    || (role.as_deref() == Some("AXTextField")
+                        && ax_copy_string_attr(foc_ref, "AXSubrole").as_deref()
+                            == Some("AXSecureTextField"))
+                {
+                    secure_focused = true;
+                }
+                CFRelease(foc_ref);
+            }
+            CFRelease(foc_key);
+        }
+
+        CFRelease(app_el);
+        (title, secure_focused)
+    }
+}
+
 #[repr(C)]
 struct AudioObjectPropertyAddress {
     m_selector: u32,
@@ -598,8 +793,29 @@ struct AudioObjectPropertyAddress {
     m_element: u32,
 }
 
+#[repr(C)]
+struct AudioBufferC {
+    m_number_channels: u32,
+    _m_data_byte_size: u32,
+    _m_data: *mut c_void,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct AudioBufferListHeader {
+    m_number_buffers: u32,
+    m_first_buffer: AudioBufferC,
+}
+
 #[link(name = "CoreAudio", kind = "framework")]
 extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        out_data_size: *mut u32,
+    ) -> i32;
     fn AudioObjectGetPropertyData(
         in_object_id: u32,
         in_address: *const AudioObjectPropertyAddress,
@@ -612,9 +828,36 @@ extern "C" {
 
 const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
 const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 = u32::from_be_bytes(*b"dIn ");
+const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = u32::from_be_bytes(*b"slay");
 const K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_RUNNING_SOMEWHERE: u32 = u32::from_be_bytes(*b"gone");
 const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+const K_AUDIO_DEVICE_PROPERTY_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
 const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+fn is_macos_audio_device_running(device_id: u32) -> bool {
+    if device_id == 0 {
+        return false;
+    }
+    unsafe {
+        let mut is_running: u32 = 0;
+        let mut run_size = std::mem::size_of::<u32>() as u32;
+        let addr_run = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_RUNNING_SOMEWHERE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let run_status = AudioObjectGetPropertyData(
+            device_id,
+            &addr_run,
+            0,
+            std::ptr::null(),
+            &mut run_size,
+            (&mut is_running as *mut u32).cast(),
+        );
+        run_status == 0 && is_running != 0
+    }
+}
 
 fn is_macos_default_mic_running() -> bool {
     unsafe {
@@ -631,28 +874,106 @@ fn is_macos_default_mic_running() -> bool {
             0,
             std::ptr::null(),
             &mut size,
-            &mut device_id as *mut u32 as *mut _,
+            (&mut device_id as *mut u32).cast(),
         );
         if status != 0 || device_id == 0 {
             return false;
         }
+        is_macos_audio_device_running(device_id)
+    }
+}
 
-        let mut is_running: u32 = 0;
-        let mut run_size = std::mem::size_of::<u32>() as u32;
-        let addr_run = AudioObjectPropertyAddress {
-            m_selector: K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_RUNNING_SOMEWHERE,
+fn macos_device_has_input_channels(device_id: u32) -> bool {
+    if device_id == 0 {
+        return false;
+    }
+    unsafe {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION,
+            m_scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_INPUT,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut data_size: u32 = 0;
+        let size_status =
+            AudioObjectGetPropertyDataSize(device_id, &addr, 0, std::ptr::null(), &mut data_size);
+        let header_size = std::mem::size_of::<AudioBufferListHeader>() as u32;
+        if size_status != 0 || data_size < header_size {
+            return false;
+        }
+        let words = (data_size as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut aligned_buf = vec![0u64; words];
+        let mut read_size = data_size;
+        let read_status = AudioObjectGetPropertyData(
+            device_id,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut read_size,
+            aligned_buf.as_mut_ptr().cast(),
+        );
+        if read_status != 0 || (read_size as usize) < std::mem::size_of::<AudioBufferListHeader>() {
+            return false;
+        }
+        let base_ptr = aligned_buf.as_ptr().cast::<u8>();
+        let header = &*base_ptr.cast::<AudioBufferListHeader>();
+        let buffers_offset = std::mem::offset_of!(AudioBufferListHeader, m_first_buffer);
+        let max_fit = (read_size as usize).saturating_sub(buffers_offset)
+            / std::mem::size_of::<AudioBufferC>();
+        let count = (header.m_number_buffers as usize).min(max_fit);
+        let first_ptr = base_ptr.add(buffers_offset).cast::<AudioBufferC>();
+        for i in 0..count {
+            if (*first_ptr.add(i)).m_number_channels > 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_any_macos_input_device_running() -> bool {
+    if is_macos_default_mic_running() {
+        return true;
+    }
+    unsafe {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
             m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
             m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
         };
-        let run_status = AudioObjectGetPropertyData(
-            device_id,
-            &addr_run,
+        let mut data_size: u32 = 0;
+        let size_status = AudioObjectGetPropertyDataSize(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
             0,
             std::ptr::null(),
-            &mut run_size,
-            &mut is_running as *mut u32 as *mut _,
+            &mut data_size,
         );
-        run_status == 0 && is_running != 0
+        if size_status != 0 || data_size == 0 {
+            return false;
+        }
+        let count = (data_size as usize) / std::mem::size_of::<u32>();
+        let mut devices = vec![0u32; count];
+        let status = AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut data_size,
+            devices.as_mut_ptr().cast(),
+        );
+        if status != 0 {
+            return false;
+        }
+        let returned = (data_size as usize) / std::mem::size_of::<u32>();
+        for &dev in devices.iter().take(returned) {
+            if dev != 0
+                && macos_device_has_input_channels(dev)
+                && is_macos_audio_device_running(dev)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -712,10 +1033,20 @@ impl WarmDictationWorker {
     }
 }
 
+const PERMISSIONS_CACHE_TTL: Duration = Duration::from_secs(300);
+const LOW_POWER_CACHE_TTL: Duration = Duration::from_secs(15);
+const ACTIVE_WINDOW_STEADY_REFRESH: Duration = Duration::from_secs(16);
+const ACTIVE_WINDOW_LOW_POWER_REFRESH: Duration = Duration::from_secs(24);
+const ACTIVE_WINDOW_IDLE_REUSE_SECS: u64 = 8;
+
 pub struct MacOsPlatformSensors {
     sensor_bin: Option<PathBuf>,
     dictation_worker: Arc<AsyncMutex<Option<WarmDictationWorker>>>,
     ocr_custom_words: Arc<parking_lot::Mutex<Vec<String>>>,
+    static_perms_cache: Arc<parking_lot::Mutex<Option<CachedStaticPermissions>>>,
+    last_pasteboard_change_count: Arc<AtomicI64>,
+    active_window_cache: Arc<parking_lot::Mutex<Option<ActiveWindowObservationCache>>>,
+    low_power_cache: Arc<parking_lot::Mutex<Option<(Instant, bool)>>>,
 }
 
 impl Default for MacOsPlatformSensors {
@@ -731,6 +1062,10 @@ impl MacOsPlatformSensors {
             sensor_bin,
             dictation_worker: Arc::new(AsyncMutex::new(None)),
             ocr_custom_words: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            static_perms_cache: Arc::new(parking_lot::Mutex::new(None)),
+            last_pasteboard_change_count: Arc::new(AtomicI64::new(i64::MIN)),
+            active_window_cache: Arc::new(parking_lot::Mutex::new(None)),
+            low_power_cache: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -810,27 +1145,46 @@ impl MacOsPlatformSensors {
             }
         }
     }
-}
-
-#[async_trait]
-impl PlatformSensors for MacOsPlatformSensors {
-    async fn check_permissions(&self) -> PermissionStatus {
-        // Always trust in-process `AXIsProcessTrusted()` and `CGPreflightScreenCaptureAccess()`
-        // because macOS TCC grants Accessibility strictly to the main `.app` process (`backtext-desktop`).
+    async fn check_permissions_internal(&self, force_fresh: bool) -> PermissionStatus {
+        // Always trust in-process `AXIsProcessTrusted()`, `CGPreflightScreenCaptureAccess()`,
+        // CoreGraphics idle-time, and session screen-lock queries (zero subprocesses, <0.1ms).
         let ax_in_proc = in_process_ax_trusted();
         let sck_in_proc = in_process_screen_capture_granted();
+        let idle_in_proc = in_process_idle_seconds();
+        let locked_in_proc = in_process_screen_locked();
+
+        if !force_fresh {
+            if let Some(cached) = self.static_perms_cache.lock().clone() {
+                if cached.is_fresh(Instant::now(), PERMISSIONS_CACHE_TTL) {
+                    return cached.combine(
+                        "macos",
+                        sck_in_proc,
+                        ax_in_proc,
+                        idle_in_proc,
+                        locked_in_proc,
+                    );
+                }
+            }
+        }
 
         if let Some(v) = self.run_sensor_json(&["permissions"]).await {
+            let mic = v["microphone_granted"].as_bool().unwrap_or(false);
+            let cal = v["calendar_granted"].as_bool().unwrap_or(false);
+            *self.static_perms_cache.lock() = Some(CachedStaticPermissions {
+                microphone_granted: mic,
+                calendar_granted: cal,
+                refreshed_at: Instant::now(),
+            });
             return PermissionStatus {
                 platform: "macos".into(),
                 screen_capture_granted: sck_in_proc
                     || v["screen_capture_granted"].as_bool().unwrap_or(false),
-                microphone_granted: v["microphone_granted"].as_bool().unwrap_or(false),
+                microphone_granted: mic,
                 accessibility_granted: ax_in_proc
                     || v["accessibility_granted"].as_bool().unwrap_or(false),
-                calendar_granted: v["calendar_granted"].as_bool().unwrap_or(false),
-                idle_seconds: v["idle_seconds"].as_u64().unwrap_or(0),
-                screen_locked: v["screen_locked"].as_bool().unwrap_or(false),
+                calendar_granted: cal,
+                idle_seconds: v["idle_seconds"].as_u64().unwrap_or(idle_in_proc),
+                screen_locked: v["screen_locked"].as_bool().unwrap_or(locked_in_proc),
             };
         }
         PermissionStatus {
@@ -839,12 +1193,39 @@ impl PlatformSensors for MacOsPlatformSensors {
             microphone_granted: true,
             accessibility_granted: ax_in_proc,
             calendar_granted: false,
-            idle_seconds: 0,
-            screen_locked: false,
+            idle_seconds: idle_in_proc,
+            screen_locked: locked_in_proc,
         }
+    }
+}
+
+#[async_trait]
+impl PlatformSensors for MacOsPlatformSensors {
+    async fn check_permissions(&self) -> PermissionStatus {
+        self.check_permissions_internal(false).await
+    }
+
+    async fn check_permissions_fresh(&self) -> PermissionStatus {
+        self.check_permissions_internal(true).await
+    }
+
+    fn is_low_power_mode(&self) -> bool {
+        let now = Instant::now();
+        {
+            let guard = self.low_power_cache.lock();
+            if let Some((checked_at, enabled)) = *guard {
+                if now.saturating_duration_since(checked_at) < LOW_POWER_CACHE_TTL {
+                    return enabled;
+                }
+            }
+        }
+        let enabled = in_process_low_power_mode();
+        *self.low_power_cache.lock() = Some((now, enabled));
+        enabled
     }
 
     async fn request_permission(&self, kind: &str) -> Result<PermissionStatus> {
+        *self.static_perms_cache.lock() = None;
         match kind {
             "accessibility" => {
                 // Trigger TCC prompt directly from `backtext-desktop` (so `backtext.app` is registered)
@@ -861,7 +1242,7 @@ impl PlatformSensors for MacOsPlatformSensors {
                 let _ = self.run_sensor_json(&["request-permission", kind]).await;
             }
         }
-        Ok(self.check_permissions().await)
+        Ok(self.check_permissions_fresh().await)
     }
 
     async fn open_permission_settings(&self, kind: &str) -> Result<()> {
@@ -906,6 +1287,79 @@ impl PlatformSensors for MacOsPlatformSensors {
     }
 
     async fn observe_active_window(&self) -> Result<ActiveWindowObservation> {
+        // Fast in-process frontmost identity & lightweight 2-attribute AX check:
+        // - Skips spawning `backtext-macos-sensor active-window` completely when backtext itself is focused
+        // - Reuses the cached observation in steady state (same pid + bundle + title, non-secure focus)
+        //   without waking the Swift runtime, traversing 550 AX nodes, or running AppleScript every 4s.
+        let low_power = self.is_low_power_mode();
+        let precheck = tokio::task::spawn_blocking(|| {
+            let (pid, bid, app_name) = in_process_frontmost_app_identity()?;
+            if is_self_app_identity(&bid, &app_name) {
+                return Some((pid, bid, app_name, String::new(), false, 0u64, true));
+            }
+            let (quick_title, secure_focused) = read_frontmost_title_and_secure_fast(pid);
+            let idle_secs = in_process_idle_seconds();
+            Some((
+                pid,
+                bid,
+                app_name,
+                quick_title,
+                secure_focused,
+                idle_secs,
+                false,
+            ))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((pid, bid, app_name, quick_title, secure_focused, idle_secs, is_self)) =
+            precheck
+        {
+            if is_self {
+                return Ok(ActiveWindowObservation {
+                    window_id: pid.max(1) as u32,
+                    app_bundle_id: bid,
+                    app_name,
+                    window_title: String::new(),
+                    browser_url: None,
+                    visible_text: String::new(),
+                    extraction_method: ExtractionMethod::Accessibility,
+                    dhash_u64: 0,
+                    is_private_browsing: false,
+                    is_secure_field_focused: false,
+                    detected_screen_share_presenter: None,
+                    detected_active_speaker_tile: None,
+                });
+            }
+            if !secure_focused {
+                let refresh_interval = if low_power {
+                    ACTIVE_WINDOW_LOW_POWER_REFRESH
+                } else {
+                    ACTIVE_WINDOW_STEADY_REFRESH
+                };
+                let guard = self.active_window_cache.lock();
+                if let Some(ref cached) = *guard {
+                    if !cached.observation.is_secure_field_focused
+                        && !cached.observation.is_private_browsing
+                        && cached.should_reuse(
+                            &FrontmostWindowProbe {
+                                now: Instant::now(),
+                                pid,
+                                bundle_id: &bid,
+                                quick_title: &quick_title,
+                                idle_seconds: idle_secs,
+                            },
+                            refresh_interval,
+                            ACTIVE_WINDOW_IDLE_REUSE_SECS,
+                        )
+                    {
+                        return Ok(cached.observation.clone());
+                    }
+                }
+            }
+        }
+
         if let Some(v) = self.run_sensor_json(&["active-window"]).await {
             let pid = v["window_id"].as_u64().unwrap_or(0) as i32;
             let app_bundle_id = v["app_bundle_id"].as_str().unwrap_or("unknown").to_string();
@@ -983,11 +1437,11 @@ impl PlatformSensors for MacOsPlatformSensors {
             );
             let dhash_u64 = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]));
 
-            return Ok(ActiveWindowObservation {
+            let obs = ActiveWindowObservation {
                 window_id: pid.max(1) as u32,
-                app_bundle_id,
+                app_bundle_id: app_bundle_id.clone(),
                 app_name,
-                window_title,
+                window_title: window_title.clone(),
                 browser_url,
                 visible_text,
                 extraction_method: ExtractionMethod::Accessibility,
@@ -996,7 +1450,19 @@ impl PlatformSensors for MacOsPlatformSensors {
                 is_secure_field_focused,
                 detected_screen_share_presenter,
                 detected_active_speaker_tile,
-            });
+            };
+            if !obs.is_secure_field_focused && !obs.is_private_browsing {
+                *self.active_window_cache.lock() = Some(ActiveWindowObservationCache {
+                    pid,
+                    bundle_id: app_bundle_id,
+                    window_title,
+                    observation: obs.clone(),
+                    captured_at: Instant::now(),
+                });
+            } else {
+                *self.active_window_cache.lock() = None;
+            }
+            return Ok(obs);
         }
 
         // Lightweight JXA fallback if compiled Swift helper isn't beside binary
@@ -1131,12 +1597,31 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         preferred_app: Option<&str>,
         allow_fallback: bool,
     ) -> Result<WindowScreenshotOcr> {
+        self.capture_meeting_screenshot_ocr_with_dhash(
+            include_image,
+            preferred_app,
+            allow_fallback,
+            None,
+        )
+        .await
+    }
+
+    async fn capture_meeting_screenshot_ocr_with_dhash(
+        &self,
+        include_image: bool,
+        preferred_app: Option<&str>,
+        allow_fallback: bool,
+        last_dhash: Option<u64>,
+    ) -> Result<WindowScreenshotOcr> {
         let mut args: Vec<String> = vec!["capture-window-ocr".into(), "--meeting".into()];
         if include_image {
             args.push("--image".into());
         }
         if allow_fallback {
             args.push("--allow-fallback".into());
+        } else if let Some(h) = last_dhash.filter(|&v| v != 0) {
+            args.push("--last-dhash".into());
+            args.push(format!("{h:016x}"));
         }
         if let Some(app) = preferred_app.filter(|s| !s.trim().is_empty()) {
             args.push("--preferred-app".into());
@@ -1151,10 +1636,8 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             let ok = v["ok"].as_bool().unwrap_or(false);
             if !ok {
                 if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
-                    if err == "no_active_screenshare" {
-                        tracing::debug!(
-                            "capture-window-ocr --meeting skipped: no active screen share"
-                        );
+                    if err == "no_active_screenshare" || err == "unchanged_frame" {
+                        tracing::debug!("capture-window-ocr --meeting skipped: {err}");
                     } else {
                         tracing::warn!("capture-window-ocr --meeting failed: {err}");
                     }
@@ -1210,6 +1693,19 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
     }
 
     async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
+        // Fast in-process CoreAudio gate on macOS 14.2+: if NO audio input device is active
+        // anywhere on the system, no external app can hold a microphone — return immediately
+        // (<0.05ms, zero Swift subprocesses, zero CGWindowList/osascript work).
+        if macos_product_version() >= (14, 2) && !is_any_macos_input_device_running() {
+            return Ok(AudioEnvironmentSignal {
+                microphone_in_use: false,
+                system_audio_active: false,
+                has_call_controls_ui: false,
+                detected_meeting_app: None,
+                detected_meeting_title: None,
+            });
+        }
+
         if let Some(v) = self.run_sensor_json(&["audio-env"]).await {
             // IMPORTANT: Trust `audio-env`'s per-process CoreAudio external-mic check directly!
             // Never OR with `is_macos_default_mic_running()` here, because backtext's own
@@ -1462,6 +1958,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                         let (done_tx, done_rx) =
                             tokio::sync::oneshot::channel::<DictationCaptureResult>();
                         let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
+                        let (level_tx, level_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
 
                         tokio::spawn(async move {
                             let started = std::time::Instant::now();
@@ -1491,6 +1988,13 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                                 Ok(Some(line)) => {
                                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
                                                         match v["type"].as_str() {
+                                                            Some("level") => {
+                                                                if let Some(rms) = v["rms"].as_f64() {
+                                                                    if rms.is_finite() {
+                                                                        let _ = level_tx.send((rms as f32).clamp(0.0, 1.0));
+                                                                    }
+                                                                }
+                                                            }
                                                             Some("preview") => {
                                                                 if let Some(wp) = v["wav_path"].as_str() {
                                                                     let elapsed_ms = v["elapsed_ms"]
@@ -1518,6 +2022,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                                                     simulated_text: None,
                                                                     error: v["error"].as_str().map(|s| s.to_string()),
                                                                 };
+                                                                drop(level_tx);
                                                                 drop(preview_tx);
                                                                 let _ = done_tx.send(res);
                                                                 return;
@@ -1536,6 +2041,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                                 }
                             }
 
+                            drop(level_tx);
                             drop(preview_tx);
                             let mut final_res = DictationCaptureResult {
                                 wav_path: None,
@@ -1596,6 +2102,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
                         return Ok(DictationCaptureSession::new(stop_tx, done_rx)
                             .with_preview(preview_rx)
+                            .with_levels(level_rx)
                             .with_target_app(target_app)
                             .with_target_pid(target_pid));
                     }
@@ -1648,6 +2155,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();
         let (preview_tx, preview_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (level_tx, level_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
 
         tokio::spawn(async move {
             let started = std::time::Instant::now();
@@ -1664,18 +2172,28 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                         match line_res {
                             Ok(Some(line)) => {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                                    if v["type"].as_str() == Some("preview") {
-                                        if let Some(wp) = v["wav_path"].as_str() {
-                                            let elapsed_ms = v["elapsed_ms"]
-                                                .as_u64()
-                                                .unwrap_or(started.elapsed().as_millis() as u64);
-                                            let _ = preview_tx.send(
-                                                DictationPreviewEvent::AudioSnapshot {
-                                                    wav_path: wp.to_string(),
-                                                    elapsed_ms,
-                                                },
-                                            );
+                                    match v["type"].as_str() {
+                                        Some("level") => {
+                                            if let Some(rms) = v["rms"].as_f64() {
+                                                if rms.is_finite() {
+                                                    let _ = level_tx.send((rms as f32).clamp(0.0, 1.0));
+                                                }
+                                            }
                                         }
+                                        Some("preview") => {
+                                            if let Some(wp) = v["wav_path"].as_str() {
+                                                let elapsed_ms = v["elapsed_ms"]
+                                                    .as_u64()
+                                                    .unwrap_or(started.elapsed().as_millis() as u64);
+                                                let _ = preview_tx.send(
+                                                    DictationPreviewEvent::AudioSnapshot {
+                                                        wav_path: wp.to_string(),
+                                                        elapsed_ms,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -1684,6 +2202,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                     }
                 }
             }
+            drop(level_tx);
             drop(preview_tx);
             let mut final_res = DictationCaptureResult {
                 wav_path: None,
@@ -1716,6 +2235,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
         Ok(DictationCaptureSession::new(stop_tx, done_rx)
             .with_preview(preview_rx)
+            .with_levels(level_rx)
             .with_target_app(fallback_target_app)
             .with_target_pid(fallback_target_pid))
     }
@@ -1925,7 +2445,18 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
     }
 
     async fn read_safe_clipboard(&self) -> Result<Option<SafeClipboardObservation>> {
+        let live_cc = in_process_pasteboard_change_count();
+        if let Some(cc) = live_cc {
+            if self.last_pasteboard_change_count.load(Ordering::Relaxed) == cc {
+                return Ok(None);
+            }
+        }
         if let Some(v) = self.run_sensor_json(&["clipboard"]).await {
+            let reported_cc = v["change_count"].as_i64().or(live_cc);
+            if let Some(cc) = reported_cc {
+                self.last_pasteboard_change_count
+                    .store(cc, Ordering::Relaxed);
+            }
             let text = v["text"].as_str().unwrap_or("").to_string();
             let is_concealed = v["is_concealed"].as_bool().unwrap_or(false);
             if text.is_empty() && !is_concealed {
@@ -1936,7 +2467,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                 source_bundle_id: v["source_bundle_id"].as_str().unwrap_or("").to_string(),
                 text,
                 is_concealed,
-                change_count: v["change_count"].as_i64(),
+                change_count: reported_cc,
             }));
         }
         Ok(None)

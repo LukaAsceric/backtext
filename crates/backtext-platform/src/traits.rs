@@ -163,6 +163,7 @@ pub struct DictationCaptureSession {
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     done_rx: Option<tokio::sync::oneshot::Receiver<DictationCaptureResult>>,
     preview_rx: Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>>,
+    level_rx: Option<tokio::sync::mpsc::UnboundedReceiver<f32>>,
     target_app: Option<String>,
     target_pid: Option<i32>,
 }
@@ -176,6 +177,7 @@ impl DictationCaptureSession {
             stop_tx: Some(stop_tx),
             done_rx: Some(done_rx),
             preview_rx: None,
+            level_rx: None,
             target_app: None,
             target_pid: None,
         }
@@ -186,6 +188,11 @@ impl DictationCaptureSession {
         preview_rx: tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>,
     ) -> Self {
         self.preview_rx = Some(preview_rx);
+        self
+    }
+
+    pub fn with_levels(mut self, level_rx: tokio::sync::mpsc::UnboundedReceiver<f32>) -> Self {
+        self.level_rx = Some(level_rx);
         self
     }
 
@@ -211,6 +218,10 @@ impl DictationCaptureSession {
         &mut self,
     ) -> Option<tokio::sync::mpsc::UnboundedReceiver<DictationPreviewEvent>> {
         self.preview_rx.take()
+    }
+
+    pub fn take_level_rx(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<f32>> {
+        self.level_rx.take()
     }
 
     pub async fn stop_and_finish(mut self) -> DictationCaptureResult {
@@ -266,6 +277,14 @@ pub struct MeetingMuteSnapshot {
 #[async_trait]
 pub trait PlatformSensors: Send + Sync {
     async fn check_permissions(&self) -> PermissionStatus;
+    /// Forces a fresh check of all OS permissions (bypassing background caches for user-initiated refreshes).
+    async fn check_permissions_fresh(&self) -> PermissionStatus {
+        self.check_permissions().await
+    }
+    /// Returns `true` when the OS is currently in Low Power / Energy Saver mode.
+    fn is_low_power_mode(&self) -> bool {
+        false
+    }
     async fn request_permission(&self, kind: &str) -> anyhow::Result<PermissionStatus>;
     async fn open_permission_settings(&self, kind: &str) -> anyhow::Result<()>;
     async fn observe_active_window(&self) -> anyhow::Result<ActiveWindowObservation>;
@@ -280,6 +299,18 @@ pub trait PlatformSensors: Send + Sync {
         _allow_fallback: bool,
     ) -> anyhow::Result<WindowScreenshotOcr> {
         self.capture_window_screenshot_ocr(include_image).await
+    }
+    /// Captures a meeting screen-share frame, optionally passing `last_dhash` so the native sensor
+    /// can skip expensive Vision OCR & JPEG encoding when the frame is visually unchanged.
+    async fn capture_meeting_screenshot_ocr_with_dhash(
+        &self,
+        include_image: bool,
+        preferred_app: Option<&str>,
+        allow_fallback: bool,
+        _last_dhash: Option<u64>,
+    ) -> anyhow::Result<WindowScreenshotOcr> {
+        self.capture_meeting_screenshot_ocr(include_image, preferred_app, allow_fallback)
+            .await
     }
     fn set_ocr_custom_words(&self, _words: Vec<String>) {}
     async fn observe_audio_environment(&self) -> anyhow::Result<AudioEnvironmentSignal>;

@@ -2064,6 +2064,7 @@ mod tests {
             completion_source: None,
             completion_evidence: None,
             completion_app: None,
+            has_screenshot: false,
         };
         let suggested_task = ContextTask {
             id: "ctx_mcp_sug".into(),
@@ -2252,6 +2253,7 @@ mod tests {
                     completion_source: None,
                     completion_evidence: None,
                     completion_app: None,
+                    has_screenshot: false,
                 },
                 &[],
             )
