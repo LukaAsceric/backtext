@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.15`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.16`**).
 
 ---
 
@@ -119,14 +119,14 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.15`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.16`)
 
-### Auf `main` vorbereitet, noch ohne Release
+### Zuletzt in `v1.9.16` ausgeliefert
 - **Voice-Typing-Stile, Smart Context & Wörterbuch (`crates/backtext-core/src/dictation.rs`, `controller/{dictation,dictation_learning,recording,rpc}.rs`, `DictationStylesSection.tsx`, `PersonalizationView.tsx`, `DictationHud.tsx`, `main.swift`):** 3. Sub-Tab `#shortcuts-subtab-styles` unter *Einstellungen → Shortcuts* mit Stilen je App-Kategorie (E-Mail, Work-Chat, privater Chat, Rest; Code/Terminal bleibt unverändert), gemeinsamem Wörterbuch inkl. Fehlkorrekturen (auch in Meeting-Transkripten) und Textbausteinen.
 - **Auto-Lernen:** Nach dem Einfügen vergleicht ein kurzer, abbrechbarer Watcher das Feld und lernt korrigierte Namen; Event `DictationWordAutoAdded`, 5s-HUD-Toast mit Undo (`undo_auto_added_vocabulary`).
 - **Privacy-Regeln dazu:** Smart Context und Auto-Lernen laufen immer durch den Privacy Shield. Passwortfelder werden auch bei ausgeschaltetem Smart Context erkannt; ihr Diktat landet weder in Historie, Events noch Live-Vorschau.
 
-### Zuletzt in `v1.9.15` ausgeliefert
+### Vorher in `v1.9.15` ausgeliefert
 - **Chat-Dock ohne Suche & KI-Abbruch (`UnifiedCommandDock.tsx`, `RecipeChatBar.tsx`, `HoverModal.tsx`, `MeetingWorkspace.tsx`, `App.tsx`, `controller/{mod,recording,rpc}.rs`, `providers.rs`):** Suche vollständig aus dem Chat-Dock entfernt; laufende KI-Läufe im Chat (Dock & Hover) und bei Meeting-Zusammenfassungen (`stop_and_summarize_meeting`, `enhance_meeting`, `rewrite_meeting_notes`) sind jederzeit per Stop-Button (`cancel_ai_run`) abbrechbar (inkl. RAII-TempDir-Cleanup für Abo-CLIs).
 - **Meeting-Zusammenfassung Skeleton & Status-Indikator (`MeetingWorkspace.tsx`, `app.css`):** Sofortiger Wechsel auf den KI-Notizen-Tab mit ruhigem Editorial-Skeleton-Loader (`#meeting-summary-skeleton`), Topbar-Live-Indikator (`#meeting-enhancing-indicator` + Laufzeit-Zähler), Tab-Spinner und Stop-Buttons (`#stop-meeting-ai-btn`, `#meeting-skeleton-stop-btn`).
 - **UI-Skalierung (`src/lib/uiZoom.ts`, `src-tauri/src/lib.rs::set_window_zoom`, `src/lib/ipc.ts`, `src/App.tsx`):** `Cmd/Ctrl + '+'`, `Cmd/Ctrl + '-'` und `Cmd/Ctrl + '0'` skalieren Haupt- & Hover-Fenster stufenweise (`75 %–150 %`, persistiert in `localStorage`, kurzes Zoom-Toast `#ui-zoom-toast`, deaktiviert während Shortcut-Aufzeichnung).
