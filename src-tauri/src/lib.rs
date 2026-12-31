@@ -44,6 +44,10 @@ async fn backtext_rpc(
         .await
         .map_err(|e| e.to_string())?;
 
+    if cmd == "undo_auto_added_vocabulary" && !controller.is_dictation_active_or_starting() {
+        hide_dictation_hud(&app);
+    }
+
     if cmd == "get_bootstrap" {
         if let Some(ax_granted) = result
             .pointer("/permissions/accessibility_granted")
@@ -226,6 +230,70 @@ fn configure_macos_nonactivating_hud(win: &tauri::WebviewWindow) {
             }
         }
     });
+}
+
+/// Resolves the monitor under the mouse cursor in global logical points for HUD placement.
+/// Returns `(monitor area, cursor position, primary scale factor)`.
+fn resolve_hud_target_area(
+    hud: &tauri::WebviewWindow,
+) -> (
+    Option<hud_geometry::MonitorLogicalArea>,
+    Option<(f64, f64)>,
+    f64,
+) {
+    let primary_mon = hud.primary_monitor().ok().flatten();
+    let primary_scale = primary_mon
+        .as_ref()
+        .map(|m| m.scale_factor().max(1.0))
+        .unwrap_or(1.0);
+    let cursor_log = hud
+        .cursor_position()
+        .ok()
+        .map(|cp| hud_geometry::cursor_physical_to_logical(cp.x, cp.y, primary_scale));
+    let monitor_to_area = |m: &tauri::Monitor| {
+        let s = m.scale_factor().max(1.0);
+        let pos = m.position().to_logical::<f64>(s);
+        let size = m.size().to_logical::<f64>(s);
+        let wa = m.work_area();
+        let wa_pos = wa.position.to_logical::<f64>(s);
+        let wa_size = wa.size.to_logical::<f64>(s);
+        hud_geometry::MonitorLogicalArea {
+            bounds: hud_geometry::LogicalRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            },
+            work_area: hud_geometry::LogicalRect {
+                x: wa_pos.x,
+                y: wa_pos.y,
+                width: wa_size.width,
+                height: wa_size.height,
+            },
+        }
+    };
+    let mut monitor_areas: Vec<hud_geometry::MonitorLogicalArea> = hud
+        .available_monitors()
+        .ok()
+        .map(|mons| mons.iter().map(monitor_to_area).collect())
+        .unwrap_or_default();
+    if monitor_areas.is_empty() {
+        if let Some(ref pm) = primary_mon {
+            monitor_areas.push(monitor_to_area(pm));
+        }
+    }
+    (
+        hud_geometry::select_monitor_for_cursor(&monitor_areas, cursor_log),
+        cursor_log,
+        primary_scale,
+    )
+}
+
+fn hide_dictation_hud(app: &tauri::AppHandle) {
+    if let Some(hud) = app.get_webview_window("dictation") {
+        let _ = hud.emit("backtext://hud-hidden", ());
+        let _ = hud.hide();
+    }
 }
 
 /// Orders the floating Dictation HUD to the front on macOS via `orderFrontRegardless` without
@@ -1460,59 +1528,8 @@ pub fn run() {
                                         }
 
                                         if is_fresh_open {
-                                            let primary_mon = hud.primary_monitor().ok().flatten();
-                                            let primary_scale = primary_mon
-                                                .as_ref()
-                                                .map(|m| m.scale_factor().max(1.0))
-                                                .unwrap_or(1.0);
-                                            let cursor_log = hud.cursor_position().ok().map(|cp| {
-                                                hud_geometry::cursor_physical_to_logical(
-                                                    cp.x,
-                                                    cp.y,
-                                                    primary_scale,
-                                                )
-                                            });
-                                            let monitor_to_area = |m: &tauri::Monitor| {
-                                                let s = m.scale_factor().max(1.0);
-                                                let pos = m.position().to_logical::<f64>(s);
-                                                let size = m.size().to_logical::<f64>(s);
-                                                let wa = m.work_area();
-                                                let wa_pos = wa.position.to_logical::<f64>(s);
-                                                let wa_size = wa.size.to_logical::<f64>(s);
-                                                hud_geometry::MonitorLogicalArea {
-                                                    bounds: hud_geometry::LogicalRect {
-                                                        x: pos.x,
-                                                        y: pos.y,
-                                                        width: size.width,
-                                                        height: size.height,
-                                                    },
-                                                    work_area: hud_geometry::LogicalRect {
-                                                        x: wa_pos.x,
-                                                        y: wa_pos.y,
-                                                        width: wa_size.width,
-                                                        height: wa_size.height,
-                                                    },
-                                                }
-                                            };
-                                            let mut monitor_areas: Vec<
-                                                hud_geometry::MonitorLogicalArea,
-                                            > = hud
-                                                .available_monitors()
-                                                .ok()
-                                                .map(|mons| {
-                                                    mons.iter().map(monitor_to_area).collect()
-                                                })
-                                                .unwrap_or_default();
-                                            if monitor_areas.is_empty() {
-                                                if let Some(ref pm) = primary_mon {
-                                                    monitor_areas.push(monitor_to_area(pm));
-                                                }
-                                            }
-                                            let target_area =
-                                                hud_geometry::select_monitor_for_cursor(
-                                                    &monitor_areas,
-                                                    cursor_log,
-                                                );
+                                            let (target_area, cursor_log, primary_scale) =
+                                                resolve_hud_target_area(&hud);
 
                                             // Always size BEFORE positioning in Logical points so AppKit
                                             // `setContentSize:` + `setFrameTopLeftPoint:` stay exact
@@ -1667,6 +1684,58 @@ pub fn run() {
                                 }
                             }
 
+                            // Auto-Add Words toast: 5 s non-activating pill with Undo. Any new dictation
+                            // bumps `hud_gen` and thereby cancels the pending hide.
+                            let show_auto_word_toast =
+                                matches!(ev, BacktextEvent::DictationWordAutoAdded { .. })
+                                    && !hud_session_open.load(Ordering::SeqCst)
+                                    && !app_handle_for_events
+                                        .try_state::<AppController>()
+                                        .map(|c| c.is_dictation_active_or_starting())
+                                        .unwrap_or(false);
+                            if show_auto_word_toast {
+                                if let Some(hud) =
+                                    app_handle_for_events.get_webview_window("dictation")
+                                {
+                                    let toast_gen = hud_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let style = hud_geometry::AUTO_WORD_TOAST;
+                                    let (w, h) = hud_geometry::hud_logical_size(style);
+                                    let (area, cursor_log, _) = resolve_hud_target_area(&hud);
+                                    let _ = hud.set_content_protected(true);
+                                    let _ = hud.set_focusable(false);
+                                    let _ = hud.set_size(tauri::Size::Logical(
+                                        tauri::LogicalSize::new(w, h),
+                                    ));
+                                    if let Some(area) = area {
+                                        let placement =
+                                            hud_geometry::compute_dictation_hud_placement(
+                                                style, area, cursor_log,
+                                            );
+                                        let _ = hud.set_position(tauri::Position::Logical(
+                                            tauri::LogicalPosition::new(placement.x, placement.y),
+                                        ));
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    show_macos_hud_without_activating(&hud);
+                                    #[cfg(not(target_os = "macos"))]
+                                    let _ = hud.show();
+
+                                    let handle_hide = app_handle_for_events.clone();
+                                    let gen_ref = hud_gen.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                        let dictating = handle_hide
+                                            .try_state::<AppController>()
+                                            .map(|c| c.is_dictation_active_or_starting())
+                                            .unwrap_or(false);
+                                        if gen_ref.load(Ordering::SeqCst) == toast_gen && !dictating
+                                        {
+                                            hide_dictation_hud(&handle_hide);
+                                        }
+                                    });
+                                }
+                            }
+
                             if let BacktextEvent::UpdateInstallProgress { ref stage, .. } = ev {
                                 if stage == "restarting" {
                                     let handle_exit = app_handle_for_events.clone();
@@ -1693,6 +1762,9 @@ pub fn run() {
                                     }
                                     BacktextEvent::VoiceTypingAudioLevel { .. } => {
                                         hud_session_open.load(Ordering::SeqCst)
+                                    }
+                                    BacktextEvent::DictationWordAutoAdded { .. } => {
+                                        show_auto_word_toast
                                     }
                                     BacktextEvent::DaemonTelemetryUpdated(tel) => {
                                         let next_meta = (

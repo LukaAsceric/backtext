@@ -1,5 +1,8 @@
 mod cloud_sync;
 mod dictation;
+mod dictation_learning;
+#[cfg(test)]
+mod dictation_learning_tests;
 mod favicons;
 mod recording;
 mod rpc;
@@ -151,6 +154,8 @@ pub(super) struct ActiveDictationState {
     pub(super) radial_wheel_selected: bool,
     pub(super) screen_context_handle:
         Option<tokio::task::JoinHandle<Option<backtext_ai::DictationScreenContext>>>,
+    pub(super) smart_context_handle:
+        Option<tokio::task::JoinHandle<Option<backtext_ai::DictationSmartContext>>>,
     pub(super) audio_duck_handle:
         Option<tokio::task::JoinHandle<Option<backtext_platform::AudioDuckSnapshot>>>,
     pub(super) meeting_mute_handle:
@@ -193,6 +198,8 @@ pub struct AppController {
     pub(super) live_sessions: Arc<Mutex<HashMap<String, LiveMeetingRuntime>>>,
     pub(super) active_recorders: Arc<Mutex<HashMap<String, ActiveRecorderHandle>>>,
     pub(super) active_dictation: Arc<Mutex<Option<ActiveDictationState>>>,
+    pub(super) active_auto_learn_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub(super) recently_undone_terms: Arc<Mutex<std::collections::HashSet<String>>>,
     pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     pub(super) dictation_starting: Arc<AtomicBool>,
     pub(super) pending_hold_release: Arc<AtomicBool>,
@@ -577,6 +584,8 @@ impl AppController {
             recent_context_screenshots: Arc::new(Mutex::new(
                 std::collections::VecDeque::with_capacity(16),
             )),
+            active_auto_learn_handle: Arc::new(Mutex::new(None)),
+            recently_undone_terms: Arc::new(Mutex::new(std::collections::HashSet::new())),
             favicon_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         ctrl.sync_ocr_custom_words();

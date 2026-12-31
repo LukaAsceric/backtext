@@ -12,7 +12,8 @@ use backtext_platform::DictationPreviewEvent;
 use chrono::Utc;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Maximum number of user-configured polish templates rendered per page around the Radial HUD ring.
 /// When more than 6 templates exist, the user can scroll through pages with the scroll wheel.
@@ -81,6 +82,7 @@ impl AppController {
             return Ok(false);
         }
         let starting_guard = ResetFlagOnDrop(&self.dictation_starting);
+        self.abort_auto_learn_watcher();
         self.pending_hold_release.store(false, Ordering::SeqCst);
         let press_started_at = std::time::Instant::now();
         *self.dictation_started_at.lock() = Some(press_started_at);
@@ -139,6 +141,26 @@ impl AppController {
             "backtext Chat".to_string()
         } else {
             sensor_target_app.unwrap_or_else(|| "Aktive App".to_string())
+        };
+
+        // Probe the focused field while the user speaks; the microphone is already live. This also
+        // runs with Smart Context disabled so password fields are always recognised.
+        let secure_field = Arc::new(AtomicBool::new(false));
+        let smart_context_handle = if mode_clean == "system" {
+            let ctrl = self.clone();
+            let secure_flag = secure_field.clone();
+            let enabled = ai_settings.voice_typing_smart_context;
+            Some(tokio::spawn(async move {
+                let ctx = ctrl
+                    .collect_dictation_smart_context(target_pid, enabled)
+                    .await;
+                if ctx.as_ref().is_some_and(|c| c.is_secure_field) {
+                    secure_flag.store(true, Ordering::SeqCst);
+                }
+                ctx
+            }))
+        } else {
+            None
         };
 
         // For Screen-Context Dictation (2nd trigger), capture the active window screenshot +
@@ -317,6 +339,7 @@ impl AppController {
                 radial_page: 0,
                 radial_wheel_selected: false,
                 screen_context_handle,
+                smart_context_handle,
                 audio_duck_handle,
                 meeting_mute_handle,
                 meeting_mute_mode,
@@ -336,6 +359,9 @@ impl AppController {
             }
             if let Some(old_ctx) = old.screen_context_handle {
                 old_ctx.abort();
+            }
+            if let Some(old_smart) = old.smart_context_handle {
+                old_smart.abort();
             }
             self.restore_dictation_audio_and_meeting(
                 old.audio_duck_handle,
@@ -412,6 +438,9 @@ impl AppController {
                     if ctrl.active_dictation.lock().is_none() {
                         break;
                     }
+                    if secure_field.load(Ordering::SeqCst) {
+                        continue;
+                    }
 
                     let maybe_text = match ev {
                         DictationPreviewEvent::SimulatedPartial { text, .. } => Some(text),
@@ -460,7 +489,7 @@ impl AppController {
                         }
                     };
                     if let Some(live_text) = maybe_text {
-                        if !live_text.is_empty() {
+                        if !live_text.is_empty() && !secure_field.load(Ordering::SeqCst) {
                             ctrl.events.publish(BacktextEvent::VoiceTypingStateChanged {
                                 active: true,
                                 mode: mode_bg.clone(),
@@ -615,6 +644,7 @@ impl AppController {
 
     /// Cancels an active Voice Typing session without transcribing or pasting anything.
     pub async fn cancel_dictation(&self) -> Result<bool> {
+        self.abort_auto_learn_watcher();
         self.pending_hold_release.store(false, Ordering::SeqCst);
         let taken = {
             *self.dictation_started_at.lock() = None;
@@ -626,6 +656,7 @@ impl AppController {
             target_pid,
             with_screen_context,
             screen_context_handle,
+            smart_context_handle,
             audio_duck_handle,
             meeting_mute_handle,
             meeting_mute_mode,
@@ -644,6 +675,9 @@ impl AppController {
             handle.abort();
         }
         if let Some(handle) = screen_context_handle {
+            handle.abort();
+        }
+        if let Some(handle) = smart_context_handle {
             handle.abort();
         }
         let capture = session.stop_and_finish().await;
@@ -687,6 +721,7 @@ impl AppController {
             with_screen_context,
             session_polish_override,
             screen_context_handle,
+            smart_context_handle,
             audio_duck_handle,
             meeting_mute_handle,
             meeting_mute_mode,
@@ -722,6 +757,15 @@ impl AppController {
             &meeting_mute_mode,
         )
         .await;
+        let smart_context = match smart_context_handle {
+            Some(handle) => tokio::time::timeout(std::time::Duration::from_millis(600), handle)
+                .await
+                .ok()
+                .and_then(|joined| joined.ok())
+                .flatten(),
+            None => None,
+        };
+        let is_secure_field = smart_context.as_ref().is_some_and(|c| c.is_secure_field);
         let screen_context = if let Some(handle) = screen_context_handle {
             match tokio::time::timeout(std::time::Duration::from_millis(1800), handle).await {
                 Ok(Ok(ctx)) => ctx,
@@ -734,10 +778,22 @@ impl AppController {
         let profile = self.storage.get_user_profile()?;
         let vocab = self.storage.list_vocabulary()?;
         let ai_settings = self.storage.get_ai_settings()?;
-        let screen_hints: Vec<String> = screen_context
+        let mut screen_hints: Vec<String> = screen_context
             .as_ref()
             .map(|ctx| extract_screen_context_vocab_hints(ctx, 16))
             .unwrap_or_default();
+        if let Some(ctx) = smart_context
+            .as_ref()
+            .filter(|c| !c.is_secure_field && !c.privacy_text_blocked)
+        {
+            for hint in
+                extract_smart_context_name_hints(&ctx.window_title, &ctx.surrounding_snippet, 16)
+            {
+                if !screen_hints.contains(&hint) {
+                    screen_hints.push(hint);
+                }
+            }
+        }
         let vocab_prompt = build_stt_vocabulary_prompt(&profile, &vocab, &screen_hints);
 
         let raw_text = if let Some(sim) = capture.simulated_text {
@@ -791,17 +847,32 @@ impl AppController {
 
         let cleaned_text = if raw_text.trim().is_empty() {
             String::new()
+        } else if is_secure_field {
+            raw_text.trim().to_string()
         } else {
-            self.ai
-                .polish_dictation_text_with_options(
+            match self
+                .ai
+                .polish_dictation_text_full(
                     &self.storage,
                     &raw_text,
                     &target_app,
                     session_polish_override.as_ref(),
                     screen_context.as_ref(),
+                    smart_context.as_ref(),
                 )
                 .await
-                .unwrap_or_else(|_| raw_text.clone())
+            {
+                Ok(outcome) => {
+                    if let Err(err) = self
+                        .storage
+                        .record_vocabulary_usage(&outcome.matched_vocabulary_ids)
+                    {
+                        tracing::debug!("Vocabulary usage update skipped: {err}");
+                    }
+                    outcome.text
+                }
+                Err(_) => raw_text.clone(),
+            }
         };
 
         let pasted = if mode == "system" && !cleaned_text.is_empty() {
@@ -820,10 +891,20 @@ impl AppController {
             false
         };
 
+        // Text dictated into a password field never leaves this function except via the paste.
+        let visible_text = if is_secure_field {
+            String::new()
+        } else {
+            cleaned_text.trim().to_string()
+        };
         let entry = DictationEntry {
             id: format!("dict_{}", uuid::Uuid::new_v4().simple()),
-            raw_text,
-            cleaned_text: cleaned_text.clone(),
+            raw_text: if is_secure_field {
+                String::new()
+            } else {
+                raw_text
+            },
+            cleaned_text: visible_text.clone(),
             target_app: target_app.clone(),
             duration_ms: capture.duration_ms,
             pasted,
@@ -862,12 +943,28 @@ impl AppController {
             });
         }
 
+        if let Some(pid) = target_pid.filter(|_| {
+            pasted
+                && !is_secure_field
+                && ai_settings.voice_typing_auto_add_words
+                // Without Smart Context there is no verdict yet; the watcher runs the gate itself.
+                && !smart_context
+                    .as_ref()
+                    .is_some_and(|c| c.privacy_text_blocked)
+        }) {
+            self.spawn_auto_learn_watcher(pid, &cleaned_text);
+        }
+
         let status_label = if cleaned_text.is_empty() {
             "Keine Sprache erkannt".to_string()
         } else if pasted {
             format!("In {target_app} eingefügt")
         } else if mode == "system" {
-            "Bedienungshilfen für Auto-Einfügen prüfen · Text im Diktat-Verlauf".to_string()
+            if is_secure_field {
+                "Passwortfeld · Text nicht eingefügt und nicht gespeichert".to_string()
+            } else {
+                "Bedienungshilfen für Auto-Einfügen prüfen · Text im Diktat-Verlauf".to_string()
+            }
         } else {
             "Transkribiert".to_string()
         };
@@ -876,7 +973,7 @@ impl AppController {
             active: false,
             mode,
             status: status_label,
-            text: Some(cleaned_text),
+            text: Some(visible_text).filter(|_| !is_secure_field),
             target_app: Some(target_app),
             with_screen_context,
         });

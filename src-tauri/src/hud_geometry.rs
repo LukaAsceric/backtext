@@ -38,11 +38,15 @@ pub struct ComputedHudPlacement {
     pub center_y: f64,
 }
 
+/// Pseudo HUD style for the "word added to dictionary" pill (all configured HUD modes).
+pub const AUTO_WORD_TOAST: &str = "auto_word_toast";
+
 /// Logical dimensions `(width, height)` for each Dictation HUD style.
 pub fn hud_logical_size(hud_detail: &str) -> (f64, f64) {
     match hud_detail {
         "detailed" => (504.0, 172.0),
         "radial" => (340.0, 340.0),
+        AUTO_WORD_TOAST => (360.0, 56.0),
         _ => (268.0, 56.0),
     }
 }
@@ -83,7 +87,7 @@ pub fn select_monitor_for_cursor(
 /// monitor's usable `work_area`:
 /// - `minimal`: offset slightly below the current mouse cursor (flipping above near bottom edge)
 /// - `radial`: centered directly around the current mouse cursor, clamped inside the active display
-/// - `detailed`: centered horizontally near the bottom of the monitor containing the mouse cursor
+/// - `detailed` & [`AUTO_WORD_TOAST`]: centered horizontally near the bottom of the monitor containing the mouse cursor
 pub fn compute_dictation_hud_placement(
     hud_detail: &str,
     monitor: MonitorLogicalArea,
@@ -106,7 +110,7 @@ pub fn compute_dictation_hud_placement(
                 (cy - h / 2.0).clamp(min_y, max_y),
             )
         }
-        "detailed" => {
+        "detailed" | AUTO_WORD_TOAST => {
             let x = (wa.x + (wa.width - w) / 2.0).clamp(min_x, max_x);
             let y = (wa.y + wa.height - h - 28.0).clamp(min_y, max_y);
             (x, y)

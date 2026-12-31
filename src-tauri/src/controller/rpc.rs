@@ -1171,34 +1171,56 @@ impl AppController {
                 }))
             }
             "upsert_vocabulary" => {
-                let term = args
-                    .get("term")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let hint = args
-                    .get("phoneticHint")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                let cat = args
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Fachbegriff");
-                let proj = args
-                    .get("projectTag")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                if !term.is_empty() {
+                let str_arg = |key: &str| {
+                    args.get(key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                if let Some(raw_term) = str_arg("term") {
+                    let term = validate_vocabulary_term(&raw_term).map_err(anyhow::Error::msg)?;
+                    // Omitted optional fields keep the stored values when editing by id.
+                    let existing = match str_arg("id") {
+                        Some(id) => self.storage.get_vocabulary_by_id(&id)?,
+                        None => None,
+                    };
+                    let misspellings = match args.get("misspellings").filter(|v| !v.is_null()) {
+                        Some(raw) => serde_json::from_value::<Vec<String>>(raw.clone())?,
+                        None => existing
+                            .as_ref()
+                            .map(|e| e.misspellings.clone())
+                            .unwrap_or_default(),
+                    };
+                    let source = str_arg("source")
+                        .filter(|s| {
+                            matches!(s.as_str(), "manual" | "auto_dictation" | "auto_jargon")
+                        })
+                        .or_else(|| existing.as_ref().map(|e| e.source.clone()))
+                        .unwrap_or_else(|| "manual".into());
+                    let phonetic_hint = if args.get("phoneticHint").is_some() {
+                        str_arg("phoneticHint")
+                    } else {
+                        existing.as_ref().and_then(|e| e.phonetic_hint.clone())
+                    };
+                    let project_tag = if args.get("projectTag").is_some() {
+                        str_arg("projectTag")
+                    } else {
+                        existing.as_ref().and_then(|e| e.project_tag.clone())
+                    };
                     self.storage.upsert_vocabulary(&VocabularyEntry {
-                        id: format!("voc_{}", uuid::Uuid::new_v4().simple()),
-                        term: term.to_string(),
-                        phonetic_hint: hint,
-                        category: cat.to_string(),
-                        project_tag: proj,
-                        misspellings: Vec::new(),
-                        source: "manual".into(),
+                        id: existing
+                            .as_ref()
+                            .map(|e| e.id.clone())
+                            .unwrap_or_else(|| format!("voc_{}", uuid::Uuid::new_v4().simple())),
+                        misspellings: normalize_misspellings(&term, &misspellings),
+                        term,
+                        phonetic_hint,
+                        category: str_arg("category")
+                            .or_else(|| existing.as_ref().map(|e| e.category.clone()))
+                            .unwrap_or_else(|| "Fachbegriff".into()),
+                        project_tag,
+                        source,
                         use_count: 0,
                         last_used_at: None,
                         created_at: Utc::now(),
@@ -1206,6 +1228,14 @@ impl AppController {
                     self.sync_ocr_custom_words();
                 }
                 Ok(serde_json::to_value(self.storage.list_vocabulary()?)?)
+            }
+            "undo_auto_added_vocabulary" => {
+                let entry_id = args.get("entryId").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(serde_json::to_value(self.undo_auto_added_vocabulary(
+                    entry_id,
+                    args.get("term").and_then(|v| v.as_str()),
+                    args.get("addedMisspellingOnly").and_then(|v| v.as_str()),
+                )?)?)
             }
             "delete_vocabulary" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1592,6 +1622,8 @@ impl AppController {
                 settings.voice_typing_trigger_mode =
                     normalize_voice_typing_trigger_mode(&settings.voice_typing_trigger_mode)
                         .to_string();
+                settings.voice_typing_replacements =
+                    normalize_replacements(std::mem::take(&mut settings.voice_typing_replacements));
                 self.storage.save_ai_settings(&settings)?;
                 let mode_str = settings.voice_typing_trigger_mode.clone();
                 self.update_telemetry(|t| t.voice_typing_trigger_mode = mode_str);
