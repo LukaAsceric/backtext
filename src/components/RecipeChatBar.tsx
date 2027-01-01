@@ -3,7 +3,6 @@ import {
   Send,
   ArrowUp,
   Sparkles,
-  BookOpen,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -36,7 +35,8 @@ interface RecipeChatBarProps {
   scopeChip?: { label: string; onClear: () => void } | null;
   compact?: boolean;
   minimalHover?: boolean;
-  hoverContextSlot?: React.ReactNode;
+  /** Rendered next to the send button of the minimal composer (e.g. the quiet model switcher). */
+  composerTrailingSlot?: React.ReactNode;
   placeholderOverride?: string;
   autoFocus?: boolean;
   focusSignal?: number;
@@ -59,7 +59,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
   scopeChip = null,
   compact = false,
   minimalHover = false,
-  hoverContextSlot,
+  composerTrailingSlot,
   placeholderOverride,
   autoFocus = false,
   focusSignal = 0,
@@ -544,69 +544,20 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
             minimalHover ? 'hover-thread' : ''
           }`}
         >
-          {messages.map((msg) => {
+          {messages.map((msg, msgIdx) => {
             const isUser = msg.role === 'user';
+            const isLatest = msgIdx === messages.length - 1;
             return (
               <div
                 key={msg.id}
-                className={`chat-bubble ${isUser ? 'user' : 'assistant'}`}
+                className={`chat-bubble ${isUser ? 'user' : 'assistant'} ${isLatest ? 'is-latest' : ''}`}
+                role="group"
+                aria-label={isUser ? (lang === 'de' ? 'Du' : 'You') : 'backtext'}
+                title={new Date(msg.created_at).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
               >
-                <div className="chat-bubble-header">
-                  <span className="chat-bubble-author">
-                    {!isUser && <Sparkles size={11} style={{ color: 'var(--accent-sage)' }} />}
-                    <span>
-                      {isUser
-                        ? lang === 'de'
-                          ? 'Du'
-                          : 'You'
-                        : 'backtext AI'}
-                    </span>
-                    {!isUser && msg.recipe_slug && (
-                      <span className="recipe-slug">{msg.recipe_slug}</span>
-                    )}
-                  </span>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <span className="mono-ts">
-                      {new Date(msg.created_at).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                    {!isUser && onApplyToNotes && (
-                      <button
-                        type="button"
-                        className="chat-apply-btn"
-                        onClick={() => handleApplyMessageToNotes(msg)}
-                        title={
-                          lang === 'de'
-                            ? 'Antwort direkt in KI-Notizen übernehmen'
-                            : 'Apply answer to AI Notes'
-                        }
-                      >
-                        {appliedId === msg.id ? <Check size={11} /> : <FilePlus2 size={11} />}
-                        <span>
-                          {appliedId === msg.id
-                            ? lang === 'de'
-                              ? 'Übernommen'
-                              : 'Applied'
-                            : lang === 'de'
-                              ? 'In KI-Notizen'
-                              : 'Apply to Notes'}
-                        </span>
-                      </button>
-                    )}
-                    {!isUser && (
-                      <button
-                        type="button"
-                        className="chat-copy-btn"
-                        onClick={() => handleCopyMessage(msg)}
-                        title={lang === 'de' ? 'Antwort kopieren' : 'Copy answer'}
-                      >
-                        {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
-                      </button>
-                    )}
-                  </div>
-                </div>
                 {isUser ? (
                   renderUserPromptBody(msg.content, msg.recipe_slug)
                 ) : (
@@ -616,33 +567,63 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                     onJumpToTranscript={onJumpToTranscript}
                   />
                 )}
-                {msg.sources && msg.sources.length > 0 && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                    {msg.sources.map((src, idx) => {
-                      const canOpenMeeting = src.kind === 'meeting' && Boolean(onOpenMeeting);
-                      return canOpenMeeting ? (
+                {!isUser && (
+                  <div className="chat-msg-footer">
+                    {(msg.sources ?? []).map((src, idx) =>
+                      src.kind === 'meeting' && onOpenMeeting ? (
                         <button
                           key={`${src.ref_id}-${idx}`}
                           type="button"
-                          className="pill pill-sage"
-                          style={{ cursor: 'pointer', border: '1px solid rgba(47, 107, 83, 0.24)' }}
+                          className="chat-source-link"
                           title={src.snippet}
-                          onClick={() => onOpenMeeting?.(src.ref_id)}
+                          onClick={() => onOpenMeeting(src.ref_id)}
                         >
-                          <BookOpen size={11} />
-                          {src.label.slice(0, 42)} ↗
+                          {src.label.slice(0, 42)}
                         </button>
                       ) : (
                         <span
                           key={`${src.ref_id}-${idx}`}
-                          className="pill pill-neutral"
+                          className="chat-source-link"
                           title={src.snippet}
                         >
-                          <BookOpen size={11} />
-                          {src.kind}: {src.label.slice(0, 42)}
+                          {src.label.slice(0, 42)}
                         </span>
-                      );
-                    })}
+                      ),
+                    )}
+                    <span className="chat-msg-actions">
+                      {onApplyToNotes && (
+                        <button
+                          type="button"
+                          className="chat-copy-btn"
+                          onClick={() => handleApplyMessageToNotes(msg)}
+                          title={
+                            lang === 'de'
+                              ? 'Antwort direkt in KI-Notizen übernehmen'
+                              : 'Apply answer to AI Notes'
+                          }
+                        >
+                          {appliedId === msg.id ? <Check size={12} /> : <FilePlus2 size={12} />}
+                          <span>
+                            {appliedId === msg.id
+                              ? lang === 'de'
+                                ? 'Übernommen'
+                                : 'Applied'
+                              : lang === 'de'
+                                ? 'In Notizen'
+                                : 'To notes'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="chat-copy-btn"
+                        onClick={() => handleCopyMessage(msg)}
+                        title={lang === 'de' ? 'Antwort kopieren' : 'Copy answer'}
+                        aria-label={lang === 'de' ? 'Antwort kopieren' : 'Copy answer'}
+                      >
+                        {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
+                      </button>
+                    </span>
                   </div>
                 )}
               </div>
@@ -655,34 +636,11 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               messages[messages.length - 1].content.trim() === pendingPrompt.text
             ) && (
               <div className="chat-bubble user optimistic" id="chat-optimistic-user-bubble">
-                <div className="chat-bubble-header">
-                  <span className="chat-bubble-author">
-                    <span>{lang === 'de' ? 'Du' : 'You'}</span>
-                  </span>
-                </div>
                 {renderUserPromptBody(pendingPrompt.text, pendingPrompt.slug)}
               </div>
             )}
           {streamingText && streamingText.length > 0 ? (
             <div className="chat-bubble assistant streaming" id="chat-streaming-bubble">
-              <div className="chat-bubble-header">
-                <span className="chat-bubble-author" style={{ color: 'var(--accent-sage)' }}>
-                  <Loader2 size={11} className="spin-icon" />
-                  {lang === 'de' ? 'backtext AI · antwortet…' : 'backtext AI · streaming…'}
-                </span>
-                {onCancel && (
-                  <button
-                    type="button"
-                    id="chat-stream-stop-btn"
-                    className="chat-stop-inline-btn"
-                    onClick={onCancel}
-                    title={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
-                  >
-                    <Square size={10} fill="currentColor" />
-                    <span>{lang === 'de' ? 'Anhalten' : 'Stop'}</span>
-                  </button>
-                )}
-              </div>
               <FormattedMarkdown
                 text={streamingText}
                 transcript={transcript}
@@ -696,47 +654,19 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               role="status"
               aria-live="polite"
             >
-              <div className="chat-bubble-header">
-                <span className="chat-bubble-author" style={{ color: 'var(--accent-sage)' }}>
-                  <Loader2 size={12} className="spin-icon" />
-                  <span>
-                    {lang === 'de'
-                      ? 'backtext AI · verarbeitet Anfrage'
-                      : 'backtext AI · processing request'}
-                  </span>
-                  <span className="thinking-dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
+              <span className="thinking-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span className="chat-visually-hidden">
+                {lang === 'de' ? 'backtext antwortet' : 'backtext is replying'}
+              </span>
+              {thinkingSecs >= 4 && (
+                <span className="mono-ts" aria-hidden="true">
+                  {thinkingSecs}s
                 </span>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                  {thinkingSecs > 0 && (
-                    <span className="mono-ts">{thinkingSecs}s</span>
-                  )}
-                  {onCancel && (
-                    <button
-                      type="button"
-                      id="chat-stream-stop-btn"
-                      className="chat-stop-inline-btn"
-                      onClick={onCancel}
-                      title={lang === 'de' ? 'KI-Lauf anhalten' : 'Stop AI run'}
-                    >
-                      <Square size={10} fill="currentColor" />
-                      <span>{lang === 'de' ? 'Anhalten' : 'Stop'}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="chat-thinking-hint">
-                {thinkingSecs >= 4
-                  ? lang === 'de'
-                    ? 'Analysiert Transkript, Notizen & Kontext…'
-                    : 'Analyzing transcript, notes & context…'
-                  : lang === 'de'
-                    ? 'Verbindet mit KI-Modell…'
-                    : 'Connecting to AI model…'}
-              </div>
+              )}
             </div>
           ) : null}
         </div>
@@ -829,41 +759,18 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                   type="button"
                   role="option"
                   aria-selected={idx === selectedIdx}
+                  title={lang === 'de' ? rec.description_de : rec.description_en}
                   className={`slash-item ${idx === selectedIdx ? 'active' : ''}`}
                   onMouseEnter={() => setSelectedIdx(idx)}
                   onClick={() => handleSelectRecipe(rec)}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span className="recipe-slug">{rec.slug}</span>
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>
-                        {lang === 'de' ? rec.name_de : rec.name_en}
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        color: 'var(--text-secondary)',
-                        marginTop: 2,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {lang === 'de' ? rec.description_de : rec.description_en}
-                    </div>
-                  </div>
-                  <span className="pill pill-neutral" style={{ flexShrink: 0 }}>
-                    {idx === selectedIdx ? 'Tab ↹' : rec.scope.replace('_', ' ')}
+                  <span className="slash-item-name">{lang === 'de' ? rec.name_de : rec.name_en}</span>
+                  <span className="slash-item-desc">
+                    {lang === 'de' ? rec.description_de : rec.description_en}
                   </span>
+                  <span className="slash-item-slug">{rec.slug}</span>
                 </button>
               ))}
-            </div>
-            <div className="slash-menu-footer">
-              <span>↑↓ {lang === 'de' ? 'Wählen' : 'Select'}</span>
-              <span>Tab {lang === 'de' ? 'Vervollständigen' : 'Autocomplete'}</span>
-              <span>Enter {lang === 'de' ? 'Ausführen' : 'Run'}</span>
-              <span>Esc {lang === 'de' ? 'Schließen' : 'Close'}</span>
             </div>
           </div>
         )}
@@ -893,16 +800,16 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               placeholder={
                 isWaitingForAi
                   ? lang === 'de'
-                    ? 'KI verarbeitet deine Anfrage…'
-                    : 'AI is processing…'
+                    ? 'Antwortet…'
+                    : 'Replying…'
                   : dictating
                     ? lang === 'de'
-                      ? 'Sprich jetzt — Enter zum Übernehmen, Esc zum Abbrechen…'
-                      : 'Speak now — Enter to insert, Esc to cancel…'
+                      ? 'Sprich jetzt…'
+                      : 'Speak now…'
                     : placeholderOverride ||
                       (lang === 'de'
-                        ? 'Frag backtext etwas… (Shift+Enter für Zeilenumbruch)'
-                        : 'Ask backtext anything… (Shift+Enter for new line)')
+                        ? 'Frag backtext…'
+                        : 'Ask backtext…')
               }
               disabled={isWaitingForAi}
               autoComplete="off"
@@ -915,7 +822,8 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                   id="toggle-slash-recipes-btn"
                   className={`hover-ghost-icon ${isSlashMenuVisible ? 'active' : ''}`}
                   disabled={isWaitingForAi}
-                  title={lang === 'de' ? 'Recipes (/)' : 'Recipes (/)'}
+                  title="Recipes (/)"
+                  aria-label="Recipes"
                   onClick={() => {
                     setShowSlash((prev) => !prev);
                     inputRef.current?.focus();
@@ -952,8 +860,9 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
                 {!dictating && dictationStatus && (
                   <span className="hover-dictation-hint">{dictationStatus}</span>
                 )}
-                {!dictating && !dictationStatus && hoverContextSlot}
               </div>
+
+              {!dictating && composerTrailingSlot}
 
               {isWaitingForAi && onCancel ? (
                 <button

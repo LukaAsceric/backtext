@@ -366,7 +366,7 @@ describe('UnifiedCommandDock (Variant C)', () => {
       'Was steht heute an?',
     );
 
-    // 3. Busy chat state surfaces Stop buttons in both thinking bubble and composer
+    // 3. Busy chat state surfaces exactly one Stop button (in the composer)
     act(() => {
       root.render(
         <UnifiedCommandDock
@@ -392,13 +392,87 @@ describe('UnifiedCommandDock (Variant C)', () => {
     });
 
     const composerStopBtn = container.querySelector<HTMLButtonElement>('#recipe-chat-stop-btn');
-    const inlineStopBtn = container.querySelector<HTMLButtonElement>('#chat-stream-stop-btn');
     expect(composerStopBtn).not.toBeNull();
-    expect(inlineStopBtn).not.toBeNull();
+    expect(container.querySelector('#chat-stream-stop-btn')).toBeNull();
     act(() => {
       composerStopBtn?.click();
     });
     expect(onCancelChat).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+    container.remove();
+  });
+});
+
+describe('Reduced chat thread', () => {
+  it('renders answers without author headers, keeps actions & sources, and never submits the draft from the model field', async () => {
+    const onOpenMeeting = vi.fn();
+    const onApplyToNotes = vi.fn(async () => {});
+    const onExecuteChat = vi.fn(async () => {});
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const base = { thread_id: 't', meeting_id: 'mtg_q4', recipe_slug: null };
+
+    act(() => {
+      root.render(
+        <UnifiedCommandDock
+          lang="de"
+          open={true}
+          onOpenChange={vi.fn()}
+          scopeLabel="Gesamter Workspace"
+          isScoped={false}
+          onOpenMeeting={onOpenMeeting}
+          onApplyToNotes={onApplyToNotes}
+          recipes={[]}
+          messages={[
+            { ...base, id: 'u', role: 'user', content: 'Wann ist Launch?', sources: [], created_at: '2026-12-04T09:30:00Z' },
+            {
+              ...base,
+              id: 'a',
+              role: 'assistant',
+              content: 'Am 14. Januar.',
+              sources: [{ kind: 'meeting', ref_id: 'mtg_q4', label: 'Q4 Produktplanung', snippet: 'Launch' }],
+              created_at: '2026-12-04T09:30:10Z',
+            },
+          ]}
+          threads={[]}
+          activeThreadId="global:workspace"
+          onSelectThread={async () => {}}
+          onNewThread={vi.fn()}
+          onDeleteThread={async () => {}}
+          busy={false}
+          onExecuteChat={onExecuteChat}
+          aiSettings={{ llm_provider: 'claude_cli', llm_model: 'sonnet' } as AiProviderSettings}
+          onSaveAiSettings={async () => {}}
+          onFetchProviderModels={async () => []}
+        />,
+      );
+    });
+
+    // Workspace-wide scope is the default and stays out of the collapsed pill
+    expect(container.querySelector('#unified-dock-pill-scope')).toBeNull();
+    expect(container.querySelector('.chat-bubble-header')).toBeNull();
+    expect(container.textContent).not.toContain('backtext AI');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button.chat-source-link')?.click();
+      container.querySelector<HTMLButtonElement>('.chat-msg-actions button')?.click();
+    });
+    expect(onOpenMeeting).toHaveBeenCalledWith('mtg_q4');
+    expect(onApplyToNotes).toHaveBeenCalledWith('Am 14. Januar.');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('#dock-chat-model-switcher-btn')?.click();
+    });
+    const modelInput = container.querySelector<HTMLInputElement>('#dock-chat-model-popover input');
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    act(() => {
+      modelInput?.dispatchEvent(enter);
+    });
+    expect(modelInput).not.toBeNull();
+    expect(enter.defaultPrevented).toBe(true);
+    expect(onExecuteChat).not.toHaveBeenCalled();
 
     act(() => root.unmount());
     container.remove();

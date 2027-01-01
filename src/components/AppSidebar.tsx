@@ -16,6 +16,7 @@ import {
 import type { CaptureStatus, Language } from '../types';
 import type { GuideNavKey } from './SetupGuide';
 import { t } from '../lib/i18n';
+import { navShortcutLabel } from '../lib/appShortcuts';
 
 interface AppSidebarProps {
   lang: Language;
@@ -180,7 +181,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       <button
         type="button"
         id="nav-today"
-        title={t(lang, 'today')}
+        title={`${t(lang, 'today')} (${navShortcutLabel('today')})`}
         className={`nav-item ${activeNav === 'today' ? 'selected' : ''}`}
         onClick={() => onSelectNav('today')}
       >
@@ -193,7 +194,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       <button
         type="button"
         id="nav-tasks"
-        title={t(lang, 'tasks')}
+        title={`${t(lang, 'tasks')} (${navShortcutLabel('tasks')})`}
         className={`nav-item ${activeNav === 'tasks' ? 'selected' : ''}`}
         onClick={() => onSelectNav('tasks')}
       >
@@ -209,7 +210,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       <button
         type="button"
         id="nav-meetings"
-        title={t(lang, 'meetings')}
+        title={`${t(lang, 'meetings')} (${navShortcutLabel('meetings')})`}
         className={`nav-item ${activeNav === 'meetings' ? 'selected' : ''}`}
         onClick={() => onSelectNav('meetings')}
       >
@@ -223,7 +224,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       <button
         type="button"
         id="nav-context"
-        title={t(lang, 'context')}
+        title={`${t(lang, 'context')} (${navShortcutLabel('context')})`}
         className={`nav-item ${activeNav === 'context' ? 'selected' : ''}`}
         onClick={() => onSelectNav('context')}
       >
@@ -237,7 +238,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       <button
         type="button"
         id="nav-people"
-        title={t(lang, 'people')}
+        title={`${t(lang, 'people')} (${navShortcutLabel('people')})`}
         className={`nav-item ${activeNav === 'people' ? 'selected' : ''}`}
         onClick={() => onSelectNav('people')}
       >
@@ -254,7 +255,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       <button
         type="button"
         id="nav-recipes"
-        title={t(lang, 'recipes')}
+        title={`${t(lang, 'recipes')} (${navShortcutLabel('recipes')})`}
         className={`nav-item ${activeNav === 'recipes' ? 'selected' : ''}`}
         onClick={onOpenRecipes}
       >
@@ -268,7 +269,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       <button
         type="button"
         id="nav-personalization"
-        title={t(lang, 'personalization')}
+        title={`${t(lang, 'personalization')} (${navShortcutLabel('personalization')})`}
         className={`nav-item ${activeNav === 'personalization' ? 'selected' : ''}`}
         onClick={() => onSelectNav('personalization')}
       >
@@ -287,7 +288,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
         title={
           updateVersion
             ? `${t(lang, 'settings')} · Update v${updateVersion} verfügbar`
-            : t(lang, 'settings')
+            : `${t(lang, 'settings')} (${navShortcutLabel('settings')})`
         }
         className={`nav-item sidebar-settings-btn ${activeNav === 'settings' ? 'selected' : ''}`}
         onClick={() => onSelectNav('settings')}
