@@ -2,6 +2,10 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## Unveröffentlicht
+
+- **Anonyme Nutzerzahlen nach Land (`usage_stats.rs`, `UsageStatsNotice.tsx`, `usage-worker/`):** backtext zählt einmal im Monat mit, wie viele Installationen es pro Land gibt. Ohne Kennung und ohne Inhalte, die IP-Adresse wird nicht gespeichert. Der Setup-Guide informiert darüber, bestehende Nutzer sehen den Hinweis einmalig. Abschalten unter *Einstellungen → System & Updates*.
+
 ## v1.9.17 — Abgelehnte Aufzeichnungen bleiben aus, Tastaturkürzel & einfachere Einstellungen
 
 - **Kein automatischer Neustart mehr:** Wer eine laufende Aufzeichnung stoppt oder das Meeting löscht, wird für diesen Anruf nicht erneut aufgezeichnet. Bisher konnte die Aufnahme nach wenigen Sekunden, spätestens nach 90 Sekunden wieder anlaufen.
@@ -10,7 +14,6 @@ Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow
 - **Ruhigerer Chat:** Antworten ohne Box, Absender und Uhrzeit (Uhrzeit als Tooltip), einzeiliges Recipe-Menü und Modellwahl direkt im Eingabefeld.
 - **Einstellungen mit nur noch einer Ebene (`SettingsView.tsx`, `PrivacyShieldView.tsx`, `McpAndPrivacyView.tsx`):** Alle Unterreiter sind weg. Links steht eine Liste, rechts alles zum gewählten Bereich auf einer Seite. „Stile & Wörterbuch“ ist ein eigener Eintrag.
 - **Einstellungen durchsuchen (`settingsSearch.ts`, `SettingsSearch.tsx`):** `⇧⌘P` öffnet überall in der App eine Suche, springt mit `↩` direkt zur Einstellung und hebt sie kurz hervor.
-- **Anonyme Nutzerzahlen nach Land (`usage_stats.rs`, `UsageStatsNotice.tsx`, `usage-worker/`):** backtext zählt einmal im Monat mit, wie viele Installationen es pro Land gibt. Ohne Kennung und ohne Inhalte, die IP-Adresse wird nicht gespeichert. Der Setup-Guide informiert darüber, bestehende Nutzer sehen den Hinweis einmalig. Abschalten unter *Einstellungen → System & Updates*.
 
 ## v1.9.16 — Voice-Typing-Stile, Smart Context, Wörterbuch & automatisches Lernen
 
