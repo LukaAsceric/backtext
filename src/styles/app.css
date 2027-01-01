@@ -1216,33 +1216,41 @@ html.window-hidden *::after {
   border: none;
   background: transparent;
   text-align: left;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  align-items: baseline;
+  gap: 10px;
+  font-family: var(--font-sans);
+  font-size: 13px;
   color: var(--text-primary);
+}
+
+.slash-item-name {
+  flex-shrink: 0;
+  font-weight: 500;
+}
+
+.slash-item-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.slash-item-slug {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
 }
 
 .slash-item:hover {
   background: var(--bg-surface-hover);
-}
-
-.chat-bubble {
-  padding: 12px 15px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.chat-bubble.user {
-  background: var(--bg-surface);
-  border-color: var(--border-strong);
 }
 
 /* Code & Config Pre */
@@ -1860,15 +1868,20 @@ html.window-hidden *::after {
 }
 
 /* AI Chat Live Processing / Thinking Indicator */
-.chat-thinking-bubble {
-  border-color: hsla(154, 48%, 38%, 0.34);
-  background: var(--bg-surface-subtle);
+.chat-bubble.chat-thinking-bubble {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  min-height: 22px;
 }
 
-.chat-thinking-hint {
-  font-size: 12.2px;
-  color: var(--text-tertiary);
-  line-height: 1.45;
+.chat-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .thinking-dots {
@@ -1976,55 +1989,84 @@ html.window-hidden *::after {
   max-height: 290px;
 }
 
+/* Reduced thread: answers are plain text, only the user's own prompt sits on a quiet surface */
 .chat-bubble {
-  padding: 11px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  box-shadow: 0 1px 2px hsla(220, 15%, 10%, 0.03);
+  gap: 6px;
 }
 
 .chat-bubble.user {
   align-self: flex-end;
-  max-width: 88%;
-  background: var(--accent-sage-soft);
-  border-color: hsla(146, 28%, 34%, 0.24);
+  max-width: 82%;
+  padding: 7px 13px;
+  border-radius: 14px;
+  background: var(--bg-surface-hover);
 }
 
 .chat-bubble.assistant {
   align-self: stretch;
-  border-left: 3px solid var(--accent-sage);
 }
 
-.chat-bubble-header {
+.chat-msg-footer {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-height: 24px;
 }
 
-.chat-bubble-author {
+.chat-source-link {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: 11.8px;
+  color: var(--text-tertiary);
+}
+
+button.chat-source-link {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+button.chat-source-link:hover {
+  color: var(--accent-sage);
+  text-decoration-color: currentColor;
+}
+
+/* Message actions stay visible on the latest answer, older ones reveal them on hover or focus */
+.chat-msg-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
+  gap: 2px;
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+
+.chat-bubble.is-latest .chat-msg-actions,
+.chat-bubble:hover .chat-msg-actions,
+.chat-msg-actions:focus-within {
+  opacity: 1;
 }
 
 .chat-copy-btn {
   appearance: none;
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
   color: var(--text-tertiary);
-  padding: 3px 5px;
-  border-radius: 5px;
+  font-family: var(--font-sans);
+  font-size: 11.8px;
+  padding: 4px 6px;
+  border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   transition: background var(--transition-fast), color var(--transition-fast);
 }
 
@@ -2146,20 +2188,7 @@ html.window-hidden *::after {
 }
 
 .slash-item.active {
-  background: var(--accent-sage-soft);
-  outline: 1px solid hsla(146, 28%, 34%, 0.28);
-}
-
-.slash-menu-footer {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 6px 10px 4px;
-  margin-top: 4px;
-  border-top: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-tertiary);
+  background: var(--bg-surface-hover);
 }
 
 /* Participant Chips with Inline Remove */
@@ -2416,26 +2445,6 @@ html.window-hidden *::after {
   background: var(--accent-sage-soft);
   border: 1px solid hsla(146, 28%, 34%, 0.28);
   font-size: 12.2px;
-}
-
-.chat-apply-btn {
-  appearance: none;
-  border: 1px solid hsla(146, 28%, 34%, 0.28);
-  background: var(--accent-sage-soft);
-  color: var(--accent-sage);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 999px;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  transition: background var(--transition-fast);
-}
-
-.chat-apply-btn:hover {
-  background: hsla(146, 28%, 34%, 0.18);
 }
 
 .composer-mic-btn {
@@ -4235,27 +4244,33 @@ html.hud-window #root {
   transition: background var(--transition-fast), color var(--transition-fast);
 }
 
-.hover-close-btn:hover {
+.hover-close-btn:hover,
+.hover-close-btn.active {
   background: var(--bg-surface-hover);
   color: var(--text-primary);
 }
 
 .chat-panel-hover {
-  gap: 10px;
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+  gap: 12px;
 }
 
 .chat-thread-scroll.hover-thread {
   max-height: 48vh;
-  padding: 2px 4px 4px;
+  gap: 16px;
+  padding: 2px 6px 4px;
 }
 
 .hover-composer-box {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 14px 12px 18px;
-  border-radius: 18px;
+  gap: 6px;
+  padding: 11px 10px 8px 15px;
+  border-radius: 16px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface-subtle);
   transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
@@ -4268,7 +4283,6 @@ html.hud-window #root {
 
 .hover-composer-box:focus-within {
   border-color: var(--border-strong);
-  box-shadow: 0 0 0 3px hsla(34, 65%, 52%, 0.12);
 }
 
 .hover-composer-box.is-dictating {
@@ -4282,7 +4296,7 @@ html.hud-window #root {
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 15.5px;
+  font-size: 14.5px;
   line-height: 1.45;
   outline: none;
   padding: 2px 0;
@@ -4307,7 +4321,8 @@ html.hud-window #root {
 .hover-composer-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  margin-left: -7px;
   min-width: 0;
   flex: 1;
 }
@@ -4368,16 +4383,16 @@ html.hud-window #root {
 .hover-send-circle {
   appearance: none;
   border: none;
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  background: hsla(36, 46%, 44%, 0.42);
-  color: hsla(40, 20%, 95%, 0.72);
+  background: var(--bg-surface-hover);
+  color: var(--text-tertiary);
   transition: background var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
@@ -7214,24 +7229,16 @@ html.hud-window #root {
 
 .unified-dock-scope-pill {
   appearance: none;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-subtle);
+  border: none;
+  background: transparent;
   color: var(--text-secondary);
-  max-width: 170px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11.4px;
-  font-weight: 500;
+  max-width: 200px;
+  padding: 3px 6px;
+  font-family: var(--font-sans);
+  font-size: 12px;
   display: inline-flex;
   align-items: center;
   cursor: pointer;
-  transition: background var(--transition-fast), border-color var(--transition-fast);
-}
-
-.unified-dock-scope-pill.scoped {
-  background: var(--accent-sage-soft);
-  border-color: hsla(154, 48%, 32%, 0.28);
-  color: var(--accent-sage);
 }
 
 .unified-dock-icon-btn {
@@ -7256,11 +7263,10 @@ html.hud-window #root {
 
 .unified-dock-kbd {
   appearance: none;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-subtle);
+  border: none;
+  background: transparent;
   color: var(--text-tertiary);
-  padding: 3px 7px;
-  border-radius: 999px;
+  padding: 3px 6px;
   font-family: var(--font-mono);
   font-size: 10.8px;
   cursor: pointer;
@@ -7341,18 +7347,19 @@ html.hud-window #root {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
-  padding: 0 2px 6px;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 0 0 6px;
 }
 
 .unified-dock-header-left,
 .unified-dock-header-right {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 2px;
   min-width: 0;
+}
+
+.unified-dock-header-right {
+  flex-shrink: 0;
 }
 
 .unified-dock-mode-switch {
@@ -7389,21 +7396,11 @@ html.hud-window #root {
 .unified-dock-scope-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 240px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11.6px;
-  font-weight: 500;
-  background: var(--bg-surface-subtle);
-  border: 1px solid var(--border-subtle);
+  gap: 6px;
+  min-width: 0;
+  max-width: 320px;
+  font-size: 12.4px;
   color: var(--text-secondary);
-}
-
-.unified-dock-scope-chip.scoped {
-  background: var(--accent-sage-soft);
-  border-color: hsla(154, 48%, 32%, 0.32);
-  color: var(--accent-sage);
 }
 
 .unified-dock-scope-clear {
@@ -7420,14 +7417,6 @@ html.hud-window #root {
 
 .unified-dock-scope-clear:hover {
   opacity: 1;
-}
-
-.unified-dock-composer-hint {
-  font-size: 11.4px;
-  color: var(--text-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Thread Switcher Popover */
@@ -7451,10 +7440,26 @@ html.hud-window #root {
 }
 
 .chat-model-trigger-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   max-width: 175px;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.chat-model-trigger-btn:hover,
+.chat-model-trigger-btn.active {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
 }
 
 .chat-model-popover {
@@ -7476,6 +7481,11 @@ html.hud-window #root {
 .chat-model-popover.placement-up {
   bottom: calc(100% + 8px);
   transform-origin: bottom right;
+}
+
+.chat-model-popover.placement-up .model-combobox-popover {
+  top: auto;
+  bottom: calc(100% + 5px);
 }
 
 .chat-model-popover.placement-down {
@@ -7520,8 +7530,7 @@ html.hud-window #root {
 }
 
 .unified-dock-thread-item.active {
-  background: var(--accent-sage-soft);
-  border-color: hsla(154, 48%, 32%, 0.25);
+  background: var(--bg-surface-hover);
 }
 
 .unified-dock-thread-select {
@@ -7534,7 +7543,8 @@ html.hud-window #root {
   align-items: center;
   gap: 7px;
   padding: 6px 7px;
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 12.4px;
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
@@ -7549,6 +7559,12 @@ html.hud-window #root {
   cursor: pointer;
   display: inline-flex;
   border-radius: 5px;
+  opacity: 0;
+}
+
+.unified-dock-thread-item:hover .unified-dock-thread-del,
+.unified-dock-thread-del:focus-visible {
+  opacity: 1;
 }
 
 .unified-dock-thread-del:hover {
@@ -7736,19 +7752,6 @@ html.hud-window #root {
    v1.9.15: Chat Stop Controls, UI Zoom Toast, Meeting Summary Skeleton,
             Company Logos & Tasks Enhancements
    ========================================================================== */
-
-.unified-dock-brand-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.6px;
-  font-weight: 600;
-  color: var(--text-primary);
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--bg-surface-subtle);
-  border: 1px solid var(--border-subtle);
-}
 
 .hover-send-circle.stop,
 .composer-send-btn.stop {
