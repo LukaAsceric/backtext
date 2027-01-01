@@ -154,6 +154,16 @@ export interface RpcContract {
     args: { meetingId: string; actionId: string };
     result: MeetingDetail;
   };
+  edit_action_item: {
+    args: {
+      meetingId: string;
+      actionId: string;
+      task: string;
+      dueHint: string | null;
+      owner: string;
+    };
+    result: MeetingDetail;
+  };
   delete_action_item: {
     args: { meetingId: string; actionId: string };
     result: MeetingDetail;
@@ -440,6 +450,25 @@ export interface RpcContract {
   update_context_task_status: {
     args: { id: string; status: string };
     result: ContextTask[];
+  };
+  create_manual_task: {
+    args: {
+      task: string;
+      dueDate?: string | null;
+      owner?: string | null;
+      projectTag?: string | null;
+    };
+    result: ContextTask;
+  };
+  edit_context_task: {
+    args: {
+      id: string;
+      task: string;
+      dueHint: string | null;
+      owner: string;
+      projectTag: string | null;
+    };
+    result: ContextTask;
   };
   delete_context_task: {
     args: { id: string };

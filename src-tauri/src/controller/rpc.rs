@@ -405,6 +405,16 @@ impl AppController {
                 let aid = args.get("actionId").and_then(|v| v.as_str()).unwrap_or("");
                 Ok(serde_json::to_value(self.delete_action_item(mid, aid)?)?)
             }
+            "edit_action_item" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let aid = args.get("actionId").and_then(|v| v.as_str()).unwrap_or("");
+                let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                let due_hint = args.get("dueHint").and_then(|v| v.as_str());
+                let owner = args.get("owner").and_then(|v| v.as_str());
+                Ok(serde_json::to_value(
+                    self.edit_action_item(mid, aid, task, due_hint, owner)?,
+                )?)
+            }
             "assign_speaker" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let label = args
@@ -1752,6 +1762,35 @@ impl AppController {
                 Ok(serde_json::to_value(
                     self.storage.list_context_tasks(None, 50)?,
                 )?)
+            }
+            "create_manual_task" => {
+                let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                let due_date = args.get("dueDate").and_then(|v| v.as_str());
+                let owner = args.get("owner").and_then(|v| v.as_str());
+                let project_tag = args.get("projectTag").and_then(|v| v.as_str());
+                Ok(serde_json::to_value(self.create_manual_task(
+                    task,
+                    due_date,
+                    owner,
+                    project_tag,
+                )?)?)
+            }
+            "edit_context_task" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
+                let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                let due_hint = args.get("dueHint").and_then(|v| v.as_str());
+                let owner = args.get("owner").and_then(|v| v.as_str());
+                let project_tag = args.get("projectTag").and_then(|v| v.as_str());
+                Ok(serde_json::to_value(self.edit_context_task(
+                    id,
+                    task,
+                    due_hint,
+                    owner,
+                    project_tag,
+                )?)?)
             }
             "delete_context_task" => {
                 let id = args

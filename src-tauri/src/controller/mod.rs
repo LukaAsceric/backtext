@@ -6,6 +6,7 @@ mod dictation_learning_tests;
 mod favicons;
 mod recording;
 mod rpc;
+mod tasks;
 #[cfg(test)]
 mod tests;
 mod usage_stats;

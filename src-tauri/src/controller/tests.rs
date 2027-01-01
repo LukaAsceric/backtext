@@ -4,6 +4,7 @@ use super::recording::{
 };
 use super::*;
 use backtext_ai::TranscribedUtterance;
+use backtext_context::compute_task_fingerprint;
 use backtext_platform::DictationCaptureSession;
 
 struct TempDirGuard(std::path::PathBuf);
@@ -2657,4 +2658,289 @@ async fn delete_action_item_and_cancel_ai_run_rpc_work_end_to_end() {
         .unwrap();
     assert_eq!(cancel_mtg["cancelled"], serde_json::json!(true));
     assert!(*mtg_rx.borrow());
+}
+
+async fn create_task_rpc(ctrl: &AppController, args: serde_json::Value) -> Result<ContextTask> {
+    let value = ctrl.dispatch_rpc("create_manual_task", args).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+#[tokio::test]
+async fn manual_task_is_stored_as_accepted_own_commitment_without_notification() {
+    let tmp_dir = TempDirGuard::new("backtext_manual_task_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let mut profile = ctrl.storage.get_user_profile().unwrap();
+    profile.display_name = "Jörg Müller".into();
+    ctrl.storage.save_user_profile(&profile).unwrap();
+
+    let mut rx = ctrl.events.subscribe();
+    let task = create_task_rpc(
+        &ctrl,
+        serde_json::json!({ "task": "  Angebot prüfen  ", "projectTag": " Vertrieb " }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(task.task, "Angebot prüfen");
+    assert_eq!(task.owner, "Jörg Müller");
+    assert_eq!(task.project_tag.as_deref(), Some("Vertrieb"));
+    assert_eq!(task.due_hint, None);
+    assert_eq!(task.status, "accepted");
+    assert_eq!(task.source_kind, "manual");
+    assert_eq!(task.extraction_mode, "manual");
+    assert_eq!(task.direction, "self_commitment");
+    assert_eq!(task.confidence, 1.0);
+    assert_eq!(task.source_app, "backtext");
+    assert_eq!(task.evidence_quote, "");
+    assert!(task.notified_at.is_some());
+    assert_eq!(task.expires_at, None);
+    assert_eq!(
+        task.fingerprint_hash,
+        compute_task_fingerprint("manual", "backtext", None, "", "Angebot prüfen")
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(BacktextEvent::ContextTaskUpdated(t)) if t.id == task.id
+    ));
+
+    let accepted = ctrl
+        .storage
+        .list_context_tasks(Some("accepted"), 50)
+        .unwrap();
+    let stored = accepted.iter().find(|t| t.id == task.id).unwrap();
+    assert!(stored.notified_at.is_some());
+    let unnotified = ctrl.storage.list_unnotified_context_tasks(0.0, 50).unwrap();
+    assert!(unnotified.iter().all(|t| t.id != task.id));
+
+    let delegated = create_task_rpc(
+        &ctrl,
+        serde_json::json!({ "task": "Folien bauen", "owner": " Max ", "projectTag": "  " }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delegated.owner, "Max");
+    assert_eq!(delegated.project_tag, None);
+
+    ctrl.storage.purge_recent_context(15).unwrap();
+    let after_purge = ctrl
+        .storage
+        .list_context_tasks(Some("accepted"), 50)
+        .unwrap();
+    assert!(after_purge.iter().any(|t| t.id == task.id));
+}
+
+#[tokio::test]
+async fn manual_task_rejects_bad_text_and_dates() {
+    let tmp_dir = TempDirGuard::new("backtext_manual_task_validation_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let before = ctrl.storage.list_context_tasks(None, 200).unwrap().len();
+
+    for args in [
+        serde_json::json!({ "task": "   " }),
+        serde_json::json!({ "task": "ä".repeat(501) }),
+        serde_json::json!({ "task": "x", "dueDate": "2027-02-30" }),
+        serde_json::json!({ "task": "x", "dueDate": "Mittwoch" }),
+        serde_json::json!({ "task": "x", "dueDate": "2027-2-3" }),
+    ] {
+        assert!(
+            create_task_rpc(&ctrl, args.clone()).await.is_err(),
+            "{args}"
+        );
+    }
+    assert_eq!(
+        ctrl.storage.list_context_tasks(None, 200).unwrap().len(),
+        before
+    );
+
+    let long = create_task_rpc(&ctrl, serde_json::json!({ "task": "ü".repeat(500) }))
+        .await
+        .unwrap();
+    assert_eq!(long.task.chars().count(), 500);
+    let dated = create_task_rpc(
+        &ctrl,
+        serde_json::json!({ "task": "x", "dueDate": "2027-02-28" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dated.due_hint.as_deref(), Some("2027-02-28"));
+}
+
+#[tokio::test]
+async fn editing_context_task_keeps_provenance_and_reindexes_the_text() {
+    let tmp_dir = TempDirGuard::new("backtext_edit_context_task_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let created = create_task_rpc(
+        &ctrl,
+        serde_json::json!({ "task": "Zebrastreifen streichen", "dueDate": "2027-03-01" }),
+    )
+    .await
+    .unwrap();
+    assert!(ctrl
+        .storage
+        .set_context_task_screenshot(&created.id, "data:image/png;base64,AAAA")
+        .unwrap());
+    let doc_id = format!("context_task:{}", created.id);
+
+    let mut rx = ctrl.events.subscribe();
+    let value = ctrl
+        .dispatch_rpc(
+            "edit_context_task",
+            serde_json::json!({
+                "id": created.id,
+                "task": " Giraffengehege planen ",
+                "dueHint": "Nächster Sync",
+                "owner": "Max",
+                "projectTag": "Zoo",
+            }),
+        )
+        .await
+        .unwrap();
+    let edited: ContextTask = serde_json::from_value(value).unwrap();
+    assert_eq!(edited.task, "Giraffengehege planen");
+    assert_eq!(edited.due_hint.as_deref(), Some("Nächster Sync"));
+    assert_eq!(edited.owner, "Max");
+    assert_eq!(edited.project_tag.as_deref(), Some("Zoo"));
+    assert_eq!(edited.status, "accepted");
+    assert_eq!(edited.created_at, created.created_at);
+    assert!(edited.has_screenshot);
+    assert_eq!(
+        edited.fingerprint_hash,
+        compute_task_fingerprint("manual", "backtext", None, "", "Giraffengehege planen")
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(BacktextEvent::ContextTaskUpdated(t)) if t.task == "Giraffengehege planen"
+    ));
+    let body = ctrl.storage.get_memory_body(&doc_id).unwrap().unwrap();
+    assert!(body.contains("Giraffengehege"));
+    assert!(!body.contains("Zebrastreifen"));
+
+    // A completed task keeps its completion data and stays out of the index.
+    let mut done = ctrl
+        .storage
+        .auto_complete_context_task(&created.id, "erledigt", "Mail")
+        .unwrap()
+        .unwrap();
+    done.evidence_quote = "Beleg".into();
+    ctrl.storage.upsert_context_task(&done, &[]).unwrap();
+    let value = ctrl
+        .dispatch_rpc(
+            "edit_context_task",
+            serde_json::json!({
+                "id": created.id,
+                "task": "Flamingoteich planen",
+                "dueHint": "  ",
+                "owner": "Max",
+                "projectTag": null,
+            }),
+        )
+        .await
+        .unwrap();
+    let edited: ContextTask = serde_json::from_value(value).unwrap();
+    assert_eq!(edited.due_hint, None);
+    assert_eq!(edited.project_tag, None);
+    assert_eq!(edited.status, "completed");
+    assert_eq!(edited.completed_at, done.completed_at);
+    assert_eq!(edited.completion_source.as_deref(), Some("context_auto"));
+    assert_eq!(edited.completion_evidence.as_deref(), Some("erledigt"));
+    assert_eq!(edited.completion_app.as_deref(), Some("Mail"));
+    assert_eq!(edited.evidence_quote, "Beleg");
+    assert_eq!(ctrl.storage.get_memory_body(&doc_id).unwrap(), None);
+
+    for args in [
+        serde_json::json!({ "id": "ctx_task_missing", "task": "x", "dueHint": null, "owner": "Max", "projectTag": null }),
+        serde_json::json!({ "id": created.id, "task": " ", "dueHint": null, "owner": "Max", "projectTag": null }),
+        serde_json::json!({ "id": created.id, "task": "x", "dueHint": "ä".repeat(121), "owner": "Max", "projectTag": null }),
+    ] {
+        assert!(
+            ctrl.dispatch_rpc("edit_context_task", args.clone())
+                .await
+                .is_err(),
+            "{args}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn editing_action_item_changes_only_that_item_and_keeps_completion() {
+    let tmp_dir = TempDirGuard::new("backtext_edit_action_item_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let mut meeting = ctrl
+        .start_live_meeting(None, Some("Sync".into()), Some("Teams".into()))
+        .unwrap()
+        .meeting;
+    let done_at = Utc::now();
+    let item = |id: &str| ActionItem {
+        id: id.into(),
+        owner: "Ich".into(),
+        task: "Alt".into(),
+        due_hint: Some("Freitag".into()),
+        completed: true,
+        completed_at: Some(done_at),
+        completion_source: Some("context_auto".into()),
+        completion_evidence: Some("verschickt".into()),
+        completion_app: Some("Outlook".into()),
+    };
+    meeting.action_items = vec![item("ai_1"), item("ai_2")];
+    ctrl.storage.save_meeting(&meeting).unwrap();
+
+    let mut rx = ctrl.events.subscribe();
+    let value = ctrl
+        .dispatch_rpc(
+            "edit_action_item",
+            serde_json::json!({
+                "meetingId": meeting.id,
+                "actionId": "ai_1",
+                "task": "Neu",
+                "dueHint": "2027-02-28",
+                "owner": "Max",
+            }),
+        )
+        .await
+        .unwrap();
+    let detail: MeetingDetail = serde_json::from_value(value).unwrap();
+    let edited = &detail.meeting.action_items[0];
+    assert_eq!(edited.task, "Neu");
+    assert_eq!(edited.owner, "Max");
+    assert_eq!(edited.due_hint.as_deref(), Some("2027-02-28"));
+    assert!(edited.completed);
+    assert_eq!(edited.completed_at, Some(done_at));
+    assert_eq!(edited.completion_source.as_deref(), Some("context_auto"));
+    assert_eq!(edited.completion_evidence.as_deref(), Some("verschickt"));
+    assert_eq!(edited.completion_app.as_deref(), Some("Outlook"));
+    let other = &detail.meeting.action_items[1];
+    assert_eq!(other.task, "Alt");
+    assert_eq!(other.owner, "Ich");
+    assert_eq!(other.due_hint.as_deref(), Some("Freitag"));
+    let mut published = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let BacktextEvent::MeetingActionItemUpdated {
+            meeting_id,
+            action_item,
+        } = ev
+        {
+            published = meeting_id == meeting.id && action_item.task == "Neu";
+        }
+    }
+    assert!(published);
+
+    for (meeting_id, action_id, task) in [
+        (meeting.id.as_str(), "ai_missing", "x"),
+        ("mtg_missing", "ai_1", "x"),
+        (meeting.id.as_str(), "ai_1", "  "),
+    ] {
+        let res = ctrl
+            .dispatch_rpc(
+                "edit_action_item",
+                serde_json::json!({
+                    "meetingId": meeting_id,
+                    "actionId": action_id,
+                    "task": task,
+                    "dueHint": null,
+                    "owner": "Max",
+                }),
+            )
+            .await;
+        assert!(res.is_err(), "{meeting_id}/{action_id}");
+    }
 }
