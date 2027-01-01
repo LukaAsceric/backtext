@@ -65,6 +65,7 @@ describe('AppShortcuts', () => {
       onNewMeeting: vi.fn(),
       onStopMeeting: vi.fn(),
       onToggleSidebar: vi.fn(),
+      onSearchSettings: vi.fn(),
       onLeaveChat: vi.fn(),
     };
     const container = document.createElement('div');
@@ -102,6 +103,8 @@ describe('AppShortcuts', () => {
     expect(t.onNewMeeting).toHaveBeenCalledTimes(1);
     t.press('E', { metaKey: true, shiftKey: true });
     expect(t.onStopMeeting).toHaveBeenCalledTimes(1);
+    t.press('P', { metaKey: true, shiftKey: true });
+    expect(t.onSearchSettings).toHaveBeenCalledTimes(1);
   });
 
   it('moves through rows with J/K, starting at the selected one, and toggles a task with E', () => {

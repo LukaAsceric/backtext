@@ -21,6 +21,7 @@ export type AppShortcutAction =
   | { type: 'new-meeting' }
   | { type: 'stop-meeting' }
   | { type: 'focus-search' }
+  | { type: 'search-settings' }
   | { type: 'toggle-sidebar' }
   | { type: 'toggle-help' }
   | { type: 'move-row'; delta: 1 | -1; viaArrow: boolean }
@@ -47,7 +48,10 @@ export function resolveAppShortcut(e: ShortcutKeyEvent, typing: boolean): AppSho
     // "/" needs Shift on German keyboards, so Shift is deliberately ignored here.
     if (key === '/' && !e.altKey) return { type: 'toggle-help' };
     if (e.shiftKey) {
-      return key === 'e' && !e.altKey ? { type: 'stop-meeting' } : null;
+      if (e.altKey) return null;
+      if (key === 'e') return { type: 'stop-meeting' };
+      if (key === 'p') return { type: 'search-settings' };
+      return null;
     }
     if (digit) {
       const index = Number(digit) - 1;
@@ -140,6 +144,7 @@ export function getShortcutHelp(lang: Language): ShortcutHelpGroup[] {
     {
       title: de ? 'Allgemein' : 'General',
       items: [
+        { label: de ? 'Einstellungen durchsuchen' : 'Search settings', keys: ['⇧⌘P'] },
         { label: de ? 'KI-Chat' : 'AI chat', keys: ['⌘K'] },
         { label: de ? 'Seitenleiste' : 'Sidebar', keys: ['⌃⌘S'] },
         { label: de ? 'Größer / kleiner / 100 %' : 'Zoom in / out / 100 %', keys: ['⌘+', '⌘−', '⌘0'] },
