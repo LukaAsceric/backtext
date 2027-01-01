@@ -2,6 +2,15 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.21 — Papierkorb, Export, Backup & Suche über alles
+
+- **Löschen mit Rückgängig:** Gelöschte Meetings und Kontakte landen 30 Tage im Papierkorb unter *Einstellungen → System & Updates*. Direkt nach dem Löschen holt „Rückgängig“ sie zurück.
+- **Exportieren:** KI-Notizen und Transkripte lassen sich kopieren, als Markdown sichern, drucken oder als PDF sichern.
+- **Backup:** Eine mit deinem Passwort verschlüsselte Datei sichert Meetings, Transkripte, Kontakte und Kontext. Einspielen geht an derselben Stelle. API-Schlüssel und Tonaufnahmen sind nicht enthalten.
+- **Suche über alles (⇧⌘F):** Findet Wörter in Meetings, KI-Notizen, Transkripten, Kontakten und Kontext und springt zur passenden Stelle im Transkript. Auch die Suche in der Meeting-Liste findet jetzt Gesagtes.
+- **Firmenlogos ohne Google:** Logos kommen nur noch direkt von der Website der Firma und lassen sich unter *Einstellungen → Privacy Shield* abschalten.
+- **Aufbewahrung einstellbar:** Wie lange backtext Kontext, Zwischenablage und Diktate behält (bisher fest 90 Tage), steht jetzt ebenfalls unter *Privacy Shield*.
+
 ## v1.9.20 — „Gelernt“ erscheint direkt am Textcursor
 
 - **Animation am Cursor:** Die „Gelernt“-Animation erscheint jetzt direkt über der Stelle, an der du schreibst, auf dem richtigen Monitor. Gibt eine App die Position des Cursors nicht preis, erscheint sie über dem Textfeld, sonst wie bisher unten am Bildschirm.

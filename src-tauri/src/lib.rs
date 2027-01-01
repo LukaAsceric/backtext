@@ -1,5 +1,6 @@
 pub mod controller;
 pub mod daemon_loop;
+mod file_commands;
 pub mod http_server;
 pub mod hud_geometry;
 pub mod privacy_shield;
@@ -1212,6 +1213,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--silent-launch"]),
@@ -1906,7 +1908,11 @@ pub fn run() {
             set_voice_typing_context_shortcut,
             set_voice_typing_trigger_mode,
             start_shortcut_recording,
-            stop_shortcut_recording
+            stop_shortcut_recording,
+            file_commands::save_markdown_file,
+            file_commands::print_window,
+            file_commands::create_backup,
+            file_commands::restore_backup
         ])
         .build(tauri::generate_context!())
         .expect("error while building backtext Tauri application")

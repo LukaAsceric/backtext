@@ -55,7 +55,10 @@ import { CompanyLogoBadge } from '../components/CompanyLogoBadge';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { RichNotepad } from '../components/RichNotepad';
 import { PersonCombobox } from '../components/PersonCombobox';
+import { MeetingExportMenu } from '../components/MeetingExportMenu';
+import { useMeetingTextMatches } from '../hooks/useTextSearch';
 import { handleTitlebarMouseDown } from '../lib/ipc';
+import { buildNotesExport, buildTranscriptExport } from '../lib/meetingExport';
 
 export interface MeetingTemplateDraft {
   id?: string;
@@ -404,6 +407,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
   // Sidebar search, folder filter & multi-select state
   const [searchQuery, setSearchQuery] = useState('');
+  const textMatches = useMeetingTextMatches(searchQuery);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [showNewFolderForm, setShowNewFolderForm] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
@@ -674,7 +678,9 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       const inParticipants = m.participants.some((p) =>
         p.display_name.toLowerCase().includes(q),
       );
-      return inTitle || inSummary || inNotes || inParticipants;
+      return (
+        inTitle || inSummary || inNotes || inParticipants || textMatches.has(m.id)
+      );
     });
 
     const buckets = new Map<string, { label: string; order: number; items: Meeting[] }>();
@@ -688,7 +694,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       }
     }
     return Array.from(buckets.values()).sort((a, b) => a.order - b.order);
-  }, [meetings, searchQuery, activeFolderId, lang]);
+  }, [meetings, searchQuery, activeFolderId, lang, textMatches]);
 
   // Previous meeting in the same recurring series (Feature 2.9)
   const previousInSeries = useMemo(() => {
@@ -2059,6 +2065,12 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                           {lang === 'de' ? 'Eigene Notizen' : 'My Notes'}
                         </button>
                       )}
+                      {current.enhanced_markdown.trim() && (
+                        <MeetingExportMenu
+                          lang={lang}
+                          buildDocument={() => buildNotesExport(selectedDetail, lang)}
+                        />
+                      )}
                       <button
                         type="button"
                         id="edit-enhanced-notes-btn"
@@ -2479,6 +2491,12 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
               {activeTab === 'transcript' && (
                 <div className="transcript-list">
+                  {selectedDetail.transcript.length > 0 && (
+                    <MeetingExportMenu
+                      lang={lang}
+                      buildDocument={() => buildTranscriptExport(selectedDetail, lang)}
+                    />
+                  )}
                   {speakerMerges.length > 0 && onUndoSpeakerMerge && (
                     <div
                       className="speaker-merge-undo-box"

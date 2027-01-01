@@ -1189,6 +1189,29 @@ impl StorageEngine {
         Ok(state)
     }
 
+    /// Company logos are loaded from the companies' own websites. On unless the user turns it off.
+    pub fn get_company_logos_enabled(&self) -> Result<bool> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'company_logos_enabled'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.as_deref() != Some("false"))
+    }
+
+    pub fn set_company_logos_enabled(&self, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('company_logos_enabled', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![enabled.to_string(), Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     pub fn get_hide_dock_icon(&self) -> Result<bool> {
         let conn = self.conn.lock();
         let raw: Option<String> = conn

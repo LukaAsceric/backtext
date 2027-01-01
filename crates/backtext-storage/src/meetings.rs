@@ -650,71 +650,13 @@ impl StorageEngine {
         self.get_meeting_detail(meeting_id)
     }
 
+    /// Deletes a meeting for good. User-facing deletes go through `trash_meeting` instead.
     pub fn delete_meeting(&self, meeting_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
-        let thread_id = format!("meeting:{meeting_id}");
-
-        let mut doc_ids: Vec<String> = Vec::new();
-        {
-            let mut stmt =
-                tx.prepare_cached("SELECT id FROM transcript_segments WHERE meeting_id = ?1")?;
-            for id in stmt
-                .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-            {
-                doc_ids.push(format!("transcript:{id}"));
-            }
-        }
-        {
-            let mut stmt =
-                tx.prepare_cached("SELECT id FROM screenshare_frames WHERE meeting_id = ?1")?;
-            for id in stmt
-                .query_map(params![meeting_id], |r| r.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-            {
-                doc_ids.push(format!("screenshare:{id}"));
-            }
-        }
-        doc_ids.push(format!("meeting:{meeting_id}"));
-
-        delete_memory_docs_in_conn(&tx, &doc_ids)?;
-
-        let _ = tx.execute(
-            "DELETE FROM chat_messages WHERE thread_id = ?1",
-            params![thread_id],
-        );
-        let _ = tx.execute(
-            "DELETE FROM chat_messages WHERE meeting_id = ?1",
-            params![meeting_id],
-        );
-        let _ = tx.execute(
-            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
-            params![meeting_id],
-        );
-        let _ = tx.execute(
-            "DELETE FROM screenshare_frames WHERE meeting_id = ?1",
-            params![meeting_id],
-        );
-        let _ = tx.execute(
-            "DELETE FROM meeting_participants WHERE meeting_id = ?1",
-            params![meeting_id],
-        );
-        let _ = tx.execute(
-            "DELETE FROM meeting_folder_links WHERE meeting_id = ?1",
-            params![meeting_id],
-        );
-        let _ = tx.execute(
-            "DELETE FROM meeting_note_revisions WHERE meeting_id = ?1",
-            params![meeting_id],
-        );
-        let _ = tx.execute(
-            "DELETE FROM speaker_merge_history WHERE meeting_id = ?1",
-            params![meeting_id],
-        );
-        let affected = tx.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])?;
+        let deleted = crate::trash::delete_meeting_rows(&tx, meeting_id)?;
         tx.commit()?;
-        Ok(affected > 0)
+        Ok(deleted)
     }
 
     pub fn delete_screenshare_frame(&self, meeting_id: &str, frame_id: &str) -> Result<bool> {

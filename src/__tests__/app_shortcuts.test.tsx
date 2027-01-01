@@ -66,6 +66,7 @@ describe('AppShortcuts', () => {
       onStopMeeting: vi.fn(),
       onToggleSidebar: vi.fn(),
       onSearchSettings: vi.fn(),
+      onSearchAll: vi.fn(),
       onLeaveChat: vi.fn(),
     };
     const container = document.createElement('div');

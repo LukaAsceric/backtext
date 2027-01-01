@@ -13,6 +13,7 @@ interface AppShortcutsProps {
   onStopMeeting: () => void;
   onToggleSidebar: () => void;
   onSearchSettings: () => void;
+  onSearchAll: () => void;
   /** Called when a shortcut moves the user to the page behind the chat sheet. */
   onLeaveChat: () => void;
 }
@@ -163,6 +164,10 @@ export const AppShortcuts: React.FC<AppShortcutsProps> = (props) => {
         case 'search-settings':
           p.onLeaveChat();
           p.onSearchSettings();
+          break;
+        case 'search-all':
+          p.onLeaveChat();
+          p.onSearchAll();
           break;
         case 'toggle-sidebar':
           p.onToggleSidebar();

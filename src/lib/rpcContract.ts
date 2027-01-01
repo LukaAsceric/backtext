@@ -33,6 +33,8 @@ import type {
   ProviderTestResult,
   Recipe,
   ScrubberPreview,
+  TextSearchHit,
+  TrashItem,
   UpdateCheckResult,
   UsageStatsInfo,
   UserProfile,
@@ -147,7 +149,7 @@ export interface RpcContract {
   };
   delete_meeting: {
     args: { meetingId: string };
-    result: { deleted: boolean; meetings: Meeting[] };
+    result: { trash_item: TrashItem | null; meetings: Meeting[] };
   };
   enhance_meeting: { args: { meetingId: string }; result: EnhancedMeetingOutput };
   toggle_action_item: {
@@ -220,7 +222,17 @@ export interface RpcContract {
     result: Person[];
   };
   reset_person_voiceprint: { args: { personId: string }; result: Person[] };
-  delete_person: { args: { personId: string }; result: Person[] };
+  delete_person: {
+    args: { personId: string };
+    result: { trash_item: TrashItem | null; persons: Person[] };
+  };
+  list_trash: { args: EmptyRpcArgs; result: TrashItem[] };
+  restore_trash_item: {
+    args: { id: string };
+    result: { restored: boolean; meetings: Meeting[]; persons: Person[]; trash: TrashItem[] };
+  };
+  delete_trash_item: { args: { id: string }; result: TrashItem[] };
+  empty_trash: { args: EmptyRpcArgs; result: TrashItem[] };
   run_chat_or_recipe: {
     args: {
       meetingId?: string;
@@ -260,6 +272,12 @@ export interface RpcContract {
     args: { query: string; sourceKind?: string; project?: string };
     result: MemorySearchHit[];
   };
+  search_text: {
+    args: { query: string; sourceKinds?: string[]; limit?: number };
+    result: TextSearchHit[];
+  };
+  get_company_logos_enabled: { args: EmptyRpcArgs; result: { enabled: boolean } };
+  set_company_logos_enabled: { args: { enabled: boolean }; result: { enabled: boolean } };
   capture_ambient_sample: {
     args: {
       appName: string;

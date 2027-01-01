@@ -1337,7 +1337,8 @@ impl AppController {
             .ok_or_else(|| anyhow::anyhow!("Meeting not found after summary"))
     }
 
-    pub fn delete_meeting(&self, meeting_id: &str) -> Result<bool> {
+    /// Stops a running recording and moves the meeting into the trash.
+    pub fn delete_meeting(&self, meeting_id: &str) -> Result<Option<TrashItem>> {
         self.stop_recorder_for_meeting(meeting_id);
         self.live_sessions.lock().remove(meeting_id);
         let was_active = {
@@ -1363,13 +1364,33 @@ impl AppController {
                 });
             }
         }
-        let rec_dir = self.meeting_recordings_dir(meeting_id);
-        if rec_dir.exists() {
-            std::thread::spawn(move || {
-                let _ = std::fs::remove_dir_all(&rec_dir);
-            });
+        self.storage.trash_meeting(meeting_id)
+    }
+
+    /// Deletes one trash item or the whole trash for good, including recorded audio.
+    pub fn delete_trash(&self, id: Option<&str>) -> Result<()> {
+        let removed = self.storage.delete_trash(id)?;
+        self.remove_trashed_recordings(&removed);
+        Ok(())
+    }
+
+    /// Daily housekeeping: trash items and replaced databases are kept for 30 days.
+    pub fn purge_expired_trash(&self) -> Result<()> {
+        let removed = self.storage.purge_expired_trash()?;
+        self.remove_trashed_recordings(&removed);
+        self.storage.purge_replaced_database();
+        Ok(())
+    }
+
+    fn remove_trashed_recordings(&self, removed: &[TrashItem]) {
+        for item in removed.iter().filter(|item| item.kind == "meeting") {
+            let rec_dir = self.meeting_recordings_dir(&item.item_id);
+            if rec_dir.exists() {
+                std::thread::spawn(move || {
+                    let _ = std::fs::remove_dir_all(&rec_dir);
+                });
+            }
         }
-        self.storage.delete_meeting(meeting_id)
     }
 
     pub async fn enhance_meeting(&self, meeting_id: &str) -> Result<EnhancedMeetingResult> {

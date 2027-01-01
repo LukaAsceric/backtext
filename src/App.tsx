@@ -13,6 +13,7 @@ import type {
   MeetingDetail,
   Recipe,
   RecordingAudioLevel,
+  TrashItem,
   UpdateCheckResult,
   UpdateInstallProgressPayload,
   UsageStatsInfo,
@@ -40,7 +41,9 @@ import {
   saveStoredUiZoom,
 } from './lib/uiZoom';
 import { AppShortcuts } from './components/AppShortcuts';
+import { GlobalSearch, type SearchTarget } from './components/GlobalSearch';
 import { SettingsSearch } from './components/SettingsSearch';
+import { TrashUndoToast } from './components/TrashUndoToast';
 import type { SettingsTarget } from './lib/settingsSearch';
 import { UsageStatsNotice } from './components/UsageStatsNotice';
 import { AppSidebar } from './components/AppSidebar';
@@ -99,6 +102,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [activeNav, setActiveNav] = useState<NavKey>('today');
   const [recipesInitialTab, setRecipesInitialTab] = useState<RecipesStudioTab>('recipes');
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [personFocus, setPersonFocus] = useState<{ id: string; nonce: number } | null>(null);
+  const [lastTrashed, setLastTrashed] = useState<TrashItem | null>(null);
   const [settingsSearchOpen, setSettingsSearchOpen] = useState(false);
   const [settingsSearchTarget, setSettingsSearchTarget] = useState<SettingsTarget | null>(null);
   const [settingsNavNonce, setSettingsNavNonce] = useState(0);
@@ -142,6 +148,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [chatBusy, setChatBusy] = useState(false);
   const [enhancingMeetingId, setEnhancingMeetingId] = useState<string | null>(null);
   const [faviconMap, setFaviconMap] = useState<Record<string, string | null>>({});
+  const [faviconReloadNonce, setFaviconReloadNonce] = useState(0);
   const requestedFaviconDomainsRef = useRef<Set<string>>(new Set());
   const [uiZoom, setUiZoom] = useState<number>(() => loadStoredUiZoom());
   const [zoomToastVisible, setZoomToastVisible] = useState(false);
@@ -175,7 +182,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     return () => {
       cancelled = true;
     };
-  }, [isHoverStandalone, dataMeetings, dataPersons, dataProfile]);
+  }, [isHoverStandalone, dataMeetings, dataPersons, dataProfile, faviconReloadNonce]);
 
   // Persist & apply UI zoom level (Cmd/Ctrl + '+', '-', '0') across main & hover windows
   useEffect(() => {
@@ -451,6 +458,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // One-time jumps must not fire again when the meeting page is opened later
+  useEffect(() => {
+    if (activeNav === 'meetings') return;
+    setJumpToTranscriptSignal(null);
+    setSwitchToEnhancedNonce(0);
+  }, [activeNav]);
+
   const clearSettingsSearchTarget = useCallback(() => setSettingsSearchTarget(null), []);
 
   const handleGuideNavigate = useCallback(
@@ -569,6 +583,48 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       await refreshBootstrap(detail.meeting.id);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSearchSelect = async (target: SearchTarget) => {
+    setSearchOpen(false);
+    if (target.kind === 'person') {
+      setPersonFocus({ id: target.personId, nonce: Date.now() });
+      setActiveNav('people');
+      return;
+    }
+    if (target.kind === 'context') {
+      setActiveNav('context');
+      return;
+    }
+    try {
+      const detail = await callRpc('get_meeting_detail', { meetingId: target.meetingId });
+      if (!detail) return;
+      setSelectedMeeting(detail);
+      setActiveNav('meetings');
+      if (target.segmentId) {
+        setJumpToTranscriptSignal({ segmentId: target.segmentId, nonce: Date.now() });
+      } else if (detail.meeting.enhanced_markdown.trim()) {
+        setSwitchToEnhancedNonce((n) => n + 1);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUndoTrash = async (item: TrashItem) => {
+    setLastTrashed(null);
+    try {
+      const res = await callRpc('restore_trash_item', { id: item.id });
+      if (!res.restored) return;
+      setData((prev) => (prev ? { ...prev, meetings: res.meetings, persons: res.persons } : prev));
+      if (item.kind === 'meeting') {
+        setSelectedMeeting(await callRpc('get_meeting_detail', { meetingId: item.item_id }));
+      } else {
+        setPersonFocus({ id: item.item_id, nonce: Date.now() });
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -893,6 +949,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           setRecipesInitialTab('recipes');
           setActiveNav('recipes');
         }}
+        onOpenSearch={() => setSearchOpen(true)}
       />
 
       {/* Main View Canvas */}
@@ -1116,6 +1173,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                   { meetingId },
                 );
                 setData((prev) => (prev ? { ...prev, meetings: res.meetings } : prev));
+                setLastTrashed(res.trash_item);
                 if (deletingSelected) {
                   const nextId = res.meetings[0]?.id;
                   if (nextId) {
@@ -1528,6 +1586,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
         {activeNav === 'people' && (
           <PeopleAndProjectsView
+            key={personFocus?.nonce}
+            initialPersonId={personFocus?.id}
             lang={lang}
             persons={data.persons}
             meetings={data.meetings}
@@ -1542,8 +1602,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setData((prev) => (prev ? { ...prev, persons } : prev));
             }}
             onDeletePerson={async (personId) => {
-              const persons = await callRpc('delete_person', { personId });
-              setData((prev) => (prev ? { ...prev, persons } : prev));
+              const res = await callRpc('delete_person', { personId });
+              setData((prev) => (prev ? { ...prev, persons: res.persons } : prev));
+              setLastTrashed(res.trash_item);
             }}
             onResetPersonVoiceprint={async (personId) => {
               const persons = await callRpc('reset_person_voiceprint', { personId });
@@ -1664,6 +1725,14 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             searchTarget={settingsSearchTarget}
             onSearchTargetShown={clearSettingsSearchTarget}
             onOpenSearch={() => setSettingsSearchOpen(true)}
+            onTrashRestored={({ meetings, persons }) =>
+              setData((prev) => (prev ? { ...prev, meetings, persons } : prev))
+            }
+            onCompanyLogosChanged={() => {
+              requestedFaviconDomainsRef.current.clear();
+              setFaviconMap({});
+              setFaviconReloadNonce((n) => n + 1);
+            }}
             initialNavNonce={settingsNavNonce}
             profile={data.profile}
             permissions={data.permissions}
@@ -2113,8 +2182,29 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         onStopMeeting={() => void handleStopMeetingShortcut()}
         onToggleSidebar={() => setNavCollapsed((v) => !v)}
         onSearchSettings={() => setSettingsSearchOpen(true)}
+        onSearchAll={() => setSearchOpen(true)}
         onLeaveChat={() => setDockOpen(false)}
       />
+
+      {searchOpen && (
+        <GlobalSearch
+          lang={lang}
+          meetings={data.meetings}
+          persons={data.persons}
+          onClose={() => setSearchOpen(false)}
+          onSelect={(target) => void handleSearchSelect(target)}
+        />
+      )}
+
+      {/* Hidden in the settings, where the trash itself can restore or delete the item */}
+      {lastTrashed && activeNav !== 'settings' && (
+        <TrashUndoToast
+          lang={lang}
+          item={lastTrashed}
+          onUndo={(item) => void handleUndoTrash(item)}
+          onDismiss={() => setLastTrashed(null)}
+        />
+      )}
 
       {settingsSearchOpen && (
         <SettingsSearch
