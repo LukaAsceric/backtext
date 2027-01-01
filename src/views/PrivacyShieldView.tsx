@@ -43,7 +43,7 @@ interface PrivacyShieldViewProps {
   onDeleteWindowRule: (id: string) => Promise<void>;
 }
 
-type SubTab = 'apps' | 'websites' | 'windows';
+type ListKind = 'apps' | 'websites' | 'windows';
 type StatusFilter = 'all' | 'included' | 'excluded';
 
 const AppTileIcon: React.FC<{ app: PrivacyAppEntry }> = ({ app }) => {
@@ -137,15 +137,20 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
   onAddWindowRule,
   onDeleteWindowRule,
 }) => {
-  const [subTab, setSubTab] = useState<SubTab>('apps');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [search, setSearch] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   // Compact inline "add custom item" form state
-  const [showAddForm, setShowAddForm] = useState(false);
+  const [addFormKind, setAddFormKind] = useState<ListKind | null>(null);
   const [newName, setNewName] = useState('');
   const [newSecondary, setNewSecondary] = useState('');
+
+  const openAddForm = (kind: ListKind) => {
+    setNewName('');
+    setNewSecondary('');
+    setAddFormKind(kind);
+  };
 
   const captureMode =
     state.settings.capture_mode === 'only_included'
@@ -266,15 +271,18 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
   const filteredWindowRules = useMemo(() => {
     const q = search.trim().toLowerCase();
     return state.window_rules.filter((r) => {
-      if (statusFilter === 'included' && r.is_enabled) return false;
-      if (statusFilter === 'excluded' && !r.is_enabled) return false;
+      // The status filter is only visible in only_included mode
+      if (!isExceptionsMode) {
+        if (statusFilter === 'included' && r.is_enabled) return false;
+        if (statusFilter === 'excluded' && !r.is_enabled) return false;
+      }
       if (!q) return true;
       return (
         r.pattern.toLowerCase().includes(q) ||
         r.description.toLowerCase().includes(q)
       );
     });
-  }, [state.window_rules, search, statusFilter]);
+  }, [state.window_rules, search, statusFilter, isExceptionsMode]);
 
   const runBusy = async (key: string, fn: () => Promise<void>) => {
     setBusyKey(key);
@@ -288,13 +296,13 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const val = newName.trim();
-    if (!val) return;
-    if (subTab === 'apps') {
+    if (!val || !addFormKind) return;
+    if (addFormKind === 'apps') {
       const defaultIncluded = captureMode === 'only_included';
       await runBusy('add_app', () =>
         onAddApp(val, newSecondary.trim(), defaultIncluded),
       );
-    } else if (subTab === 'websites') {
+    } else if (addFormKind === 'websites') {
       const defaultIncluded = captureMode === 'only_included';
       await runBusy('add_site', () => onAddWebsite(val, defaultIncluded));
     } else {
@@ -308,7 +316,7 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
     }
     setNewName('');
     setNewSecondary('');
-    setShowAddForm(false);
+    setAddFormKind(null);
   };
 
   const renderAppRow = (app: PrivacyAppEntry) => (
@@ -492,6 +500,284 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
     );
   };
 
+  const sectionCopy = (kind: ListKind): { title: string; hint: string; count: string; add: string } => {
+    const de = lang === 'de';
+    if (kind === 'windows') {
+      return {
+        title: de ? 'Fenstertitel' : 'Window titles',
+        hint: de
+          ? 'Fenstertitel-Muster gelten in jedem Modus als harter Schutz.'
+          : 'Window title rules always block matching windows in every mode.',
+        count: de
+          ? `${activeWindowRulesCount} ${activeWindowRulesCount === 1 ? 'Regel' : 'Regeln'} aktiv`
+          : `${activeWindowRulesCount} ${activeWindowRulesCount === 1 ? 'rule' : 'rules'} active`,
+        add: de ? 'Regel hinzufügen' : 'Add rule',
+      };
+    }
+    const isApps = kind === 'apps';
+    const noun = isApps ? 'Apps' : 'Websites';
+    if (isExceptionsMode) {
+      const n = isApps ? excludedAppsCount : excludedSitesCount;
+      return {
+        title: noun,
+        hint: de
+          ? `Ausgeschlossene ${noun} — alle anderen ${noun} werden automatisch erfasst.`
+          : `Excluded ${noun.toLowerCase()} — all other ${noun.toLowerCase()} are captured automatically.`,
+        count: de
+          ? `${n} ${n === 1 ? 'Ausnahme' : 'Ausnahmen'}`
+          : `${n} ${n === 1 ? 'exception' : 'exceptions'}`,
+        add: de ? 'Ausnahme hinzufügen' : 'Add exception',
+      };
+    }
+    const n = isApps ? includedAppsCount : includedSitesCount;
+    return {
+      title: noun,
+      hint: isApps
+        ? de
+          ? 'Schalte Apps ein, die backtext lesen darf.'
+          : 'Turn on apps backtext can read.'
+        : de
+          ? 'Schalte Websites ein, die backtext im Browser erfassen darf.'
+          : 'Turn on websites backtext can read in your browser.',
+      count: de ? `${n} ${noun} eingeschlossen` : `${n} ${noun.toLowerCase()} included`,
+      add: isApps
+        ? de
+          ? 'App hinzufügen'
+          : 'Add app'
+        : de
+          ? 'Website hinzufügen'
+          : 'Add website',
+    };
+  };
+
+  const renderSection = (kind: ListKind) => {
+    const copy = sectionCopy(kind);
+    return (
+      <section className="privacy-list-section" id={`privacy-section-${kind}`}>
+        <div className="privacy-list-head">
+          <h2 className="privacy-setting-title">{copy.title}</h2>
+          <span className="privacy-included-count" id={`privacy-count-${kind}`}>
+            {copy.count}
+          </span>
+          <button
+            type="button"
+            id={`privacy-add-toggle-${kind}`}
+            className="mini-btn"
+            onClick={() => (addFormKind === kind ? setAddFormKind(null) : openAddForm(kind))}
+          >
+            {addFormKind === kind ? <X size={12} /> : <Plus size={12} />}
+            {copy.add}
+          </button>
+        </div>
+        <p className="privacy-setting-desc">{copy.hint}</p>
+
+        {/* Inline Custom Add Bar (+ quick-pick suggestions in Exceptions mode) */}
+        {addFormKind === kind && (
+          <div className="privacy-inline-add-panel">
+            <form onSubmit={handleAddSubmit} className="privacy-inline-add-form">
+              <input
+                id="privacy-add-primary-input"
+                className="input-field"
+                style={{ flex: 1, minWidth: 180 }}
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder={
+                  kind === 'apps'
+                    ? lang === 'de'
+                      ? 'App-Name (z. B. Signal, Banking4)'
+                      : 'App name (e.g. Signal)'
+                    : kind === 'websites'
+                      ? lang === 'de'
+                        ? 'Domain (z. B. bank.example.de)'
+                        : 'Domain (e.g. bank.example.com)'
+                      : lang === 'de'
+                        ? 'Fenstertitel-Muster (z. B. Gehaltsabrechnung|Vertraulich)'
+                        : 'Window title pattern (e.g. Payroll|Confidential)'
+                }
+                autoFocus
+              />
+              {kind !== 'websites' && (
+                <input
+                  id="privacy-add-secondary-input"
+                  className="input-field"
+                  style={{ flex: 1, minWidth: 170 }}
+                  value={newSecondary}
+                  onChange={(e) => setNewSecondary(e.target.value)}
+                  placeholder={
+                    kind === 'apps'
+                      ? lang === 'de'
+                        ? 'Bundle-ID (optional, z. B. org.whispersystems.signal-desktop)'
+                        : 'Bundle ID (optional)'
+                      : lang === 'de'
+                        ? 'Beschreibung (optional)'
+                        : 'Description (optional)'
+                  }
+                />
+              )}
+              <button type="submit" id="privacy-add-submit-btn" className="btn btn-primary">
+                <Plus size={13} />
+                {isExceptionsMode && kind !== 'windows'
+                  ? lang === 'de'
+                    ? 'Ausschließen'
+                    : 'Exclude'
+                  : lang === 'de'
+                    ? 'Hinzufügen'
+                    : 'Add'}
+              </button>
+            </form>
+
+            {isExceptionsMode && kind === 'apps' && quickPickApps.length > 0 && (
+              <div className="privacy-quickpick-wrap">
+                <span className="privacy-quickpick-label">
+                  {lang === 'de'
+                    ? 'Erkannte Apps direkt ausschließen:'
+                    : 'Exclude a known app:'}
+                </span>
+                <div className="privacy-quickpick-chips">
+                  {quickPickApps.map((app) => (
+                    <button
+                      key={app.id}
+                      type="button"
+                      className="mini-btn"
+                      disabled={busyKey === app.id}
+                      onClick={() =>
+                        void runBusy(app.id, () =>
+                          onToggleApp(app.name, app.bundle_id, false),
+                        )
+                      }
+                    >
+                      <Plus size={11} />
+                      {app.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {isExceptionsMode && kind === 'websites' && quickPickWebsites.length > 0 && (
+              <div className="privacy-quickpick-wrap">
+                <span className="privacy-quickpick-label">
+                  {lang === 'de'
+                    ? 'Bekannte Websites direkt ausschließen:'
+                    : 'Exclude a known website:'}
+                </span>
+                <div className="privacy-quickpick-chips">
+                  {quickPickWebsites.map((site) => (
+                    <button
+                      key={site.id}
+                      type="button"
+                      className="mini-btn"
+                      disabled={busyKey === site.id}
+                      onClick={() =>
+                        void runBusy(site.id, () => onToggleWebsite(site.domain, false))
+                      }
+                    >
+                      <Plus size={11} />
+                      {site.domain}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="privacy-list-card" id={`privacy-list-${kind}`}>
+          {kind === 'apps' &&
+            (filteredApps.length === 0 && matchingIncludedApps.length === 0 ? (
+              <div className="privacy-empty-state">
+                <div>
+                  {isExceptionsMode && !search.trim()
+                    ? lang === 'de'
+                      ? 'Keine App-Ausnahmen festgelegt — backtext erfasst aktuell alle Apps.'
+                      : 'No app exceptions configured — backtext currently captures all apps.'
+                    : lang === 'de'
+                      ? 'Keine passenden Apps gefunden.'
+                      : 'No matching applications found.'}
+                </div>
+                {isExceptionsMode && !search.trim() && (
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    style={{ marginTop: 10 }}
+                    onClick={() => openAddForm(kind)}
+                  >
+                    <Plus size={12} />
+                    {lang === 'de' ? 'Erste Ausnahme hinzufügen' : 'Add first exception'}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                {filteredApps.map(renderAppRow)}
+                {matchingIncludedApps.length > 0 && (
+                  <>
+                    <div className="privacy-list-divider">
+                      {lang === 'de'
+                        ? 'Weitere Apps — ausschalten zum Ausschließen'
+                        : 'Other apps — turn off to exclude'}
+                    </div>
+                    {matchingIncludedApps.map(renderAppRow)}
+                  </>
+                )}
+              </>
+            ))}
+
+          {kind === 'websites' &&
+            (filteredWebsites.length === 0 && matchingIncludedWebsites.length === 0 ? (
+              <div className="privacy-empty-state">
+                <div>
+                  {isExceptionsMode && !search.trim()
+                    ? lang === 'de'
+                      ? 'Keine Website-Ausnahmen festgelegt — backtext erfasst aktuell alle Websites.'
+                      : 'No website exceptions configured — backtext currently captures all websites.'
+                    : lang === 'de'
+                      ? 'Keine passenden Websites gefunden.'
+                      : 'No matching websites found.'}
+                </div>
+                {isExceptionsMode && !search.trim() && (
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    style={{ marginTop: 10 }}
+                    onClick={() => openAddForm(kind)}
+                  >
+                    <Plus size={12} />
+                    {lang === 'de' ? 'Erste Ausnahme hinzufügen' : 'Add first exception'}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                {filteredWebsites.map(renderWebsiteRow)}
+                {matchingIncludedWebsites.length > 0 && (
+                  <>
+                    <div className="privacy-list-divider">
+                      {lang === 'de'
+                        ? 'Weitere Websites — ausschalten zum Ausschließen'
+                        : 'Other websites — turn off to exclude'}
+                    </div>
+                    {matchingIncludedWebsites.map(renderWebsiteRow)}
+                  </>
+                )}
+              </>
+            ))}
+
+          {kind === 'windows' &&
+            (filteredWindowRules.length === 0 ? (
+              <div className="privacy-empty-state">
+                {lang === 'de'
+                  ? 'Keine Fensterregeln für diesen Filter gefunden.'
+                  : 'No window rules match this filter.'}
+              </div>
+            ) : (
+              filteredWindowRules.map(renderWindowRow)
+            ))}
+        </div>
+      </section>
+    );
+  };
+
   return (
     <div className="privacy-shield-shell" id="privacy-shield-page">
       <p className="privacy-shield-intro">
@@ -569,235 +855,7 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
         />
       </section>
 
-      {/* Segmented Sub-Tabs: Apps | Websites | Fensterregeln */}
-      <div className="privacy-subtab-bar">
-        <div className="privacy-segmented">
-          <button
-            type="button"
-            id="privacy-subtab-apps"
-            className={`privacy-seg-btn ${subTab === 'apps' ? 'active' : ''}`}
-            onClick={() => {
-              setSubTab('apps');
-              setShowAddForm(false);
-            }}
-          >
-            {isExceptionsMode ? `Apps (${excludedAppsCount})` : `Apps (${includedAppsCount})`}
-          </button>
-          <button
-            type="button"
-            id="privacy-subtab-websites"
-            className={`privacy-seg-btn ${subTab === 'websites' ? 'active' : ''}`}
-            onClick={() => {
-              setSubTab('websites');
-              setShowAddForm(false);
-            }}
-          >
-            {isExceptionsMode
-              ? `Websites (${excludedSitesCount})`
-              : `Websites (${includedSitesCount})`}
-          </button>
-          <button
-            type="button"
-            id="privacy-subtab-windows"
-            className={`privacy-seg-btn ${subTab === 'windows' ? 'active' : ''}`}
-            onClick={() => {
-              setSubTab('windows');
-              setShowAddForm(false);
-            }}
-          >
-            {lang === 'de'
-              ? `Fenstertitel (${state.window_rules.length})`
-              : `Windows (${state.window_rules.length})`}
-          </button>
-        </div>
-
-        <button
-          type="button"
-          id="privacy-add-toggle-btn"
-          className="mini-btn"
-          onClick={() => setShowAddForm((v) => !v)}
-        >
-          {showAddForm ? <X size={12} /> : <Plus size={12} />}
-          {subTab === 'apps'
-            ? isExceptionsMode
-              ? lang === 'de'
-                ? 'Ausnahme hinzufügen'
-                : 'Add exception'
-              : lang === 'de'
-                ? 'App hinzufügen'
-                : 'Add app'
-            : subTab === 'websites'
-              ? isExceptionsMode
-                ? lang === 'de'
-                  ? 'Ausnahme hinzufügen'
-                  : 'Add exception'
-                : lang === 'de'
-                  ? 'Website hinzufügen'
-                  : 'Add website'
-              : lang === 'de'
-                ? 'Regel hinzufügen'
-                : 'Add rule'}
-        </button>
-      </div>
-
-      {/* Inline Custom Add Bar (+ quick-pick suggestions in Exceptions mode) */}
-      {showAddForm && (
-        <div className="privacy-inline-add-panel">
-          <form onSubmit={handleAddSubmit} className="privacy-inline-add-form">
-            <input
-              id="privacy-add-primary-input"
-              className="input-field"
-              style={{ flex: 1, minWidth: 180 }}
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder={
-                subTab === 'apps'
-                  ? lang === 'de'
-                    ? 'App-Name (z. B. Signal, Banking4)'
-                    : 'App name (e.g. Signal)'
-                  : subTab === 'websites'
-                    ? lang === 'de'
-                      ? 'Domain (z. B. bank.example.de)'
-                      : 'Domain (e.g. bank.example.com)'
-                    : lang === 'de'
-                      ? 'Fenstertitel-Muster (z. B. Gehaltsabrechnung|Vertraulich)'
-                      : 'Window title pattern (e.g. Payroll|Confidential)'
-              }
-              autoFocus
-            />
-            {subTab !== 'websites' && (
-              <input
-                id="privacy-add-secondary-input"
-                className="input-field"
-                style={{ flex: 1, minWidth: 170 }}
-                value={newSecondary}
-                onChange={(e) => setNewSecondary(e.target.value)}
-                placeholder={
-                  subTab === 'apps'
-                    ? lang === 'de'
-                      ? 'Bundle-ID (optional, z. B. org.whispersystems.signal-desktop)'
-                      : 'Bundle ID (optional)'
-                    : lang === 'de'
-                      ? 'Beschreibung (optional)'
-                      : 'Description (optional)'
-                }
-              />
-            )}
-            <button type="submit" id="privacy-add-submit-btn" className="btn btn-primary">
-              <Plus size={13} />
-              {isExceptionsMode && subTab !== 'windows'
-                ? lang === 'de'
-                  ? 'Ausschließen'
-                  : 'Exclude'
-                : lang === 'de'
-                  ? 'Hinzufügen'
-                  : 'Add'}
-            </button>
-          </form>
-
-          {isExceptionsMode && subTab === 'apps' && quickPickApps.length > 0 && (
-            <div className="privacy-quickpick-wrap">
-              <span className="privacy-quickpick-label">
-                {lang === 'de'
-                  ? 'Erkannte Apps direkt ausschließen:'
-                  : 'Exclude a known app:'}
-              </span>
-              <div className="privacy-quickpick-chips">
-                {quickPickApps.map((app) => (
-                  <button
-                    key={app.id}
-                    type="button"
-                    className="mini-btn"
-                    disabled={busyKey === app.id}
-                    onClick={() =>
-                      void runBusy(app.id, () =>
-                        onToggleApp(app.name, app.bundle_id, false),
-                      )
-                    }
-                  >
-                    <Plus size={11} />
-                    {app.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {isExceptionsMode && subTab === 'websites' && quickPickWebsites.length > 0 && (
-            <div className="privacy-quickpick-wrap">
-              <span className="privacy-quickpick-label">
-                {lang === 'de'
-                  ? 'Bekannte Websites direkt ausschließen:'
-                  : 'Exclude a known website:'}
-              </span>
-              <div className="privacy-quickpick-chips">
-                {quickPickWebsites.map((site) => (
-                  <button
-                    key={site.id}
-                    type="button"
-                    className="mini-btn"
-                    disabled={busyKey === site.id}
-                    onClick={() =>
-                      void runBusy(site.id, () => onToggleWebsite(site.domain, false))
-                    }
-                  >
-                    <Plus size={11} />
-                    {site.domain}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Prompt & Counter Line */}
-      <div className="privacy-meta-row">
-        <span>
-          {subTab === 'apps'
-            ? isExceptionsMode
-              ? lang === 'de'
-                ? 'Ausgeschlossene Apps — alle anderen Apps werden automatisch erfasst.'
-                : 'Excluded apps — all other apps are captured automatically.'
-              : lang === 'de'
-                ? 'Schalte Apps ein, die backtext lesen darf.'
-                : 'Turn on apps backtext can read.'
-            : subTab === 'websites'
-              ? isExceptionsMode
-                ? lang === 'de'
-                  ? 'Ausgeschlossene Websites — alle anderen Websites werden automatisch erfasst.'
-                  : 'Excluded websites — all other websites are captured automatically.'
-                : lang === 'de'
-                  ? 'Schalte Websites ein, die backtext im Browser erfassen darf.'
-                  : 'Turn on websites backtext can read in your browser.'
-              : lang === 'de'
-                ? 'Fenstertitel-Muster gelten in jedem Modus als harter Schutz.'
-                : 'Window title rules always block matching windows in every mode.'}
-        </span>
-        <span className="privacy-included-count" id="privacy-included-counter">
-          {subTab === 'apps'
-            ? isExceptionsMode
-              ? lang === 'de'
-                ? `${excludedAppsCount} ${excludedAppsCount === 1 ? 'Ausnahme' : 'Ausnahmen'}`
-                : `${excludedAppsCount} ${excludedAppsCount === 1 ? 'exception' : 'exceptions'}`
-              : lang === 'de'
-                ? `${includedAppsCount} Apps eingeschlossen`
-                : `${includedAppsCount} apps included`
-            : subTab === 'websites'
-              ? isExceptionsMode
-                ? lang === 'de'
-                  ? `${excludedSitesCount} ${excludedSitesCount === 1 ? 'Ausnahme' : 'Ausnahmen'}`
-                  : `${excludedSitesCount} ${excludedSitesCount === 1 ? 'exception' : 'exceptions'}`
-                : lang === 'de'
-                  ? `${includedSitesCount} Websites eingeschlossen`
-                  : `${includedSitesCount} websites included`
-              : lang === 'de'
-                ? `${activeWindowRulesCount} Regeln aktiv`
-                : `${activeWindowRulesCount} rules active`}
-        </span>
-      </div>
-
-      {/* Search Bar (+ All / Included / Excluded Filter Pills in only_included / windows mode) */}
+      {/* One search for all three lists (+ status filter in only_included mode) */}
       <div className="privacy-toolbar-row">
         <div className="privacy-search-wrap">
           <Search size={14} className="privacy-search-icon" />
@@ -807,25 +865,13 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={
-              subTab === 'apps'
-                ? isExceptionsMode
-                  ? lang === 'de'
-                    ? 'Ausnahmen durchsuchen oder App zum Ausschließen finden…'
-                    : 'Search exceptions or find an app to exclude…'
-                  : lang === 'de'
-                    ? 'Apps durchsuchen…'
-                    : 'Search applications…'
-                : subTab === 'websites'
-                  ? isExceptionsMode
-                    ? lang === 'de'
-                      ? 'Ausnahmen durchsuchen oder Website zum Ausschließen finden…'
-                      : 'Search exceptions or find a website to exclude…'
-                    : lang === 'de'
-                      ? 'Websites durchsuchen…'
-                      : 'Search websites…'
-                  : lang === 'de'
-                    ? 'Fensterregeln durchsuchen…'
-                    : 'Search window rules…'
+              isExceptionsMode
+                ? lang === 'de'
+                  ? 'Ausnahmen durchsuchen oder App/Website zum Ausschließen finden…'
+                  : 'Search exceptions or find an app/website to exclude…'
+                : lang === 'de'
+                  ? 'Apps, Websites und Fenstertitel durchsuchen…'
+                  : 'Search apps, websites and window titles…'
             }
           />
           {search && (
@@ -840,7 +886,7 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
           )}
         </div>
 
-        {(!isExceptionsMode || subTab === 'windows') && (
+        {!isExceptionsMode && (
           <div className="privacy-segmented">
             {(
               [
@@ -863,99 +909,9 @@ export const PrivacyShieldView: React.FC<PrivacyShieldViewProps> = ({
         )}
       </div>
 
-      {/* List Container */}
-      <section className="privacy-list-card" id="privacy-items-list">
-        {subTab === 'apps' &&
-          (filteredApps.length === 0 && matchingIncludedApps.length === 0 ? (
-            <div className="privacy-empty-state">
-              <div>
-                {isExceptionsMode && !search.trim()
-                  ? lang === 'de'
-                    ? 'Keine App-Ausnahmen festgelegt — backtext erfasst aktuell alle Apps.'
-                    : 'No app exceptions configured — backtext currently captures all apps.'
-                  : lang === 'de'
-                    ? 'Keine passenden Apps gefunden.'
-                    : 'No matching applications found.'}
-              </div>
-              {isExceptionsMode && !search.trim() && (
-                <button
-                  type="button"
-                  className="mini-btn"
-                  style={{ marginTop: 10 }}
-                  onClick={() => setShowAddForm(true)}
-                >
-                  <Plus size={12} />
-                  {lang === 'de' ? 'Erste Ausnahme hinzufügen' : 'Add first exception'}
-                </button>
-              )}
-            </div>
-          ) : (
-            <>
-              {filteredApps.map(renderAppRow)}
-              {matchingIncludedApps.length > 0 && (
-                <>
-                  <div className="privacy-list-divider">
-                    {lang === 'de'
-                      ? 'Weitere Apps — ausschalten zum Ausschließen'
-                      : 'Other apps — turn off to exclude'}
-                  </div>
-                  {matchingIncludedApps.map(renderAppRow)}
-                </>
-              )}
-            </>
-          ))}
-
-        {subTab === 'websites' &&
-          (filteredWebsites.length === 0 && matchingIncludedWebsites.length === 0 ? (
-            <div className="privacy-empty-state">
-              <div>
-                {isExceptionsMode && !search.trim()
-                  ? lang === 'de'
-                    ? 'Keine Website-Ausnahmen festgelegt — backtext erfasst aktuell alle Websites.'
-                    : 'No website exceptions configured — backtext currently captures all websites.'
-                  : lang === 'de'
-                    ? 'Keine passenden Websites gefunden.'
-                    : 'No matching websites found.'}
-              </div>
-              {isExceptionsMode && !search.trim() && (
-                <button
-                  type="button"
-                  className="mini-btn"
-                  style={{ marginTop: 10 }}
-                  onClick={() => setShowAddForm(true)}
-                >
-                  <Plus size={12} />
-                  {lang === 'de' ? 'Erste Ausnahme hinzufügen' : 'Add first exception'}
-                </button>
-              )}
-            </div>
-          ) : (
-            <>
-              {filteredWebsites.map(renderWebsiteRow)}
-              {matchingIncludedWebsites.length > 0 && (
-                <>
-                  <div className="privacy-list-divider">
-                    {lang === 'de'
-                      ? 'Weitere Websites — ausschalten zum Ausschließen'
-                      : 'Other websites — turn off to exclude'}
-                  </div>
-                  {matchingIncludedWebsites.map(renderWebsiteRow)}
-                </>
-              )}
-            </>
-          ))}
-
-        {subTab === 'windows' &&
-          (filteredWindowRules.length === 0 ? (
-            <div className="privacy-empty-state">
-              {lang === 'de'
-                ? 'Keine Fensterregeln für diesen Filter gefunden.'
-                : 'No window rules match this filter.'}
-            </div>
-          ) : (
-            filteredWindowRules.map(renderWindowRow)
-          ))}
-      </section>
+      {(['apps', 'websites', 'windows'] as const).map((kind) => (
+        <React.Fragment key={kind}>{renderSection(kind)}</React.Fragment>
+      ))}
     </div>
   );
 };

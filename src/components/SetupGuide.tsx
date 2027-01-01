@@ -128,7 +128,6 @@ interface SetupGuideStepDef {
   id: SetupStepId;
   nav: GuideNavKey;
   settingsTab?: SettingsTab;
-  settingsSubTab?: string;
   targetSelectors: string[];
   titleDe: string;
   titleEn: string;
@@ -162,8 +161,7 @@ const SETUP_STEPS: SetupGuideStepDef[] = [
     id: 'permissions',
     nav: 'settings',
     settingsTab: 'system',
-    settingsSubTab: 'permissions',
-    targetSelectors: ['#refresh-permissions-btn', '#system-subtab-permissions'],
+    targetSelectors: ['#refresh-permissions-btn'],
     titleDe: 'macOS-Berechtigungen prüfen',
     titleEn: 'Check macOS Permissions',
     subtitleDe: 'Mikrofon, Bildschirmaufnahme & Bedienungshilfen',
@@ -181,8 +179,7 @@ const SETUP_STEPS: SetupGuideStepDef[] = [
     id: 'ai',
     nav: 'settings',
     settingsTab: 'ai',
-    settingsSubTab: 'keys',
-    targetSelectors: ['#add-apikey-input', '#configured-apikeys-list', '#ai-subtab-keys'],
+    targetSelectors: ['#add-apikey-input', '#configured-apikeys-list'],
     titleDe: 'KI-Anbieter verbinden',
     titleEn: 'Connect an AI Provider',
     subtitleDe: 'API-Key, lokales Ollama oder bestehendes CLI-Abo',
@@ -218,7 +215,6 @@ const SETUP_STEPS: SetupGuideStepDef[] = [
     id: 'voice_typing',
     nav: 'settings',
     settingsTab: 'shortcuts',
-    settingsSubTab: 'triggers',
     targetSelectors: ['#voice-typing-trigger-card'],
     titleDe: 'Voice Typing & Shortcuts',
     titleEn: 'Voice Typing & Shortcuts',
@@ -275,7 +271,7 @@ interface SetupGuideProps {
   data: BootstrapPayload;
   voiceTypingActive: boolean;
   onClose: (mode: SetupGuideCloseMode) => void;
-  onNavigate: (nav: GuideNavKey, settingsTab?: SettingsTab, settingsSubTab?: string) => void;
+  onNavigate: (nav: GuideNavKey, settingsTab?: SettingsTab, settingSelector?: string) => void;
   onRequestPermission: (kind: string) => Promise<void>;
   onRefreshPermissions: () => Promise<void>;
   onToggleVoiceTyping: () => Promise<void>;
@@ -330,8 +326,8 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
   // Navigate the app whenever the guide opens or step changes
   useEffect(() => {
     if (!open) return;
-    onNavigateRef.current(step.nav, step.settingsTab, step.settingsSubTab);
-  }, [open, stepIndex, step.nav, step.settingsTab, step.settingsSubTab]);
+    onNavigateRef.current(step.nav, step.settingsTab);
+  }, [open, stepIndex, step.nav, step.settingsTab]);
 
   // Apply non-blocking spotlight highlight ring + smooth scroll to target control
   useEffect(() => {
@@ -701,7 +697,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             <button
               type="button"
               className="mini-btn active-choice"
-              onClick={() => onNavigate('settings', 'ai', 'keys')}
+              onClick={() => onNavigate('settings', 'ai', '#configured-apikeys-list')}
             >
               <KeyRound size={11} />
               {lang === 'de' ? 'API-Key hinzufügen' : 'Add API Key'}
@@ -709,7 +705,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             <button
               type="button"
               className="mini-btn"
-              onClick={() => onNavigate('settings', 'ai', 'subscriptions')}
+              onClick={() => onNavigate('settings', 'ai', '#subscription-cli-card')}
             >
               <Sparkles size={11} />
               {lang === 'de' ? 'Abo-CLIs (Claude / Codex)' : 'Subscription CLIs'}
@@ -717,7 +713,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             <button
               type="button"
               className="mini-btn"
-              onClick={() => onNavigate('settings', 'ai', 'router')}
+              onClick={() => onNavigate('settings', 'ai', '#llm-provider-select')}
             >
               {lang === 'de' ? 'KI-Router / Ollama' : 'AI Router / Ollama'}
             </button>
@@ -737,7 +733,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             <button
               type="button"
               className="mini-btn"
-              onClick={() => onNavigate('settings', 'ai', 'keys')}
+              onClick={() => onNavigate('settings', 'ai', '#configured-apikeys-list')}
             >
               {lang === 'de' ? 'Cloud-STT Key' : 'Cloud STT Key'}
             </button>
@@ -765,7 +761,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             <button
               type="button"
               className="mini-btn"
-              onClick={() => onNavigate('settings', 'shortcuts', 'polish')}
+              onClick={() => onNavigate('settings', 'shortcuts', '#voice-typing-settings-card')}
             >
               {lang === 'de' ? 'KI-Nachbearbeitung' : 'AI Polish'}
             </button>

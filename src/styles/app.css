@@ -5174,13 +5174,21 @@ html.hud-window #root {
   font-weight: 500;
 }
 
-.privacy-subtab-bar {
+.privacy-list-section {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 6px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.privacy-list-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.privacy-list-head .mini-btn {
+  margin-left: auto;
 }
 
 .privacy-segmented {
@@ -5231,16 +5239,6 @@ html.hud-window #root {
   border-radius: 10px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-}
-
-.privacy-meta-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 12.4px;
-  color: var(--text-secondary);
-  padding: 0 2px;
 }
 
 .privacy-included-count {
@@ -5993,56 +5991,6 @@ html.hud-window #root {
   font-size: 12.8px;
   line-height: 1.56;
   color: var(--text-secondary);
-}
-
-.settings-subtab-bar {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 3px;
-  padding: 4px;
-  border-radius: 10px;
-  background: var(--bg-surface-subtle);
-  border: 1px solid var(--border-subtle);
-  align-self: flex-start;
-  max-width: 100%;
-}
-
-.settings-subtab-btn {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-radius: 7px;
-  font-family: var(--font-sans);
-  font-size: 12.6px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background var(--transition-fast), color var(--transition-fast),
-    border-color var(--transition-fast), box-shadow var(--transition-fast);
-}
-
-.settings-subtab-btn:hover {
-  color: var(--text-primary);
-  background: var(--bg-surface-hover);
-}
-
-.settings-subtab-btn.active {
-  background: var(--bg-surface);
-  border-color: var(--border-subtle);
-  color: var(--text-primary);
-  font-weight: 600;
-  box-shadow: var(--shadow-xs);
-}
-
-[data-theme='dark'] .settings-subtab-btn.active {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
 }
 
 .settings-field-grid {
