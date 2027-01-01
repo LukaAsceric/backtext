@@ -8,6 +8,7 @@ mod recording;
 mod rpc;
 #[cfg(test)]
 mod tests;
+mod usage_stats;
 
 use anyhow::Result;
 use backtext_ai::{

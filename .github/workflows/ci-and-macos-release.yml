@@ -232,6 +232,8 @@ jobs:
       # so Cargo never recompiles vendored OpenSSL / SQLCipher twice.
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       APP_VERSION: ${{ needs.prepare.outputs.version }}
+      # Anonymous user count (usage-worker/). Only releases count; without the variable nothing is sent.
+      BACKTEXT_USAGE_ENDPOINT: ${{ needs.prepare.outputs.should_release == 'true' && vars.BACKTEXT_USAGE_ENDPOINT || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

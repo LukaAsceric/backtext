@@ -43,10 +43,12 @@ import type {
   UpdateCheckResult,
   UpdateInstallProgressPayload,
   UserProfile,
+  UsageStatsInfo,
   VocabularyEntry,
   VocabularyUpsert,
   WhisperModelInfo,
 } from '../types';
+import { UsageStatsToggle } from '../components/UsageStatsNotice';
 import { McpAndPrivacyView } from './McpAndPrivacyView';
 import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
@@ -130,6 +132,8 @@ interface SettingsViewProps {
   onOpenPolishTemplates?: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleHideDockIcon?: (hidden: boolean) => Promise<void>;
+  usageStats?: UsageStatsInfo | null;
+  onSetUsageStatsEnabled?: (enabled: boolean) => void;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallUpdate: (downloadUrl: string, assetName?: string | null) => Promise<void>;
   onRequestPermission: (kind: string) => Promise<void>;
@@ -339,6 +343,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenPolishTemplates,
   onToggleAutostart,
   onToggleHideDockIcon,
+  usageStats,
+  onSetUsageStatsEnabled,
   onCheckUpdates,
   onInstallUpdate,
   onRequestPermission,
@@ -3589,6 +3595,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => void saveAiPatch({ notify_on_updates: e.target.checked })}
                   />
                 </label>
+
+                {usageStats?.available && (
+                  <UsageStatsToggle
+                    id="usage-stats-toggle"
+                    lang={lang}
+                    stats={usageStats}
+                    onChange={(enabled) => onSetUsageStatsEnabled?.(enabled)}
+                  />
+                )}
 
                 <div
                   className="transcript-row"

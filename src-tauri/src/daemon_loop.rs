@@ -1018,6 +1018,7 @@ pub fn spawn_background_daemon(controller: AppController) {
         let mut did_initial_update_check = false;
         let mut last_update_check: Option<Instant> = None;
         let mut last_retention_purge: Option<Instant> = None;
+        let mut last_usage_ping_check: Option<Instant> = None;
         let mut last_task_purge: Option<Instant> = None;
         let mut last_pre_meeting_check: Option<Instant> = None;
         let mut last_task_notify_check: Option<Instant> = None;
@@ -1118,6 +1119,18 @@ pub fn spawn_background_daemon(controller: AppController) {
                         }
                     }
                 }
+            }
+
+            // Anonymous user count: looks once an hour whether this month is still uncounted
+            let usage_ping_due = last_usage_ping_check.map_or(tick_count >= 5, |t| {
+                tick_started.duration_since(t) >= Duration::from_secs(3_600)
+            });
+            if usage_ping_due {
+                last_usage_ping_check = Some(tick_started);
+                let usage_controller = controller.clone();
+                tokio::spawn(async move {
+                    usage_controller.send_usage_ping_if_due().await;
+                });
             }
 
             // Enforce configured retention_days policy (startup tick 5, then every ~6 hours)

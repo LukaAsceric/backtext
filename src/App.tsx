@@ -15,6 +15,7 @@ import type {
   RecordingAudioLevel,
   UpdateCheckResult,
   UpdateInstallProgressPayload,
+  UsageStatsInfo,
   UserProfile,
   VocabularyUpsert,
   VoiceTypingStatePayload,
@@ -41,6 +42,7 @@ import {
 import { AppShortcuts } from './components/AppShortcuts';
 import { SettingsSearch } from './components/SettingsSearch';
 import type { SettingsTarget } from './lib/settingsSearch';
+import { UsageStatsNotice } from './components/UsageStatsNotice';
 import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
 import { useBacktextEventStream } from './hooks/useBacktextEventStream';
@@ -110,6 +112,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     useState<GranolaImportProgressPayload | null>(null);
   const [setupGuideOpen, setSetupGuideOpen] = useState(false);
   const [setupGuideAutoChecked, setSetupGuideAutoChecked] = useState(false);
+  const [usageStats, setUsageStats] = useState<UsageStatsInfo | null>(null);
   const [navCollapsed, setNavCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 1080 : false,
   );
@@ -229,6 +232,16 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       document.documentElement.classList.remove('window-hidden');
     };
   }, []);
+
+  const handleSetUsageStatsEnabled = useCallback((enabled: boolean) => {
+    callRpc('set_usage_stats_enabled', { enabled }).then(setUsageStats, () => {});
+  }, []);
+
+  const bootstrapped = Boolean(data);
+  useEffect(() => {
+    if (!bootstrapped || isHoverStandalone) return;
+    callRpc('get_usage_stats').then(setUsageStats, () => {});
+  }, [bootstrapped, isHoverStandalone]);
 
   // Auto-open the interactive Setup Guide on first run (when steps are open) or when deferred via "Später"
   useEffect(() => {
@@ -1865,6 +1878,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
                 prev ? { ...prev, telemetry: { ...prev.telemetry, autostart_enabled: active } } : prev,
               );
             }}
+            usageStats={usageStats}
+            onSetUsageStatsEnabled={handleSetUsageStatsEnabled}
             onToggleHideDockIcon={async (hidden) => {
               const active = await setNativeHideDockIcon(hidden);
               setData((prev) =>
@@ -2218,11 +2233,20 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         }}
       />
 
+      {setupGuideAutoChecked &&
+        !setupGuideOpen &&
+        usageStats?.available &&
+        !usageStats.notice_shown && (
+          <UsageStatsNotice lang={lang} stats={usageStats} onDecide={handleSetUsageStatsEnabled} />
+        )}
+
       {/* Interactive Setup & Feature Walkthrough Guide (Non-Blocking Docked Assistant) */}
       <SetupGuide
         lang={lang}
         open={setupGuideOpen}
         data={data}
+        usageStats={usageStats}
+        onSetUsageStatsEnabled={handleSetUsageStatsEnabled}
         voiceTypingActive={Boolean(voiceTypingState?.active)}
         onClose={(mode: SetupGuideCloseMode) => {
           setSetupGuideOpen(false);

@@ -778,6 +778,13 @@ export interface ContextDiagnosticEntry {
   reason: string;
 }
 
+export interface UsageStatsInfo {
+  /** False in builds without a counting server, e.g. local development builds. */
+  available: boolean;
+  enabled: boolean;
+  notice_shown: boolean;
+}
+
 export interface BootstrapPayload {
   capture_status: CaptureStatus;
   permissions: PermissionStatus;

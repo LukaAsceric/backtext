@@ -3,7 +3,7 @@ use crate::{parse_dt, secrets, StorageEngine};
 use anyhow::Result;
 use backtext_core::*;
 use chrono::{DateTime, Utc};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 
 fn collapse_vocab_whitespace(raw: &str) -> String {
@@ -1147,6 +1147,27 @@ impl StorageEngine {
         Ok(removed)
     }
 
+    pub fn get_usage_stats_state(&self) -> Result<UsageStatsState> {
+        read_usage_stats_state(&self.conn.lock())
+    }
+
+    /// Reads, changes and writes the state under one lock, so that a finished ping and the
+    /// off switch cannot overwrite each other.
+    pub fn update_usage_stats_state(
+        &self,
+        change: impl FnOnce(&mut UsageStatsState),
+    ) -> Result<UsageStatsState> {
+        let conn = self.conn.lock();
+        let mut state = read_usage_stats_state(&conn)?;
+        change(&mut state);
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('usage_stats', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![serde_json::to_string(&state)?, Utc::now().to_rfc3339()],
+        )?;
+        Ok(state)
+    }
+
     pub fn get_hide_dock_icon(&self) -> Result<bool> {
         let conn = self.conn.lock();
         let raw: Option<String> = conn
@@ -1172,4 +1193,19 @@ impl StorageEngine {
         )?;
         Ok(())
     }
+}
+
+fn read_usage_stats_state(conn: &Connection) -> Result<UsageStatsState> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM kv_settings WHERE key = 'usage_stats'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // An unreadable value must not silently switch counting back on.
+    raw.map_or_else(
+        || Ok(UsageStatsState::default()),
+        |s| Ok(serde_json::from_str(&s)?),
+    )
 }

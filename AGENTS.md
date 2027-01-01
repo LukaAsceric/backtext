@@ -32,6 +32,7 @@ Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, be
 - `scripts/build-sensor.sh` & `scripts/build-crispasr.sh`: Deterministische macOS-Build-Skripte für `backtext-macos-sensor` und die statisch gelinkte Metal-STT-Engine `crispasr` (gepinnter Commit-SHA + Verification).
 - `src-tauri/entitlements.plist` & `src-tauri/entitlements-sensor.plist`: Minimale Entitlements getrennt für Haupt-App und Sensor-Helper.
 - `docs/CLOUD_SYNC.md` & `.dockerignore`: Stufe-1-Konzept (Format, Sicherheitsmodell, API, Docker-Compose-/Hermes-Agent-Setup, Stufe-2/3-Roadmap) sowie schlanker Docker-Kontext.
+- `usage-worker/`: Cloudflare Worker + D1 für die anonymen Nutzerzahlen (`POST /ping`, passwortgeschützte Auswertung unter `/`). Speichert nur `(Monat, Land, aktiv, neu)`. Einrichtung in `usage-worker/README.md`, Tests in `src/__tests__/usage_worker.test.ts`.
 
 ### Frontend (`src/`)
 - `src/App.tsx`: Haupt-Shell (`MainApp`), globale UI-Skalierung (`Cmd/Ctrl + '+'/'-'/'0'`, persistiert in `localStorage` via `src/lib/uiZoom.ts` + nativem `setNativeWindowZoom`), abbrechbare KI-Läufe (`chatBusy` / `enhancingMeetingId` + `cancel_ai_run`), gebündeltes Firmen-Favicon-Caching (`get_company_favicons`), leichtgewichtiger Ambient-Refresh (`refreshAmbientBootstrap`), schlankes Hover-Refresh (`subscribeHoverShown`), `html.window-hidden`-Sichtbarkeitsklasse, `window=dictation` (`DictationHud`) & `window=hover` (`HoverModal`) Standalone-Routing.
@@ -109,6 +110,11 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Keine pauschalen `app_handle.emit("backtext://event", &ev)`-Broadcasts an versteckte WebViews einführen: `lib.rs` routet Events selektiv pro sichtbarem Fenster (`dictation` nur System-Voice-Typing, `VoiceTypingAudioLevel` & Shortcut-Änderungen wenn sichtbar, `hover` nur wenn sichtbar, `main` unterdrückt High-Churn-UI-Events im Tray und frischt per `backtext://window-shown` einmalig auf).
    - Versteckte Tauri-Fenster dürfen im Leerlauf **weder** Timer (`setInterval`), **noch** endlose CSS-Animationen (`html.window-hidden`), **noch** `requestAnimationFrame`-Loops ausführen: `DictationHud` rendert in Tauri vor Diktat-Start und nach `backtext://hud-hidden` `null`; `RadialDictationHud` plant `requestAnimationFrame` nur während einer aktiven Compass-Bewegung und stoppt nach Konvergenz (der Mikrofon-Visualizer nutzt reine CSS-Übergänge ohne rAF).
    - Hintergrund-Sensor-Gates (`permissions`, `active-window`, `clipboard`, `audio-env`), `codesign`-Prüfung (`PERSISTENT_SIGNING_CACHE`), Telemetrie-/Ollama-Probes sowie `crispasr`-Idle-Reaping (`stop_crispasr_server_if_idle`, 3 Min.) + `RunEvent::Exit`-Cleanup müssen aktiv bleiben, ohne Fail-Closed-Privacy (`AXSecureTextField`, Private Browsing) oder ~30ms-Diktat-Startlatenz zu kompromittieren.
+9. **Anonyme Nutzerzahlen (`controller/usage_stats.rs`, `usage-worker/`):**
+   - Die App sendet höchstens einmal im Monat `{month, new}` und sonst nichts: **keine** Nutzer-/Geräte-ID, keine Version, keine Inhalte. Neue Felder nur nach ausdrücklicher Entscheidung des Users und mit angepasstem Hinweistext in `UsageStatsNotice.tsx`.
+   - Gezählt wird erst nach angezeigtem Hinweis (`notice_shown`; Willkommens-Schritt im `SetupGuide` oder einmaliges `#usage-stats-notice`) und nur, solange `#usage-stats-toggle` an ist. Das ist eine bewusste Opt-out-Entscheidung des Users. Zustand liegt in `kv_settings` (`usage_stats`).
+   - Der Endpunkt kommt zur Build-Zeit aus der Repo-Variable `BACKTEXT_USAGE_ENDPOINT` und nur in Release-Builds. Ohne ihn sendet die App nichts und blendet Hinweis und Schalter aus.
+   - Der Worker darf IP-Adressen weder speichern noch loggen (`[observability] enabled = false`).
 
 ---
 

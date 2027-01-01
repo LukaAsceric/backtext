@@ -7,6 +7,7 @@ Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow
 - **App per Tastatur bedienen (`appShortcuts.ts`, `AppShortcuts.tsx`):** `⌘1`–`⌘7` und `⌘,` wechseln die Seiten, `⌘N` startet eine Aufnahme (bzw. öffnet die laufende), `⇧⌘E` beendet sie, `⌥⌘1`–`4` schaltet die Meeting-Tabs um, `⌘F` springt in die Suche, `⌃⌘S` klappt die Seitenleiste ein. In Listen: `J`/`K` bewegen, `↩` öffnen, `E` Aufgabe abhaken. `?` oder `⌘/` zeigt alle Kürzel. Template- und Granola-Import-Dialog schließen jetzt mit `Esc`.
 - **Einstellungen mit nur noch einer Ebene (`SettingsView.tsx`, `PrivacyShieldView.tsx`, `McpAndPrivacyView.tsx`):** Alle Unterreiter sind weg. Links steht eine Liste, rechts alles zum gewählten Bereich auf einer Seite. „Stile & Wörterbuch“ ist ein eigener Eintrag.
 - **Einstellungen durchsuchen (`settingsSearch.ts`, `SettingsSearch.tsx`):** `⇧⌘P` öffnet überall in der App eine Suche, springt mit `↩` direkt zur Einstellung und hebt sie kurz hervor.
+- **Anonyme Nutzerzahlen nach Land (`usage_stats.rs`, `UsageStatsNotice.tsx`, `usage-worker/`):** backtext zählt einmal im Monat mit, wie viele Installationen es pro Land gibt. Ohne Kennung und ohne Inhalte, die IP-Adresse wird nicht gespeichert. Der Setup-Guide informiert darüber, bestehende Nutzer sehen den Hinweis einmalig. Abschalten unter *Einstellungen → System & Updates*.
 
 ## v1.9.16 — Voice-Typing-Stile, Smart Context, Wörterbuch & automatisches Lernen
 

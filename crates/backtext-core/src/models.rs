@@ -1464,3 +1464,26 @@ mod tests {
         assert_eq!(p.max_history_days, 0);
     }
 }
+
+/// Local bookkeeping for the anonymous user count. Nothing in here is ever transmitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageStatsState {
+    pub enabled: bool,
+    /// Counting only starts once the user has seen the notice.
+    pub notice_shown: bool,
+    /// This installation was already counted as new.
+    pub install_counted: bool,
+    /// Last month (UTC, `YYYY-MM`) in which this installation was counted as active.
+    pub last_counted_month: Option<String>,
+}
+
+impl Default for UsageStatsState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            notice_shown: false,
+            install_counted: false,
+            last_counted_month: None,
+        }
+    }
+}
