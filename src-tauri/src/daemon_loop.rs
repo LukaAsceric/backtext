@@ -1249,8 +1249,11 @@ pub fn spawn_background_daemon(controller: AppController) {
             } // end if allow_ambient_capture
 
             // 3. Autonomous Bot-Free Meeting Start / End Detection & Screen-Share Capture
-            if controller.take_manual_stop_flag() {
-                detector.mark_manually_stopped(Utc::now(), 90);
+            // Re-read the status here: the snapshot from the top of the tick may predate a stop.
+            let (status, call_declined) = controller.take_capture_status_and_decline();
+            let is_recording_meeting = matches!(status, CaptureStatus::RecordingMeeting { .. });
+            if call_declined {
+                detector.mark_call_declined();
             }
 
             // During active meetings, poll audio-env every ~8s so meeting-end transitions

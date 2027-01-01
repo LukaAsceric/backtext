@@ -1236,9 +1236,6 @@ impl AppController {
         meeting_id: &str,
         manual: bool,
     ) -> Result<MeetingDetail> {
-        if manual {
-            *self.pending_manual_stop.lock() = true;
-        }
         // Stop continuous audio stream and wait for the final flushed chunk to finish transcribing
         if let Some(done_flag) = self.stop_recorder_for_meeting(meeting_id) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3_800);
@@ -1279,7 +1276,13 @@ impl AppController {
             self.storage.save_meeting(&detail.meeting)?;
         }
 
-        *self.capture_status.lock() = CaptureStatus::Active;
+        {
+            let mut status = self.capture_status.lock();
+            *status = CaptureStatus::Active;
+            if manual {
+                *self.pending_call_decline.lock() = true;
+            }
+        }
         self.events
             .publish(BacktextEvent::CaptureStatusChanged(CaptureStatus::Active));
 
@@ -1337,12 +1340,20 @@ impl AppController {
     pub fn delete_meeting(&self, meeting_id: &str) -> Result<bool> {
         self.stop_recorder_for_meeting(meeting_id);
         self.live_sessions.lock().remove(meeting_id);
-        let was_active = matches!(
-            &*self.capture_status.lock(),
-            CaptureStatus::RecordingMeeting { meeting_id: active_id, .. } if active_id == meeting_id
-        );
+        let was_active = {
+            let mut status = self.capture_status.lock();
+            let was_active = matches!(
+                &*status,
+                CaptureStatus::RecordingMeeting { meeting_id: active_id, .. } if active_id == meeting_id
+            );
+            if was_active {
+                *status = CaptureStatus::Active;
+                // Discarding a running recording means: do not record this call.
+                *self.pending_call_decline.lock() = true;
+            }
+            was_active
+        };
         if was_active {
-            *self.capture_status.lock() = CaptureStatus::Active;
             self.events
                 .publish(BacktextEvent::CaptureStatusChanged(CaptureStatus::Active));
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
