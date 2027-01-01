@@ -98,19 +98,16 @@ describe('PrivacyShieldView exceptions-only mode', () => {
       );
     });
 
-    const listText = container.querySelector('#privacy-items-list')?.textContent ?? '';
+    const listText = container.querySelector('#privacy-list-apps')?.textContent ?? '';
     expect(listText).toContain('1Password');
     expect(listText).toContain('WhatsApp');
     expect(listText).not.toContain('Slack');
     expect(container.querySelector('[data-privacy-app="WhatsApp"]')?.textContent).not.toContain('Erfasst');
     expect(container.querySelector('#privacy-filter-all')).toBeNull();
-    expect(container.querySelector('#privacy-included-counter')?.textContent).toContain('2 Ausnahmen');
+    expect(container.querySelector('#privacy-count-apps')?.textContent).toContain('2 Ausnahmen');
 
-    // Switch to Websites tab -> must show only online-banking.de, NOT github.com
-    act(() => {
-      container.querySelector<HTMLButtonElement>('#privacy-subtab-websites')?.click();
-    });
-    const siteListText = container.querySelector('#privacy-items-list')?.textContent ?? '';
+    // Websites sit right below -> must show only online-banking.de, NOT github.com
+    const siteListText = container.querySelector('#privacy-list-websites')?.textContent ?? '';
     expect(siteListText).toContain('online-banking.de');
     expect(siteListText).not.toContain('github.com');
 
@@ -142,7 +139,7 @@ describe('PrivacyShieldView exceptions-only mode', () => {
       );
     });
 
-    const listText = container.querySelector('#privacy-items-list')?.textContent ?? '';
+    const listText = container.querySelector('#privacy-list-apps')?.textContent ?? '';
     expect(listText).toContain('Slack');
     expect(listText).toContain('1Password');
     expect(container.querySelector('[data-privacy-app="Slack"]')?.textContent).toContain('Erfasst');
@@ -198,10 +195,6 @@ describe('McpAndPrivacyView Audit Log feed', () => {
           onSavePolicy={async () => {}}
         />,
       );
-    });
-
-    act(() => {
-      container.querySelector<HTMLButtonElement>('#mcp-subtab-audit')?.click();
     });
 
     expect(container.querySelector('#mcp-audit-log-section table')).toBeNull();

@@ -181,14 +181,6 @@ describe('CloudSyncSection inside McpAndPrivacyView', () => {
       );
     });
 
-    // Does not call get_cloud_sync_state while on default 'policy' tab.
-    expect(mockCallRpc).not.toHaveBeenCalled();
-
-    const syncTabBtn = container.querySelector<HTMLButtonElement>('#mcp-subtab-sync');
-    expect(syncTabBtn).not.toBeNull();
-    act(() => {
-      syncTabBtn!.click();
-    });
     await flushPromises();
 
     expect(mockCallRpc).toHaveBeenCalledWith('get_cloud_sync_state', {});

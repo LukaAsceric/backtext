@@ -39,6 +39,8 @@ import {
   saveStoredUiZoom,
 } from './lib/uiZoom';
 import { AppShortcuts } from './components/AppShortcuts';
+import { SettingsSearch } from './components/SettingsSearch';
+import type { SettingsTarget } from './lib/settingsSearch';
 import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
 import { useBacktextEventStream } from './hooks/useBacktextEventStream';
@@ -95,7 +97,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [activeNav, setActiveNav] = useState<NavKey>('today');
   const [recipesInitialTab, setRecipesInitialTab] = useState<RecipesStudioTab>('recipes');
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
-  const [settingsInitialSubTab, setSettingsInitialSubTab] = useState<string | undefined>(undefined);
+  const [settingsSearchOpen, setSettingsSearchOpen] = useState(false);
+  const [settingsSearchTarget, setSettingsSearchTarget] = useState<SettingsTarget | null>(null);
   const [settingsNavNonce, setSettingsNavNonce] = useState(0);
   const [tasksInitialFilter, setTasksInitialFilter] = useState<TaskStatusFilter | undefined>(
     undefined,
@@ -435,11 +438,15 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const clearSettingsSearchTarget = useCallback(() => setSettingsSearchTarget(null), []);
+
   const handleGuideNavigate = useCallback(
-    (nav: GuideNavKey, settingsTab?: SettingsTab, settingsSubTab?: string) => {
+    (nav: GuideNavKey, settingsTab?: SettingsTab, settingSelector?: string) => {
       if (nav === 'settings') {
         if (settingsTab) setSettingsInitialTab(settingsTab);
-        setSettingsInitialSubTab(settingsSubTab);
+        if (settingsTab && settingSelector) {
+          setSettingsSearchTarget({ tab: settingsTab, targets: [settingSelector] });
+        }
         setSettingsNavNonce((n) => n + 1);
       }
       setActiveNav(nav);
@@ -1641,7 +1648,9 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           <SettingsView
             lang={lang}
             initialTab={settingsInitialTab}
-            initialSubTab={settingsInitialSubTab}
+            searchTarget={settingsSearchTarget}
+            onSearchTargetShown={clearSettingsSearchTarget}
+            onOpenSearch={() => setSettingsSearchOpen(true)}
             initialNavNonce={settingsNavNonce}
             profile={data.profile}
             permissions={data.permissions}
@@ -2088,8 +2097,21 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
         onNewMeeting={() => void handleNewMeetingShortcut()}
         onStopMeeting={() => void handleStopMeetingShortcut()}
         onToggleSidebar={() => setNavCollapsed((v) => !v)}
+        onSearchSettings={() => setSettingsSearchOpen(true)}
         onLeaveChat={() => setDockOpen(false)}
       />
+
+      {settingsSearchOpen && (
+        <SettingsSearch
+          lang={lang}
+          onClose={() => setSettingsSearchOpen(false)}
+          onSelect={(entry) => {
+            setSettingsSearchOpen(false);
+            setSettingsSearchTarget(entry);
+            setActiveNav('settings');
+          }}
+        />
+      )}
 
       {/* In-window Hover Overlay Modal (for Web Preview & In-Window ⌥ Space) */}
       <HoverModal

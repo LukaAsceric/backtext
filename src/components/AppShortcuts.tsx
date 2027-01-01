@@ -12,6 +12,7 @@ interface AppShortcutsProps {
   onNewMeeting: () => void;
   onStopMeeting: () => void;
   onToggleSidebar: () => void;
+  onSearchSettings: () => void;
   /** Called when a shortcut moves the user to the page behind the chat sheet. */
   onLeaveChat: () => void;
 }
@@ -70,9 +71,12 @@ function focusSearch(): void {
   if (focusField()) return;
   // The meeting search lives in the collapsible list pane: open it first
   const toggle = document.querySelector<HTMLButtonElement>('#toggle-meeting-list-btn');
-  if (!toggle) return;
-  toggle.click();
-  window.setTimeout(focusField, 0);
+  if (toggle) {
+    toggle.click();
+    window.setTimeout(focusField, 0);
+    return;
+  }
+  document.querySelector<HTMLButtonElement>('#settings-search-btn')?.click();
 }
 
 export const AppShortcuts: React.FC<AppShortcutsProps> = (props) => {
@@ -155,6 +159,10 @@ export const AppShortcuts: React.FC<AppShortcutsProps> = (props) => {
         case 'focus-search':
           p.onLeaveChat();
           focusSearch();
+          break;
+        case 'search-settings':
+          p.onLeaveChat();
+          p.onSearchSettings();
           break;
         case 'toggle-sidebar':
           p.onToggleSidebar();

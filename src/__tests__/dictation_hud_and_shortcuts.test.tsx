@@ -1257,7 +1257,7 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     });
     expect(onSetVoiceTypingContextShortcut).toHaveBeenCalledWith('');
 
-    act(() => container.querySelector<HTMLButtonElement>('#shortcuts-subtab-styles')?.click());
+    act(() => container.querySelector<HTMLButtonElement>('#settings-tab-styles')?.click());
     expect(container.querySelector('#vt-styles-section')).not.toBeNull();
     await act(async () => {
       container.querySelector<HTMLInputElement>('#vt-smart-context-toggle')?.click();
@@ -1267,11 +1267,10 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
       llm_provider: BASE_AI_SETTINGS.llm_provider,
     });
 
-    // 3. Switch to AI Polish sub-tab: Thinking-Effort picker stays, while Polish Templates live in Recipes & Templates
-    const polishTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish');
-    act(() => {
-      polishTabBtn?.click();
-    });
+    // 3. AI Polish sits on the same page as the triggers, without sub-tabs: Thinking-Effort picker stays, while Polish Templates live in Recipes & Templates
+    act(() => container.querySelector<HTMLButtonElement>('#settings-tab-shortcuts')?.click());
+    expect(container.querySelector('#vt-trigger-mode-control')).not.toBeNull();
+    expect(container.querySelector('.settings-main-pane [role="tablist"]')).toBeNull();
     expect(container.querySelector('#vt-polish-templates-section')).toBeNull();
     expect(container.querySelector('#vt-polish-templates-link-row')).not.toBeNull();
     expect(container.querySelector('#vt-reasoning-effort-picker')).not.toBeNull();
@@ -1325,10 +1324,6 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
     await act(async () => {
       shortcutsTabBtn?.click();
     });
-    const triggersTabBtn = container.querySelector<HTMLButtonElement>('#shortcuts-subtab-triggers');
-    await act(async () => {
-      triggersTabBtn?.click();
-    });
 
     expect(container.querySelector('#vt-media-behavior-control')).not.toBeNull();
     expect(container.querySelector('#vt-meeting-mute-control')).not.toBeNull();
@@ -1352,11 +1347,6 @@ describe('SettingsView HUD detail selector, Context-Dictation shortcut & Polish 
         voice_typing_meeting_mute: 'stay_muted',
       }),
     );
-
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('#shortcuts-subtab-polish')?.click();
-    });
-    await flushMicrotasks();
 
     const vtProvSelect = container.querySelector<HTMLSelectElement>('#vt-llm-provider-select');
     expect(vtProvSelect).not.toBeNull();
