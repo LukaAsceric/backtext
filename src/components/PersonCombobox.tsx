@@ -309,7 +309,7 @@ export const PersonCombobox: React.FC<PersonComboboxProps> = ({
                     {p.voiceprint_samples > 0 && (
                       <span
                         className="pill pill-sage"
-                        style={{ padding: '1px 6px', fontSize: 10.2 }}
+                        style={{ padding: '1px 6px', fontSize: 11.5 }}
                         title={
                           lang === 'de'
                             ? `Trainiertes Stimmprofil (${p.voiceprint_samples} Proben)`

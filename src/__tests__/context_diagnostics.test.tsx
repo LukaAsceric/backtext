@@ -185,6 +185,10 @@ describe('ContextTimelineView Live Diagnostics tab', () => {
       );
     });
 
+    expect(container.querySelector('#context-tab-diagnostics')).toBeNull();
+    act(() => {
+      container.querySelector<HTMLButtonElement>('#context-expert-toggle')?.click();
+    });
     const diagTab = container.querySelector<HTMLButtonElement>('#context-tab-diagnostics');
     expect(diagTab).not.toBeNull();
     expect(diagTab?.textContent).toContain('Live-Diagnose');

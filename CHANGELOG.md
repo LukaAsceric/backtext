@@ -2,7 +2,7 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
-## v1.9.21 — Papierkorb, Export, Backup & Suche über alles
+## v1.9.21 — Ruhigere Oberfläche, Papierkorb, Export & Suche über alles
 
 - **Löschen mit Rückgängig:** Gelöschte Meetings und Kontakte landen 30 Tage im Papierkorb unter *Einstellungen → System & Updates*. Direkt nach dem Löschen holt „Rückgängig“ sie zurück.
 - **Exportieren:** KI-Notizen und Transkripte lassen sich kopieren, als Markdown sichern, drucken oder als PDF sichern.
@@ -10,6 +10,11 @@ Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow
 - **Suche über alles (⇧⌘F):** Findet Wörter in Meetings, KI-Notizen, Transkripten, Kontakten und Kontext und springt zur passenden Stelle im Transkript. Auch die Suche in der Meeting-Liste findet jetzt Gesagtes.
 - **Firmenlogos ohne Google:** Logos kommen nur noch direkt von der Website der Firma und lassen sich unter *Einstellungen → Privacy Shield* abschalten.
 - **Aufbewahrung einstellbar:** Wie lange backtext Kontext, Zwischenablage und Diktate behält (bisher fest 90 Tage), steht jetzt ebenfalls unter *Privacy Shield*.
+- **Ruhigere Meeting-Seite:** Über den Notizen steht nur noch eine Leiste. Hervorgehoben ist der nächste sinnvolle Schritt: erst „Aufnahme starten“, danach „Mit KI verdichten“. Alles Seltene liegt im neuen Menü „⋯“, auch „Aufnahme fortsetzen“, frühere Versionen und der Fokus-Modus. Das Vorgänger-Meeting einer Serie ist eingeklappt.
+- **Lange Titel und Chat-Feld:** Meeting-Titel brechen um, statt abgeschnitten zu werden. Text läuft vor dem Chat-Feld weich aus, und das Feld liegt nicht mehr über der Meeting-Liste.
+- **Besser lesbar:** Graue und farbige Schrift hat jetzt genug Kontrast, in Hell und Dunkel. Kein Text ist kleiner als 11,5 px (ausser im Radial-Diktat).
+- **Verständlichere Begriffe:** Im Kontext-Gedächtnis liegen Diagnose und Filtertest hinter „Erweitert“. Fachbegriffe wie „3-Stufen-Filter“, „Ticks“ oder „Hash-256“ sind aus den normalen Ansichten verschwunden.
+- **Aufgaben** haben dieselbe Überschrift und dieselben Abstände wie die übrigen Seiten.
 
 ## v1.9.20 — „Gelernt“ erscheint direkt am Textcursor
 

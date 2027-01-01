@@ -403,7 +403,7 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               {derivedHint && (
-                <span className="pill pill-sage" style={{ fontSize: 11 }}>
+                <span className="pill pill-sage" style={{ fontSize: 11.5 }}>
                   {lang === 'de' ? 'Name & Firma aus E-Mail abgeleitet' : 'Derived from email'}
                 </span>
               )}
@@ -774,7 +774,7 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
                     </button>
                   )}
                   {vpResetBannerFor === selectedPerson.id && (
-                    <span className="pill pill-sage" style={{ fontSize: 10.8 }}>
+                    <span className="pill pill-sage" style={{ fontSize: 11.5 }}>
                       {lang === 'de' ? 'Stimmprofil zurückgesetzt' : 'Voiceprint reset'}
                     </span>
                   )}

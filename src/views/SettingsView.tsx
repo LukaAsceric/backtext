@@ -941,7 +941,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <span>{item.label}</span>
                   </span>
                   {item.badge && (
-                    <span className="pill pill-ochre" style={{ padding: '1px 6px', fontSize: 10 }}>
+                    <span className="pill pill-ochre" style={{ padding: '1px 6px', fontSize: 11.5 }}>
                       {item.badge}
                     </span>
                   )}
@@ -1013,14 +1013,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </label>
 
                   <label className="settings-field-label">
-                    <span>{lang === 'de' ? 'Semantische Embeddings' : 'Semantic Embeddings'}</span>
+                    <span>{lang === 'de' ? 'Suche nach Bedeutung' : 'Search by meaning'}</span>
                     <select
                       id="embedding-provider-select"
                       className="select-field"
                       value={aiForm.embedding_provider}
                       onChange={(e) => void saveAiPatch({ embedding_provider: e.target.value })}
                     >
-                      <option value="local_hybrid">Offline Multilingual Hash-256</option>
+                      <option value="local_hybrid">
+                        {lang === 'de' ? 'Eingebaut, ohne Internet (Standard)' : 'Built in, works offline (default)'}
+                      </option>
                       <option value="ollama">Ollama Lokal (nomic-embed-text)</option>
                       <option value="openai">OpenAI text-embedding-3-small</option>
                     </select>
@@ -3709,7 +3711,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     ],
                     [
                       'screen',
-                      'Bildschirmaufnahme (System-Audio & OCR)',
+                      'Bildschirmaufnahme (Systemton & Bildschirmtext)',
                       permissions.screen_capture_granted,
                     ],
                     ['microphone', 'Mikrofon', permissions.microphone_granted],

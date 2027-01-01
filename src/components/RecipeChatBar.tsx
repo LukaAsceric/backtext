@@ -969,7 +969,7 @@ export const RecipeChatBar: React.FC<RecipeChatBarProps> = ({
               <span
                 id="chat-inline-dictation-badge"
                 className="pill pill-terracotta"
-                style={{ fontSize: 10.8, padding: '2px 7px', flexShrink: 0 }}
+                style={{ fontSize: 11.5, padding: '2px 7px', flexShrink: 0 }}
               >
                 <span className="status-dot recording" />
                 {lang === 'de' ? 'Enter ↵' : 'Enter ↵'}

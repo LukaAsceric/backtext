@@ -32,6 +32,7 @@ import {
   Upload,
   Merge,
   Camera,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Loader2,
@@ -57,6 +58,7 @@ import { RichNotepad } from '../components/RichNotepad';
 import { PersonCombobox } from '../components/PersonCombobox';
 import { MeetingExportMenu } from '../components/MeetingExportMenu';
 import { useMeetingTextMatches } from '../hooks/useTextSearch';
+import { MeetingMoreMenu, type MeetingMenuItem } from '../components/MeetingMoreMenu';
 import { handleTitlebarMouseDown } from '../lib/ipc';
 import { buildNotesExport, buildTranscriptExport } from '../lib/meetingExport';
 
@@ -419,7 +421,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   // Popovers & Modals
   const [showPeoplePopover, setShowPeoplePopover] = useState(false);
   const [showFolderPopover, setShowFolderPopover] = useState(false);
-  const [showSeriesCard, setShowSeriesCard] = useState(true);
+  const [showSeriesCard, setShowSeriesCard] = useState(false);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [tplDraft, setTplDraft] = useState<MeetingTemplateDraft>({
     name_de: '',
@@ -740,6 +742,109 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const hasExistingTranscript = Boolean(
     selectedDetail && (selectedDetail.transcript.length > 0 || (current?.transcript_count ?? 0) > 0),
   );
+
+  // Bei geplanten Meetings steht in den KI-Notizen höchstens die Vorbereitung.
+  const hasAiNotes = Boolean(
+    current && current.status !== 'scheduled' && current.enhanced_markdown.trim(),
+  );
+
+  const startOrResumeRecording = async () => {
+    if (!current) return;
+    await onStartScheduledMeeting(current.id);
+    if (activeTab === 'enhanced') setActiveTab('notes');
+  };
+
+  const enhanceNotes = async () => {
+    if (!current) return;
+    setActiveTab('enhanced');
+    await onEnhanceMeeting(current.id);
+  };
+
+  const openTemplateModal = () => {
+    setTplDraft({
+      name_de: '',
+      description_de: '',
+      sections_prompt:
+        '### Kontext & Ziel\n### Wichtigste Entscheidungen\n### Risiken & Blocker\n### Action Items',
+    });
+    setTemplateModalOpen(true);
+  };
+
+  // Ansichten, die zu den KI-Notizen gehören: aus einem anderen Tab immer einblenden.
+  const toggleEnhancedPanel = (visible: boolean, setVisible: (next: boolean) => void) => {
+    const next = activeTab !== 'enhanced' || !visible;
+    setActiveTab('enhanced');
+    setVisible(next);
+  };
+
+  const moreMenuItems: MeetingMenuItem[] = [];
+  if (!isLive && hasExistingTranscript) {
+    moreMenuItems.push({
+      id: 'start-or-resume-recording-btn',
+      label: t(lang, 'resumeRecording'),
+      icon: <Mic size={14} />,
+      disabled: busy || isEnhancingCurrent,
+      onSelect: () => void startOrResumeRecording(),
+    });
+  }
+  if (!isLive && (hasAiNotes || !hasExistingTranscript)) {
+    moreMenuItems.push({
+      id: 'reenhance-meeting-btn',
+      label: hasAiNotes
+        ? lang === 'de'
+          ? 'KI-Notizen neu erstellen'
+          : 'Regenerate AI notes'
+        : t(lang, 'reEnhance'),
+      icon: <Sparkles size={14} />,
+      disabled: busy || isEnhancingCurrent,
+      onSelect: () => void enhanceNotes(),
+    });
+  }
+  const notesItems: MeetingMenuItem[] = [];
+  if (noteRevisions.length > 0) {
+    notesItems.push({
+      id: 'toggle-revisions-btn',
+      label:
+        lang === 'de'
+          ? `Frühere Versionen (${noteRevisions.length})`
+          : `Earlier versions (${noteRevisions.length})`,
+      icon: <History size={14} />,
+      checked: activeTab === 'enhanced' && showRevisions,
+      onSelect: () =>
+        toggleEnhancedPanel(showRevisions, (next) => {
+          setShowRevisions(next);
+          if (!next) setPreviewRevisionId(null);
+        }),
+    });
+  }
+  if (current?.raw_user_notes.trim()) {
+    notesItems.push({
+      id: 'toggle-raw-compare-btn',
+      label: lang === 'de' ? 'Eigene Notizen einblenden' : 'Show my notes',
+      icon: <SplitSquareVertical size={14} />,
+      checked: activeTab === 'enhanced' && showRawCompare,
+      onSelect: () => toggleEnhancedPanel(showRawCompare, setShowRawCompare),
+    });
+  }
+  notesItems.push({
+    id: 'open-template-modal-btn',
+    label: lang === 'de' ? 'Vorlagen verwalten' : 'Manage templates',
+    icon: <LayoutTemplate size={14} />,
+    onSelect: openTemplateModal,
+  });
+  const viewItem: MeetingMenuItem = {
+    id: 'meeting-focus-mode-btn',
+    label: lang === 'de' ? 'Fokus-Modus' : 'Focus mode',
+    icon: <Maximize2 size={14} />,
+    checked: isFocusMode,
+    onSelect: toggleFocusMode,
+  };
+  // Im schmalen Fenster sind Menü und Liste ohnehin eingeklappt.
+  for (const group of isNarrow ? [notesItems] : [notesItems, [viewItem]]) {
+    group.forEach((item, i) =>
+      moreMenuItems.push({ ...item, separated: i === 0 && moreMenuItems.length > 0 }),
+    );
+  }
 
   const priorDurationMs = useMemo(
     () => selectedDetail?.transcript.reduce((max, s) => Math.max(max, s.end_ms), 0) ?? 0,
@@ -1206,40 +1311,30 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                 <button
                   type="button"
                   id="toggle-meeting-list-btn"
-                  className="mini-btn"
+                  className="mini-btn meeting-icon-btn"
                   title={sidebarOpen ? 'Meeting-Liste ausblenden' : 'Meeting-Liste einblenden'}
                   onClick={() => setSidebarOpen((v) => !v)}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
                   <PanelLeft size={13} />
                   {!sidebarOpen && (lang === 'de' ? 'Liste' : 'List')}
                 </button>
 
-                <button
-                  type="button"
-                  id="meeting-focus-mode-btn"
-                  className={`mini-btn ${isFocusMode ? 'active-choice' : ''}`}
-                  title={
-                    isFocusMode
-                      ? lang === 'de'
-                        ? 'Fokus-Modus beenden (Menü & Liste wieder anzeigen)'
-                        : 'Exit Focus Mode'
-                      : lang === 'de'
-                        ? 'Meeting-Fokus-Modus (Hauptmenü & Liste einklappen)'
-                        : 'Meeting Focus Mode (collapse navigation & list)'
-                  }
-                  onClick={toggleFocusMode}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                >
-                  {isFocusMode ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-                  {isFocusMode
-                    ? lang === 'de'
-                      ? 'Fokus'
-                      : 'Focus'
-                    : lang === 'de'
-                      ? 'Fokus'
-                      : 'Focus'}
-                </button>
+                {isFocusMode && !isNarrow && (
+                  <button
+                    type="button"
+                    id="meeting-exit-focus-btn"
+                    className="mini-btn meeting-icon-btn active-choice"
+                    title={
+                      lang === 'de'
+                        ? 'Fokus beenden (Menü und Liste wieder anzeigen)'
+                        : 'Exit focus (show navigation and list again)'
+                    }
+                    onClick={toggleFocusMode}
+                  >
+                    <Minimize2 size={12} />
+                    {lang === 'de' ? 'Fokus beenden' : 'Exit focus'}
+                  </button>
+                )}
 
                 {/* Clean 4-pill view switcher */}
                 <div className="tab-strip">
@@ -1321,7 +1416,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   </>
                 ) : isLive ? (
                   <>
-                    <div className="live-meter-pill" title={activeRecLevel?.stt_status || 'Dual-Channel Aufnahme aktiv'}>
+                    <div className="live-meter-pill" title={activeRecLevel?.stt_status || (lang === 'de' ? 'Aufnahme läuft' : 'Recording')}>
                       <span className="status-dot recording" />
                       <span className="mono-ts" style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
                         {elapsedDisplay}
@@ -1370,40 +1465,32 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       {t(lang, 'stopAndSummarize')}
                     </button>
                   </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      id="start-or-resume-recording-btn"
-                      className="btn btn-recording"
-                      style={{ padding: '6px 10px', fontSize: 12.2, whiteSpace: 'nowrap' }}
-                      disabled={busy}
-                      onClick={async () => {
-                        await onStartScheduledMeeting(current.id);
-                        if (activeTab === 'enhanced') {
-                          setActiveTab('notes');
-                        }
-                      }}
-                    >
-                      <Mic size={13} />
-                      {hasExistingTranscript ? t(lang, 'resumeRecording') : t(lang, 'startBotFree')}
-                    </button>
-                    <button
-                      type="button"
-                      id="reenhance-meeting-btn"
-                      className="btn"
-                      style={{ padding: '6px 10px', fontSize: 12.2, whiteSpace: 'nowrap' }}
-                      disabled={busy}
-                      onClick={async () => {
-                        setActiveTab('enhanced');
-                        await onEnhanceMeeting(current.id);
-                      }}
-                    >
-                      <Sparkles size={13} />
-                      {t(lang, 'reEnhance')}
-                    </button>
-                  </>
-                )}
+                ) : !hasExistingTranscript ? (
+                  <button
+                    type="button"
+                    id="start-or-resume-recording-btn"
+                    className="btn btn-recording"
+                    style={{ padding: '6px 12px', fontSize: 12.5, whiteSpace: 'nowrap' }}
+                    disabled={busy}
+                    onClick={() => void startOrResumeRecording()}
+                  >
+                    <Mic size={13} />
+                    {t(lang, 'startBotFree')}
+                  </button>
+                ) : !hasAiNotes ? (
+                  <button
+                    type="button"
+                    id="reenhance-meeting-btn"
+                    className="btn btn-primary"
+                    style={{ padding: '6px 12px', fontSize: 12.5, whiteSpace: 'nowrap' }}
+                    disabled={busy}
+                    onClick={() => void enhanceNotes()}
+                  >
+                    <Sparkles size={13} />
+                    {t(lang, 'reEnhance')}
+                  </button>
+                ) : null}
+                <MeetingMoreMenu lang={lang} items={moreMenuItems} />
               </div>
             </div>
 
@@ -1428,23 +1515,28 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
             {/* Minimal Editorial Title & Quiet Metadata Row */}
             <div className="granola-doc-header">
-              <input
-                id="meeting-title-input"
-                className="granola-title-input"
-                value={draftTitle}
-                onChange={(e) => setDraftTitle(e.target.value)}
-                onBlur={() => {
-                  if (draftTitle.trim() && draftTitle.trim() !== current.title) {
-                    onRenameMeeting(current.id, draftTitle.trim());
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    (e.target as HTMLInputElement).blur();
-                  }
-                }}
-                placeholder={lang === 'de' ? 'Meeting-Titel…' : 'Meeting title…'}
-              />
+              <div className="granola-title-grow" data-value={draftTitle}>
+                <textarea
+                  id="meeting-title-input"
+                  className="granola-title-input"
+                  rows={1}
+                  value={draftTitle}
+                  onChange={(e) => setDraftTitle(e.target.value.replace(/\s*\n\s*/g, ' '))}
+                  onBlur={() => {
+                    if (draftTitle.trim() && draftTitle.trim() !== current.title) {
+                      onRenameMeeting(current.id, draftTitle.trim());
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  aria-label={lang === 'de' ? 'Meeting-Titel' : 'Meeting title'}
+                  placeholder={lang === 'de' ? 'Meeting-Titel…' : 'Meeting title…'}
+                />
+              </div>
 
               <div className="granola-meta-row">
                 <span className="mono-ts">
@@ -1637,7 +1729,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   {current.participants.filter((p) => !p.is_self).length >= 2 && (
                     <div
                       style={{
-                        fontSize: 11.4,
+                        fontSize: 11.5,
                         color: 'var(--text-tertiary)',
                         marginBottom: 8,
                         lineHeight: 1.45,
@@ -1765,7 +1857,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                                     border: '1px solid var(--border-subtle)',
                                   }}
                                 >
-                                  <span style={{ fontSize: 11.2, color: 'var(--text-tertiary)', marginRight: 2 }}>
+                                  <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)', marginRight: 2 }}>
                                     {lang === 'de' ? 'Zusammenführen mit:' : 'Merge into:'}
                                   </span>
                                   {mergeTargets.map((target) => (
@@ -1773,7 +1865,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                                       key={target.speaker_label}
                                       type="button"
                                       className="mini-btn"
-                                      style={{ fontSize: 11.4, padding: '3px 8px' }}
+                                      style={{ fontSize: 11.5, padding: '3px 8px' }}
                                       onClick={async () => {
                                         setMergingSpeakerLabel(null);
                                         await onMergeSpeakers(
@@ -1858,7 +1950,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   >
                     <label
                       htmlFor="add-participant-combobox"
-                      style={{ fontSize: 11.4, fontWeight: 600, color: 'var(--text-tertiary)' }}
+                      style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-tertiary)' }}
                     >
                       {lang === 'de'
                         ? 'Teilnehmer hinzufügen (Kontakt suchen oder Namen / E-Mail anlegen)'
@@ -1897,6 +1989,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                     <button
                       type="button"
+                      aria-expanded={showSeriesCard}
                       onClick={() => setShowSeriesCard((v) => !v)}
                       style={{
                         background: 'transparent',
@@ -1911,7 +2004,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                         fontWeight: 600,
                       }}
                     >
-                      <History size={13} style={{ color: 'var(--accent-sage)' }} />
+                      {showSeriesCard ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       <span>
                         {lang === 'de'
                           ? 'Vorheriges Meeting dieser Serie:'
@@ -1991,6 +2084,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       <LayoutTemplate size={13} style={{ color: 'var(--text-tertiary)' }} />
                       <select
                         id="meeting-template-select"
+                        aria-label={lang === 'de' ? 'Vorlage für KI-Notizen' : 'AI notes template'}
                         className="select-field"
                         style={{ width: 'auto', padding: '4px 9px', fontSize: 12.2 }}
                         value={current.template_id || 'general'}
@@ -2011,60 +2105,9 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                           </option>
                         ))}
                       </select>
-
-                      <button
-                        type="button"
-                        id="open-template-modal-btn"
-                        className="mini-btn"
-                        onClick={() => {
-                          setTplDraft({
-                            name_de: '',
-                            description_de: '',
-                            sections_prompt:
-                              '### Kontext & Ziel\n### Wichtigste Entscheidungen\n### Risiken & Blocker\n### Action Items',
-                          });
-                          setTemplateModalOpen(true);
-                        }}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                      >
-                        <Plus size={11} />
-                        {lang === 'de' ? 'Template' : 'Template'}
-                      </button>
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      {noteRevisions.length > 0 && (
-                        <button
-                          type="button"
-                          id="toggle-revisions-btn"
-                          className={`mini-btn ${showRevisions ? 'active-choice' : ''}`}
-                          onClick={() => {
-                            setShowRevisions((v) => {
-                              const next = !v;
-                              if (!next) setPreviewRevisionId(null);
-                              return next;
-                            });
-                          }}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                        >
-                          <History size={11} />
-                          {lang === 'de'
-                            ? `Verlauf (${noteRevisions.length})`
-                            : `History (${noteRevisions.length})`}
-                        </button>
-                      )}
-                      {current.raw_user_notes.trim().length > 0 && (
-                        <button
-                          type="button"
-                          id="toggle-raw-compare-btn"
-                          className={`mini-btn ${showRawCompare ? 'active-choice' : ''}`}
-                          onClick={() => setShowRawCompare((v) => !v)}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                        >
-                          <SplitSquareVertical size={11} />
-                          {lang === 'de' ? 'Eigene Notizen' : 'My Notes'}
-                        </button>
-                      )}
                       {current.enhanced_markdown.trim() && (
                         <MeetingExportMenu
                           lang={lang}
@@ -2148,11 +2191,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                                 <div className="note-revision-top">
                                   <span
                                     className={`pill ${isCurrent ? 'pill-sage' : 'pill-neutral'}`}
-                                    style={{ fontSize: 10.6, padding: '1px 7px' }}
+                                    style={{ fontSize: 11.5, padding: '1px 7px' }}
                                   >
                                     v{rev.version_number}
                                   </span>
-                                  <span className="pill pill-neutral" style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                                  <span className="pill pill-neutral" style={{ fontSize: 11.5, padding: '1px 7px' }}>
                                     {formatRevisionTrigger(rev.trigger_kind, lang)}
                                   </span>
                                   <span className="note-revision-model">
@@ -2176,7 +2219,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                                       {lang === 'de' ? 'Aktuelle anzeigen' : 'View current'}
                                     </button>
                                   ) : (
-                                    <span className="pill pill-sage" style={{ fontSize: 10.6 }}>
+                                    <span className="pill pill-sage" style={{ fontSize: 11.5 }}>
                                       {lang === 'de' ? 'Aktuell' : 'Current'}
                                     </span>
                                   )
@@ -2658,7 +2701,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                                           type="button"
                                           id={`transcript-reassign-self-${turn.key}`}
                                           className="mini-btn"
-                                          style={{ fontSize: 11, padding: '2px 7px' }}
+                                          style={{ fontSize: 11.5, padding: '2px 7px' }}
                                           onClick={async () => {
                                             setEditingTranscriptTurnKey(null);
                                             await onReassignTranscriptSegments(

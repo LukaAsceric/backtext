@@ -1,0 +1,172 @@
+/* Meeting-Kopf: eine Leiste, mehrzeiliger Titel, „⋯“-Menü */
+.meeting-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  min-width: 32px;
+}
+
+/* Die Kopie im ::after gibt die Höhe vor, damit lange Titel umbrechen. */
+.granola-title-grow {
+  display: grid;
+}
+
+.granola-title-grow::after {
+  content: attr(data-value) ' ';
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.granola-title-grow::after,
+.granola-title-grow > .granola-title-input {
+  grid-area: 1 / 1 / 2 / 2;
+  min-width: 0;
+  padding: 2px 0;
+  font-family: var(--font-editorial);
+  font-size: 27px;
+  font-weight: 600;
+  line-height: 1.22;
+  letter-spacing: -0.02em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.granola-title-grow > .granola-title-input {
+  resize: none;
+  overflow: hidden;
+}
+
+.meeting-more {
+  position: relative;
+}
+
+.meeting-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 232px;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+}
+
+.meeting-more-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.meeting-more-item > svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.meeting-more-item:hover:not(:disabled),
+.meeting-more-item:focus-visible {
+  outline: none;
+  background: var(--bg-surface-hover);
+}
+
+.meeting-more-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.meeting-more-item > .meeting-more-check {
+  margin-left: auto;
+  color: var(--accent-sage-text);
+}
+
+.meeting-more-separator {
+  height: 1px;
+  margin: 5px 9px;
+  background: var(--border-subtle);
+}
+
+/* Template-Zeile ohne eigenen Kasten */
+.granola-body .enhanced-toolbar {
+  padding: 0 0 10px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+}
+
+/* Chat-Feld: Text läuft dahinter weich aus, statt halb verdeckt zu sein */
+.unified-dock-layer:has(.unified-dock-pill:not(.is-hidden))::before {
+  content: '';
+  position: absolute;
+  inset: -40px 12px -16px 0;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    var(--dock-fade, var(--bg-canvas)) 46%
+  );
+}
+
+.app-shell:has(.granola-canvas) .unified-dock-layer {
+  --dock-fade: var(--bg-surface);
+}
+
+/* Auf der Meeting-Seite sitzt das Chat-Feld unter dem Dokument, nicht über der Liste. */
+.app-shell:has(.granola-list-pane:not(.overlay-drawer)) .unified-dock-layer {
+  left: calc(248px + 264px);
+}
+
+.app-shell.nav-collapsed:has(.granola-list-pane:not(.overlay-drawer)) .unified-dock-layer {
+  left: calc(72px + 264px);
+}
+
+/* Kontext-Gedächtnis: Erweitert-Schalter neben den Reitern */
+.context-tabs {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.context-expert-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 5px 2px;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.context-expert-toggle:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Die Meeting-Seite scrollt nur im Dokument, nie als Ganzes. */
+.workspace-main.workspace-main-flush {
+  padding-bottom: 0;
+  overflow: hidden;
+}
+
+/* Weisse Schrift braucht im dunklen Design einen dunkleren Grund. */
+[data-theme='dark'] .btn-recording,
+[data-theme='dark'] .btn-recording:hover:not(:disabled) {
+  background: hsl(16, 60%, 45%);
+}
