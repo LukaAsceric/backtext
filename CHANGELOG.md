@@ -2,7 +2,12 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
-## Unveröffentlicht
+## v1.9.18 — Smart Context und automatisches Lernen funktionieren wieder
+
+- **Richtige App beim Diktieren:** backtext hielt nach einer Weile immer dieselbe, falsche App für das Ziel. Dadurch griffen Smart Context, Stile je App, die Erkennung von Passwortfeldern und das automatische Lernen nicht. Das ist behoben, auch für Electron-Apps wie Claude.
+- **Zuverlässigeres Lernen:** backtext achtet nach dem Einfügen etwa 30 Sekunden auf Korrekturen, lernt auch mehrere Wörter nacheinander und kommt damit zurecht, wenn du kurz die App wechselst oder die Nachricht direkt abschickst.
+- **„Gelernt“-Animation:** Das falsche Wort wird durchgestrichen und durch das richtige ersetzt. Rückgängig geht wie bisher direkt daneben.
+- **Kontext in der Diktathistorie:** Unter jedem Diktat steht, welcher Kontext erkannt, welcher Stil angewandt und ob ein Wort gelernt wurde.
 
 - **Anonyme Nutzerzahlen nach Land (`usage_stats.rs`, `UsageStatsNotice.tsx`, `usage-worker/`):** backtext zählt einmal im Monat mit, wie viele Installationen es pro Land gibt. Ohne Kennung und ohne Inhalte, die IP-Adresse wird nicht gespeichert. Der Setup-Guide informiert darüber, bestehende Nutzer sehen den Hinweis einmalig. Abschalten unter *Einstellungen → System & Updates*.
 

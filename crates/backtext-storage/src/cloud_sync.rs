@@ -454,6 +454,7 @@ impl StorageEngine {
                 .list_dictation_history(MAX_SYNC_DICTATIONS)?
                 .into_iter()
                 .filter(|d| cutoff.map(|c| d.created_at >= c).unwrap_or(true))
+                .map(|d| DictationEntry { context: None, ..d })
                 .collect();
         }
 

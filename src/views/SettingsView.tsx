@@ -59,6 +59,7 @@ import {
   CustomLlmEndpointsSection,
   type CustomLlmEndpointDraft,
 } from '../components/CustomLlmEndpointsSection';
+import { describeDictationContext } from '../lib/dictationContext';
 import { stopNativeShortcutRecording } from '../lib/ipc';
 import { SETTINGS_TAB_LABELS, revealSetting, type SettingsTarget } from '../lib/settingsSearch';
 
@@ -2999,6 +3000,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </span>
                         </div>
                         <div style={{ fontSize: 12.4 }}>{d.cleaned_text}</div>
+                        {d.context && (
+                          <div className="dictation-context-line">
+                            {describeDictationContext(d.context, lang).join(' · ')}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

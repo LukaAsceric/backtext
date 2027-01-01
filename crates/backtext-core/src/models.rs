@@ -427,6 +427,54 @@ pub struct DictationEntry {
     pub duration_ms: u64,
     pub pasted: bool,
     pub created_at: DateTime<Utc>,
+    /// Which Smart Context was detected and applied. Local only, never synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<DictationContextInfo>,
+}
+
+/// Explains a system dictation in the history. Holds no field, window or URL text beyond the
+/// website host.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DictationContextInfo {
+    #[serde(default)]
+    pub status: DictationContextStatus,
+    #[serde(default)]
+    pub app_category: DictationAppCategory,
+    /// The app style that shaped the text (`Auto` when none did).
+    #[serde(default)]
+    pub style: DictationStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// Text around the cursor was readable and used.
+    #[serde(default)]
+    pub field_text_used: bool,
+    /// Names and terms taken from the window to support recognition.
+    #[serde(default)]
+    pub name_hints: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_learn: Option<DictationAutoLearnStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationContextStatus {
+    Applied,
+    /// Privacy Shield or a private window: only the app itself was considered.
+    Blocked,
+    #[default]
+    Unavailable,
+    Off,
+}
+
+/// Result of watching the field for corrections after the paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationAutoLearnStatus {
+    Learned,
+    NoCorrection,
+    FieldUnreadable,
+    TextNotFound,
+    Blocked,
 }
 
 /// Computes a normalized recurring-series key from a meeting title by stripping

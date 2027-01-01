@@ -1039,7 +1039,7 @@ describe('DictationHud auto-learned word toast', () => {
       });
       const learned = {
         event: 'dictation_word_auto_added',
-        payload: { entry_id: 'voc_1', term: 'Siobhan', added_misspelling_only: 'Schiwon' },
+        payload: { entry_id: 'voc_1', term: 'Siobhan', replaced_from: 'Schiwon', added_misspelling_only: 'Schiwon' },
       };
       const recording = {
         event: 'voice_typing_state_changed',
@@ -1053,7 +1053,8 @@ describe('DictationHud auto-learned word toast', () => {
       expect(container.innerHTML).toBe('');
 
       act(() => emit(learned));
-      expect(container.querySelector('#hud-auto-word-toast')?.textContent).toContain('Siobhan');
+      expect(container.querySelector('.hud-learn-old')?.textContent).toBe('Schiwon');
+      expect(container.querySelector('.hud-learn-new')?.textContent).toBe('Siobhan');
       await act(async () => {
         container.querySelector<HTMLButtonElement>('#hud-undo-auto-word-btn')?.click();
       });

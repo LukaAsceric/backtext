@@ -1096,6 +1096,17 @@ impl McpServer {
                         },
                         text_block
                     ));
+                    if let Some(ctx) = &d.context {
+                        md.push_str(&format!(
+                            "  - *Smart Context:* {:?} · {:?} · Stil {:?}{}\n",
+                            ctx.status,
+                            ctx.app_category,
+                            ctx.style,
+                            ctx.auto_learn
+                                .map(|s| format!(" · Auto-Lernen {s:?}"))
+                                .unwrap_or_default()
+                        ));
+                    }
                 }
                 record_audit(true, count, format!("limit={limit}"));
                 Ok(Self::tool_text(md))
@@ -1890,6 +1901,7 @@ mod tests {
                 duration_ms: 1400,
                 pasted: true,
                 created_at: Utc::now(),
+                context: None,
             })
             .unwrap();
         let dict_resp = mcp

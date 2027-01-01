@@ -8243,9 +8243,117 @@ html.window-hidden .skeleton-bar {
   text-decoration-color: var(--accent-terracotta);
 }
 
+.dictation-context-line {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
 .hud-auto-word-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+/* "Gelernt": the wrong word is struck out, the correction rises in, then the check is drawn.
+   Runs once (about 1.5 s), no endless animation in the HUD. */
+.hud-learn-pill {
+  animation: hud-learn-pop 420ms cubic-bezier(0.2, 1.3, 0.4, 1) both;
+}
+.hud-learn-mark {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: var(--accent-sage);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.hud-learn-ring,
+.hud-learn-check {
+  stroke-dasharray: 1;
+  animation: hud-learn-draw 620ms 260ms ease-out both;
+}
+.hud-learn-check {
+  animation-duration: 260ms;
+  animation-delay: 900ms;
+}
+.hud-learn-words {
+  display: inline-grid;
+  min-width: 0;
+}
+.hud-learn-old,
+.hud-learn-new {
+  grid-area: 1 / 1;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hud-learn-old {
+  justify-self: start;
+  max-width: 100%;
+  color: var(--text-secondary);
+  background: linear-gradient(var(--accent-terracotta), var(--accent-terracotta)) 0 55% / 0 1.5px
+    no-repeat;
+  opacity: 0;
+  animation: hud-learn-strike 900ms 150ms ease-in-out backwards;
+}
+.hud-learn-new {
+  font-weight: 650;
+  color: var(--accent-sage);
+}
+.hud-learn-new.swaps {
+  animation: hud-learn-rise 380ms 880ms cubic-bezier(0.2, 1.2, 0.4, 1) both;
+}
+.hud-learn-tag {
+  animation: hud-learn-rise 300ms 1080ms ease-out both;
+}
+@keyframes hud-learn-pop {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.92);
+  }
+}
+@keyframes hud-learn-draw {
+  from {
+    stroke-dashoffset: 1;
+    opacity: 0;
+  }
+  1% {
+    opacity: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes hud-learn-strike {
+  0% {
+    opacity: 1;
+    background-size: 0 1.5px;
+  }
+  50%,
+  80% {
+    opacity: 1;
+    background-size: 100% 1.5px;
+    transform: none;
+  }
+  100% {
+    opacity: 0;
+    background-size: 100% 1.5px;
+    transform: translateY(-9px);
+  }
+}
+@keyframes hud-learn-rise {
+  from {
+    opacity: 0;
+    transform: translateY(9px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hud-learn-pill,
+  .hud-learn-pill * {
+    animation: none !important;
+  }
 }
 
 /* Anonymous user count: notice and switch */
