@@ -1,0 +1,19 @@
+name = "backtext-usage"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+# Kein Request-Logging: Es sollen nirgends IP-Adressen liegen bleiben.
+[observability]
+enabled = false
+
+# Die Datenbank legt `wrangler deploy` beim ersten Mal selbst an.
+[[d1_databases]]
+binding = "DB"
+
+[[ratelimits]]
+name = "PING_LIMITER"
+namespace_id = "3942"
+
+  [ratelimits.simple]
+  limit = 20
+  period = 60

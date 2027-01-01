@@ -1011,6 +1011,16 @@ impl AppController {
                     .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
                 Ok(serde_json::json!({ "hidden": hidden }))
             }
+            "get_usage_stats" => Ok(serde_json::to_value(self.usage_stats_info()?)?),
+            "set_usage_stats_enabled" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| anyhow::anyhow!("enabled fehlt"))?;
+                Ok(serde_json::to_value(
+                    self.set_usage_stats_enabled(enabled)?,
+                )?)
+            }
             "list_ollama_models" => {
                 let settings = self.storage.get_ai_settings()?;
                 let models = list_ollama_models(self.ai.http_client(), &settings.ollama_url).await;

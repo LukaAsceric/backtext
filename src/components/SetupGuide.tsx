@@ -19,7 +19,8 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import type { BootstrapPayload, Language } from '../types';
+import type { BootstrapPayload, Language, UsageStatsInfo } from '../types';
+import { UsageStatsToggle } from './UsageStatsNotice';
 import type { SettingsTab } from '../views/SettingsView';
 
 export type GuideNavKey =
@@ -270,6 +271,8 @@ interface SetupGuideProps {
   open: boolean;
   data: BootstrapPayload;
   voiceTypingActive: boolean;
+  usageStats?: UsageStatsInfo | null;
+  onSetUsageStatsEnabled?: (enabled: boolean) => void;
   onClose: (mode: SetupGuideCloseMode) => void;
   onNavigate: (nav: GuideNavKey, settingsTab?: SettingsTab, settingSelector?: string) => void;
   onRequestPermission: (kind: string) => Promise<void>;
@@ -284,6 +287,8 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
   open,
   data,
   voiceTypingActive,
+  usageStats,
+  onSetUsageStatsEnabled,
   onClose,
   onNavigate,
   onRequestPermission,
@@ -322,6 +327,21 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
   useEffect(() => {
     onNavigateRef.current = onNavigate;
   }, [onNavigate]);
+
+  // The welcome step informs about the user count. Moving on from it confirms the notice.
+  const usageNoticeSeen = useRef(false);
+  const usageNoticeVisible = Boolean(
+    open && !minimized && step.id === 'welcome' && usageStats?.available,
+  );
+  useEffect(() => {
+    if (!usageStats || usageStats.notice_shown) return;
+    if (usageNoticeVisible) {
+      usageNoticeSeen.current = true;
+    } else if (usageNoticeSeen.current) {
+      usageNoticeSeen.current = false;
+      onSetUsageStatsEnabled?.(usageStats.enabled);
+    }
+  }, [usageNoticeVisible, usageStats, onSetUsageStatsEnabled]);
 
   // Navigate the app whenever the guide opens or step changes
   useEffect(() => {
@@ -610,6 +630,15 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
               </button>
             ))}
           </div>
+        )}
+
+        {usageNoticeVisible && usageStats && (
+          <UsageStatsToggle
+            id="setup-usage-stats-toggle"
+            lang={lang}
+            stats={usageStats}
+            onChange={(enabled) => onSetUsageStatsEnabled?.(enabled)}
+          />
         )}
 
         {step.id === 'permissions' && (

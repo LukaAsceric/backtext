@@ -2,6 +2,10 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## Unveröffentlicht
+
+- **Anonyme Nutzerzahlen nach Land (`usage_stats.rs`, `UsageStatsNotice.tsx`, `usage-worker/`):** backtext zählt einmal im Monat mit, wie viele Installationen es pro Land gibt. Ohne Kennung und ohne Inhalte, die IP-Adresse wird nicht gespeichert. Der Setup-Guide informiert darüber, bestehende Nutzer sehen den Hinweis einmalig. Abschalten unter *Einstellungen → System & Updates*.
+
 ## v1.9.17 — Abgelehnte Aufzeichnungen bleiben aus, Tastaturkürzel & einfachere Einstellungen
 
 - **Kein automatischer Neustart mehr:** Wer eine laufende Aufzeichnung stoppt oder das Meeting löscht, wird für diesen Anruf nicht erneut aufgezeichnet. Bisher konnte die Aufnahme nach wenigen Sekunden, spätestens nach 90 Sekunden wieder anlaufen.

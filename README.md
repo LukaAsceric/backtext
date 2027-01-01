@@ -165,6 +165,7 @@ Kopiere die fertige `stdio`-Konfiguration direkt mit einem Klick in **Einstellun
 - **Maximal 1× Schlüsselbund-Abfrage:** `backtext` verwaltet nur einen einzigen Master-Key (`db_master_key`) im macOS-Schlüsselbund; alle API-Keys werden in einem `0600`-geschützten AES-256-GCM-Tresor (`BTKV3`, HKDF-SHA-256 Domain-Separation) abgelegt.
 - **Authentifizierte lokale HTTP-/MCP-Endpunkte:** Die lokale Bridge auf `127.0.0.1:39421` prüft `Host`-Header sowie striktes Loopback-CORS und verlangt für `/mcp`, `/api/invoke/*` und `/api/events` einen konstanten `Authorization: Bearer <token>`-Abgleich (`$HOME/.backtext-data/http.token`, Modus `0600`).
 - **Strikte CSP & Offline-Font-Stack:** Tauri erzwingt eine restriktive Content Security Policy ohne externe Font-CDNs oder `unsafe-eval`.
+- **Anonyme Nutzerzahlen, abschaltbar:** Release-Builds zählen höchstens einmal im Monat mit, wie viele Installationen es pro Land gibt. Übertragen werden nur der Monat und ob die Installation neu ist, keine Kennung und keine Inhalte. Das Land ergibt sich aus der IP-Adresse, die nicht gespeichert wird. Abschalten unter *Einstellungen → System & Updates*.
 - **Lokaler Privacy-Shield vor jedem Write:** Passwortmanager (`1Password`, `Bitwarden`, `Keychain`), `AXSecureTextField`, Inkognito-/Privatfenster sowie erkannte API-Keys, JWTs, PEM-Blöcke, IBANs und Kreditkarten werden lokal herausgefiltert bzw. geschwärzt.
 
 ---

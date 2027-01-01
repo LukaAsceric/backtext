@@ -34,6 +34,7 @@ import type {
   Recipe,
   ScrubberPreview,
   UpdateCheckResult,
+  UsageStatsInfo,
   UserProfile,
   VocabularyEntry,
   VocabularyUpsert,
@@ -307,6 +308,8 @@ export interface RpcContract {
     args: { hidden: boolean };
     result: { hidden: boolean };
   };
+  get_usage_stats: { args: EmptyRpcArgs; result: UsageStatsInfo };
+  set_usage_stats_enabled: { args: { enabled: boolean }; result: UsageStatsInfo };
   list_ollama_models: { args: EmptyRpcArgs; result: string[] };
   list_whisper_models: { args: EmptyRpcArgs; result: WhisperModelInfo[] };
   download_whisper_model: { args: { modelId?: string }; result: WhisperModelInfo };

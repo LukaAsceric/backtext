@@ -101,6 +101,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   entry('system', 'Autostart beim Login', 'Launch at login', 'starten startup', '#autostart-toggle'),
   entry('system', 'Aus dem Dock ausblenden', 'Hide Dock icon', 'menüleiste menubar symbol', '#hide-dock-icon-toggle'),
   entry('system', 'Bei neuen Versionen benachrichtigen', 'Notify about new versions', 'update mitteilung', '#notify-updates-toggle'),
+  entry('system', 'Anonyme Nutzerzahlen', 'Anonymous user count', 'statistik nutzungsstatistik telemetrie tracking datenschutz analytics', '#usage-stats-toggle', '#autostart-toggle'),
   entry('system', 'Nach Updates suchen', 'Check for updates', 'version installieren aktualisieren', '#in-app-updater-card'),
   entry('system', 'Setup-Guide', 'Setup guide', 'einrichtung tour anleitung', '#settings-setup-guide-card', '#updates-card'),
   entry('system', 'Berechtigung: Bedienungshilfen', 'Permission: Accessibility', 'macos rechte freigabe', '#permission-accessibility'),
