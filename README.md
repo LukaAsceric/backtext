@@ -48,7 +48,7 @@
 | **Systemweites Voice Typing** | Flexible Auslöser (`Fn`, Modifier, Hold-to-Talk, `⌥⇧ D`) mit transparentem, **nicht-fokussierendem Diktat-HUD** in drei Modi (**Minimal**, **Radial** am Mauscursor, **Detailliert**), optionalem **Kontext-Diktat** (OCR + Vision), In-Process-CoreGraphics-Paste (`Word`, `Safari`, `Slack`, …) & konfigurierbarem KI-Feinschliff. [Screenshots →](#systemweites-voice-typing--diktat-hud) |
 | **Multi-LLM Router & Abo-CLIs** | Natives SSE-Streaming für **OpenRouter**, **PrimaLabs (Zero Data Retention)**, **Anthropic Claude**, **OpenAI**, **Google Gemini**, **DeepSeek**, **Mistral**, **xAI Grok**, **Groq**, **Cohere**, **Moonshot Kimi**, **Alibaba Qwen**, **Z.ai GLM**, **MiniMax**, **Together AI**, **Fireworks AI**, **Cerebras**, eigene Endpunkte (z. B. **Azure OpenAI**, **Amazon Bedrock**), lokales **Ollama** sowie bestehende **Abo-Modelle ohne API-Key** über die lokale **`claude`**, **`codex`** und **`agy`** (Antigravity) CLI. |
 | **Hover-Assistent (`⌥ Space`)** | Minimalistisches, vor Bildschirmfreigaben geschütztes Overlay (`NSWindowSharingNone`) für schnelle Fragen mit Live-Fensterkontext, direkter Spracheingabe & `/`-*Recipes*. |
-| **1-Klick In-App Auto-Updater** | Zeigt Release Notes direkt vor dem Update an, benachrichtigt optional (Opt-in) bei neuen Versionen, lädt Releases direkt in der App und bewahrt die offizielle **Apple-Developer-ID-Signatur**, sodass macOS-Berechtigungen dauerhaft erhalten bleiben. |
+| **1-Klick In-App Auto-Updater** | Zeigt Release Notes direkt vor dem Update an, benachrichtigt bei neuen Versionen (abschaltbar), lädt Releases direkt in der App und bewahrt die offizielle **Apple-Developer-ID-Signatur**, sodass macOS-Berechtigungen dauerhaft erhalten bleiben. |
 
 ---
 

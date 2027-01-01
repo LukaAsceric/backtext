@@ -427,6 +427,54 @@ pub struct DictationEntry {
     pub duration_ms: u64,
     pub pasted: bool,
     pub created_at: DateTime<Utc>,
+    /// Which Smart Context was detected and applied. Local only, never synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<DictationContextInfo>,
+}
+
+/// Explains a system dictation in the history. Holds no field, window or URL text beyond the
+/// website host.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DictationContextInfo {
+    #[serde(default)]
+    pub status: DictationContextStatus,
+    #[serde(default)]
+    pub app_category: DictationAppCategory,
+    /// The app style that shaped the text (`Auto` when none did).
+    #[serde(default)]
+    pub style: DictationStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// Text around the cursor was readable and used.
+    #[serde(default)]
+    pub field_text_used: bool,
+    /// Names and terms taken from the window to support recognition.
+    #[serde(default)]
+    pub name_hints: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_learn: Option<DictationAutoLearnStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationContextStatus {
+    Applied,
+    /// Privacy Shield or a private window: only the app itself was considered.
+    Blocked,
+    #[default]
+    Unavailable,
+    Off,
+}
+
+/// Result of watching the field for corrections after the paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationAutoLearnStatus {
+    Learned,
+    NoCorrection,
+    FieldUnreadable,
+    TextNotFound,
+    Blocked,
 }
 
 /// Computes a normalized recurring-series key from a meeting title by stripping
@@ -1021,8 +1069,10 @@ pub struct AiProviderSettings {
     pub deepgram_api_key_set: bool,
     #[serde(default)]
     pub groq_api_key_set: bool,
-    #[serde(default)]
-    pub notify_on_updates: bool,
+    /// On by default. Replaces the opt-in `notify_on_updates`: that key was always saved as `false`,
+    /// so a new name is what turns the default on for existing installs too.
+    #[serde(default = "default_notify_on_new_versions")]
+    pub notify_on_new_versions: bool,
     #[serde(default = "default_context_tasks_enabled")]
     pub context_tasks_enabled: bool,
     #[serde(default = "default_context_tasks_mode")]
@@ -1184,6 +1234,10 @@ fn default_context_tasks_strictness() -> String {
     "very_strict".to_string()
 }
 
+fn default_notify_on_new_versions() -> bool {
+    true
+}
+
 fn default_context_tasks_notify() -> bool {
     true
 }
@@ -1247,7 +1301,7 @@ impl Default for AiProviderSettings {
             primalabs_api_key_set: false,
             deepgram_api_key_set: false,
             groq_api_key_set: false,
-            notify_on_updates: false,
+            notify_on_new_versions: default_notify_on_new_versions(),
             context_tasks_enabled: default_context_tasks_enabled(),
             context_tasks_mode: default_context_tasks_mode(),
             context_tasks_strictness: default_context_tasks_strictness(),

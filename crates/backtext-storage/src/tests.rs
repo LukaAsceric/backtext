@@ -176,9 +176,22 @@ fn templates_folders_auto_series_and_dictation_history_work() {
         duration_ms: 2100,
         pasted: true,
         created_at: Utc::now(),
+        context: Some(DictationContextInfo {
+            status: DictationContextStatus::Applied,
+            app_category: DictationAppCategory::WorkChat,
+            style: DictationStyle::Casual,
+            ..Default::default()
+        }),
     };
     store.insert_dictation_entry(&entry).unwrap();
+    store
+        .set_dictation_auto_learn_status(&entry.id, DictationAutoLearnStatus::Learned)
+        .unwrap();
     let hist = store.list_dictation_history(10).unwrap();
+    let context = hist[0].context.as_ref().unwrap();
+    assert_eq!(context.app_category, DictationAppCategory::WorkChat);
+    assert_eq!(context.style, DictationStyle::Casual);
+    assert_eq!(context.auto_learn, Some(DictationAutoLearnStatus::Learned));
     assert_eq!(hist.len(), 1);
     assert_eq!(hist[0].cleaned_text, "Test mit backtext.");
 }
@@ -1076,6 +1089,7 @@ fn purge_older_than_days_removes_expired_data_and_search_docs() {
             duration_ms: 1000,
             pasted: true,
             created_at: old_ts,
+            context: None,
         })
         .unwrap();
     store
@@ -1579,6 +1593,32 @@ fn delete_screenshare_frame_removes_row_and_search_index() {
 }
 
 #[test]
+fn update_notifications_default_on_for_existing_installs_and_stay_off_once_disabled() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    assert!(store.get_ai_settings().unwrap().notify_on_new_versions);
+
+    // Settings saved by an older version carry the former opt-in key as `false`.
+    let mut old = serde_json::to_value(store.get_ai_settings().unwrap()).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("notify_on_new_versions");
+    fields.insert("notify_on_updates".into(), false.into());
+    store
+        .conn
+        .lock()
+        .execute(
+            "INSERT OR REPLACE INTO kv_settings (key, value_json, updated_at) VALUES ('ai_settings', ?1, '')",
+            [old.to_string()],
+        )
+        .unwrap();
+    let mut settings = store.get_ai_settings().unwrap();
+    assert!(settings.notify_on_new_versions);
+
+    settings.notify_on_new_versions = false;
+    store.save_ai_settings(&settings).unwrap();
+    assert!(!store.get_ai_settings().unwrap().notify_on_new_versions);
+}
+
+#[test]
 fn hide_dock_icon_persists_in_kv_settings() {
     let store = StorageEngine::open_in_memory().unwrap();
     assert!(!store.get_hide_dock_icon().unwrap());
@@ -1612,11 +1652,11 @@ fn schema_v7_migrates_legacy_v5_vocabulary_preserving_rows_and_defaults() {
 
     assert_eq!(migrations::read_schema_version(&conn).unwrap(), 5);
     let ver = migrations::apply_schema_migrations(&conn).unwrap();
-    assert_eq!(ver, 7);
-    assert_eq!(migrations::LATEST_SCHEMA_VERSION, 7);
-    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 7);
+    assert_eq!(ver, 8);
+    assert_eq!(migrations::LATEST_SCHEMA_VERSION, 8);
+    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 8);
     // Re-running migrations at v7 must stay idempotent
-    assert_eq!(migrations::apply_schema_migrations(&conn).unwrap(), 7);
+    assert_eq!(migrations::apply_schema_migrations(&conn).unwrap(), 8);
 
     let store = StorageEngine {
         db_path: PathBuf::from(":memory:"),
@@ -2225,7 +2265,7 @@ fn schema_v7_upgrades_shipped_v6_database_without_vocabulary_columns() {
 
     migrations::apply_schema_migrations(&conn).unwrap();
 
-    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 7);
+    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 8);
     conn.query_row(
         "SELECT COUNT(misspellings_json) + COUNT(source) + COUNT(use_count) + COUNT(last_used_at)
          FROM custom_vocabulary",

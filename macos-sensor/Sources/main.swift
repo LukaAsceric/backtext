@@ -873,6 +873,42 @@ func isChromiumOrElectronApp(bundleID: String, appName: String) -> Bool {
     return prefixes.contains { bid.hasPrefix($0) }
 }
 
+/// Electron apps (Claude, VS Code, Slack, ...) expose their text fields only after
+/// `AXManualAccessibility` is set, whatever their bundle ID is.
+func needsManualAccessibility(_ app: NSRunningApplication, bundleID: String, appName: String) -> Bool {
+    if isChromiumOrElectronApp(bundleID: bundleID, appName: appName) { return true }
+    guard let bundle = app.bundleURL else { return false }
+    let framework = bundle.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+    return FileManager.default.fileExists(atPath: framework.path)
+}
+
+/// `NSWorkspace.frontmostApplication` only changes while the main run loop runs. The
+/// `dictation-daemon` blocks its main thread, so drain the pending updates before reading it.
+func freshFrontmostApplication() -> NSRunningApplication? {
+    _ = NSWorkspace.shared.frontmostApplication
+    if Thread.isMainThread {
+        let deadline = Date(timeIntervalSinceNow: 0.008)
+        while Date() < deadline, RunLoop.main.run(mode: .default, before: deadline) {}
+    }
+    return NSWorkspace.shared.frontmostApplication
+}
+
+/// Text of a focused field: `AXValue`, or the parameterized text API for editors without it.
+func focusedFieldText(_ el: AXUIElement) -> String? {
+    if let value = axStringAttr(el, kAXValueAttribute) { return value }
+    var countRef: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+          let count = (countRef as? NSNumber)?.intValue, count > 0
+    else { return nil }
+    var range = CFRange(location: 0, length: min(count, 200_000))
+    guard let rangeValue = AXValueCreate(.cfRange, &range) else { return nil }
+    var textRef: AnyObject?
+    guard AXUIElementCopyParameterizedAttributeValue(
+        el, kAXStringForRangeParameterizedAttribute as CFString, rangeValue, &textRef
+    ) == .success else { return nil }
+    return textRef as? String
+}
+
 func handleActiveWindow() {
     guard let front = NSWorkspace.shared.frontmostApplication else {
         JSONOut.emit(["app_name": "macOS", "app_bundle_id": "unknown", "window_title": ""])
@@ -1209,7 +1245,7 @@ func handleObserveDictationContext(targetPid: Int32?) {
     }
 
     let appEl = AXUIElementCreateApplication(pid)
-    if isChromiumOrElectronApp(bundleID: bundleID, appName: appName) {
+    if needsManualAccessibility(front, bundleID: bundleID, appName: appName) {
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
@@ -1309,7 +1345,7 @@ func handleObserveDictationContext(targetPid: Int32?) {
     var textAfterCursor = ""
     var selectedText = ""
     if let axFoc = focusedAxEl {
-        if let fieldValue = axStringAttr(axFoc, kAXValueAttribute), !fieldValue.isEmpty {
+        if let fieldValue = focusedFieldText(axFoc), !fieldValue.isEmpty {
             if let cfRange = axSelectedTextRange(axFoc), cfRange.location >= 0 {
                 let sliced = sliceUTF16CursorWindow(
                     fieldValue,
@@ -1421,7 +1457,7 @@ func handleReadFocusedText(expectedPid: Int32) {
     }
 
     let appEl = AXUIElementCreateApplication(pid)
-    if isChromiumOrElectronApp(bundleID: bundleID, appName: appName) {
+    if needsManualAccessibility(front, bundleID: bundleID, appName: appName) {
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
@@ -1479,7 +1515,7 @@ func handleReadFocusedText(expectedPid: Int32) {
 
     let browserURL = queryBrowserURL(bundleID: bundleID, appName: appName, axWin: axWin, osaTimeoutMs: 250)
     guard let axFoc = focusedAxEl,
-          let rawVal = axStringAttr(axFoc, kAXValueAttribute)
+          let rawVal = focusedFieldText(axFoc)
     else {
         let payload: [String: Any] = [
             "ok": false,
@@ -1499,14 +1535,18 @@ func handleReadFocusedText(expectedPid: Int32) {
         return
     }
 
-    let cappedText = String(rawVal.prefix(8000))
-    var cursorOffset: Int? = nil
-    if let cfRange = axSelectedTextRange(axFoc), cfRange.location >= 0 {
-        let cappedUtf16 = cappedText.utf16.count
-        if cfRange.location <= cappedUtf16 {
-            cursorOffset = cfRange.location
-        }
+    // In long documents keep the 8000 units around the caret, not the beginning.
+    let ns = rawVal as NSString
+    let caret = axSelectedTextRange(axFoc).flatMap { range in
+        range.location >= 0 && range.location <= ns.length ? range.location : nil
     }
+    var window = NSRange(location: 0, length: ns.length)
+    if ns.length > 8000 {
+        let start = min(max(0, (caret ?? 0) - 4000), ns.length - 8000)
+        window = ns.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: 8000))
+    }
+    let cappedText = ns.substring(with: window)
+    let cursorOffset = caret.map { $0 - window.location }
 
     let payload: [String: Any] = [
         "ok": true,
@@ -4481,7 +4521,7 @@ func handleDictationDaemon() {
         activeCancelRequested = false
         cond.unlock()
 
-        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontApp = freshFrontmostApplication()
         let targetApp = frontApp?.localizedName
         let targetPid = frontApp.map { Int($0.processIdentifier) }
         micRec.start()

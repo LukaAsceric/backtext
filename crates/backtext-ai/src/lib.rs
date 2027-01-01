@@ -724,6 +724,11 @@ pub struct DictationSmartContext {
 pub struct DictationPolishOutcome {
     pub text: String,
     pub matched_vocabulary_ids: Vec<String>,
+    #[serde(default)]
+    pub app_category: DictationAppCategory,
+    /// App style that shaped the text; `Auto` when none was applied.
+    #[serde(default)]
+    pub app_style: DictationStyle,
 }
 
 /// Inputs for pure, unit-testable dictation polish prompt construction (`build_dictation_polish_prompts`).
@@ -1770,7 +1775,7 @@ impl HybridAiEngine {
         if smart_context.is_some_and(|ctx| ctx.is_secure_field) {
             return Ok(DictationPolishOutcome {
                 text: trimmed.to_string(),
-                matched_vocabulary_ids: Vec::new(),
+                ..Default::default()
             });
         }
 
@@ -1872,6 +1877,11 @@ impl HybridAiEngine {
             && effective_category != DictationAppCategory::CodeTerminal
             && (has_screen_ctx || is_clean_default)
             && effective_style != DictationStyle::Auto;
+        let applied_style = if app_style_active {
+            effective_style
+        } else {
+            DictationStyle::Auto
+        };
 
         if effective_mode != "off" {
             let (sys_prompt, user_payload) =
@@ -1924,6 +1934,8 @@ impl HybridAiEngine {
                     return Ok(DictationPolishOutcome {
                         text: safe_text,
                         matched_vocabulary_ids,
+                        app_category: effective_category,
+                        app_style: applied_style,
                     });
                 }
             }
@@ -1955,6 +1967,8 @@ impl HybridAiEngine {
         Ok(DictationPolishOutcome {
             text: styled,
             matched_vocabulary_ids,
+            app_category: effective_category,
+            app_style: effective_style,
         })
     }
 

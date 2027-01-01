@@ -68,6 +68,7 @@ import {
   hasKeyForAutoMode,
   hasProviderKey,
 } from '../lib/llmProviders';
+import { describeDictationContext } from '../lib/dictationContext';
 import { stopNativeShortcutRecording } from '../lib/ipc';
 import { SETTINGS_TAB_LABELS, revealSetting, type SettingsTarget } from '../lib/settingsSearch';
 
@@ -2897,6 +2898,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </span>
                         </div>
                         <div style={{ fontSize: 12.4 }}>{d.cleaned_text}</div>
+                        {d.context && (
+                          <div className="dictation-context-line">
+                            {describeDictationContext(d.context, lang).join(' · ')}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -3489,8 +3495,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <input
                     id="notify-updates-toggle"
                     type="checkbox"
-                    checked={Boolean(aiForm.notify_on_updates)}
-                    onChange={(e) => void saveAiPatch({ notify_on_updates: e.target.checked })}
+                    checked={Boolean(aiForm.notify_on_new_versions)}
+                    onChange={(e) => void saveAiPatch({ notify_on_new_versions: e.target.checked })}
                   />
                 </label>
 
