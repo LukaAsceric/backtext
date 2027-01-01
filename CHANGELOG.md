@@ -2,6 +2,10 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## Unveröffentlicht
+
+- **Mitteilung bei neuen Versionen:** backtext meldet sich jetzt standardmäßig per macOS-Mitteilung, sobald eine neue Version bereitsteht, auch bei bestehenden Installationen. Abschalten unter *Einstellungen → System & Updates*.
+
 ## v1.9.18 — Smart Context und automatisches Lernen funktionieren wieder
 
 - **Richtige App beim Diktieren:** backtext hielt nach einer Weile immer dieselbe, falsche App für das Ziel. Dadurch griffen Smart Context, Stile je App, die Erkennung von Passwortfeldern und das automatische Lernen nicht. Das ist behoben, auch für Electron-Apps wie Claude.

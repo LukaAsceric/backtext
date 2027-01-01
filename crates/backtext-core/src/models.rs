@@ -1069,8 +1069,10 @@ pub struct AiProviderSettings {
     pub deepgram_api_key_set: bool,
     #[serde(default)]
     pub groq_api_key_set: bool,
-    #[serde(default)]
-    pub notify_on_updates: bool,
+    /// On by default. Replaces the opt-in `notify_on_updates`: that key was always saved as `false`,
+    /// so a new name is what turns the default on for existing installs too.
+    #[serde(default = "default_notify_on_new_versions")]
+    pub notify_on_new_versions: bool,
     #[serde(default = "default_context_tasks_enabled")]
     pub context_tasks_enabled: bool,
     #[serde(default = "default_context_tasks_mode")]
@@ -1229,6 +1231,10 @@ fn default_context_tasks_strictness() -> String {
     "very_strict".to_string()
 }
 
+fn default_notify_on_new_versions() -> bool {
+    true
+}
+
 fn default_context_tasks_notify() -> bool {
     true
 }
@@ -1292,7 +1298,7 @@ impl Default for AiProviderSettings {
             primalabs_api_key_set: false,
             deepgram_api_key_set: false,
             groq_api_key_set: false,
-            notify_on_updates: false,
+            notify_on_new_versions: default_notify_on_new_versions(),
             context_tasks_enabled: default_context_tasks_enabled(),
             context_tasks_mode: default_context_tasks_mode(),
             context_tasks_strictness: default_context_tasks_strictness(),

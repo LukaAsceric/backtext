@@ -3597,8 +3597,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <input
                     id="notify-updates-toggle"
                     type="checkbox"
-                    checked={Boolean(aiForm.notify_on_updates)}
-                    onChange={(e) => void saveAiPatch({ notify_on_updates: e.target.checked })}
+                    checked={Boolean(aiForm.notify_on_new_versions)}
+                    onChange={(e) => void saveAiPatch({ notify_on_new_versions: e.target.checked })}
                   />
                 </label>
 

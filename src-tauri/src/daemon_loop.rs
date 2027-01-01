@@ -1086,7 +1086,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                 }
             }
 
-            // Opt-in background update notification (once ~30s after launch, then every ~6 hours)
+            // Background update notification, on by default (once ~30s after launch, then every ~6 hours)
             let update_due = (!did_initial_update_check
                 && tick_started.duration_since(start_instant) >= Duration::from_secs(30))
                 || last_update_check
@@ -1098,7 +1098,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                 let wants_notify = controller
                     .storage
                     .get_ai_settings()
-                    .map(|s| s.notify_on_updates)
+                    .map(|s| s.notify_on_new_versions)
                     .unwrap_or(false);
                 if wants_notify {
                     if let Ok(info) = controller.check_for_updates().await {

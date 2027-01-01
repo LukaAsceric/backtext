@@ -133,6 +133,9 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.18`)
 
+### Auf `main`, noch nicht ausgeliefert
+- **Update-Mitteilung standardmäßig an (`AiProviderSettings::notify_on_new_versions`, `daemon_loop.rs`, `#notify-updates-toggle`):** Ersetzt das frühere Opt-in `notify_on_updates`. Der alte Schlüssel wird bewusst ignoriert (er war überall als `false` gespeichert), damit der neue Standard auch bestehende Installationen erreicht. Wer danach abschaltet, bleibt abgeschaltet.
+
 ### Zuletzt in `v1.9.18` ausgeliefert
 - **Richtige Ziel-App beim Diktat (`cache.rs::resolve_dictation_target`, `macos.rs::start_dictation_capture`, `main.swift::freshFrontmostApplication`):** Siehe Invariante 4. Vorher liefen Smart Context, App-Stile, Passwortfeld-Erkennung und Auto-Lernen gegen eine veraltete App.
 - **Auto-Lernen robuster (`dictation_learning.rs`):** ~30 s Beobachtung, kurze App-Wechsel und Editor-Leerzeichen/Anführungszeichen werden toleriert, mehrere Korrekturen nacheinander, Korrektur zählt auch bei sofortigem Absenden. Privacy-Sperren beenden den Watcher weiterhin sofort.

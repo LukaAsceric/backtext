@@ -617,7 +617,7 @@ export interface AiProviderSettings {
   primalabs_api_key_set: boolean;
   deepgram_api_key_set: boolean;
   groq_api_key_set: boolean;
-  notify_on_updates?: boolean;
+  notify_on_new_versions?: boolean;
   context_tasks_enabled?: boolean;
   context_tasks_mode?: 'hybrid' | 'offline_only' | string;
   context_tasks_strictness?: 'very_strict' | 'balanced' | string;
