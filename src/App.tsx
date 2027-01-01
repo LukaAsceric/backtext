@@ -38,6 +38,7 @@ import {
   resolveUiZoomKeyAction,
   saveStoredUiZoom,
 } from './lib/uiZoom';
+import { AppShortcuts } from './components/AppShortcuts';
 import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
 import { useBacktextEventStream } from './hooks/useBacktextEventStream';
@@ -114,6 +115,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [globalMessages, setGlobalMessages] = useState<ChatMessage[]>([]);
   const [chatScope, setChatScope] = useState<{ scope: ChatScope; label: string } | null>(null);
   const [dockOpen, setDockOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [dockThreads, setDockThreads] = useState<ChatThreadSummary[]>([]);
   const [workspaceThreadId, setWorkspaceThreadId] = useState<string>('global:workspace');
   const [dockThreadOverride, setDockThreadOverride] = useState<string | null>(null);
@@ -547,6 +549,39 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       await refreshBootstrap(detail.meeting.id);
     } finally {
       setBusy(false);
+    }
+  };
+
+  // ⌘N / ⇧⌘E: both jump to an already running recording instead of starting a second one
+  const openLiveMeeting = async (meetingId: string) => {
+    const detail = await callRpc('get_meeting_detail', { meetingId });
+    setSelectedMeeting(detail);
+    setActiveNav('meetings');
+  };
+
+  const handleNewMeetingShortcut = async () => {
+    if (busy) return;
+    const live = data.meetings.find((m) => m.status === 'live');
+    try {
+      await (live ? openLiveMeeting(live.id) : handleStartAdhocMeeting());
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopMeetingShortcut = async () => {
+    // The button saves notes and switches tabs itself, so the shortcut goes through it
+    const stopBtn = document.querySelector<HTMLButtonElement>('#stop-live-meeting-btn');
+    if (stopBtn) {
+      stopBtn.click();
+      return;
+    }
+    const live = data.meetings.find((m) => m.status === 'live');
+    if (!live) return;
+    try {
+      await openLiveMeeting(live.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1810,6 +1845,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             }}
             onOpenGranolaImport={() => setGranolaImportOpen(true)}
             onOpenSetupGuide={() => setSetupGuideOpen(true)}
+            onOpenShortcutHelp={() => setShortcutHelpOpen(true)}
             onOpenPolishTemplates={() => {
               setRecipesInitialTab('polish');
               setActiveNav('recipes');
@@ -2038,6 +2074,21 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
           setData((prev) => (prev ? { ...prev, ai_settings: saved } : prev));
         }}
         onFetchProviderModels={(provider) => callRpc('list_provider_models', { provider })}
+      />
+
+      {/* In-app keyboard shortcuts + overview (? / ⌘/) */}
+      <AppShortcuts
+        lang={lang}
+        helpOpen={shortcutHelpOpen}
+        onHelpOpenChange={setShortcutHelpOpen}
+        onNavigate={(nav) => {
+          if (nav === 'recipes') setRecipesInitialTab('recipes');
+          setActiveNav(nav);
+        }}
+        onNewMeeting={() => void handleNewMeetingShortcut()}
+        onStopMeeting={() => void handleStopMeetingShortcut()}
+        onToggleSidebar={() => setNavCollapsed((v) => !v)}
+        onLeaveChat={() => setDockOpen(false)}
       />
 
       {/* In-window Hover Overlay Modal (for Web Preview & In-Window ⌥ Space) */}
