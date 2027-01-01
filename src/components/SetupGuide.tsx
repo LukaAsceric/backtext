@@ -436,11 +436,11 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
             {lang === 'de' ? 'Setup-Guide' : 'Setup Guide'} · {stepIndex + 1}/{SETUP_STEPS.length}
           </span>
           {readiness.openCoreCount > 0 ? (
-            <span className="pill pill-ochre" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+            <span className="pill pill-ochre" style={{ fontSize: 11.5, padding: '1px 6px' }}>
               {readiness.openCoreCount} {lang === 'de' ? 'offen' : 'open'}
             </span>
           ) : (
-            <span className="pill pill-sage" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+            <span className="pill pill-sage" style={{ fontSize: 11.5, padding: '1px 6px' }}>
               {lang === 'de' ? 'Bereit' : 'Ready'}
             </span>
           )}
@@ -482,7 +482,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
               {step.id !== 'welcome' && (
                 <span
                   className={`pill ${currentDone ? 'pill-sage' : 'pill-ochre'}`}
-                  style={{ fontSize: 10, padding: '1px 6px' }}
+                  style={{ fontSize: 11.5, padding: '1px 6px' }}
                 >
                   {currentDone
                     ? lang === 'de'
@@ -619,7 +619,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
                   {item.done ? <Check size={11} /> : item.idx}
                 </span>
                 <span className="setup-guide-check-label">{item.label}</span>
-                <span className={`pill ${item.done ? 'pill-sage' : 'pill-neutral'}`} style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                <span className={`pill ${item.done ? 'pill-sage' : 'pill-neutral'}`} style={{ fontSize: 11.5, padding: '1px 7px' }}>
                   {item.meta}
                 </span>
               </button>
@@ -658,7 +658,7 @@ export const SetupGuide: React.FC<SetupGuideProps> = ({
                   </span>
                 </span>
                 {ok ? (
-                  <span className="pill pill-sage" style={{ fontSize: 10.2, padding: '1px 6px' }}>
+                  <span className="pill pill-sage" style={{ fontSize: 11.5, padding: '1px 6px' }}>
                     {lang === 'de' ? 'OK' : 'OK'}
                   </span>
                 ) : (

@@ -188,7 +188,7 @@ html.window-hidden *::after {
   background: var(--bg-surface-subtle);
   color: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   padding: 3px 7px;
   border-radius: 5px;
@@ -208,7 +208,7 @@ html.window-hidden *::after {
 }
 
 .nav-section-label {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -281,7 +281,7 @@ html.window-hidden *::after {
 
 .nav-badge {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
   background: var(--bg-surface-subtle);
   padding: 1px 6px;
@@ -322,7 +322,7 @@ html.window-hidden *::after {
 
 .kbd {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   padding: 2px 5px;
   border-radius: 4px;
   background: var(--bg-surface-subtle);
@@ -506,7 +506,7 @@ html.window-hidden *::after {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
@@ -514,17 +514,17 @@ html.window-hidden *::after {
 
 .pill-sage {
   background: var(--accent-sage-soft);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 
 .pill-terracotta {
   background: var(--accent-terracotta-soft);
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
 }
 
 .pill-ochre {
   background: var(--accent-ochre-soft);
-  color: var(--accent-ochre);
+  color: var(--accent-ochre-text);
 }
 
 .pill-neutral {
@@ -705,7 +705,7 @@ html.window-hidden *::after {
 
 .slide-card-delete-btn:hover,
 .slide-card-delete-btn:focus-visible {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   background: color-mix(in srgb, var(--accent-terracotta) 10%, transparent);
   border-color: color-mix(in srgb, var(--accent-terracotta) 24%, transparent);
 }
@@ -865,29 +865,6 @@ html.window-hidden *::after {
 }
 
 /* Dedicated Tasks Page */
-.tasks-page {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  max-width: 1220px;
-  margin: 0 auto;
-  width: 100%;
-}
-
-.tasks-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.tasks-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .tasks-toolbar {
   display: flex;
   align-items: center;
@@ -1021,7 +998,7 @@ html.window-hidden *::after {
 }
 
 .tasks-row-suggest-icon {
-  color: var(--accent-ochre);
+  color: var(--accent-ochre-text);
 }
 
 .tasks-row-body {
@@ -1079,7 +1056,7 @@ html.window-hidden *::after {
 }
 
 .tasks-detail-section-label {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -1110,7 +1087,7 @@ html.window-hidden *::after {
   align-items: center;
   gap: 4px;
   max-width: 100%;
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   text-decoration: none;
 }
 
@@ -1175,7 +1152,7 @@ html.window-hidden *::after {
 .recipe-slug {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   font-weight: 600;
 }
 
@@ -1245,7 +1222,7 @@ html.window-hidden *::after {
 .slash-item-slug {
   flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
 }
 
@@ -1381,7 +1358,7 @@ html.window-hidden *::after {
 }
 
 .icon-ghost-btn:hover {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   background: var(--bg-surface-hover);
 }
 
@@ -1594,9 +1571,9 @@ html.window-hidden *::after {
   appearance: none;
   border: 1px solid hsla(146, 28%, 34%, 0.28);
   background: var(--accent-sage-soft);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.25;
   padding: 1px 6px;
@@ -1625,12 +1602,12 @@ html.window-hidden *::after {
   margin: 0 3px;
   padding: 1px 6px;
   border-radius: 5px;
-  font-size: 10.8px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: 0.01em;
   background: var(--accent-ochre-soft);
-  color: var(--accent-ochre);
+  color: var(--accent-ochre-text);
   border: 1px solid hsla(34, 72%, 44%, 0.28);
   user-select: none;
 }
@@ -1715,7 +1692,7 @@ html.window-hidden *::after {
 
 .model-combobox-meta {
   padding: 6px 10px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
   background: var(--bg-surface-subtle);
   border-bottom: 1px solid var(--border-subtle);
@@ -1756,7 +1733,7 @@ html.window-hidden *::after {
 
 .model-combobox-option.selected {
   background: var(--accent-sage-soft);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   font-weight: 600;
 }
 
@@ -1947,7 +1924,7 @@ html.window-hidden *::after {
 }
 
 .md-task-icon {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   display: inline-flex;
   margin-top: 3px;
   flex-shrink: 0;
@@ -2034,7 +2011,7 @@ button.chat-source-link {
 }
 
 button.chat-source-link:hover {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   text-decoration-color: currentColor;
 }
 
@@ -2135,7 +2112,7 @@ button.chat-source-link:hover {
 .composer-slash-btn:hover,
 .composer-slash-btn.active {
   background: var(--accent-sage-soft);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   border-color: hsla(146, 28%, 34%, 0.35);
 }
 
@@ -2231,7 +2208,7 @@ button.chat-source-link:hover {
 }
 
 .participant-remove-btn:hover {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   background: var(--accent-terracotta-soft);
 }
 
@@ -2299,7 +2276,7 @@ button.chat-source-link:hover {
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 11.4px;
+  font-size: 11.5px;
   font-weight: 500;
   padding: 3px 8px;
   border-radius: 999px;
@@ -2317,7 +2294,7 @@ button.chat-source-link:hover {
 
 .folder-pill.active {
   background: var(--accent-sage-soft);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   border-color: hsla(146, 28%, 34%, 0.35);
   font-weight: 600;
 }
@@ -2388,7 +2365,7 @@ button.chat-source-link:hover {
 }
 
 .meeting-group-label {
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -2758,7 +2735,7 @@ button.chat-source-link:hover {
 }
 
 .rich-notepad-surface li::marker {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   font-weight: 600;
 }
 
@@ -3561,7 +3538,7 @@ html.hud-window #root {
   border: none;
   border-bottom: 1px solid hsla(154, 48%, 32%, 0.2);
   background: hsla(154, 48%, 32%, 0.14);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3706,7 +3683,7 @@ html.hud-window #root {
 
 .dictation-radial-sparkle,
 .dictation-radial-context-icon {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   flex-shrink: 0;
 }
 
@@ -3816,7 +3793,7 @@ html.hud-window #root {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   border-color: hsla(16, 62%, 48%, 0.35);
   background: var(--accent-terracotta-soft);
 }
@@ -3859,13 +3836,13 @@ html.hud-window #root {
 }
 
 .dictation-hud-spin {
-  color: var(--accent-ochre);
+  color: var(--accent-ochre-text);
   flex-shrink: 0;
   animation: hud-spin 0.95s linear infinite;
 }
 
 .dictation-hud-icon-done {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   flex-shrink: 0;
 }
 
@@ -3875,7 +3852,7 @@ html.hud-window #root {
 }
 
 .dictation-hud-icon-error {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   flex-shrink: 0;
 }
 
@@ -3897,7 +3874,7 @@ html.hud-window #root {
 
 .dictation-hud-engine {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 500;
   line-height: 1.2;
   padding: 2px 6px;
@@ -3918,7 +3895,7 @@ html.hud-window #root {
 
 .dictation-hud-timer {
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
   padding-right: 2px;
@@ -3932,7 +3909,7 @@ html.hud-window #root {
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   line-height: 1.2;
   padding: 4px 7px;
@@ -3960,7 +3937,7 @@ html.hud-window #root {
   background: var(--accent-ink);
   color: var(--text-inverse);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.2;
   padding: 4px 8px;
@@ -3985,7 +3962,7 @@ html.hud-window #root {
 
 .dictation-hud-kbd {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11.5px;
   padding: 2px 6px;
   border-radius: 5px;
   background: var(--bg-surface-subtle);
@@ -4047,7 +4024,7 @@ html.hud-window #root {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10.6px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--text-tertiary);
   letter-spacing: 0.01em;
@@ -4073,7 +4050,7 @@ html.hud-window #root {
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 10.8px;
+  font-size: 11.5px;
   font-weight: 500;
   line-height: 1.15;
   padding: 3.5px 8px;
@@ -4217,7 +4194,7 @@ html.hud-window #root {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   flex-shrink: 0;
 }
 
@@ -4351,7 +4328,7 @@ html.hud-window #root {
 
 .hover-ghost-icon.recording {
   background: var(--accent-terracotta-soft);
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
 }
 
 .hover-context-chip {
@@ -4632,7 +4609,7 @@ html.hud-window #root {
   margin-left: 6px;
   border-radius: 999px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   background: var(--bg-surface-subtle);
   color: var(--text-secondary);
@@ -4641,7 +4618,7 @@ html.hud-window #root {
 
 .tab-btn.active .tab-count-chip {
   background: var(--accent-sage-soft);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   border-color: hsla(154, 48%, 40%, 0.28);
 }
 
@@ -4740,7 +4717,7 @@ html.hud-window #root {
 .rule-active-toggle.on {
   background: var(--accent-sage-soft);
   border-color: hsla(154, 48%, 40%, 0.35);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 
 .rule-active-toggle input[type='checkbox'] {
@@ -4795,14 +4772,14 @@ html.hud-window #root {
   font-size: 15px;
   background: var(--accent-sage-soft);
   border-color: hsla(154, 48%, 40%, 0.3);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 
 .dossier-avatar-sm {
   width: 22px;
   height: 22px;
   border-radius: 6px;
-  font-size: 9.5px;
+  font-size: 11.5px;
 }
 
 .dossier-header {
@@ -5071,7 +5048,7 @@ html.hud-window #root {
 
 .note-revision-model {
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11.5px;
   color: var(--text-primary);
   font-weight: 500;
   overflow: hidden;
@@ -5085,7 +5062,7 @@ html.hud-window #root {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 11.3px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
 }
 
@@ -5367,7 +5344,7 @@ html.hud-window #root {
 }
 
 .privacy-row-sub {
-  font-size: 11.4px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
   font-family: var(--font-mono);
   overflow: hidden;
@@ -5376,12 +5353,12 @@ html.hud-window #root {
 }
 
 .privacy-seen-pill {
-  font-size: 10.2px;
+  font-size: 11.5px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
   background: hsla(152, 34%, 44%, 0.14);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 
 .privacy-row-right {
@@ -5403,7 +5380,7 @@ html.hud-window #root {
 }
 
 .privacy-row-remove:hover {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   background: hsla(14, 62%, 48%, 0.1);
 }
 
@@ -5497,7 +5474,7 @@ html.hud-window #root {
 }
 
 .privacy-quickpick-label {
-  font-size: 11.4px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
 }
 
@@ -5509,7 +5486,7 @@ html.hud-window #root {
 
 .privacy-list-divider {
   padding: 7px 16px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -5618,7 +5595,7 @@ html.hud-window #root {
 
 .mcp-audit-transport {
   font-family: var(--font-mono);
-  font-size: 10.4px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
   padding: 1px 5px;
   border-radius: 4px;
@@ -5636,7 +5613,7 @@ html.hud-window #root {
 
 .mcp-audit-latency {
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -5644,7 +5621,7 @@ html.hud-window #root {
 
 .mcp-audit-time {
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
   white-space: nowrap;
@@ -5658,7 +5635,7 @@ html.hud-window #root {
   background: var(--bg-surface-subtle);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11.5px;
   line-height: 1.45;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -5690,7 +5667,7 @@ html.hud-window #root {
 }
 
 .speaker-merge-undo-title {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-tertiary);
   letter-spacing: 0.01em;
@@ -5749,7 +5726,7 @@ html.hud-window #root {
 }
 
 .transcript-reassign-hint {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
   line-height: 1.35;
 }
@@ -5797,7 +5774,7 @@ html.hud-window #root {
   height: 32px;
   border-radius: 9px;
   background: hsla(152, 34%, 44%, 0.16);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5817,7 +5794,7 @@ html.hud-window #root {
   gap: 5px;
   padding: 4px 9px;
   border-radius: 999px;
-  font-size: 11.4px;
+  font-size: 11.5px;
   font-weight: 500;
   background: var(--bg-surface-subtle);
   border: 1px solid var(--border-subtle);
@@ -5874,7 +5851,7 @@ html.hud-window #root {
 .granola-import-feedback.is-error {
   border: 1px solid hsla(14, 62%, 48%, 0.42);
   background: hsla(14, 62%, 48%, 0.1);
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
 }
 
 /* ==========================================================================
@@ -5908,7 +5885,7 @@ html.hud-window #root {
 
 .settings-rail-heading {
   padding: 0 10px 5px;
-  font-size: 10.8px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.055em;
   text-transform: uppercase;
@@ -5950,7 +5927,7 @@ html.hud-window #root {
 }
 
 .settings-rail-item.active svg {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 
 .settings-rail-item-main {
@@ -6364,12 +6341,12 @@ html.hud-window #root {
 }
 
 .person-combobox-option.selected .person-combobox-option-name {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   font-weight: 600;
 }
 
 .person-combobox-option-meta {
-  font-size: 11.2px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6391,7 +6368,7 @@ html.hud-window #root {
 }
 
 .person-combobox-create .person-combobox-option-name {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   font-weight: 600;
 }
 
@@ -6462,7 +6439,7 @@ html.hud-window #root {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  font-size: 11.4px;
+  font-size: 11.5px;
   color: var(--text-secondary);
 }
 
@@ -6550,12 +6527,12 @@ html.hud-window #root {
   align-items: center;
   justify-content: center;
   background: var(--accent-sage-soft);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   flex-shrink: 0;
 }
 
 .setup-guide-kicker {
-  font-size: 10.8px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--text-tertiary);
@@ -6654,7 +6631,7 @@ html.hud-window #root {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-secondary);
   background: var(--bg-surface);
@@ -6894,7 +6871,7 @@ html.hud-window #root {
 }
 
 .today-action-check:hover {
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 
 .today-action-body {
@@ -6924,7 +6901,7 @@ html.hud-window #root {
   background: transparent;
   padding: 0;
   font-size: 11.6px;
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   cursor: pointer;
   text-decoration: none;
   max-width: 100%;
@@ -7005,7 +6982,7 @@ html.hud-window #root {
 .contacts-company-header.selected {
   background: var(--accent-sage-soft);
   border-color: hsla(154, 48%, 32%, 0.34);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 
 .contacts-company-title {
@@ -7038,7 +7015,7 @@ html.hud-window #root {
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
-  font-size: 11.4px;
+  font-size: 11.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -7216,7 +7193,7 @@ html.hud-window #root {
   color: var(--text-tertiary);
   padding: 3px 6px;
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11.5px;
   cursor: pointer;
 }
 
@@ -7516,7 +7493,7 @@ html.hud-window #root {
 }
 
 .unified-dock-thread-del:hover {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   background: var(--accent-terracotta-soft);
 }
 
@@ -7723,9 +7700,9 @@ html.hud-window #root {
   border-radius: 999px;
   border: 1px solid rgba(196, 85, 58, 0.32);
   background: rgba(196, 85, 58, 0.1);
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   font-family: var(--font-sans);
-  font-size: 11.4px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background var(--transition-fast), border-color var(--transition-fast);
@@ -7808,7 +7785,7 @@ html.hud-window #root {
 }
 
 .company-logo-name {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary);
   overflow: hidden;
@@ -7818,7 +7795,7 @@ html.hud-window #root {
 
 .meeting-company-overflow {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-tertiary);
   padding: 0 4px;
@@ -7833,7 +7810,7 @@ html.hud-window #root {
   border-radius: 999px;
   border: 1px solid rgba(47, 107, 83, 0.28);
   background: rgba(47, 107, 83, 0.1);
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
@@ -7842,7 +7819,7 @@ html.hud-window #root {
 .btn-stop-ai {
   background: rgba(196, 85, 58, 0.12);
   border: 1px solid rgba(196, 85, 58, 0.36);
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   font-weight: 600;
 }
 
@@ -8014,7 +7991,7 @@ html.window-hidden .skeleton-bar {
 }
 
 .tasks-row-delete-btn:hover {
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
   background: rgba(196, 85, 58, 0.12);
   border-color: rgba(196, 85, 58, 0.28);
 }
@@ -8169,7 +8146,7 @@ html.window-hidden .skeleton-bar {
 .vt-form-error {
   margin: 0;
   font-size: 12.4px;
-  color: var(--accent-terracotta);
+  color: var(--accent-terracotta-text);
 }
 
 .vt-search {
@@ -8245,7 +8222,7 @@ html.window-hidden .skeleton-bar {
 
 .dictation-context-line {
   margin-top: 3px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
 }
 .hud-auto-word-label {
@@ -8300,7 +8277,7 @@ html.window-hidden .skeleton-bar {
 }
 .hud-learn-new {
   font-weight: 650;
-  color: var(--accent-sage);
+  color: var(--accent-sage-text);
 }
 .hud-learn-new.swaps {
   animation: hud-learn-rise 380ms 880ms cubic-bezier(0.2, 1.2, 0.4, 1) both;

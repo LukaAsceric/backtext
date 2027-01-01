@@ -50,7 +50,6 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
             <Shield size={15} />
             {lang === 'de' ? 'MCP-Zugriffsrichtlinien' : 'MCP Governance Policy'}
           </span>
-          <span className="pill pill-sage">stdio + HTTP :{policy.http_port}</span>
         </h2>
         <p className="settings-section-hint">
           {lang === 'de'
@@ -63,26 +62,26 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
             [
               'enabled',
               lang === 'de'
-                ? 'MCP-Server aktivieren (stdio & localhost HTTP)'
-                : 'Enable MCP Server (stdio & localhost HTTP)',
+                ? 'MCP-Server aktivieren'
+                : 'Enable MCP Server',
             ],
             [
               'allow_live_context',
               lang === 'de'
-                ? 'Live-Arbeitskontext freigeben (get_live_context)'
-                : 'Expose live desktop context (get_live_context)',
+                ? 'Live-Arbeitskontext freigeben'
+                : 'Expose live desktop context',
             ],
             [
               'allow_raw_transcripts',
               lang === 'de'
-                ? 'Volltranskripte freigeben (get_meeting_transcript)'
-                : 'Expose full transcripts (get_meeting_transcript)',
+                ? 'Volltranskripte freigeben'
+                : 'Expose full transcripts',
             ],
             [
               'allow_screenshare_ocr',
               lang === 'de'
-                ? 'Screen-Captures & OCR freigeben (get_meeting_screenshots)'
-                : 'Expose screen captures & OCR (get_meeting_screenshots)',
+                ? 'Screen-Captures und deren Text freigeben'
+                : 'Expose screen captures and their text',
             ],
             [
               'allow_clipboard',
@@ -93,8 +92,8 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
             [
               'allow_agent_writeback',
               lang === 'de'
-                ? 'Agenten-Erkenntnisse zurückspeichern (remember_agent_insight)'
-                : 'Allow agent insight writeback (remember_agent_insight)',
+                ? 'Agenten-Erkenntnisse zurückspeichern'
+                : 'Allow agent insight writeback',
             ],
           ] as const
         ).map(([field, label]) => (
@@ -286,7 +285,7 @@ export const McpAndPrivacyView: React.FC<McpAndPrivacyViewProps> = ({
                       </span>
                       <span
                         className={`pill ${log.allowed ? 'pill-sage' : 'pill-terracotta'}`}
-                        style={{ padding: '2px 8px', fontSize: 10.8 }}
+                        style={{ padding: '2px 8px', fontSize: 11.5 }}
                       >
                         {log.allowed
                           ? lang === 'de'

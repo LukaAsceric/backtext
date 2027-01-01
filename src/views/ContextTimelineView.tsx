@@ -146,6 +146,8 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
   const [subTab, setSubTab] = useState<
     'episodes' | 'snapshots' | 'clipboard' | 'diagnostics' | 'simulator'
   >('episodes');
+  // Diagnose und Filtertest sind für die Fehlersuche, nicht für den Alltag.
+  const [showExpert, setShowExpert] = useState(false);
   const [diagFilter, setDiagFilter] = useState<DiagFilter>('all');
   const [copiedReport, setCopiedReport] = useState(false);
   const [simApp, setSimApp] = useState('Cursor');
@@ -251,13 +253,13 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
         <div>
           <h1 className="page-title">
             {lang === 'de'
-              ? 'Kontext-Gedächtnis & 3-Stufen-Filter'
-              : 'Ambient Context Memory & 3-Stage Filter'}
+              ? 'Kontext-Gedächtnis'
+              : 'Context Memory'}
           </h1>
           <p className="page-subtitle">
             {lang === 'de'
-              ? 'Fenster-, App-, Tab-, Zwischenablage- und OCR-Texterfassung — automatisch bereinigt um Duplikate, Rauschen und Geheimnisse.'
-              : 'Window, app, browser tab, clipboard, and Vision OCR capture — automatically scrubbed of secrets and duplicates.'}
+              ? 'Woran du am Mac gearbeitet hast: Apps, Fenster und kopierter Text. Passwörter und Duplikate filtert backtext heraus.'
+              : 'What you worked on: apps, windows, and copied text. backtext filters out passwords and duplicates.'}
           </p>
         </div>
         <div className="header-actions">
@@ -313,18 +315,19 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
                 : 'Capture paused'
               : telemetry.loop_running
                 ? lang === 'de'
-                  ? 'Hintergrund-Sensor aktiv'
-                  : 'Background sensor active'
+                  ? 'Kontexterfassung aktiv'
+                  : 'Capture active'
                 : lang === 'de'
-                  ? 'Sensor startet…'
-                  : 'Sensor starting…'}
+                  ? 'Kontexterfassung startet…'
+                  : 'Capture starting…'}
           </strong>
           <span className="mono-ts">
             <Activity size={11} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-            {telemetry.ticks_processed} Ticks · {telemetry.snapshots_accepted}{' '}
+            {showExpert ? `${telemetry.ticks_processed} Ticks · ` : ''}
+            {telemetry.snapshots_accepted}{' '}
             {lang === 'de' ? 'erfasst' : 'captured'} · {telemetry.snapshots_filtered}{' '}
             {lang === 'de' ? 'gefiltert' : 'filtered'}
-            {typeof permissions.idle_seconds === 'number'
+            {showExpert && typeof permissions.idle_seconds === 'number'
               ? ` · Idle ${permissions.idle_seconds}s`
               : ''}
           </span>
@@ -348,47 +351,78 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
         )}
       </div>
 
-      <div className="tab-strip" style={{ alignSelf: 'flex-start' }}>
+      <div className="context-tabs">
+        <div className="tab-strip">
+          <button
+            type="button"
+            className={`tab-btn ${subTab === 'episodes' ? 'active' : ''}`}
+            onClick={() => setSubTab('episodes')}
+          >
+            <Layers size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+            {lang === 'de' ? 'Arbeitsphasen' : 'Work Sessions'} ({episodes.length})
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${subTab === 'snapshots' ? 'active' : ''}`}
+            onClick={() => setSubTab('snapshots')}
+          >
+            <Eye size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+            {lang === 'de' ? 'Fenster' : 'Windows'} ({snapshots.length})
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${subTab === 'clipboard' ? 'active' : ''}`}
+            onClick={() => setSubTab('clipboard')}
+          >
+            <Clipboard size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+            {lang === 'de' ? 'Zwischenablage' : 'Clipboard'} ({clipboard.length})
+          </button>
+          {showExpert && (
+            <>
+              <button
+                type="button"
+                id="context-tab-diagnostics"
+                className={`tab-btn ${subTab === 'diagnostics' ? 'active' : ''}`}
+                onClick={() => setSubTab('diagnostics')}
+              >
+                <Terminal size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                {lang === 'de' ? 'Live-Diagnose' : 'Live Diagnostics'} ({diagnostics.length})
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${subTab === 'simulator' ? 'active' : ''}`}
+                onClick={() => setSubTab('simulator')}
+              >
+                <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                {lang === 'de' ? 'Filter testen' : 'Test filters'}
+              </button>
+            </>
+          )}
+        </div>
         <button
           type="button"
-          className={`tab-btn ${subTab === 'episodes' ? 'active' : ''}`}
-          onClick={() => setSubTab('episodes')}
+          id="context-expert-toggle"
+          className="context-expert-toggle"
+          aria-pressed={showExpert}
+          title={
+            lang === 'de'
+              ? 'Diagnose und Filtertest für die Fehlersuche'
+              : 'Diagnostics and filter test for troubleshooting'
+          }
+          onClick={() => {
+            if (showExpert && (subTab === 'diagnostics' || subTab === 'simulator')) {
+              setSubTab('episodes');
+            }
+            setShowExpert((v) => !v);
+          }}
         >
-          <Layers size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-          {lang === 'de' ? 'Arbeits-Episoden' : 'Work Episodes'} ({episodes.length})
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${subTab === 'snapshots' ? 'active' : ''}`}
-          onClick={() => setSubTab('snapshots')}
-        >
-          <Eye size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-          {lang === 'de' ? 'Fenster & OCR' : 'Windows & OCR'} ({snapshots.length})
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${subTab === 'clipboard' ? 'active' : ''}`}
-          onClick={() => setSubTab('clipboard')}
-        >
-          <Clipboard size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-          {lang === 'de' ? 'Zwischenablage' : 'Safe Clipboard'} ({clipboard.length})
-        </button>
-        <button
-          type="button"
-          id="context-tab-diagnostics"
-          className={`tab-btn ${subTab === 'diagnostics' ? 'active' : ''}`}
-          onClick={() => setSubTab('diagnostics')}
-        >
-          <Terminal size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-          {lang === 'de' ? 'Live-Diagnose' : 'Live Diagnostics'} ({diagnostics.length})
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${subTab === 'simulator' ? 'active' : ''}`}
-          onClick={() => setSubTab('simulator')}
-        >
-          <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-          {lang === 'de' ? 'Filter- & Scrubber-Labor' : 'Filter & Scrubber Lab'}
+          {showExpert
+            ? lang === 'de'
+              ? 'Erweitert ausblenden'
+              : 'Hide advanced'
+            : lang === 'de'
+              ? 'Erweitert'
+              : 'Advanced'}
         </button>
       </div>
 
@@ -397,8 +431,8 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
           {episodes.length === 0 && (
             <div style={{ fontSize: 13.2, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
               {lang === 'de'
-                ? 'Noch keine Arbeits-Episoden verdichtet. Wechsle kurz in eine andere App (z. B. Browser, Cursor, Terminal oder Teams) — backtext erfasst relevante Fenster nach 4 Sekunden automatisch und blendet sich selbst aus.'
-                : 'No work episodes compacted yet. Switch to another app (e.g. Browser, Cursor, Terminal, or Teams) — backtext captures relevant windows after 4 seconds while ignoring itself.'}
+                ? 'Noch keine Arbeitsphasen. Wechsle kurz in eine andere App (z. B. Browser, Cursor, Terminal oder Teams) — backtext erfasst relevante Fenster nach 4 Sekunden automatisch und blendet sich selbst aus.'
+                : 'No work sessions yet. Switch to another app (e.g. Browser, Cursor, Terminal, or Teams) — backtext captures relevant windows after 4 seconds while ignoring itself.'}
             </div>
           )}
           {episodes.map((ep) => (
@@ -406,7 +440,7 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
               <div className="transcript-meta">
                 <strong style={{ fontSize: 14.5 }}>{ep.title}</strong>
                 <span className="mono-ts">
-                  Relevanz {Math.round(ep.importance_score * 100)}% · {ep.snapshot_count} Snapshots
+                  {lang === 'de' ? 'Relevanz' : 'Relevance'} {Math.round(ep.importance_score * 100)}% · {ep.snapshot_count} {lang === 'de' ? 'Fenster' : 'windows'}
                 </span>
               </div>
               <div style={{ color: 'var(--text-secondary)', fontSize: 13.5 }}>{ep.summary}</div>
@@ -445,13 +479,20 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
                 </div>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                   <span className={`pill ${s.extraction_method === 'vision_ocr' ? 'pill-sage' : 'pill-neutral'}`}>
-                    {s.extraction_method === 'vision_ocr' ? 'Vision OCR' : 'AX Fenstertext'}
+                    {s.extraction_method === 'vision_ocr'
+                      ? lang === 'de'
+                        ? 'Vom Bildschirm gelesen'
+                        : 'Read from screen'
+                      : lang === 'de'
+                        ? 'Fenstertext'
+                        : 'Window text'}
                   </span>
                   <span className="mono-ts">{Math.max(4, Math.round(s.dwell_ms / 1000))}s</span>
-                  <span className="pill pill-sage">Score {Math.round(s.relevance_score * 100)}%</span>
+                  <span className="pill pill-sage">{lang === 'de' ? 'Relevanz' : 'Relevance'} {Math.round(s.relevance_score * 100)}%</span>
                   {s.redacted_secrets_count > 0 && (
                     <span className="pill pill-ochre">
-                      {s.redacted_secrets_count} Secret maskiert
+                      {s.redacted_secrets_count}{' '}
+                      {lang === 'de' ? 'Geheimnis entfernt' : 'secret removed'}
                     </span>
                   )}
                 </div>
@@ -744,8 +785,8 @@ export const ContextTimelineView: React.FC<ContextTimelineViewProps> = ({
           <h2 className="section-heading">
             <span>
               {lang === 'de'
-                ? 'Live-Test: 3-Stufen Privacy-Scrubber & Kontexterfassung'
-                : 'Live Test: 3-Stage Privacy Scrubber & Context Capture'}
+                ? 'Filter mit eigenem Text testen'
+                : 'Test the filters with your own text'}
             </span>
           </h2>
           <div className="two-col-grid">

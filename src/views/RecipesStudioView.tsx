@@ -658,7 +658,7 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
                         key={v}
                         type="button"
                         className="mini-btn"
-                        style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}
+                        style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
                         onClick={() =>
                           setRecipeDraft((prev) => ({
                             ...prev,
@@ -767,7 +767,7 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
                       </span>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                         {isDefault && (
-                          <span className="pill pill-sage" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                          <span className="pill pill-sage" style={{ fontSize: 11.5, padding: '1px 6px' }}>
                             <CheckCircle2 size={10} />
                             {lang === 'de' ? 'Standard' : 'Default'}
                           </span>
@@ -969,7 +969,7 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
                     <div className="studio-list-item-top">
                       <span className="studio-list-item-title">{tpl.name}</span>
                       {isDefaultStyle && (
-                        <span className="pill pill-sage" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                        <span className="pill pill-sage" style={{ fontSize: 11.5, padding: '1px 6px' }}>
                           <CheckCircle2 size={10} />
                           {lang === 'de' ? 'Standard' : 'Default'}
                         </span>
