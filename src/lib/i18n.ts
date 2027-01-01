@@ -25,7 +25,7 @@ export const translations = {
     newAdhocMeeting: 'Neues Meeting aufnehmen',
     searchPlaceholder: 'Gedächtnis durchsuchen (Meetings, Screen-OCR, Kontakte, Fenster)…',
     upcomingMeetings: 'Meetings',
-    recentEpisodes: 'Heutige Arbeits-Episoden',
+    recentEpisodes: 'Heutige Arbeitsphasen',
     startBotFree: 'Aufnahme starten',
     resumeRecording: 'Aufnahme fortsetzen',
     openWorkspace: 'Öffnen',
@@ -72,7 +72,7 @@ export const translations = {
     newAdhocMeeting: 'Record New Meeting',
     searchPlaceholder: 'Search memory (meetings, screen OCR, contacts, windows)…',
     upcomingMeetings: 'Meetings',
-    recentEpisodes: "Today's Work Episodes",
+    recentEpisodes: "Today's Work Sessions",
     startBotFree: 'Start Recording',
     resumeRecording: 'Resume Recording',
     openWorkspace: 'Open',
@@ -114,29 +114,29 @@ export function sourceBadgeLabel(source: string, lang: Language): string {
       case 'mic_self':
         return 'Own Mic (Verified)';
       case 'voiceprint':
-        return 'Voiceprint Match';
+        return 'Voice profile';
       case 'visual_active_speaker':
-        return 'Active Speaker OCR';
+        return 'Seen in meeting window';
       case 'calendar_prior':
         return 'Calendar Match';
       case 'manual':
         return 'Learned / Manual';
       default:
-        return 'Voice Cluster';
+        return 'Separated by voice';
     }
   }
   switch (source) {
     case 'mic_self':
       return 'Eigenes Mikrofon';
     case 'voiceprint':
-      return 'Stimmprofil (Voiceprint)';
+      return 'Stimmprofil';
     case 'visual_active_speaker':
-      return 'Visueller Sprecher (OCR)';
+      return 'Im Meeting-Fenster erkannt';
     case 'calendar_prior':
       return 'Kalender-Abgleich';
     case 'manual':
       return 'Gelernt / Bestätigt';
     default:
-      return 'Stimm-Cluster';
+      return 'Nach Stimme getrennt';
   }
 }

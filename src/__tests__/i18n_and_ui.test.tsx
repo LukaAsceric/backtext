@@ -18,8 +18,8 @@ describe('backtext i18n and formatting utilities', () => {
 
   it('renders 4-stage speaker attribution badges in DE and EN', () => {
     expect(sourceBadgeLabel('mic_self', 'de')).toBe('Eigenes Mikrofon');
-    expect(sourceBadgeLabel('voiceprint', 'de')).toContain('Voiceprint');
-    expect(sourceBadgeLabel('visual_active_speaker', 'en')).toContain('Active Speaker OCR');
+    expect(sourceBadgeLabel('voiceprint', 'de')).toBe('Stimmprofil');
+    expect(sourceBadgeLabel('visual_active_speaker', 'en')).toBe('Seen in meeting window');
   });
 
   it('exposes Settings navigation and clean Granola meeting labels', () => {

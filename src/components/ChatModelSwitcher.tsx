@@ -236,7 +236,7 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
           </div>
 
           <label className="settings-field-label" style={{ gap: 4 }}>
-            <span style={{ fontSize: 11.4 }}>{lang === 'de' ? 'Provider' : 'Provider'}</span>
+            <span style={{ fontSize: 11.5 }}>{lang === 'de' ? 'Provider' : 'Provider'}</span>
             <select
               id={`${idPrefix}-provider-select`}
               className="select-field"
@@ -277,7 +277,7 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
           </label>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 11.4, fontWeight: 600 }}>
+            <span style={{ fontSize: 11.5, fontWeight: 600 }}>
               {lang === 'de' ? 'Modell' : 'Model'}
             </span>
             <ModelCombobox
