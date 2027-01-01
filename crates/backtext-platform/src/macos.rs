@@ -1,8 +1,8 @@
 #![cfg(target_os = "macos")]
 
 use crate::cache::{
-    is_self_app_identity, ActiveWindowObservationCache, CachedStaticPermissions,
-    FrontmostWindowProbe,
+    is_self_app_identity, resolve_dictation_target, ActiveWindowObservationCache,
+    CachedStaticPermissions, FrontmostWindowProbe,
 };
 use crate::traits::*;
 use anyhow::Result;
@@ -2079,6 +2079,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             anyhow::bail!("backtext-macos-sensor binary not found inside app bundle");
         };
         let wav_owned = out_wav_path.to_string();
+        // Ask in parallel, so the microphone start never waits for it.
+        let frontmost = tokio::task::spawn_blocking(|| {
+            in_process_frontmost_app_identity().map(|(pid, _, name)| (pid, name))
+        });
 
         // Fast path: reuse the pre-warmed persistent `dictation-daemon` (~20-45ms mic startup,
         // zero process spawn / dyld overhead, instant frontmost target_app without AX/AppleScript!).
@@ -2133,6 +2137,11 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                         .unwrap_or(false);
 
                     if started_ok {
+                        let (target_app, target_pid) = resolve_dictation_target(
+                            frontmost.await.ok().flatten(),
+                            target_app,
+                            target_pid,
+                        );
                         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
                         let (done_tx, done_rx) =
                             tokio::sync::oneshot::channel::<DictationCaptureResult>();
@@ -2330,6 +2339,11 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             }
         })
         .await;
+        let (fallback_target_app, fallback_target_pid) = resolve_dictation_target(
+            frontmost.await.ok().flatten(),
+            fallback_target_app,
+            fallback_target_pid,
+        );
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DictationCaptureResult>();

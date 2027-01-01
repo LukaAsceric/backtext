@@ -782,6 +782,7 @@ impl AppController {
             .as_ref()
             .map(|ctx| extract_screen_context_vocab_hints(ctx, 16))
             .unwrap_or_default();
+        let mut smart_hint_count = 0u32;
         if let Some(ctx) = smart_context
             .as_ref()
             .filter(|c| !c.is_secure_field && !c.privacy_text_blocked)
@@ -789,11 +790,40 @@ impl AppController {
             for hint in
                 extract_smart_context_name_hints(&ctx.window_title, &ctx.surrounding_snippet, 16)
             {
+                smart_hint_count += 1;
                 if !screen_hints.contains(&hint) {
                     screen_hints.push(hint);
                 }
             }
         }
+        let mut context_info = (mode == "system").then(|| {
+            let usable = smart_context.as_ref().filter(|c| !c.privacy_text_blocked);
+            DictationContextInfo {
+                status: if !ai_settings.voice_typing_smart_context {
+                    DictationContextStatus::Off
+                } else if usable.is_some() {
+                    DictationContextStatus::Applied
+                } else if smart_context.is_some() {
+                    DictationContextStatus::Blocked
+                } else {
+                    DictationContextStatus::Unavailable
+                },
+                site: usable
+                    .and_then(|c| c.browser_url.as_deref())
+                    .and_then(dictation_site_host),
+                field_text_used: usable.is_some_and(|c| {
+                    [
+                        &c.text_before_cursor,
+                        &c.text_after_cursor,
+                        &c.selected_text,
+                    ]
+                    .iter()
+                    .any(|t| !t.trim().is_empty())
+                }),
+                name_hints: smart_hint_count,
+                ..Default::default()
+            }
+        });
         let vocab_prompt = build_stt_vocabulary_prompt(&profile, &vocab, &screen_hints);
 
         let raw_text = if let Some(sim) = capture.simulated_text {
@@ -869,6 +899,10 @@ impl AppController {
                     {
                         tracing::debug!("Vocabulary usage update skipped: {err}");
                     }
+                    if let Some(info) = context_info.as_mut() {
+                        info.app_category = outcome.app_category;
+                        info.style = outcome.app_style;
+                    }
                     outcome.text
                 }
                 Err(_) => raw_text.clone(),
@@ -909,6 +943,7 @@ impl AppController {
             duration_ms: capture.duration_ms,
             pasted,
             created_at: Utc::now(),
+            context: context_info,
         };
         if !entry.cleaned_text.is_empty() {
             self.storage.insert_dictation_entry(&entry)?;
@@ -952,7 +987,7 @@ impl AppController {
                     .as_ref()
                     .is_some_and(|c| c.privacy_text_blocked)
         }) {
-            self.spawn_auto_learn_watcher(pid, &cleaned_text);
+            self.spawn_auto_learn_watcher(pid, &entry.id, &cleaned_text);
         }
 
         let status_label = if cleaned_text.is_empty() {

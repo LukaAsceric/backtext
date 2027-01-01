@@ -239,6 +239,11 @@ async fn dictation_smart_context_applies_app_style_and_replacements_and_records_
     );
     assert!(entry.pasted);
     assert_eq!(term(&ctrl, "Kubernetes").unwrap().use_count, 1);
+    let info = entry.context.unwrap();
+    assert_eq!(info.status, DictationContextStatus::Applied);
+    assert_eq!(info.app_category, DictationAppCategory::PersonalChat);
+    assert_eq!(info.style, DictationStyle::VeryCasual);
+    assert_eq!(info.site.as_deref(), Some("web.whatsapp.com"));
 }
 
 #[tokio::test]
@@ -374,6 +379,59 @@ async fn dictation_auto_add_words_learns_after_two_stable_ticks_and_undo_is_loss
         .unwrap();
     let kept = term(&ctrl, "Kubernetes").expect("manual entry survives undo");
     assert_eq!(kept.misspellings, vec!["Kubernetties"]);
+}
+
+fn auto_learn_status(ctrl: &AppController) -> Option<DictationAutoLearnStatus> {
+    ctrl.storage.list_dictation_history(1).unwrap()[0]
+        .context
+        .as_ref()
+        .and_then(|c| c.auto_learn)
+}
+
+#[tokio::test]
+async fn auto_add_survives_app_switch_editor_whitespace_sending_and_learns_twice() {
+    let away = || FocusedFieldSnapshot {
+        ok: false,
+        focus_changed: true,
+        ..field("")
+    };
+
+    // Slow field, editor-specific whitespace, a short look at another app, two corrections.
+    let (_dir, ctrl, script) = setup("bt_auto_robust", "Hi Shavon wir nutzen Kubernetis");
+    script.lock().fields = VecDeque::from([
+        away(),
+        field(""),
+        field("Hi\u{a0}Shavon wir nutzen\n\nKubernetis"),
+        away(),
+        field("Hi\u{a0}Siobhan wir nutzen\n\nKubernetis"),
+        field("Hi\u{a0}Siobhan wir nutzen\n\nKubernetis"),
+        field("Hi\u{a0}Siobhan wir nutzen\n\nKubernetes"),
+    ]);
+    dictate(&ctrl).await;
+    watcher_done(&ctrl).await;
+    assert!(term(&ctrl, "Siobhan").is_some());
+    assert!(term(&ctrl, "Kubernetes").is_some());
+    assert_eq!(
+        auto_learn_status(&ctrl),
+        Some(DictationAutoLearnStatus::Learned)
+    );
+
+    // Corrected and sent right away: the chat field is empty at the next look.
+    let (_dir, ctrl, script) = setup("bt_auto_sent", "Hi Shavon");
+    script.lock().fields = VecDeque::from([field("Hi Shavon"), field("Hi Siobhan"), field("")]);
+    dictate(&ctrl).await;
+    watcher_done(&ctrl).await;
+    assert!(term(&ctrl, "Siobhan").is_some());
+
+    // A field that can never be read is reported instead of failing silently.
+    let (_dir, ctrl, script) = setup("bt_auto_unreadable", "Hi Shavon");
+    script.lock().fields = VecDeque::from([away()]);
+    dictate(&ctrl).await;
+    watcher_done(&ctrl).await;
+    assert_eq!(
+        auto_learn_status(&ctrl),
+        Some(DictationAutoLearnStatus::FieldUnreadable)
+    );
 }
 
 #[tokio::test]

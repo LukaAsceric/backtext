@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 pub(crate) const SCHEMA_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
-pub const LATEST_SCHEMA_VERSION: u32 = 7;
+pub const LATEST_SCHEMA_VERSION: u32 = 8;
 
 struct Migration {
     version: u32,
@@ -45,6 +45,16 @@ const MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "0007_vocabulary_misspellings_and_provenance",
         apply: apply_v7_vocabulary_misspellings,
+    },
+    Migration {
+        version: 8,
+        name: "0008_dictation_context_info",
+        apply: |conn| {
+            exec_idempotent_alter(
+                conn,
+                "ALTER TABLE dictation_history ADD COLUMN context_json TEXT",
+            )
+        },
     },
 ];
 

@@ -305,6 +305,23 @@ export interface DictationEntry {
   duration_ms: number;
   pasted: boolean;
   created_at: string;
+  context?: DictationContextInfo | null;
+}
+
+export interface DictationContextInfo {
+  status: 'applied' | 'blocked' | 'unavailable' | 'off';
+  app_category: 'email' | 'work_chat' | 'personal_chat' | 'code_terminal' | 'other';
+  style: DictationStyle;
+  site?: string | null;
+  field_text_used: boolean;
+  name_hints: number;
+  auto_learn?:
+    | 'learned'
+    | 'no_correction'
+    | 'field_unreadable'
+    | 'text_not_found'
+    | 'blocked'
+    | null;
 }
 
 export interface VoiceTypingStatePayload {

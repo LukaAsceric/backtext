@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, BookOpen, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2, ScanEye, Sparkles, X } from 'lucide-react';
 import type {
   DictationPolishTemplate,
   DictationWordAutoAddedPayload,
@@ -382,20 +382,35 @@ export const DictationHud: React.FC = () => {
   }
 
   if (autoWord) {
+    const replacedFrom = autoWord.replaced_from?.trim();
     return (
       <div className="dictation-hud-root is-minimal" id="global-dictation-hud">
         <div
+          key={`${autoWord.entry_id}:${autoWord.term}:${replacedFrom ?? ''}`}
           id="hud-auto-word-toast"
-          className="dictation-hud-pill-minimal done"
+          className="dictation-hud-pill-minimal done hud-learn-pill"
           role="status"
           aria-live="polite"
         >
-          <BookOpen size={13} className="dictation-hud-icon-done" aria-hidden="true" />
+          <svg className="hud-learn-mark" viewBox="0 0 20 20" aria-hidden="true">
+            <circle className="hud-learn-ring" cx="10" cy="10" r="8" pathLength={1} />
+            <path className="hud-learn-check" d="M6.2 10.4l2.6 2.6 5-5.6" pathLength={1} />
+          </svg>
           <span
             className="dictation-hud-minimal-label hud-auto-word-label"
             title={`„${autoWord.term}“ gelernt`}
           >
-            „{autoWord.term}“ gelernt
+            <span className="hud-learn-words">
+              {replacedFrom && (
+                <span className="hud-learn-old" aria-hidden="true">
+                  {replacedFrom}
+                </span>
+              )}
+              <strong className={replacedFrom ? 'hud-learn-new swaps' : 'hud-learn-new'}>
+                {autoWord.term}
+              </strong>
+            </span>{' '}
+            <span className="hud-learn-tag">gelernt</span>
           </span>
           <button
             type="button"

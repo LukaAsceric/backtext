@@ -94,6 +94,32 @@ pub fn is_self_app_identity(bundle_id: &str, app_name: &str) -> bool {
         || app_name.trim().eq_ignore_ascii_case("backtext")
 }
 
+/// Picks the app a dictation is meant for.
+///
+/// `frontmost` comes from the app's own main run loop and is always current. The long-lived
+/// `dictation-daemon` has no run loop, so its `NSWorkspace.frontmostApplication` stays frozen at
+/// the first app it ever saw; its answer is only a fallback.
+pub fn resolve_dictation_target(
+    frontmost: Option<(i32, String)>,
+    reported_app: Option<String>,
+    reported_pid: Option<i32>,
+) -> (Option<String>, Option<i32>) {
+    match frontmost {
+        Some((pid, name)) if pid > 0 => {
+            let name = name.trim().to_string();
+            let name = if !name.is_empty() {
+                Some(name)
+            } else if reported_pid == Some(pid) {
+                reported_app
+            } else {
+                None
+            };
+            (name, Some(pid))
+        }
+        _ => (reported_app, reported_pid),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +140,23 @@ mod tests {
             detected_screen_share_presenter: None,
             detected_active_speaker_tile: None,
         }
+    }
+
+    #[test]
+    fn dictation_target_prefers_live_frontmost_over_stale_daemon_report() {
+        let stale = || (Some("macshot".to_string()), Some(77));
+        let (app, pid) = stale();
+        assert_eq!(
+            resolve_dictation_target(Some((42, "Claude".into())), app, pid),
+            (Some("Claude".into()), Some(42))
+        );
+        let (app, pid) = stale();
+        assert_eq!(
+            resolve_dictation_target(Some((42, " ".into())), app, pid),
+            (None, Some(42))
+        );
+        let (app, pid) = stale();
+        assert_eq!(resolve_dictation_target(None, app, pid), stale());
     }
 
     #[test]

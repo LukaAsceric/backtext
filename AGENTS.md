@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.17`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.18`**).
 
 ---
 
@@ -18,7 +18,7 @@ Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, be
 | Crate / Pfad | Verantwortung |
 |---|---|
 | `crates/backtext-core` | Gemeinsame Domain-Modelle (`models.rs`, inkl. `ContextTask::has_screenshot`), Realtime-Events (`events.rs`, inkl. `MeetingActionItemUpdated`, `MeetingActionItemDeleted`, `VoiceTypingAudioLevel`), Remote-Sync-Protokoll & URL-Validierung (`sync.rs`), Personalisierung & Vektor-Helfer, reine Diktat-Logik (`dictation.rs`: App-Kategorien, Stil-Engine, Wörterbuch-Regeln & -Limits, Fehlkorrekturen, Textbausteine, Auto-Lern-Diff) |
-| `crates/backtext-storage` | SQLCipher-Persistenz (inkl. isolierter `open_replica`-DB ohne Demo-Seeding, indiziertem `list_scheduled_meetings`, `delete_screenshare_frame` & `get/set_hide_dock_icon` in `kv_settings`), Schema-Migrationen (`migrations.rs`, aktuell `LATEST_SCHEMA_VERSION = 7`: v6 `context_tasks.screenshot_data_url`, v7 `custom_vocabulary.{misspellings_json,source,use_count,last_used_at}`), FTS5 + Embedding-Suche (`search.rs`), `persons.rs` (konservatives Voiceprint-Matching mit Gallery-Size-Scaling & Runner-Up-Margin ohne Unsafe-Bypass), `context_tasks.rs` (inkl. Abschluss-Nachweis, `auto_complete_context_task` & `set/get_context_task_screenshot`), `cloud_sync.rs` (Vorfilterung, SHA-256-Hash, atomarer Import, Kill-Switch), AES-GCM Secret-Vault (`secrets.rs` inkl. `open_file_only`), Granola-Importer (`granola_import.rs`) |
+| `crates/backtext-storage` | SQLCipher-Persistenz (inkl. isolierter `open_replica`-DB ohne Demo-Seeding, indiziertem `list_scheduled_meetings`, `delete_screenshare_frame` & `get/set_hide_dock_icon` in `kv_settings`), Schema-Migrationen (`migrations.rs`, aktuell `LATEST_SCHEMA_VERSION = 8`: v8 `dictation_history.context_json`, v6 `context_tasks.screenshot_data_url`, v7 `custom_vocabulary.{misspellings_json,source,use_count,last_used_at}`), FTS5 + Embedding-Suche (`search.rs`), `persons.rs` (konservatives Voiceprint-Matching mit Gallery-Size-Scaling & Runner-Up-Margin ohne Unsafe-Bypass), `context_tasks.rs` (inkl. Abschluss-Nachweis, `auto_complete_context_task` & `set/get_context_task_screenshot`), `cloud_sync.rs` (Vorfilterung, SHA-256-Hash, atomarer Import, Kill-Switch), AES-GCM Secret-Vault (`secrets.rs` inkl. `open_file_only`), Granola-Importer (`granola_import.rs`) |
 | `crates/backtext-context` | 3-Stufen-Kontextfilter (`lib.rs`: Privacy Gate → Scrubber → dHash-Dedup) & Pipeline für Kontext-Aufgaben inkl. Abschluss-Erkennung (`tasks.rs`: `has_completion_signal`, `extract_offline_task_completions`, `validate_task_completion_proposal`) |
 | `crates/backtext-platform` | OS-Abstraktionen (`traits.rs`, inkl. `DictationCaptureSession::take_level_rx`, `set_ocr_custom_words`, `check_permissions_fresh`, `is_low_power_mode`, `capture_meeting_screenshot_ocr_with_dhash` & `share_mode`/`presenter_hint`), plattformunabhängige Sensor-Caches (`cache.rs`: `CachedStaticPermissions`, `ActiveWindowObservationCache`, `FrontmostWindowProbe`, `is_self_app_identity`), macOS Sensor-Bridge (`macos.rs`: In-Process CoreGraphics/CoreAudio/AppKit-Gates & Caches, `dictation-daemon` / `record-dictation` mit Echtzeit-Audio-Level-Weiterleitung / Audio / AX / Screenshots / Vision OCR Revision 3), Kalender (`ics.rs`) |
 | `crates/backtext-meeting` | Bot-freier Meeting-Detektor (`lib.rs`, `ModelThresholds::for_model` mit konservativen Neural/DSP-Schwellen & strenger Online-Cluster-Trennung, `meeting_end_and_calendar_tests.rs`, `ScreenShareDeduplicator::last_saved_dhash`), Pure-Rust Echo-DSP (`audio_dsp.rs`), WeSpeaker/CoreML-Voiceprints (`neural_embeddings.rs` inkl. `build_conservative_pipeline_config`) & Diarization (`diarizer.rs`) |
@@ -92,6 +92,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - `shortcut_engine.rs` erzwingt deterministisches Konflikt-Scoping (`plan_shortcut_bindings`), sichere Carbon-Normalisierung (`Arrow*`-Tokens) ohne stilles Hover-Fallthrough, `watcher_generation`-Guards bei Rebinds und macOS Dead-Key-Auflösung via `e.code` in `ShortcutTriggerPicker.tsx`.
 4. **Diktat-Rennen & persistenter Audio-Worker:**
    - `dictation_starting` / `pending_hold_release` (`src-tauri/src/controller/{mod,dictation}.rs`) synchronisieren ultraschnelles Drücken/Loslassen (Minimum `80 ms` Hold vor Mic-Warmup-Abschluss); `is_dictation_active_or_starting()` schützt das HUD vor verspäteten `!active`-Events.
+   - Langlebige Helfer ohne Run-Loop (`dictation-daemon`) dürfen `NSWorkspace.frontmostApplication` nie direkt auswerten: Der Wert friert ein. Maßgeblich ist die In-Process-Abfrage der Haupt-App (`resolve_dictation_target`), im Sensor `freshFrontmostApplication()`.
    - `crates/backtext-platform/src/macos.rs::start_dictation_capture` darf nicht unbegrenzt auf `dictation_worker` warten (`250 ms` Timeout → One-Shot `record-dictation`-Fallback).
    - Multi-Monitor-HUD-Geometrie (`src-tauri/src/hud_geometry.rs` + `src-tauri/src/lib.rs`) rechnet in globalen macOS-Logical-Points (`set_size(Logical)` vor `set_position(Logical)`) und vermeidet dadurch Mixed-DPI-Versätze in `tao`.
 5. **Privacy Gate, Abo-CLI-Isolation, Custom-LLMs & MCP:**
@@ -100,7 +101,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Beliebige HTTP-LLM-Endpunkte (`custom:<id>`) unterstützen `openai_chat_completions`, `openai_responses` und `anthropic_messages`; URLs werden via `resolve_custom_endpoint_urls` normalisiert und optionale API-Keys unter `custom_llm_api_key:<id>` im verschlüsselten `SecretVault` abgelegt (lokale Server ohne Key wie LM Studio sind explizit erlaubt).
    - Der lokale HTTP-Server (`127.0.0.1:39421` für MCP, `http_server.rs`) erfordert den Bearer-Token aus `~/.backtext-data/http.token`; `backtext-mcp` respektiert stets `McpGovernancePolicy` (`allow_live_context`, `max_history_days`, Blocklists).
 6. **SQLite-Migrationen & `context_tasks`:**
-   - Migrationen in `crates/backtext-storage/src/migrations.rs` müssen idempotent sein (aktuell `LATEST_SCHEMA_VERSION = 7` mit `completed_at`, `completion_source`, `completion_evidence`, `completion_app` & `screenshot_data_url` in `context_tasks` sowie `misspellings_json`, `source`, `use_count` & `last_used_at` in `custom_vocabulary`); neuere unbekannte Schema-Versionen schlagen fail-closed fehl.
+   - Migrationen in `crates/backtext-storage/src/migrations.rs` müssen idempotent sein (aktuell `LATEST_SCHEMA_VERSION = 8` mit `completed_at`, `completion_source`, `completion_evidence`, `completion_app` & `screenshot_data_url` in `context_tasks` sowie `misspellings_json`, `source`, `use_count` & `last_used_at` in `custom_vocabulary`); neuere unbekannte Schema-Versionen schlagen fail-closed fehl.
    - `purge_recent_context` verwirft unbestätigte `suggested`/`dismissed` Kontext-Aufgaben, **behält aber** vom User übernommene (`accepted`) Aufgaben und leert den temporären Screenshot-Cache.
 7. **Remote-MCP-Sync Stufe 1 (`docs/CLOUD_SYNC.md`, `crates/backtext-sync-server`):**
    - `backtext-sync-server` bleibt vollständig frei von Tauri-/macOS-Abhängigkeiten, exponiert **weder** `/api/invoke/:cmd` **noch** `/api/events` und erzwingt zwei unterschiedliche Tokens (`>= 24` Zeichen): `BACKTEXT_SYNC_TOKEN` ausschließlich für `/sync/*`, `BACKTEXT_MCP_TOKEN` ausschließlich für `/mcp`. `POST /sync/push` begrenzt Requests auf `16 MiB` (komprimiert) bzw. `64 MiB` (gzip-entpackt) und prüft `content_hash` immer vor dem `unchanged`-Kurzschluss.
@@ -130,9 +131,15 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.17`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.18`)
 
-### Zuletzt in `v1.9.17` ausgeliefert
+### Zuletzt in `v1.9.18` ausgeliefert
+- **Richtige Ziel-App beim Diktat (`cache.rs::resolve_dictation_target`, `macos.rs::start_dictation_capture`, `main.swift::freshFrontmostApplication`):** Siehe Invariante 4. Vorher liefen Smart Context, App-Stile, Passwortfeld-Erkennung und Auto-Lernen gegen eine veraltete App.
+- **Auto-Lernen robuster (`dictation_learning.rs`):** ~30 s Beobachtung, kurze App-Wechsel und Editor-Leerzeichen/Anführungszeichen werden toleriert, mehrere Korrekturen nacheinander, Korrektur zählt auch bei sofortigem Absenden. Privacy-Sperren beenden den Watcher weiterhin sofort.
+- **Kontext in der Diktathistorie:** `DictationEntry.context` (`DictationContextInfo`, Schema v8) zeigt Status, App-Kategorie, angewandten Stil, Website-Host und das Ergebnis des Auto-Lernens (`src/lib/dictationContext.ts`, MCP `list_dictations`). Nie Feld- oder Fenstertext speichern; der Cloud-Sync entfernt das Feld.
+- **„Gelernt“-Animation (`DictationHud.tsx`, `.hud-learn-*` in `app.css`):** Altes Wort wird durchgestrichen, das neue rückt nach, Häkchen zeichnet sich. Läuft einmal ohne Endlos-Animation und respektiert `prefers-reduced-motion`.
+
+### Vorher in `v1.9.17` ausgeliefert
 - **Abgelehnte Aufzeichnungen bleiben aus (`crates/backtext-meeting/src/lib.rs`, `controller/{mod,recording}.rs`, `daemon_loop.rs`):** Manuelles Stoppen und Löschen einer laufenden Aufnahme sperren den Auto-Start, bis der Anruf beendet ist (vorher: 90s-Fenster, das beim Löschen fehlte und beim Stoppen durch einen veralteten Status verloren ging).
 - **Reduziertes Chat-UI (`UnifiedCommandDock.tsx`, `RecipeChatBar.tsx`, `ChatModelSwitcher.tsx`, `app.css`):** Keine Bubbles, Absender und Uhrzeiten an Antworten (Uhrzeit als Tooltip), ältere Nachrichten zeigen Aktionen erst bei Hover/Fokus, einzeiliges Recipe-Menü, kurze Platzhalter. Neue Chat-Elemente sollen diesem Muster folgen (Icon + `title`/`aria-label` statt Text-Buttons und Hinweiszeilen). Der Modell-Popover liegt im Composer-`<form>`: Enter darin darf nie den Chat absenden.
 

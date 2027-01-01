@@ -3,7 +3,7 @@ use crate::{normalize_domain_from_url, parse_dt, StorageEngine};
 use anyhow::Result;
 use backtext_core::*;
 use chrono::{Duration, Utc};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 pub type SeenContextAppsAndDomains = (Vec<(String, String)>, Vec<String>);
 
@@ -400,8 +400,8 @@ impl StorageEngine {
     pub fn insert_dictation_entry(&self, entry: &DictationEntry) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO dictation_history (id, raw_text, cleaned_text, target_app, duration_ms, pasted, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO dictation_history (id, raw_text, cleaned_text, target_app, duration_ms, pasted, created_at, context_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 entry.id,
                 entry.raw_text,
@@ -410,7 +410,36 @@ impl StorageEngine {
                 entry.duration_ms as i64,
                 entry.pasted as i64,
                 entry.created_at.to_rfc3339(),
+                entry.context.as_ref().map(serde_json::to_string).transpose()?,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Stores how the post-paste correction watcher of a dictation ended.
+    pub fn set_dictation_auto_learn_status(
+        &self,
+        id: &str,
+        status: DictationAutoLearnStatus,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT context_json FROM dictation_history WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(mut info) =
+            json.and_then(|j| serde_json::from_str::<DictationContextInfo>(&j).ok())
+        else {
+            return Ok(());
+        };
+        info.auto_learn = Some(status);
+        conn.execute(
+            "UPDATE dictation_history SET context_json = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&info)?],
         )?;
         Ok(())
     }
@@ -418,7 +447,7 @@ impl StorageEngine {
     pub fn list_dictation_history(&self, limit: usize) -> Result<Vec<DictationEntry>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, raw_text, cleaned_text, target_app, duration_ms, pasted, created_at
+            "SELECT id, raw_text, cleaned_text, target_app, duration_ms, pasted, created_at, context_json
              FROM dictation_history ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -431,6 +460,9 @@ impl StorageEngine {
                     duration_ms: row.get::<_, i64>(4)? as u64,
                     pasted: row.get::<_, i64>(5)? != 0,
                     created_at: parse_dt(&row.get::<_, String>(6)?),
+                    context: row
+                        .get::<_, Option<String>>(7)?
+                        .and_then(|j| serde_json::from_str(&j).ok()),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

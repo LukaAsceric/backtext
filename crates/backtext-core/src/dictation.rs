@@ -157,6 +157,13 @@ fn parse_url_host_and_path(url: &str) -> Option<(String, String)> {
     Some((host, path))
 }
 
+/// Host of a browser URL for display, without path or query.
+pub fn dictation_site_host(url: &str) -> Option<String> {
+    parse_url_host_and_path(url)
+        .map(|(host, _)| host.trim_start_matches("www.").to_string())
+        .filter(|host| !host.is_empty())
+}
+
 fn host_matches(host: &str, domain: &str) -> bool {
     host == domain
         || (host.len() > domain.len()
