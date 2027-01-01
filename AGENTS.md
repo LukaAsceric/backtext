@@ -110,15 +110,14 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Keine pauschalen `app_handle.emit("backtext://event", &ev)`-Broadcasts an versteckte WebViews einführen: `lib.rs` routet Events selektiv pro sichtbarem Fenster (`dictation` nur System-Voice-Typing, `VoiceTypingAudioLevel` & Shortcut-Änderungen wenn sichtbar, `hover` nur wenn sichtbar, `main` unterdrückt High-Churn-UI-Events im Tray und frischt per `backtext://window-shown` einmalig auf).
    - Versteckte Tauri-Fenster dürfen im Leerlauf **weder** Timer (`setInterval`), **noch** endlose CSS-Animationen (`html.window-hidden`), **noch** `requestAnimationFrame`-Loops ausführen: `DictationHud` rendert in Tauri vor Diktat-Start und nach `backtext://hud-hidden` `null`; `RadialDictationHud` plant `requestAnimationFrame` nur während einer aktiven Compass-Bewegung und stoppt nach Konvergenz (der Mikrofon-Visualizer nutzt reine CSS-Übergänge ohne rAF).
    - Hintergrund-Sensor-Gates (`permissions`, `active-window`, `clipboard`, `audio-env`), `codesign`-Prüfung (`PERSISTENT_SIGNING_CACHE`), Telemetrie-/Ollama-Probes sowie `crispasr`-Idle-Reaping (`stop_crispasr_server_if_idle`, 3 Min.) + `RunEvent::Exit`-Cleanup müssen aktiv bleiben, ohne Fail-Closed-Privacy (`AXSecureTextField`, Private Browsing) oder ~30ms-Diktat-Startlatenz zu kompromittieren.
-9. **Anonyme Nutzerzahlen (`controller/usage_stats.rs`, `usage-worker/`):**
+9. **Abgelehnte Anrufe (`MeetingDetector::declined_call`):**
+   - Stoppt der User eine Aufnahme manuell oder löscht das laufende Meeting, darf derselbe Anruf **nie** automatisch neu starten. Die Sperre endet erst nach `cooldown_grace_secs` ohne Anruf-Signal oder durch einen manuellen Start, nicht nach fester Zeit.
+   - `pending_call_decline` immer zusammen mit `CaptureStatus::Active` unter dem `capture_status`-Lock setzen und nur via `take_capture_status_and_decline()` lesen. Sonst reaktiviert der Daemon den Detektor mit dem veralteten `RecordingMeeting`-Status und verwirft die Sperre.
+10. **Anonyme Nutzerzahlen (`controller/usage_stats.rs`, `usage-worker/`):**
    - Die App sendet höchstens einmal im Monat `{month, new}` und sonst nichts: **keine** Nutzer-/Geräte-ID, keine Version, keine Inhalte. Neue Felder nur nach ausdrücklicher Entscheidung des Users und mit angepasstem Hinweistext in `UsageStatsNotice.tsx`.
    - Gezählt wird erst nach angezeigtem Hinweis (`notice_shown`; Willkommens-Schritt im `SetupGuide` oder einmaliges `#usage-stats-notice`) und nur, solange `#usage-stats-toggle` an ist. Das ist eine bewusste Opt-out-Entscheidung des Users. Zustand liegt in `kv_settings` (`usage_stats`).
    - Der Endpunkt kommt zur Build-Zeit aus der Repo-Variable `BACKTEXT_USAGE_ENDPOINT` und nur in Release-Builds. Ohne ihn sendet die App nichts und blendet Hinweis und Schalter aus.
    - Der Worker darf IP-Adressen weder speichern noch loggen (`[observability] enabled = false`).
-
-9. **Abgelehnte Anrufe (`MeetingDetector::declined_call`):**
-   - Stoppt der User eine Aufnahme manuell oder löscht das laufende Meeting, darf derselbe Anruf **nie** automatisch neu starten. Die Sperre endet erst nach `cooldown_grace_secs` ohne Anruf-Signal oder durch einen manuellen Start, nicht nach fester Zeit.
-   - `pending_call_decline` immer zusammen mit `CaptureStatus::Active` unter dem `capture_status`-Lock setzen und nur via `take_capture_status_and_decline()` lesen. Sonst reaktiviert der Daemon den Detektor mit dem veralteten `RecordingMeeting`-Status und verwirft die Sperre.
 
 ---
 
