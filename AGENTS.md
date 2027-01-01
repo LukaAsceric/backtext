@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.16`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.17`**).
 
 ---
 
@@ -116,6 +116,10 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Der Endpunkt kommt zur Build-Zeit aus der Repo-Variable `BACKTEXT_USAGE_ENDPOINT` und nur in Release-Builds. Ohne ihn sendet die App nichts und blendet Hinweis und Schalter aus.
    - Der Worker darf IP-Adressen weder speichern noch loggen (`[observability] enabled = false`).
 
+9. **Abgelehnte Anrufe (`MeetingDetector::declined_call`):**
+   - Stoppt der User eine Aufnahme manuell oder löscht das laufende Meeting, darf derselbe Anruf **nie** automatisch neu starten. Die Sperre endet erst nach `cooldown_grace_secs` ohne Anruf-Signal oder durch einen manuellen Start, nicht nach fester Zeit.
+   - `pending_call_decline` immer zusammen mit `CaptureStatus::Active` unter dem `capture_status`-Lock setzen und nur via `take_capture_status_and_decline()` lesen. Sonst reaktiviert der Daemon den Detektor mit dem veralteten `RecordingMeeting`-Status und verwirft die Sperre.
+
 ---
 
 ## 5. CI-, Runner- & Release-Workflow (`.github/workflows/ci-and-macos-release.yml`)
@@ -127,12 +131,13 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.16`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.17`)
 
-### Auf dem Weg ins nächste Release
+### Zuletzt in `v1.9.17` ausgeliefert
+- **Abgelehnte Aufzeichnungen bleiben aus (`crates/backtext-meeting/src/lib.rs`, `controller/{mod,recording}.rs`, `daemon_loop.rs`):** Manuelles Stoppen und Löschen einer laufenden Aufnahme sperren den Auto-Start, bis der Anruf beendet ist (vorher: 90s-Fenster, das beim Löschen fehlte und beim Stoppen durch einen veralteten Status verloren ging).
 - **Reduziertes Chat-UI (`UnifiedCommandDock.tsx`, `RecipeChatBar.tsx`, `ChatModelSwitcher.tsx`, `app.css`):** Keine Bubbles, Absender und Uhrzeiten an Antworten (Uhrzeit als Tooltip), ältere Nachrichten zeigen Aktionen erst bei Hover/Fokus, einzeiliges Recipe-Menü, kurze Platzhalter. Neue Chat-Elemente sollen diesem Muster folgen (Icon + `title`/`aria-label` statt Text-Buttons und Hinweiszeilen). Der Modell-Popover liegt im Composer-`<form>`: Enter darin darf nie den Chat absenden.
 
-### Zuletzt in `v1.9.16` ausgeliefert
+### Vorher in `v1.9.16` ausgeliefert
 - **Voice-Typing-Stile, Smart Context & Wörterbuch (`crates/backtext-core/src/dictation.rs`, `controller/{dictation,dictation_learning,recording,rpc}.rs`, `DictationStylesSection.tsx`, `PersonalizationView.tsx`, `DictationHud.tsx`, `main.swift`):** 3. Sub-Tab `#shortcuts-subtab-styles` unter *Einstellungen → Shortcuts* mit Stilen je App-Kategorie (E-Mail, Work-Chat, privater Chat, Rest; Code/Terminal bleibt unverändert), gemeinsamem Wörterbuch inkl. Fehlkorrekturen (auch in Meeting-Transkripten) und Textbausteinen.
 - **Auto-Lernen:** Nach dem Einfügen vergleicht ein kurzer, abbrechbarer Watcher das Feld und lernt korrigierte Namen; Event `DictationWordAutoAdded`, 5s-HUD-Toast mit Undo (`undo_auto_added_vocabulary`).
 - **Privacy-Regeln dazu:** Smart Context und Auto-Lernen laufen immer durch den Privacy Shield. Passwortfelder werden auch bei ausgeschaltetem Smart Context erkannt; ihr Diktat landet weder in Historie, Events noch Live-Vorschau.

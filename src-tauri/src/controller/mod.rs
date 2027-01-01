@@ -206,7 +206,7 @@ pub struct AppController {
     pub(super) pending_hold_release: Arc<AtomicBool>,
     pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
     pub(super) context_diagnostics: Arc<Mutex<std::collections::VecDeque<ContextDiagnosticEntry>>>,
-    pub(super) pending_manual_stop: Arc<Mutex<bool>>,
+    pub(super) pending_call_decline: Arc<Mutex<bool>>,
     pub(super) last_task_notify_at: Arc<Mutex<Option<chrono::DateTime<Utc>>>>,
     pub(super) daily_task_llm_calls: Arc<Mutex<(chrono::NaiveDate, u32)>>,
     pub(super) cloud_sync_in_flight: Arc<AtomicBool>,
@@ -574,7 +574,7 @@ impl AppController {
             context_diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(
                 64,
             ))),
-            pending_manual_stop: Arc::new(Mutex::new(false)),
+            pending_call_decline: Arc::new(Mutex::new(false)),
             last_task_notify_at: Arc::new(Mutex::new(None)),
             daily_task_llm_calls: Arc::new(Mutex::new((Utc::now().date_naive(), 0))),
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
@@ -749,11 +749,13 @@ impl AppController {
         self.context_diagnostics.lock().clear();
     }
 
-    pub fn take_manual_stop_flag(&self) -> bool {
-        let mut guard = self.pending_manual_stop.lock();
-        let was = *guard;
-        *guard = false;
-        was
+    /// Current capture status plus whether the user declined the running call since the last read.
+    /// Both are read under the status lock, so a decline is never paired with the stale
+    /// `RecordingMeeting` status of the recording it ended.
+    pub fn take_capture_status_and_decline(&self) -> (CaptureStatus, bool) {
+        let status = self.capture_status.lock();
+        let declined = std::mem::take(&mut *self.pending_call_decline.lock());
+        (status.clone(), declined)
     }
 
     pub fn update_telemetry<F: FnOnce(&mut DaemonTelemetry)>(&self, f: F) -> DaemonTelemetry {
