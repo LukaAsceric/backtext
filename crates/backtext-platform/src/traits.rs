@@ -293,7 +293,7 @@ pub struct DictationTargetContext {
     pub surrounding_snippet: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FocusedFieldSnapshot {
     pub ok: bool,
@@ -310,6 +310,9 @@ pub struct FocusedFieldSnapshot {
     /// Caret position as a UTF-16 code-unit offset (`CFRange.location`) within `text`,
     /// or `None` when unavailable or when the caret lies past the truncated prefix.
     pub cursor_offset: Option<usize>,
+    /// Text cursor, or the whole field when its position is unknown.
+    #[serde(default)]
+    pub anchor: Option<backtext_core::ScreenRect>,
 }
 
 pub(crate) fn is_browser_bundle_id(bundle_id: &str) -> bool {
@@ -434,10 +437,12 @@ impl FocusedFieldSnapshot {
             self.browser_url = None;
             self.text.clear();
             self.cursor_offset = None;
+            self.anchor = None;
         } else if self.focus_changed {
             self.ok = false;
             self.text.clear();
             self.cursor_offset = None;
+            self.anchor = None;
         } else if let Some(offset) = self.cursor_offset {
             if offset > self.text.encode_utf16().count() {
                 self.cursor_offset = None;

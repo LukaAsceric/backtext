@@ -2458,6 +2458,7 @@ mod tests {
             term: "Siobhan".into(),
             replaced_from: Some("Shavon".into()),
             added_misspelling_only: None,
+            anchor: None,
         };
         let val = serde_json::to_value(&ev).unwrap();
         assert_eq!(val["event"], "dictation_word_auto_added");

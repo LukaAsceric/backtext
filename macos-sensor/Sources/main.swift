@@ -1392,6 +1392,42 @@ func handleObserveDictationContext(targetPid: Int32?) {
     JSONOut.emit(payload)
 }
 
+func axBoundsForRange(_ el: AXUIElement, location: Int, length: Int) -> CGRect? {
+    var range = CFRange(location: location, length: length)
+    guard let rangeValue = AXValueCreate(.cfRange, &range) else { return nil }
+    var boundsRef: AnyObject?
+    guard AXUIElementCopyParameterizedAttributeValue(
+        el, kAXBoundsForRangeParameterizedAttribute as CFString, rangeValue, &boundsRef
+    ) == .success,
+        let ref = boundsRef,
+        CFGetTypeID(ref) == AXValueGetTypeID()
+    else { return nil }
+    var rect = CGRect.zero
+    guard AXValueGetValue(ref as! AXValue, .cgRect, &rect) else { return nil }
+    return rect
+}
+
+/// Screen position of the text cursor (global points, origin top left), or the field's frame.
+/// Some apps answer an empty range with a zero or misplaced rectangle, so the character before
+/// the cursor is tried too and every answer has to lie within the field.
+func textCursorRect(_ el: AXUIElement, caret: Int?) -> CGRect? {
+    let field = axFrame(el)
+    if let caret = caret {
+        var ranges = [(caret, 0)]
+        if caret > 0 { ranges.append((caret - 1, 1)) }
+        for (location, length) in ranges {
+            guard let rect = axBoundsForRange(el, location: location, length: length),
+                  rect.height > 4, rect.height < 200
+            else { continue }
+            if let field = field, !field.insetBy(dx: -8, dy: -8).contains(CGPoint(x: rect.midX, y: rect.midY)) {
+                continue
+            }
+            return rect
+        }
+    }
+    return field
+}
+
 func handleReadFocusedText(expectedPid: Int32) {
     guard let front = NSWorkspace.shared.frontmostApplication else {
         let payload: [String: Any] = [
@@ -1547,6 +1583,14 @@ func handleReadFocusedText(expectedPid: Int32) {
     }
     let cappedText = ns.substring(with: window)
     let cursorOffset = caret.map { $0 - window.location }
+    let anchor: [String: Double]? = textCursorRect(axFoc, caret: caret).map { rect in
+        [
+            "x": Double(rect.minX),
+            "y": Double(rect.minY),
+            "width": Double(rect.width),
+            "height": Double(rect.height)
+        ]
+    }
 
     let payload: [String: Any] = [
         "ok": true,
@@ -1560,7 +1604,8 @@ func handleReadFocusedText(expectedPid: Int32) {
         "browser_url": jsonNullable(browserURL),
         "field_role": fieldRole,
         "text": cappedText,
-        "cursor_offset": jsonNullable(cursorOffset)
+        "cursor_offset": jsonNullable(cursorOffset),
+        "anchor": jsonNullable(anchor)
     ]
     JSONOut.emit(payload)
 }

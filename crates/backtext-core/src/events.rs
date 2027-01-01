@@ -5,6 +5,15 @@ use crate::models::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+/// Rectangle in global logical screen points with the origin at the top left.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScreenRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "payload", rename_all = "snake_case")]
 pub enum BacktextEvent {
@@ -95,6 +104,9 @@ pub enum BacktextEvent {
         replaced_from: Option<String>,
         #[serde(default)]
         added_misspelling_only: Option<String>,
+        /// Text cursor (or its field) on screen, so the toast can appear right above it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<ScreenRect>,
     },
     VoiceTypingAudioLevel {
         level: f32,
