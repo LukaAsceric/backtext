@@ -9,10 +9,25 @@ use backtext_core::*;
 use backtext_meeting::{neural_voiceprint_model_status, warm_neural_embedding_model};
 use backtext_storage::granola_import::detect_local_granola_cache_path;
 use backtext_storage::secrets::{
-    KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_GROQ, KEY_OPENAI, KEY_OPENROUTER, KEY_PRIMALABS,
+    KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_OPENAI, KEY_OPENROUTER, KEY_PRIMALABS,
 };
 use chrono::Utc;
 use serde_json::Value;
+
+/// Vault entry that holds the API key of a built-in provider.
+fn api_key_secret_name(provider: &str) -> Result<String> {
+    Ok(match provider {
+        "openai" => KEY_OPENAI.to_string(),
+        "anthropic" => KEY_ANTHROPIC.to_string(),
+        "gemini" => KEY_GEMINI.to_string(),
+        "openrouter" => KEY_OPENROUTER.to_string(),
+        "primalabs" => KEY_PRIMALABS.to_string(),
+        "deepgram" => KEY_DEEPGRAM.to_string(),
+        _ => backtext_core::compat_llm_provider(provider)
+            .map(|p| p.secret_key())
+            .ok_or_else(|| anyhow::anyhow!("Unknown API key provider: {provider}"))?,
+    })
+}
 
 impl AppController {
     /// Dispatches a named command from either Tauri IPC or the HTTP JSON bridge.
@@ -879,32 +894,14 @@ impl AppController {
             "set_api_key" => {
                 let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("");
                 let value = args.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
-                let key_name = match provider {
-                    "openai" => KEY_OPENAI,
-                    "anthropic" => KEY_ANTHROPIC,
-                    "gemini" => KEY_GEMINI,
-                    "openrouter" => KEY_OPENROUTER,
-                    "primalabs" => KEY_PRIMALABS,
-                    "deepgram" => KEY_DEEPGRAM,
-                    "groq" => KEY_GROQ,
-                    _ => anyhow::bail!("Unknown API key provider: {provider}"),
-                };
-                self.storage.secrets().set_secret(key_name, value)?;
+                let key_name = api_key_secret_name(provider)?;
+                self.storage.secrets().set_secret(&key_name, value)?;
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
             }
             "delete_api_key" => {
                 let provider = args.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-                let key_name = match provider {
-                    "openai" => KEY_OPENAI,
-                    "anthropic" => KEY_ANTHROPIC,
-                    "gemini" => KEY_GEMINI,
-                    "openrouter" => KEY_OPENROUTER,
-                    "primalabs" => KEY_PRIMALABS,
-                    "deepgram" => KEY_DEEPGRAM,
-                    "groq" => KEY_GROQ,
-                    _ => anyhow::bail!("Unknown API key provider: {provider}"),
-                };
-                self.storage.secrets().delete_secret(key_name)?;
+                let key_name = api_key_secret_name(provider)?;
+                self.storage.secrets().delete_secret(&key_name)?;
                 Ok(serde_json::to_value(self.storage.get_ai_settings()?)?)
             }
             "test_provider_connection" => {

@@ -797,8 +797,10 @@ impl SecretVault {
             KEY_OPENROUTER => Some("OPENROUTER_API_KEY"),
             KEY_PRIMALABS => Some("PRIMALABS_API_KEY"),
             KEY_DEEPGRAM => Some("DEEPGRAM_API_KEY"),
-            KEY_GROQ => Some("GROQ_API_KEY"),
-            _ => None,
+            _ => backtext_core::COMPAT_LLM_PROVIDERS
+                .iter()
+                .find(|p| p.secret_key() == name)
+                .map(|p| p.env_var),
         };
         if let Some(en) = env_name {
             if let Ok(val) = std::env::var(en) {

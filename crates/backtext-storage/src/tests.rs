@@ -2274,3 +2274,29 @@ fn schema_v7_upgrades_shipped_v6_database_without_vocabulary_columns() {
     )
     .unwrap();
 }
+
+#[test]
+fn ai_settings_report_connected_providers_and_replace_retired_models() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    store
+        .secrets()
+        .set_secret("deepseek_api_key", "sk-test")
+        .unwrap();
+    let mut cfg = store.get_ai_settings().unwrap();
+    assert!(cfg
+        .connected_llm_providers
+        .contains(&"deepseek".to_string()));
+
+    cfg.llm_provider = "anthropic".into();
+    cfg.llm_model = "claude-sonnet-4-20250514".into();
+    // Empty provider means "same as main LLM".
+    cfg.chat_llm_model = "claude-3-5-haiku-latest".into();
+    cfg.voice_typing_llm_provider = "custom:ep_1".into();
+    cfg.voice_typing_llm_model = "claude-sonnet-4-20250514".into();
+    store.save_ai_settings(&cfg).unwrap();
+
+    let loaded = store.get_ai_settings().unwrap();
+    assert_eq!(loaded.llm_model, "claude-sonnet-5-6");
+    assert_eq!(loaded.chat_llm_model, "claude-haiku-5-5");
+    assert_eq!(loaded.voice_typing_llm_model, "claude-sonnet-4-20250514");
+}

@@ -59,6 +59,15 @@ import {
   CustomLlmEndpointsSection,
   type CustomLlmEndpointDraft,
 } from '../components/CustomLlmEndpointsSection';
+import { ApiProviderOptions } from '../components/ApiProviderOptions';
+import {
+  COMPAT_LLM_PROVIDERS,
+  LLM_PROVIDER_DEFAULT_MODELS,
+  LLM_PROVIDER_LABELS,
+  LLM_PROVIDER_PRESET_MODELS,
+  hasKeyForAutoMode,
+  hasProviderKey,
+} from '../lib/llmProviders';
 import { describeDictationContext } from '../lib/dictationContext';
 import { stopNativeShortcutRecording } from '../lib/ipc';
 import { SETTINGS_TAB_LABELS, revealSetting, type SettingsTarget } from '../lib/settingsSearch';
@@ -159,50 +168,23 @@ interface SettingsViewProps {
   onDeletePrivacyRule: (id: string) => Promise<void>;
 }
 
-const KEY_PROVIDERS = [
+const KEY_PROVIDERS: Array<{ id: string; label: string; placeholder: string }> = [
   {
     id: 'openrouter',
     label: 'OpenRouter (Multi-Model & Nemotron 30B)',
-    field: 'openrouter_api_key_set',
     placeholder: 'sk-or-v1-…',
   },
-  {
-    id: 'primalabs',
-    label: 'PrimaLabs (Zero Data Retention)',
-    field: 'primalabs_api_key_set',
-    placeholder: 'pl_…',
-  },
-  {
-    id: 'anthropic',
-    label: 'Anthropic Claude',
-    field: 'anthropic_api_key_set',
-    placeholder: 'sk-ant-api03-…',
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI (GPT & Whisper)',
-    field: 'openai_api_key_set',
-    placeholder: 'sk-proj-…',
-  },
-  {
-    id: 'gemini',
-    label: 'Google Gemini',
-    field: 'gemini_api_key_set',
-    placeholder: 'AIza…',
-  },
-  {
-    id: 'deepgram',
-    label: 'Deepgram Nova-3 (STT)',
-    field: 'deepgram_api_key_set',
-    placeholder: 'dg_…',
-  },
-  {
-    id: 'groq',
-    label: 'Groq Whisper (STT)',
-    field: 'groq_api_key_set',
-    placeholder: 'gsk_…',
-  },
-] as const;
+  { id: 'primalabs', label: 'PrimaLabs (Zero Data Retention)', placeholder: 'pl_…' },
+  { id: 'anthropic', label: 'Anthropic Claude', placeholder: 'sk-ant-api03-…' },
+  { id: 'openai', label: 'OpenAI (GPT & Whisper)', placeholder: 'sk-proj-…' },
+  { id: 'gemini', label: 'Google Gemini', placeholder: 'AIza…' },
+  ...COMPAT_LLM_PROVIDERS.map((p) => ({
+    id: p.id,
+    label: p.id === 'groq' ? 'Groq (LLM & Whisper-STT)' : p.label,
+    placeholder: p.keyPlaceholder,
+  })),
+  { id: 'deepgram', label: 'Deepgram Nova-3 (STT)', placeholder: 'dg_…' },
+];
 
 const SUBSCRIPTION_CLIS = [
   {
@@ -230,61 +212,6 @@ const SUBSCRIPTION_CLIS = [
     telemetryField: 'antigravity_cli_detected' as const,
   },
 ] as const;
-
-type KeyProviderId = (typeof KEY_PROVIDERS)[number]['id'];
-
-const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
-  hybrid_auto: 'claude-sonnet-4-20250514',
-  claude_cli: 'sonnet',
-  codex_cli: 'default',
-  antigravity_cli: 'default',
-  openrouter: 'anthropic/claude-sonnet-4',
-  primalabs: 'primalabs-ai/DeepSeek-V4.1-Flash-1017',
-  anthropic: 'claude-sonnet-4-20250514',
-  openai: 'gpt-4o-mini',
-  gemini: 'gemini-2.5-flash',
-  local_ollama: 'qwen3:8b',
-};
-
-const PROVIDER_PRESET_MODELS: Record<string, string[]> = {
-  claude_cli: [
-    'default',
-    'sonnet',
-    'opus',
-    'haiku',
-    'fable',
-    'claude-sonnet-5-5',
-    'claude-opus-5-5',
-    'claude-haiku-5-5',
-  ],
-  codex_cli: [
-    'default',
-    'gpt-6.2-sol',
-    'gpt-6.2-astra',
-    'gpt-6.1-sol',
-    'gpt-6.1-terra',
-    'gpt-6-luna',
-  ],
-  antigravity_cli: [
-    'default',
-    'gemini-3.8-flash-high',
-    'gemini-3.8-flash-medium',
-    'gemini-3.8-flash-low',
-    'gemini-3.1-pro-high',
-    'claude-sonnet-4-6',
-    'claude-opus-4-6-thinking',
-  ],
-  openrouter: [
-    'anthropic/claude-sonnet-4',
-    'openai/gpt-4o-mini',
-    'openai/gpt-4.1',
-    'google/gemini-2.5-flash',
-    'openrouter/auto',
-  ],
-  anthropic: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
-  openai: ['gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
-  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
-};
 
 function formatSizeMb(sizeMb: number): string {
   return sizeMb >= 1024 ? `${(sizeMb / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
@@ -385,7 +312,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [aiForm, setAiForm] = useState<AiProviderSettings>(() => normalizeAiSettings(aiSettings));
   const [aiSaved, setAiSaved] = useState(false);
 
-  const [selectedAddProvider, setSelectedAddProvider] = useState<KeyProviderId>('openrouter');
+  const [selectedAddProvider, setSelectedAddProvider] = useState('openrouter');
   const [newApiKeyDraft, setNewApiKeyDraft] = useState('');
   const [editingKeyProvider, setEditingKeyProvider] = useState<string | null>(null);
   const [editKeyDraft, setEditKeyDraft] = useState('');
@@ -482,12 +409,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [activeTab, permissions.accessibility_granted, permissions.platform]);
 
   const configuredProviders = useMemo(
-    () => KEY_PROVIDERS.filter((p) => Boolean(aiForm[p.field])),
+    () => KEY_PROVIDERS.filter((p) => hasProviderKey(p.id, aiForm)),
     [aiForm],
   );
 
   const unconfiguredProviders = useMemo(
-    () => KEY_PROVIDERS.filter((p) => !aiForm[p.field]),
+    () => KEY_PROVIDERS.filter((p) => !hasProviderKey(p.id, aiForm)),
     [aiForm],
   );
 
@@ -520,14 +447,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       case 'codex_cli':
       case 'antigravity_cli':
         return true;
-      case 'primalabs':
-        return Boolean(aiForm.primalabs_api_key_set);
-      case 'anthropic':
-        return Boolean(aiForm.anthropic_api_key_set);
-      case 'openai':
-        return Boolean(aiForm.openai_api_key_set);
-      case 'gemini':
-        return Boolean(aiForm.gemini_api_key_set);
       case 'hybrid_auto':
         return (
           configuredProviders.length > 0 ||
@@ -540,7 +459,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )
         );
       default:
-        return false;
+        return hasProviderKey(aiForm.llm_provider, aiForm);
     }
   }, [aiForm, configuredProviders.length, customEndpoints, ollamaModels.length, telemetry]);
 
@@ -591,7 +510,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     if (aiForm.llm_provider === 'local_ollama') return Array.from(new Set(ollamaModels));
     if (aiForm.llm_provider === 'hybrid_auto') {
-      const activePresets = configuredProviders.flatMap((p) => PROVIDER_PRESET_MODELS[p.id] ?? []);
+      const activePresets = configuredProviders.flatMap((p) => LLM_PROVIDER_PRESET_MODELS[p.id] ?? []);
       const customDefaults = customEndpoints.map((e) => e.default_model).filter(Boolean);
       return Array.from(
         new Set([
@@ -605,7 +524,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const providerOnlyPresets =
       aiForm.llm_provider === 'primalabs'
         ? []
-        : PROVIDER_PRESET_MODELS[aiForm.llm_provider] ?? [];
+        : LLM_PROVIDER_PRESET_MODELS[aiForm.llm_provider] ?? [];
     return Array.from(
       new Set([...providerOnlyPresets, ...(aiForm.llm_model ? [aiForm.llm_model] : [])]),
     );
@@ -652,7 +571,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       return;
     }
-    const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
+    const defaultModel = LLM_PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
     await saveAiPatch({
       llm_provider: nextProvider,
       llm_model: nextProvider === 'primalabs' ? '' : defaultModel,
@@ -926,7 +845,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         new Set([...ollamaModels, ...(vtModelOverride ? [vtModelOverride] : [])]),
       );
     }
-    const presets = PROVIDER_PRESET_MODELS[vtEffectiveProvider] ?? [];
+    const presets = LLM_PROVIDER_PRESET_MODELS[vtEffectiveProvider] ?? [];
     return Array.from(new Set([...presets, ...(vtModelOverride ? [vtModelOverride] : [])]));
   }, [
     vtFetchedForProvider,
@@ -956,7 +875,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       return;
     }
-    const defaultModel = PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
+    const defaultModel = LLM_PROVIDER_DEFAULT_MODELS[nextProvider] ?? '';
     await saveAiPatch({
       voice_typing_llm_provider: nextProvider,
       voice_typing_llm_model: nextProvider === 'primalabs' ? '' : defaultModel,
@@ -1062,13 +981,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <option value="codex_cli">ChatGPT / Codex Abo (codex CLI · Plus/Pro)</option>
                         <option value="antigravity_cli">Antigravity Abo (agy CLI)</option>
                       </optgroup>
-                      <optgroup label={lang === 'de' ? 'API-Provider' : 'API Providers'}>
-                        <option value="openrouter">OpenRouter</option>
-                        <option value="primalabs">PrimaLabs (Zero Data Retention)</option>
-                        <option value="anthropic">Anthropic Claude (API)</option>
-                        <option value="openai">OpenAI (API)</option>
-                        <option value="gemini">Google Gemini (API)</option>
-                      </optgroup>
+                      <ApiProviderOptions
+                        lang={lang}
+                        aiSettings={aiForm}
+                        selected={aiForm.llm_provider}
+                      />
                       {customEndpoints.length > 0 && (
                         <optgroup label={lang === 'de' ? 'Eigene Endpunkte' : 'Custom Endpoints'}>
                           {customEndpoints.map((ep) => (
@@ -1398,7 +1315,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         style={{ flex: '1 1 200px' }}
                         value={selectedAddMeta.id}
                         onChange={(e) => {
-                          setSelectedAddProvider(e.target.value as KeyProviderId);
+                          setSelectedAddProvider(e.target.value);
                           setNewApiKeyDraft('');
                         }}
                       >
@@ -1730,37 +1647,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 {/* Optional Provider-Agnostic LLM Post-Recording Transcript Polish */}
                 {(() => {
-                  const providerLabels: Record<string, string> = {
-                    hybrid_auto: lang === 'de' ? 'Standard-KI' : 'Default AI',
-                    claude_cli: 'Claude CLI',
-                    codex_cli: 'Codex CLI',
-                    antigravity_cli: 'Antigravity CLI',
-                    openrouter: 'OpenRouter',
-                    primalabs: 'PrimaLabs',
-                    anthropic: 'Anthropic',
-                    openai: 'OpenAI',
-                    gemini: 'Gemini',
-                    local_ollama: 'Ollama',
-                  };
                   const p = aiForm.llm_provider || 'hybrid_auto';
-                  const hasAnyKey =
-                    aiForm.openrouter_api_key_set ||
-                    aiForm.anthropic_api_key_set ||
-                    aiForm.openai_api_key_set ||
-                    aiForm.gemini_api_key_set ||
-                    aiForm.primalabs_api_key_set;
                   const llmReady =
                     p === 'local_ollama' ||
                     p === 'claude_cli' ||
                     p === 'codex_cli' ||
                     p === 'antigravity_cli' ||
-                    (p === 'openrouter' && aiForm.openrouter_api_key_set) ||
-                    (p === 'anthropic' && aiForm.anthropic_api_key_set) ||
-                    (p === 'openai' && aiForm.openai_api_key_set) ||
-                    (p === 'gemini' && aiForm.gemini_api_key_set) ||
-                    (p === 'primalabs' && aiForm.primalabs_api_key_set) ||
-                    (p === 'hybrid_auto' && hasAnyKey);
-                  const providerLabel = providerLabels[p] || p;
+                    (p === 'hybrid_auto' ? hasKeyForAutoMode(aiForm) : hasProviderKey(p, aiForm));
+                  const providerLabel =
+                    p === 'hybrid_auto'
+                      ? lang === 'de'
+                        ? 'Standard-KI'
+                        : 'Default AI'
+                      : LLM_PROVIDER_LABELS[p] || p;
                   return (
                     <label
                       htmlFor="llm-transcript-polish-toggle"
@@ -2787,13 +2686,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <option value="codex_cli">ChatGPT / Codex Abo (codex CLI)</option>
                             <option value="antigravity_cli">Antigravity Abo (agy CLI)</option>
                           </optgroup>
-                          <optgroup label={lang === 'de' ? 'API-Provider' : 'API Providers'}>
-                            <option value="openrouter">OpenRouter</option>
-                            <option value="primalabs">PrimaLabs (Zero Data Retention)</option>
-                            <option value="anthropic">Anthropic Claude (API)</option>
-                            <option value="openai">OpenAI (API)</option>
-                            <option value="gemini">Google Gemini (API)</option>
-                          </optgroup>
+                          <ApiProviderOptions
+                            lang={lang}
+                            aiSettings={aiForm}
+                            selected={vtProviderOverride}
+                            onlyConnected
+                          />
                           {customEndpoints.length > 0 && (
                             <optgroup label={lang === 'de' ? 'Eigene Endpunkte' : 'Custom Endpoints'}>
                               {customEndpoints.map((ep) => (

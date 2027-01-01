@@ -1,73 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, RotateCcw } from 'lucide-react';
 import type { AiProviderSettings, Language } from '../types';
+import {
+  LLM_PROVIDER_DEFAULT_MODELS,
+  LLM_PROVIDER_LABELS,
+  LLM_PROVIDER_PRESET_MODELS,
+} from '../lib/llmProviders';
+import { ApiProviderOptions } from './ApiProviderOptions';
 import { ModelCombobox } from './ModelCombobox';
-
-export const LLM_PROVIDER_DEFAULT_MODELS: Record<string, string> = {
-  hybrid_auto: 'claude-sonnet-4-20250514',
-  claude_cli: 'sonnet',
-  codex_cli: 'default',
-  antigravity_cli: 'default',
-  openrouter: 'anthropic/claude-sonnet-4',
-  primalabs: 'primalabs-ai/DeepSeek-V4.1-Flash-1017',
-  anthropic: 'claude-sonnet-4-20250514',
-  openai: 'gpt-4o-mini',
-  gemini: 'gemini-2.5-flash',
-  local_ollama: 'qwen3:8b',
-};
-
-export const LLM_PROVIDER_PRESET_MODELS: Record<string, string[]> = {
-  claude_cli: [
-    'default',
-    'sonnet',
-    'opus',
-    'haiku',
-    'fable',
-    'claude-sonnet-5-5',
-    'claude-opus-5-5',
-    'claude-haiku-5-5',
-  ],
-  codex_cli: [
-    'default',
-    'gpt-6.2-sol',
-    'gpt-6.2-astra',
-    'gpt-6.1-sol',
-    'gpt-6.1-terra',
-    'gpt-6-luna',
-  ],
-  antigravity_cli: [
-    'default',
-    'gemini-3.8-flash-high',
-    'gemini-3.8-flash-medium',
-    'gemini-3.8-flash-low',
-    'gemini-3.1-pro-high',
-    'claude-sonnet-4-6',
-    'claude-opus-4-6-thinking',
-  ],
-  openrouter: [
-    'anthropic/claude-sonnet-4',
-    'openai/gpt-4o-mini',
-    'openai/gpt-4.1',
-    'google/gemini-2.5-flash',
-    'openrouter/auto',
-  ],
-  anthropic: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
-  openai: ['gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
-  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
-};
-
-const PROVIDER_SHORT_LABELS: Record<string, string> = {
-  hybrid_auto: 'Auto',
-  claude_cli: 'Claude CLI',
-  codex_cli: 'Codex CLI',
-  antigravity_cli: 'Antigravity',
-  openrouter: 'OpenRouter',
-  primalabs: 'PrimaLabs',
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  gemini: 'Gemini',
-  local_ollama: 'Ollama',
-};
 
 function resolveProviderLabel(provider: string, aiSettings: AiProviderSettings): string {
   if (provider.startsWith('custom:')) {
@@ -75,7 +15,7 @@ function resolveProviderLabel(provider: string, aiSettings: AiProviderSettings):
     const ep = (aiSettings.custom_llm_endpoints ?? []).find((e) => e.id === id);
     if (ep?.name) return ep.name;
   }
-  return PROVIDER_SHORT_LABELS[provider] || provider || 'Auto';
+  return LLM_PROVIDER_LABELS[provider] || provider || 'Auto';
 }
 
 function shortenModelBadge(
@@ -314,13 +254,12 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
                 <option value="codex_cli">ChatGPT / Codex Abo (codex CLI)</option>
                 <option value="antigravity_cli">Antigravity Abo (agy CLI)</option>
               </optgroup>
-              <optgroup label={lang === 'de' ? 'API-Provider' : 'API Providers'}>
-                <option value="openrouter">OpenRouter</option>
-                <option value="primalabs">PrimaLabs</option>
-                <option value="anthropic">Anthropic (API)</option>
-                <option value="openai">OpenAI (API)</option>
-                <option value="gemini">Google Gemini (API)</option>
-              </optgroup>
+              <ApiProviderOptions
+                lang={lang}
+                aiSettings={aiSettings}
+                selected={chatProviderOverride}
+                onlyConnected
+              />
               {customEndpoints.length > 0 && (
                 <optgroup label={lang === 'de' ? 'Eigene Endpunkte' : 'Custom Endpoints'}>
                   {customEndpoints.map((ep) => (
