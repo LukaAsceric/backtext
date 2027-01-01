@@ -1593,6 +1593,32 @@ fn delete_screenshare_frame_removes_row_and_search_index() {
 }
 
 #[test]
+fn update_notifications_default_on_for_existing_installs_and_stay_off_once_disabled() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    assert!(store.get_ai_settings().unwrap().notify_on_new_versions);
+
+    // Settings saved by an older version carry the former opt-in key as `false`.
+    let mut old = serde_json::to_value(store.get_ai_settings().unwrap()).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("notify_on_new_versions");
+    fields.insert("notify_on_updates".into(), false.into());
+    store
+        .conn
+        .lock()
+        .execute(
+            "INSERT OR REPLACE INTO kv_settings (key, value_json, updated_at) VALUES ('ai_settings', ?1, '')",
+            [old.to_string()],
+        )
+        .unwrap();
+    let mut settings = store.get_ai_settings().unwrap();
+    assert!(settings.notify_on_new_versions);
+
+    settings.notify_on_new_versions = false;
+    store.save_ai_settings(&settings).unwrap();
+    assert!(!store.get_ai_settings().unwrap().notify_on_new_versions);
+}
+
+#[test]
 fn hide_dock_icon_persists_in_kv_settings() {
     let store = StorageEngine::open_in_memory().unwrap();
     assert!(!store.get_hide_dock_icon().unwrap());
