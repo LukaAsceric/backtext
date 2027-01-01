@@ -120,6 +120,7 @@ interface SettingsViewProps {
   onScanContextTasks?: () => Promise<{ created: number; completed: number } | number | void>;
   onOpenGranolaImport: () => void;
   onOpenSetupGuide?: () => void;
+  onOpenShortcutHelp?: () => void;
   onOpenPolishTemplates?: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onToggleHideDockIcon?: (hidden: boolean) => Promise<void>;
@@ -326,6 +327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onScanContextTasks,
   onOpenGranolaImport,
   onOpenSetupGuide,
+  onOpenShortcutHelp,
   onOpenPolishTemplates,
   onToggleAutostart,
   onToggleHideDockIcon,
@@ -2301,6 +2303,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               {shortcutsSubTab === 'triggers' && (
                 <div className="settings-stack">
+                  {onOpenShortcutHelp && (
+                    <button
+                      type="button"
+                      id="open-shortcut-help-btn"
+                      className="mini-btn"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, alignSelf: 'flex-start' }}
+                      onClick={onOpenShortcutHelp}
+                    >
+                      <Keyboard size={12} />
+                      {lang === 'de' ? 'Tastaturkürzel in der App (?)' : 'In-app keyboard shortcuts (?)'}
+                    </button>
+                  )}
                   {/* Voice Typing Trigger & Mode Card */}
                   <section className="surface-sheet settings-card" id="voice-typing-trigger-card">
                     <h2 className="section-heading">

@@ -2,6 +2,10 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## Unveröffentlicht
+
+- **App per Tastatur bedienen (`appShortcuts.ts`, `AppShortcuts.tsx`):** `⌘1`–`⌘7` und `⌘,` wechseln die Seiten, `⌘N` startet eine Aufnahme (bzw. öffnet die laufende), `⇧⌘E` beendet sie, `⌥⌘1`–`4` schaltet die Meeting-Tabs um, `⌘F` springt in die Suche, `⌃⌘S` klappt die Seitenleiste ein. In Listen: `J`/`K` bewegen, `↩` öffnen, `E` Aufgabe abhaken. `?` oder `⌘/` zeigt alle Kürzel. Template- und Granola-Import-Dialog schließen jetzt mit `Esc`.
+
 ## v1.9.16 — Voice-Typing-Stile, Smart Context, Wörterbuch & automatisches Lernen
 
 - **Stile je App:** Diktate passen sich E-Mail, Work-Chat, privatem Chat und allen anderen Apps an (Auto, Formell, Locker, Sehr locker, Begeistert). Code-Editoren und Terminals behalten ihre technische Schreibweise.

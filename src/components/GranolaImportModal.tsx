@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -103,6 +103,17 @@ export const GranolaImportModal: React.FC<GranolaImportModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [localPhaseMsg, setLocalPhaseMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || busy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, busy, onClose]);
   const [result, setResult] = useState<GranolaImportResult | null>(null);
 
   if (!open) return null;

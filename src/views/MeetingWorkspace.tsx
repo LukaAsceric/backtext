@@ -530,6 +530,18 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeLightboxFrame, activeLightboxIndex, screenshareImages]);
 
+  // Close the template modal on Escape
+  useEffect(() => {
+    if (!templateModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      setTemplateModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [templateModalOpen]);
+
   const handleDeleteScreenShare = async (frameId: string) => {
     if (!current || !onDeleteScreenShare || deletingFrameId) return;
     let nextLightboxId = lightboxFrameId;
