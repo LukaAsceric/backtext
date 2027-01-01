@@ -35,14 +35,14 @@ const entry = (
 
 /** Everything the settings search finds, in page order. New settings need a line here. */
 export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
-  entry('ai', 'LLM-Provider', 'LLM provider', 'ki sprachmodell anbieter openai anthropic claude gemini openrouter router', '#llm-provider-select'),
+  entry('ai', 'LLM-Provider', 'LLM provider', 'ki sprachmodell anbieter openai anthropic claude gemini openrouter router deepseek mistral xai grok groq cohere moonshot kimi alibaba qwen zai glm minimax together fireworks cerebras', '#llm-provider-select'),
   entry('ai', 'LLM-Modell', 'LLM model', 'ki sprachmodell gpt claude sonnet opus', '#llm-model-input', '#llm-provider-select'),
   entry('ai', 'Thinking-Effort', 'Thinking effort', 'denkaufwand reasoning', '#llm-reasoning-effort-picker', '#llm-provider-select'),
   entry('ai', 'Semantische Embeddings', 'Semantic embeddings', 'suche vektor search', '#embedding-provider-select'),
-  entry('ai', 'API-Schlüssel', 'API keys', 'key token zugang openai anthropic gemini openrouter', '#add-apikey-input', '#configured-apikeys-list'),
+  entry('ai', 'API-Schlüssel', 'API keys', 'key token zugang openai anthropic gemini openrouter deepseek mistral xai grok groq cohere moonshot kimi alibaba qwen zai glm minimax together fireworks cerebras', '#add-apikey-input', '#configured-apikeys-list'),
   entry('ai', 'Abo-Modelle (CLI-Login)', 'Subscription models (CLI login)', 'claude code codex chatgpt antigravity abonnement', '#subscription-cli-card'),
   entry('ai', 'Ollama (lokale LLMs)', 'Ollama (local LLMs)', 'offline endpoint url', '#ollama-card'),
-  entry('ai', 'Eigene LLM-Endpunkte', 'Custom LLM endpoints', 'api lm studio url server', '#custom-llm-endpoints-card'),
+  entry('ai', 'Eigene LLM-Endpunkte', 'Custom LLM endpoints', 'api lm studio url server azure bedrock aws', '#custom-llm-endpoints-card'),
 
   entry('local', 'Transkriptions-Engine', 'Transcription engine', 'stt nemotron whisper spracherkennung speech', '#stt-provider-select'),
   entry('local', 'Transkriptions-Sprache', 'Transcription language', 'deutsch englisch language', '#stt-language-select'),

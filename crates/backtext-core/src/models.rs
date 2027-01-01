@@ -1039,6 +1039,9 @@ pub struct AiProviderSettings {
     pub context_tasks_sources: Vec<String>,
     #[serde(default)]
     pub custom_llm_endpoints: Vec<CustomLlmEndpoint>,
+    /// Ids from `COMPAT_LLM_PROVIDERS` with a stored API key. Recomputed on every load.
+    #[serde(default)]
+    pub connected_llm_providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1209,7 +1212,7 @@ impl Default for AiProviderSettings {
             stt_language: default_stt_language(),
             default_meeting_template_id: default_meeting_template_id(),
             llm_provider: "hybrid_auto".to_string(),
-            llm_model: "claude-sonnet-4-20250514".to_string(),
+            llm_model: "claude-sonnet-5-6".to_string(),
             llm_reasoning_effort: default_llm_reasoning_effort(),
             chat_llm_provider: String::new(),
             chat_llm_model: String::new(),
@@ -1253,6 +1256,7 @@ impl Default for AiProviderSettings {
             context_tasks_notify: default_context_tasks_notify(),
             context_tasks_sources: default_context_tasks_sources(),
             custom_llm_endpoints: Vec::new(),
+            connected_llm_providers: Vec::new(),
         }
     }
 }

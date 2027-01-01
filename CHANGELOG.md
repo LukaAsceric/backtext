@@ -4,6 +4,8 @@ Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow
 
 ## Unveröffentlicht
 
+- **Alle grossen KI-Anbieter (`llm_providers.rs`, `llmProviders.ts`):** Neu mit eigenem API-Key unter *Einstellungen → KI*: DeepSeek, Mistral, xAI Grok, Groq, Cohere, Moonshot Kimi, Alibaba Qwen, Z.ai GLM, MiniMax, Together AI, Fireworks AI und Cerebras. Nutzbar für Meetings, Chat und Diktat-Feinschliff. Azure OpenAI und Amazon Bedrock gibt es als Vorlage unter „Eigene Endpunkte“.
+- **Abgeschaltete Modelle ersetzt:** Die bisherigen Standardmodelle von Anthropic, OpenAI und Gemini sind abgeschaltet oder laufen aus. Neue Standards sind Claude Sonnet 5.6, GPT-6 Luna und Gemini 3.8 Flash. Gespeicherte Claude-, GPT- und Gemini-Modelle, die es nicht mehr gibt oder die am 14.01.2027 enden, werden automatisch umgestellt.
 - **Anonyme Nutzerzahlen nach Land (`usage_stats.rs`, `UsageStatsNotice.tsx`, `usage-worker/`):** backtext zählt einmal im Monat mit, wie viele Installationen es pro Land gibt. Ohne Kennung und ohne Inhalte, die IP-Adresse wird nicht gespeichert. Der Setup-Guide informiert darüber, bestehende Nutzer sehen den Hinweis einmalig. Abschalten unter *Einstellungen → System & Updates*.
 
 ## v1.9.17 — Abgelehnte Aufzeichnungen bleiben aus, Tastaturkürzel & einfachere Einstellungen

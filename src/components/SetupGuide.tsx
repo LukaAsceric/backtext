@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type { BootstrapPayload, Language, UsageStatsInfo } from '../types';
+import { hasKeyForAutoMode, hasProviderKey } from '../lib/llmProviders';
 import { UsageStatsToggle } from './UsageStatsNotice';
 import type { SettingsTab } from '../views/SettingsView';
 
@@ -70,13 +71,7 @@ export function computeSetupReadiness(data: BootstrapPayload): SetupReadinessSum
     perms.microphone_granted && perms.screen_capture_granted && perms.accessibility_granted;
 
   const ai = data.ai_settings;
-  const hasAnyLlmKey = Boolean(
-    ai.openrouter_api_key_set ||
-      ai.anthropic_api_key_set ||
-      ai.openai_api_key_set ||
-      ai.gemini_api_key_set ||
-      ai.primalabs_api_key_set,
-  );
+  const hasAnyLlmKey = hasKeyForAutoMode(ai) || hasProviderKey(ai.llm_provider, ai);
   const hasCliSubscription = Boolean(
     data.telemetry.claude_cli_detected ||
       data.telemetry.codex_cli_detected ||
@@ -186,9 +181,9 @@ const SETUP_STEPS: SetupGuideStepDef[] = [
     subtitleDe: 'API-Key, lokales Ollama oder bestehendes CLI-Abo',
     subtitleEn: 'API key, local Ollama, or existing CLI subscription',
     bodyDe:
-      'Für KI-Meeting-Notizen, Chat über deine Meetings und Rezepte verbindest du einen API-Key (z. B. OpenRouter, Anthropic, OpenAI, Gemini, PrimaLabs) oder nutzt dein lokales Claude/Codex/Antigravity-CLI bzw. Ollama.',
+      'Für KI-Meeting-Notizen, Chat über deine Meetings und Rezepte verbindest du einen API-Key (z. B. OpenRouter, Anthropic, OpenAI, Gemini, DeepSeek, Mistral) oder nutzt dein lokales Claude/Codex/Antigravity-CLI bzw. Ollama.',
     bodyEn:
-      'For AI meeting notes, chat across meetings, and recipes, add an API key (OpenRouter, Anthropic, OpenAI, Gemini, PrimaLabs) or use a local Claude/Codex/Antigravity CLI or Ollama.',
+      'For AI meeting notes, chat across meetings, and recipes, add an API key (OpenRouter, Anthropic, OpenAI, Gemini, DeepSeek, Mistral) or use a local Claude/Codex/Antigravity CLI or Ollama.',
     actionPromptDe:
       'Trage links im markierten Bereich einen API-Key ein — oder wechsle zu „Abo-CLIs“ bzw. „KI-Router“.',
     actionPromptEn:

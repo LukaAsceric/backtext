@@ -49,6 +49,7 @@ import type {
   UserProfile,
 } from '../types';
 import { formatDurationMs, sourceBadgeLabel, t } from '../lib/i18n';
+import { LLM_PROVIDER_LABELS } from '../lib/llmProviders';
 import { resolveMeetingCompanies } from '../lib/peopleMatching';
 import { CompanyLogoBadge } from '../components/CompanyLogoBadge';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
@@ -180,7 +181,7 @@ function formatRevisionProvider(raw: string, lang: Language): string {
       codex_cli: 'ChatGPT / Codex',
       antigravity_cli: 'Antigravity',
     };
-    const label = providerMap[provider] ?? provider;
+    const label = providerMap[provider] ?? LLM_PROVIDER_LABELS[provider] ?? provider;
     return model ? `${label} · ${model}` : label;
   }
   return clean;

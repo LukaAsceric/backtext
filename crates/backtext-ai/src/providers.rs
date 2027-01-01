@@ -1,11 +1,12 @@
 use anyhow::{bail, Result};
 use backtext_core::{
-    embed_text_local_256, l2_normalize, normalize_custom_llm_api_format, AiProviderSettings,
-    BacktextEvent, CustomLlmEndpoint, EventBus, EMBEDDING_DIM,
+    compat_llm_provider, embed_text_local_256, l2_normalize, normalize_custom_llm_api_format,
+    AiProviderSettings, BacktextEvent, CompatLlmProvider, CustomLlmEndpoint, EventBus,
+    COMPAT_LLM_PROVIDERS, EMBEDDING_DIM,
 };
 use backtext_storage::secrets::{
-    custom_llm_secret_key, SecretVault, KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_GROQ,
-    KEY_OPENAI, KEY_OPENROUTER, KEY_PRIMALABS,
+    custom_llm_secret_key, SecretVault, KEY_ANTHROPIC, KEY_DEEPGRAM, KEY_GEMINI, KEY_OPENAI,
+    KEY_OPENROUTER, KEY_PRIMALABS,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -380,27 +381,93 @@ pub async fn list_codex_cli_models() -> Vec<String> {
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
-        "anthropic" => "claude-sonnet-4-20250514",
-        "openai" => "gpt-4o-mini",
-        "gemini" => "gemini-2.5-flash",
-        "openrouter" => "anthropic/claude-sonnet-4",
+        "anthropic" => "claude-sonnet-5-6",
+        "openai" => "gpt-6-luna",
+        "gemini" => "gemini-3.8-flash",
+        "openrouter" => "anthropic/claude-sonnet-5.6",
         "primalabs" => "primalabs-ai/DeepSeek-V4.1-Flash-1017",
         "claude_cli" => "sonnet",
         "codex_cli" => "default",
         "antigravity_cli" | "gemini_cli" => "default",
         "local_ollama" | "ollama" => "qwen3:8b",
-        _ => "claude-sonnet-4-20250514",
+        other => compat_llm_provider(other)
+            .map(CompatLlmProvider::default_model)
+            .unwrap_or("claude-sonnet-5-6"),
     }
 }
 
 pub fn should_omit_temperature(provider: &str, model: &str) -> bool {
     let low = model.to_lowercase();
-    provider == "primalabs"
-        || low.starts_with("o1")
-        || low.starts_with("o3")
-        || low.starts_with("o4")
-        || low.contains("kimi-k3")
-        || low.contains("mimo-v2")
+    let name = low.rsplit('/').next().unwrap_or(&low);
+    let is_reasoning_openai = ["o1", "o3", "o4", "gpt-5", "gpt-6"]
+        .iter()
+        .any(|p| name.starts_with(p));
+    // Claude 4.7 and later answer HTTP 400 to any sampling parameter.
+    let is_current_claude = [
+        "claude-opus-4-7",
+        "claude-opus-4.7",
+        "claude-opus-4-8",
+        "claude-opus-4.8",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-5",
+        "claude-fable",
+        "claude-mythos",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p));
+    matches!(
+        provider,
+        "primalabs" | "moonshot" | "minimax" | "zai" | "xai"
+    ) || is_reasoning_openai
+        || is_current_claude
+        || name.contains("kimi-k")
+        || name.contains("mimo-v2")
+}
+
+/// Provider-specific request fields. These models think at full depth by default, which makes
+/// dictation polish wait and lets long summaries run into the timeout.
+fn compat_request_fields(provider: &str, model: &str) -> Option<serde_json::Value> {
+    let low = model.to_lowercase();
+    match provider {
+        "deepseek" => Some(serde_json::json!({ "thinking": { "type": "disabled" } })),
+        "moonshot" if low.starts_with("kimi-k3") => {
+            Some(serde_json::json!({ "reasoning_effort": "low" }))
+        }
+        "zai"
+            if ["glm-5.2", "glm-5.3", "glm-5.4"]
+                .iter()
+                .any(|p| low.starts_with(p)) =>
+        {
+            Some(serde_json::json!({ "reasoning_effort": "low" }))
+        }
+        // The max and open-weight models reject `enable_thinking: false`.
+        "qwen" if low.starts_with("qwen") && (low.contains("plus") || low.contains("flash")) => {
+            Some(serde_json::json!({ "enable_thinking": false }))
+        }
+        "minimax" => Some(serde_json::json!({ "reasoning_split": true })),
+        _ => None,
+    }
+}
+
+/// Azure documents API keys in the `api-key` header. Every other OpenAI-compatible host uses Bearer.
+fn with_api_key(
+    req: reqwest::RequestBuilder,
+    endpoint_url: &str,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return req;
+    };
+    let is_azure = reqwest::Url::parse(endpoint_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| h.ends_with(".openai.azure.com") || h.ends_with(".services.ai.azure.com"));
+    if is_azure {
+        req.header("api-key", key)
+    } else {
+        req.bearer_auth(key)
+    }
 }
 
 pub fn custom_provider_id(endpoint_id: &str) -> String {
@@ -633,7 +700,7 @@ async fn list_custom_endpoint_models(
                     .header("x-api-key", k_trim)
                     .header("anthropic-version", "2023-06-01");
             } else {
-                req = req.bearer_auth(k_trim);
+                req = with_api_key(req, &models_url, Some(k_trim));
             }
         }
     } else if ep.api_format == "anthropic_messages" {
@@ -673,6 +740,156 @@ async fn list_custom_endpoint_models(
     ids
 }
 
+/// Parses the model list of any [`CompatLlmProvider`] (`{data:[…]}`, `{models:[…]}` or a bare
+/// array) and keeps the chat models.
+pub fn parse_compat_models_json(provider: &str, v: &serde_json::Value) -> Vec<String> {
+    const NOT_CHAT: &[&str] = &[
+        "embed",
+        "whisper",
+        "tts",
+        "rerank",
+        "moderation",
+        "guard",
+        "orpheus",
+        "transcribe",
+        "ocr",
+        "image",
+        "video",
+    ];
+    let items = v
+        .as_array()
+        .or_else(|| v["data"].as_array())
+        .or_else(|| v["models"].as_array());
+    let mut ids: Vec<String> = items
+        .into_iter()
+        .flatten()
+        .filter(|m| m["is_deprecated"].as_bool() != Some(true))
+        .filter(|m| m["capabilities"]["completion_chat"].as_bool() != Some(false))
+        .filter(|m| provider != "together" || m["type"].as_str().is_none_or(|t| t == "chat"))
+        .filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|id| {
+            let low = id.to_lowercase();
+            !low.is_empty() && !NOT_CHAT.iter().any(|x| low.contains(x))
+        })
+        .collect();
+    ids.sort_by_key(|a| a.to_lowercase());
+    ids.dedup();
+    ids
+}
+
+async fn list_compat_provider_models(
+    http: &reqwest::Client,
+    provider: &CompatLlmProvider,
+    api_key: &str,
+) -> Vec<String> {
+    let Ok(resp) = http
+        .get(provider.models_url)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    // Z.ai does not document a model list, so offer the documented models there.
+    if matches!(resp.status().as_u16(), 404 | 405) {
+        return provider.models.iter().map(|m| m.to_string()).collect();
+    }
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let v = resp.json::<serde_json::Value>().await.unwrap_or_default();
+    parse_compat_models_json(provider.id, &v)
+}
+
+/// Verifies the key with the model list, or with a one-token request where there is no list.
+async fn test_compat_provider(
+    http: &reqwest::Client,
+    provider: &CompatLlmProvider,
+    api_key: &str,
+) -> Result<String> {
+    let resp = http
+        .get(provider.models_url)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await?;
+    if matches!(resp.status().as_u16(), 404 | 405) {
+        let probe = http
+            .post(format!("{}/chat/completions", provider.base_url))
+            .bearer_auth(api_key)
+            .timeout(Duration::from_secs(20))
+            .json(&serde_json::json!({
+                "model": provider.default_model(),
+                "max_tokens": 1,
+                "messages": [{ "role": "user", "content": "ok" }]
+            }))
+            .send()
+            .await?;
+        check_http_status(probe).await?;
+        return Ok(format!("{} API-Key verifiziert.", provider.label));
+    }
+    let v = check_http_status(resp)
+        .await?
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or_default();
+    let count = parse_compat_models_json(provider.id, &v).len();
+    Ok(format!(
+        "{} API-Key verifiziert ({count} Modelle verfügbar).",
+        provider.label
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_compat_provider(
+    http: &reqwest::Client,
+    provider: &CompatLlmProvider,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    valid_image: Option<&str>,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> Result<String> {
+    let endpoint = format!("{}/chat/completions", provider.base_url);
+    let options = OpenAiRequestOptions {
+        omit_temperature: should_omit_temperature(provider.id, model),
+        extra_fields: compat_request_fields(provider.id, model),
+        timeout: Duration::from_secs(180),
+    };
+    let mut attempt = stream_openai_compatible_with(
+        http,
+        &endpoint,
+        Some(api_key),
+        model,
+        &[],
+        &options,
+        system_prompt,
+        user_prompt,
+        valid_image,
+        stream_ctx,
+    )
+    .await;
+    if attempt.is_err() && valid_image.is_some() {
+        attempt = stream_openai_compatible_with(
+            http,
+            &endpoint,
+            Some(api_key),
+            model,
+            &[],
+            &options,
+            system_prompt,
+            user_prompt,
+            None,
+            stream_ctx,
+        )
+        .await;
+    }
+    attempt
+}
+
 /// Lists live-fetched models for any configured LLM provider without artificial truncation or
 /// mixing unavailable hardcoded model IDs from unrelated providers.
 pub async fn list_provider_models(
@@ -686,6 +903,13 @@ pub async fn list_provider_models(
             return list_custom_endpoint_models(http, ep, vault).await;
         }
         return Vec::new();
+    }
+
+    if let Some(compat) = compat_llm_provider(provider) {
+        return match vault.get_secret(&compat.secret_key()) {
+            Some(key) => list_compat_provider_models(http, compat, &key).await,
+            None => Vec::new(),
+        };
     }
 
     match provider {
@@ -732,11 +956,9 @@ pub async fn list_provider_models(
             // Offline fallback only when openrouter.ai is unreachable
             vec![
                 "openrouter/auto".to_string(),
-                "anthropic/claude-sonnet-4".to_string(),
-                "openai/gpt-4.1".to_string(),
-                "openai/gpt-4o-mini".to_string(),
-                "google/gemini-2.5-flash".to_string(),
-                "google/gemini-2.5-pro".to_string(),
+                "anthropic/claude-sonnet-5.6".to_string(),
+                "openai/gpt-6-luna".to_string(),
+                "google/gemini-3.8-flash".to_string(),
             ]
         }
         "anthropic" => {
@@ -862,6 +1084,16 @@ pub async fn list_provider_models(
                         if !combined.contains(&id) {
                             combined.push(id);
                         }
+                    }
+                }
+            }
+            for compat in COMPAT_LLM_PROVIDERS
+                .iter()
+                .filter(|p| p.used_by_hybrid_auto())
+            {
+                for id in Box::pin(list_provider_models(http, compat.id, settings, vault)).await {
+                    if !combined.contains(&id) {
+                        combined.push(id);
                     }
                 }
             }
@@ -1164,24 +1396,68 @@ pub async fn stream_completion_with_image(
         "codex_cli" => vec!["codex_cli"],
         "antigravity_cli" | "gemini_cli" => vec!["antigravity_cli"],
         "local_ollama" => vec!["ollama"],
-        _ => vec![
-            "anthropic",
-            "openrouter",
-            "primalabs",
-            "openai",
-            "gemini",
-            "claude_cli",
-            "codex_cli",
-            "antigravity_cli",
-            "custom_all",
-            "ollama",
-        ], // hybrid_auto
+        other => match compat_llm_provider(other) {
+            Some(compat) => vec![compat.id],
+            // hybrid_auto
+            None => ["anthropic", "openrouter", "primalabs", "openai", "gemini"]
+                .into_iter()
+                .chain(
+                    COMPAT_LLM_PROVIDERS
+                        .iter()
+                        .filter(|p| p.used_by_hybrid_auto())
+                        .map(|p| p.id),
+                )
+                .chain([
+                    "claude_cli",
+                    "codex_cli",
+                    "antigravity_cli",
+                    "custom_all",
+                    "ollama",
+                ])
+                .collect(),
+        },
     };
 
     let explicit_mode = settings.llm_provider != "hybrid_auto";
     let mut last_error: Option<String> = None;
 
     for provider in provider_order {
+        if let Some(compat) = compat_llm_provider(provider) {
+            let Some(key) = vault.get_secret(&compat.secret_key()) else {
+                if explicit_mode {
+                    last_error = Some(format!(
+                        "Kein {} API-Key in den Einstellungen hinterlegt.",
+                        compat.label
+                    ));
+                }
+                continue;
+            };
+            let model = select_model_for_provider(compat.id, settings);
+            match stream_compat_provider(
+                http,
+                compat,
+                &key,
+                model,
+                system_prompt,
+                user_prompt,
+                valid_image,
+                stream_ctx,
+            )
+            .await
+            {
+                Ok(text) if !text.trim().is_empty() => {
+                    return StreamCompletionOutcome {
+                        result: Some((text, format!("{}:{model}", compat.id))),
+                        last_error: None,
+                    };
+                }
+                Ok(_) => {
+                    last_error = Some(format!("{} lieferte eine leere Antwort.", compat.label))
+                }
+                Err(e) => last_error = Some(format!("{} ({model}): {e}", compat.label)),
+            }
+            continue;
+        }
         match provider {
             "anthropic" => match vault.get_secret(KEY_ANTHROPIC) {
                 Some(key) => {
@@ -1631,14 +1907,20 @@ async fn stream_anthropic_endpoint(
     } else {
         serde_json::json!(user_prompt)
     };
+    // Current Claude models always think, and thinking counts toward `max_tokens`.
+    let (max_tokens, timeout_secs) = if model.to_lowercase().contains("claude") {
+        (16_000, 180)
+    } else {
+        (2048, 60)
+    };
     let mut req = http
         .post(endpoint_url)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(timeout_secs))
         .json(&serde_json::json!({
             "model": model,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens,
             "stream": true,
             "system": system_prompt,
             "messages": [{ "role": "user", "content": user_content }]
@@ -1694,6 +1976,58 @@ async fn stream_anthropic_endpoint(
     Ok(full)
 }
 
+struct OpenAiRequestOptions {
+    omit_temperature: bool,
+    /// Top-level fields added to the request body.
+    extra_fields: Option<serde_json::Value>,
+    timeout: Duration,
+}
+
+/// Drops a leading `<think>…</think>` block. Some open models write their reasoning into the
+/// visible answer, where it would end up in notes and dictated text.
+#[derive(Default)]
+struct LeadingThinkFilter {
+    pending: String,
+    block_removed: bool,
+    answer_started: bool,
+}
+
+impl LeadingThinkFilter {
+    fn push(&mut self, delta: &str) -> String {
+        if self.answer_started {
+            return delta.to_string();
+        }
+        self.pending.push_str(delta);
+        let trimmed = self.pending.trim_start();
+        if "<think>".starts_with(trimmed) {
+            return String::new();
+        }
+        let visible = match trimmed.strip_prefix("<think>") {
+            Some(thinking) => match thinking.split_once("</think>") {
+                Some((_, answer)) => {
+                    self.block_removed = true;
+                    answer.trim_start().to_string()
+                }
+                None => return String::new(),
+            },
+            None if self.block_removed => trimmed.to_string(),
+            None => self.pending.clone(),
+        };
+        self.pending.clear();
+        self.answer_started = !visible.is_empty();
+        visible
+    }
+
+    /// Text held back because it could have been the start of a `<think>` tag.
+    fn finish(self) -> String {
+        if self.pending.trim_start().starts_with("<think>") {
+            String::new()
+        } else {
+            self.pending
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_openai_compatible(
     http: &reqwest::Client,
@@ -1702,6 +2036,39 @@ async fn stream_openai_compatible(
     model: &str,
     extra_headers: &[(&str, &str)],
     omit_temperature: bool,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_data_url: Option<&str>,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+) -> Result<String> {
+    let options = OpenAiRequestOptions {
+        omit_temperature,
+        extra_fields: None,
+        timeout: Duration::from_secs(75),
+    };
+    stream_openai_compatible_with(
+        http,
+        endpoint_url,
+        api_key,
+        model,
+        extra_headers,
+        &options,
+        system_prompt,
+        user_prompt,
+        image_data_url,
+        stream_ctx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_openai_compatible_with(
+    http: &reqwest::Client,
+    endpoint_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    extra_headers: &[(&str, &str)],
+    options: &OpenAiRequestOptions,
     system_prompt: &str,
     user_prompt: &str,
     image_data_url: Option<&str>,
@@ -1724,18 +2091,18 @@ async fn stream_openai_compatible(
             { "role": "user", "content": user_content }
         ]
     });
-    if !omit_temperature {
+    if !options.omit_temperature {
         body["temperature"] = serde_json::json!(0.25);
     }
-
-    let mut req = http
-        .post(endpoint_url)
-        .timeout(Duration::from_secs(75))
-        .json(&body);
-
-    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(k);
+    if let Some(fields) = options.extra_fields.as_ref().and_then(|f| f.as_object()) {
+        for (key, value) in fields {
+            body[key] = value.clone();
+        }
     }
+
+    let mut req = http.post(endpoint_url).timeout(options.timeout).json(&body);
+
+    req = with_api_key(req, endpoint_url, api_key);
 
     for (h_key, h_val) in extra_headers {
         req = req.header(*h_key, *h_val);
@@ -1744,6 +2111,7 @@ async fn stream_openai_compatible(
     let resp = check_http_status(req.send().await?).await?;
 
     let mut full = String::new();
+    let mut think_filter = LeadingThinkFilter::default();
     let mut raw_body = String::new();
     let mut buf = String::new();
     let mut stream = resp.bytes_stream();
@@ -1765,20 +2133,28 @@ async fn stream_openai_compatible(
                     // Only stream visible assistant answer tokens (`delta.content`),
                     // skipping reasoning traces (`delta.reasoning_content`) on PrimaLabs/OpenRouter.
                     if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
-                        if !delta.is_empty() {
-                            full.push_str(delta);
-                            emit_delta(stream_ctx, delta, false);
+                        let visible = think_filter.push(delta);
+                        if !visible.is_empty() {
+                            full.push_str(&visible);
+                            emit_delta(stream_ctx, &visible, false);
                         }
                     }
                 }
             }
         }
     }
+    let held_back = think_filter.finish();
+    if !held_back.is_empty() {
+        full.push_str(&held_back);
+        emit_delta(stream_ctx, &held_back, false);
+    }
     if full.is_empty() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body.trim()) {
             if let Some(content) = v["choices"][0]["message"]["content"].as_str() {
-                if !content.is_empty() {
-                    full.push_str(content);
+                let mut json_filter = LeadingThinkFilter::default();
+                let visible = json_filter.push(content) + &json_filter.finish();
+                if !visible.is_empty() {
+                    full.push_str(&visible);
                     emit_delta(stream_ctx, &full, false);
                 }
             }
@@ -1854,9 +2230,7 @@ async fn stream_openai_responses(
         .post(endpoint_url)
         .timeout(Duration::from_secs(75))
         .json(&body);
-    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(k);
-    }
+    req = with_api_key(req, endpoint_url, api_key);
     let resp = check_http_status(req.send().await?).await?;
 
     let mut full = String::new();
@@ -2754,23 +3128,6 @@ pub async fn test_provider_connection(
                 }),
             None => Err(anyhow::anyhow!("Kein Deepgram API-Key gespeichert.")),
         },
-        "groq" => match vault.get_secret(KEY_GROQ) {
-            Some(key) => http
-                .get("https://api.groq.com/openai/v1/models")
-                .bearer_auth(key)
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await
-                .map_err(Into::into)
-                .and_then(|r| {
-                    if r.status().is_success() {
-                        Ok("Groq Whisper API Key verifiziert.".into())
-                    } else {
-                        bail!("HTTP {}", r.status())
-                    }
-                }),
-            None => Err(anyhow::anyhow!("Kein Groq API-Key gespeichert.")),
-        },
         p if parse_custom_provider_id(p).is_some() => {
             let ep_id = parse_custom_provider_id(p).unwrap_or_default();
             let Some(ep) = settings.custom_llm_endpoints.iter().find(|e| e.id == ep_id) else {
@@ -2802,7 +3159,7 @@ pub async fn test_provider_connection(
                             .header("x-api-key", k_trim)
                             .header("anthropic-version", "2023-06-01");
                     } else {
-                        req = req.bearer_auth(k_trim);
+                        req = with_api_key(req, &models_url, Some(k_trim));
                     }
                 }
             } else if ep.api_format == "anthropic_messages" {
@@ -2836,7 +3193,16 @@ pub async fn test_provider_connection(
                 Err(e) => Err(e.into()),
             }
         }
-        _ => Err(anyhow::anyhow!("Unbekannter Provider: {provider}")),
+        other => match compat_llm_provider(other) {
+            Some(compat) => match vault.get_secret(&compat.secret_key()) {
+                Some(key) => test_compat_provider(http, compat, &key).await,
+                None => Err(anyhow::anyhow!(
+                    "Kein {} API-Key gespeichert.",
+                    compat.label
+                )),
+            },
+            None => Err(anyhow::anyhow!("Unbekannter Provider: {provider}")),
+        },
     };
 
     let latency_ms = start.elapsed().as_millis() as u64;
@@ -2872,6 +3238,13 @@ mod tests {
         ));
         assert!(should_omit_temperature("openai", "o4-mini"));
         assert!(!should_omit_temperature("openai", "gpt-4o-mini"));
+        assert!(should_omit_temperature("openai", "gpt-6-luna"));
+        assert!(should_omit_temperature(
+            "openrouter",
+            "anthropic/claude-sonnet-5.6"
+        ));
+        assert!(should_omit_temperature("moonshot", "kimi-k3.2-flash"));
+        assert!(!should_omit_temperature("deepseek", "deepseek-flash"));
         assert!(!should_omit_temperature(
             "openrouter",
             "anthropic/claude-sonnet-4"
@@ -2921,7 +3294,11 @@ mod tests {
         );
         assert_eq!(
             select_model_for_provider("openrouter", &cfg),
-            "anthropic/claude-sonnet-4"
+            "anthropic/claude-sonnet-5.6"
+        );
+        assert_eq!(
+            select_model_for_provider("deepseek", &cfg),
+            "deepseek-flash"
         );
         assert_eq!(select_model_for_provider("codex_cli", &cfg), "default");
         assert_eq!(
@@ -3516,6 +3893,185 @@ model = \"gpt-6-luna\"
         );
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compat_model_lists_accept_all_documented_shapes_and_skip_non_chat_models() {
+        let mistral = serde_json::json!({ "data": [
+            { "id": "mistral-large-latest", "capabilities": { "completion_chat": true } },
+            { "id": "codestral-x", "capabilities": { "completion_chat": false } },
+            { "id": "mistral-embed" }
+        ]});
+        assert_eq!(
+            parse_compat_models_json("mistral", &mistral),
+            vec!["mistral-large-latest"]
+        );
+        let cohere = serde_json::json!({ "models": [
+            { "name": "command-a-plus-05-2026", "is_deprecated": false },
+            { "name": "command", "is_deprecated": true }
+        ]});
+        assert_eq!(
+            parse_compat_models_json("cohere", &cohere),
+            vec!["command-a-plus-05-2026"]
+        );
+        let together = serde_json::json!([
+            { "id": "zai-org/GLM-5.3", "type": "chat" },
+            { "id": "some/model", "type": "language" }
+        ]);
+        assert_eq!(
+            parse_compat_models_json("together", &together),
+            vec!["zai-org/GLM-5.3"]
+        );
+    }
+
+    #[test]
+    fn leading_think_block_is_removed_across_chunk_borders() {
+        let run = |chunks: &[&str]| {
+            let mut f = LeadingThinkFilter::default();
+            let mut out: String = chunks.iter().map(|c| f.push(c)).collect();
+            out.push_str(&f.finish());
+            out
+        };
+        assert_eq!(
+            run(&["<th", "ink>plan</th", "ink>\n", "\nHallo", " Welt"]),
+            "Hallo Welt"
+        );
+        assert_eq!(run(&["Hallo ", "<think>"]), "Hallo <think>");
+        assert_eq!(run(&["<", "b>fett"]), "<b>fett");
+        assert_eq!(run(&["<th"]), "<th");
+        assert_eq!(run(&["<think>nie beendet"]), "");
+    }
+
+    #[test]
+    fn azure_hosts_receive_the_key_in_the_api_key_header() {
+        let http = reqwest::Client::new();
+        let headers = |url: &str| {
+            with_api_key(http.get(url), url, Some("k"))
+                .build()
+                .unwrap()
+                .headers()
+                .clone()
+        };
+        let azure = headers("https://demo.openai.azure.com/openai/v1/models");
+        assert_eq!(azure["api-key"], "k");
+        assert!(!azure.contains_key("authorization"));
+        // A look-alike host must not be treated as Azure.
+        let other = headers("https://openai.azure.com.example/v1/models");
+        assert_eq!(other["authorization"], "Bearer k");
+    }
+
+    /// Serves one canned reply per connection and records the raw requests.
+    async fn mock_server(
+        replies: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, rest)| {
+                        let len = head
+                            .to_lowercase()
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                            .unwrap_or(0usize);
+                        rest.len() >= len
+                    });
+                    if complete || n == 0 {
+                        seen.push(text);
+                        break;
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (base, task)
+    }
+
+    fn provider_at(base: &str, id: &'static str) -> CompatLlmProvider {
+        let real = compat_llm_provider(id).unwrap();
+        CompatLlmProvider {
+            base_url: Box::leak(base.to_string().into_boxed_str()),
+            models_url: Box::leak(format!("{base}/models").into_boxed_str()),
+            ..*real
+        }
+    }
+
+    #[tokio::test]
+    async fn deepseek_streams_without_thinking_and_retries_text_only() {
+        let (base, server) = mock_server(vec![
+            ("400 Bad Request", r#"{"error":"no image input"}"#),
+            (
+                "200 OK",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{\"content\":\"Hallo\"}}]}\n\n\
+                 data: [DONE]\n\n",
+            ),
+        ])
+        .await;
+        let text = stream_compat_provider(
+            &reqwest::Client::new(),
+            &provider_at(&base, "deepseek"),
+            "sk-test",
+            "deepseek-v4-pro",
+            "sys",
+            "hi",
+            Some("data:image/png;base64,AAAA"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "Hallo");
+        let seen = server.await.unwrap();
+        assert!(seen[0].starts_with("POST /chat/completions") && seen[0].contains("image_url"));
+        assert!(!seen[1].contains("image_url"));
+        assert!(seen[1].contains(r#""thinking":{"type":"disabled"}"#));
+        assert!(seen[1]
+            .to_lowercase()
+            .contains("authorization: bearer sk-test"));
+    }
+
+    #[tokio::test]
+    async fn provider_without_model_list_is_tested_with_a_one_token_request() {
+        let http = reqwest::Client::new();
+        let (base, server) =
+            mock_server(vec![("404 Not Found", "{}"), ("401 Unauthorized", "{}")]).await;
+        let err = test_compat_provider(&http, &provider_at(&base, "zai"), "bad").await;
+        assert!(err.unwrap_err().to_string().contains("401"));
+        assert!(server.await.unwrap()[1].contains(r#""max_tokens":1"#));
+
+        let (base, _server) = mock_server(vec![("404 Not Found", "{}")]).await;
+        let models = list_compat_provider_models(&http, &provider_at(&base, "zai"), "k").await;
+        assert_eq!(models[0], "glm-5.4");
+    }
+
+    #[tokio::test]
+    async fn chosen_provider_without_key_reports_its_name() {
+        let dir = std::env::temp_dir().join(format!("backtext_ds_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = AiProviderSettings {
+            llm_provider: "cerebras".into(),
+            ..Default::default()
+        };
+        let vault = SecretVault::open(&dir);
+        let out =
+            stream_completion(&reqwest::Client::new(), &settings, &vault, "s", "u", None).await;
+        assert!(out.result.is_none());
+        assert!(out.last_error.unwrap().contains("Kein Cerebras API-Key"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

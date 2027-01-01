@@ -47,18 +47,32 @@ const PRESETS: Array<{
     defaultModel: '',
   },
   {
+    label: 'Azure OpenAI',
+    name: 'Azure OpenAI',
+    baseUrl: 'https://RESSOURCENNAME.openai.azure.com/openai/v1',
+    apiFormat: 'openai_chat_completions',
+    defaultModel: '',
+  },
+  {
+    label: 'Amazon Bedrock',
+    name: 'Amazon Bedrock',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1',
+    apiFormat: 'openai_chat_completions',
+    defaultModel: 'openai.gpt-oss-120b-1:0',
+  },
+  {
     label: 'Responses API',
     name: 'OpenAI Responses',
     baseUrl: 'https://api.openai.com/v1',
     apiFormat: 'openai_responses',
-    defaultModel: 'gpt-4o-mini',
+    defaultModel: 'gpt-6-luna',
   },
   {
     label: 'Messages API',
     name: 'Anthropic Messages',
     baseUrl: 'https://api.anthropic.com/v1',
     apiFormat: 'anthropic_messages',
-    defaultModel: 'claude-sonnet-4-20250514',
+    defaultModel: 'claude-sonnet-5-6',
   },
 ];
 

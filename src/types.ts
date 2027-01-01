@@ -609,6 +609,8 @@ export interface AiProviderSettings {
   context_tasks_notify?: boolean;
   context_tasks_sources?: string[];
   custom_llm_endpoints?: CustomLlmEndpoint[];
+  /** Provider ids from `COMPAT_LLM_PROVIDERS` with a stored API key (computed by the backend). */
+  connected_llm_providers?: string[];
 }
 
 export type CustomLlmApiFormat =

@@ -1026,6 +1026,27 @@ impl StorageEngine {
         settings.primalabs_api_key_set = self.secrets.has_secret(secrets::KEY_PRIMALABS);
         settings.deepgram_api_key_set = self.secrets.has_secret(secrets::KEY_DEEPGRAM);
         settings.groq_api_key_set = self.secrets.has_secret(secrets::KEY_GROQ);
+        settings.connected_llm_providers = COMPAT_LLM_PROVIDERS
+            .iter()
+            .filter(|p| self.secrets.has_secret(&p.secret_key()))
+            .map(|p| p.id.to_string())
+            .collect();
+        let main_provider = settings.llm_provider.clone();
+        let effective = |own: &str| match own.trim() {
+            "" | "same" => main_provider.clone(),
+            other => other.to_string(),
+        };
+        let chat_provider = effective(&settings.chat_llm_provider);
+        let dictation_provider = effective(&settings.voice_typing_llm_provider);
+        for (provider, model) in [
+            (&main_provider, &mut settings.llm_model),
+            (&chat_provider, &mut settings.chat_llm_model),
+            (&dictation_provider, &mut settings.voice_typing_llm_model),
+        ] {
+            if let Some(next) = replacement_for_retired_model(provider, model) {
+                *model = next.to_string();
+            }
+        }
         settings.custom_llm_endpoints.retain_mut(|ep| {
             ep.id = ep.id.trim().to_string();
             ep.name = ep.name.trim().to_string();
