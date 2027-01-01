@@ -234,8 +234,10 @@ fn configure_macos_nonactivating_hud(win: &tauri::WebviewWindow) {
 
 /// Resolves the monitor under the mouse cursor in global logical points for HUD placement.
 /// Returns `(monitor area, cursor position, primary scale factor)`.
+/// Monitor and mouse position for the HUD. `focus` selects the monitor instead of the mouse.
 fn resolve_hud_target_area(
     hud: &tauri::WebviewWindow,
+    focus: Option<(f64, f64)>,
 ) -> (
     Option<hud_geometry::MonitorLogicalArea>,
     Option<(f64, f64)>,
@@ -283,7 +285,7 @@ fn resolve_hud_target_area(
         }
     }
     (
-        hud_geometry::select_monitor_for_cursor(&monitor_areas, cursor_log),
+        hud_geometry::select_monitor_for_cursor(&monitor_areas, focus.or(cursor_log)),
         cursor_log,
         primary_scale,
     )
@@ -1529,7 +1531,7 @@ pub fn run() {
 
                                         if is_fresh_open {
                                             let (target_area, cursor_log, primary_scale) =
-                                                resolve_hud_target_area(&hud);
+                                                resolve_hud_target_area(&hud, None);
 
                                             // Always size BEFORE positioning in Logical points so AppKit
                                             // `setContentSize:` + `setFrameTopLeftPoint:` stay exact
@@ -1700,7 +1702,21 @@ pub fn run() {
                                     let toast_gen = hud_gen.fetch_add(1, Ordering::SeqCst) + 1;
                                     let style = hud_geometry::AUTO_WORD_TOAST;
                                     let (w, h) = hud_geometry::hud_logical_size(style);
-                                    let (area, cursor_log, _) = resolve_hud_target_area(&hud);
+                                    let anchor = match &ev {
+                                        BacktextEvent::DictationWordAutoAdded { anchor, .. } => {
+                                            anchor.map(|a| hud_geometry::LogicalRect {
+                                                x: a.x,
+                                                y: a.y,
+                                                width: a.width,
+                                                height: a.height,
+                                            })
+                                        }
+                                        _ => None,
+                                    };
+                                    let focus = anchor.map(|a| {
+                                        (a.x + a.width / 2.0, a.y + a.height / 2.0)
+                                    });
+                                    let (area, _, _) = resolve_hud_target_area(&hud, focus);
                                     let _ = hud.set_content_protected(true);
                                     let _ = hud.set_focusable(false);
                                     let _ = hud.set_size(tauri::Size::Logical(
@@ -1708,9 +1724,7 @@ pub fn run() {
                                     ));
                                     if let Some(area) = area {
                                         let placement =
-                                            hud_geometry::compute_dictation_hud_placement(
-                                                style, area, cursor_log,
-                                            );
+                                            hud_geometry::compute_auto_word_toast_placement(area, anchor);
                                         let _ = hud.set_position(tauri::Position::Logical(
                                             tauri::LogicalPosition::new(placement.x, placement.y),
                                         ));

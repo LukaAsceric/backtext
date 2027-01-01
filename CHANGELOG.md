@@ -2,6 +2,10 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.20 — „Gelernt“ erscheint direkt am Textcursor
+
+- **Animation am Cursor:** Die „Gelernt“-Animation erscheint jetzt direkt über der Stelle, an der du schreibst, auf dem richtigen Monitor. Gibt eine App die Position des Cursors nicht preis, erscheint sie über dem Textfeld, sonst wie bisher unten am Bildschirm.
+
 ## v1.9.19 — Alle grossen KI-Anbieter & Mitteilung bei neuen Versionen
 
 - **Alle grossen KI-Anbieter (`llm_providers.rs`, `llmProviders.ts`):** Neu mit eigenem API-Key unter *Einstellungen → KI*: DeepSeek, Mistral, xAI Grok, Groq, Cohere, Moonshot Kimi, Alibaba Qwen, Z.ai GLM, MiniMax, Together AI, Fireworks AI und Cerebras. Nutzbar für Meetings, Chat und Diktat-Feinschliff. Azure OpenAI und Amazon Bedrock gibt es als Vorlage unter „Eigene Endpunkte“.

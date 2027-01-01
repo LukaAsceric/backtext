@@ -6,7 +6,7 @@ pub mod personalization;
 pub mod sync;
 
 pub use dictation::*;
-pub use events::{BacktextEvent, EventBus};
+pub use events::{BacktextEvent, EventBus, ScreenRect};
 pub use llm_providers::*;
 pub use models::*;
 pub use personalization::*;

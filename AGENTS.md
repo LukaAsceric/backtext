@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.19`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.20`**).
 
 ---
 
@@ -134,9 +134,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.19`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.20`)
 
-### Zuletzt in `v1.9.19` ausgeliefert
+### Zuletzt in `v1.9.20` ausgeliefert
+- **„Gelernt“-Toast am Textcursor (`main.swift::textCursorRect`, `FocusedFieldSnapshot.anchor`, `DictationWordAutoAdded.anchor`, `hud_geometry.rs::compute_auto_word_toast_placement`):** Cursorposition per `AXBoundsForRange`, sonst Feldrahmen, sonst unten zentriert. Koordinaten sind globale Logical Points mit Ursprung oben links; der Monitor richtet sich nach dem Textcursor, nicht nach der Maus.
+
+### Vorher in `v1.9.19` ausgeliefert
 - **Alle grossen KI-Anbieter (`llm_providers.rs`, `providers.rs`, `src/lib/llmProviders.ts`, `ApiProviderOptions.tsx`):** Zwölf weitere API-Anbieter für Meetings, Chat und Diktat-Feinschliff, neue Standardmodelle und automatische Umstellung abgeschalteter Modelle. Regeln in Invariante 5.
 - **Update-Mitteilung standardmäßig an (`AiProviderSettings::notify_on_new_versions`, `daemon_loop.rs`, `#notify-updates-toggle`):** Ersetzt das frühere Opt-in `notify_on_updates`. Der alte Schlüssel wird bewusst ignoriert (er war überall als `false` gespeichert), damit der neue Standard auch bestehende Installationen erreicht. Wer danach abschaltet, bleibt abgeschaltet.
 

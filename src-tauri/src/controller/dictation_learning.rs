@@ -26,7 +26,7 @@ const AUTO_ADD_MAX_WORDS: usize = 80;
 const AUTO_ADD_ANCHOR_CHARS: usize = 64;
 
 enum AutoAddFieldRead {
-    Field(FocusedFieldSnapshot),
+    Field(Box<FocusedFieldSnapshot>),
     /// Temporarily not readable, e.g. the user looked at another app.
     Unavailable,
     /// Password field, private window or Privacy Shield rule: never look again.
@@ -300,7 +300,7 @@ impl AppController {
         if !self.auto_add_field_allowed(&field, target_pid) {
             return AutoAddFieldRead::Blocked;
         }
-        AutoAddFieldRead::Field(field)
+        AutoAddFieldRead::Field(Box::new(field))
     }
 
     /// Returns `None` when a new dictation took over.
@@ -370,7 +370,7 @@ impl AppController {
                 previous = detected;
                 continue;
             };
-            match self.persist_auto_added_word(&candidate) {
+            match self.persist_auto_added_word(&candidate, field.anchor) {
                 Ok(true) => status = DictationAutoLearnStatus::Learned,
                 Ok(false) => {}
                 Err(err) => tracing::debug!("Auto-Add Words skipped: {err}"),
@@ -404,7 +404,11 @@ impl AppController {
     }
 
     /// Returns `true` when something new was learned.
-    fn persist_auto_added_word(&self, candidate: &AutoAddCandidate) -> Result<bool> {
+    fn persist_auto_added_word(
+        &self,
+        candidate: &AutoAddCandidate,
+        anchor: Option<ScreenRect>,
+    ) -> Result<bool> {
         let term = validate_vocabulary_term(&candidate.new_term).map_err(anyhow::Error::msg)?;
         // Never map one dictionary term onto another as a misspelling.
         let misspelling = if candidate.store_misspelling
@@ -455,6 +459,7 @@ impl AppController {
             term: saved.term,
             replaced_from: Some(candidate.old_term.clone()),
             added_misspelling_only,
+            anchor,
         });
         Ok(true)
     }

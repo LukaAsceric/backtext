@@ -146,6 +146,40 @@ pub fn compute_dictation_hud_placement(
     }
 }
 
+/// Places the [`AUTO_WORD_TOAST`] right above the text cursor (below it when there is no room).
+/// Without a cursor position it falls back to the bottom of the monitor.
+pub fn compute_auto_word_toast_placement(
+    monitor: MonitorLogicalArea,
+    anchor: Option<LogicalRect>,
+) -> ComputedHudPlacement {
+    let Some(anchor) = anchor else {
+        return compute_dictation_hud_placement(AUTO_WORD_TOAST, monitor, None);
+    };
+    let (w, h) = hud_logical_size(AUTO_WORD_TOAST);
+    let wa = monitor.work_area;
+    let margin = 12.0;
+    // The pill is centred in a transparent window, which already leaves a visible gap.
+    let gap = 2.0;
+    let min_x = wa.x + margin;
+    let max_x = (wa.x + wa.width - w - margin).max(min_x);
+    let min_y = wa.y + margin;
+    let max_y = (wa.y + wa.height - h - margin).max(min_y);
+    let above = anchor.y - h - gap;
+    let y = if above >= min_y {
+        above
+    } else {
+        anchor.y + anchor.height + gap
+    };
+    let x = (anchor.x + anchor.width / 2.0 - w / 2.0).clamp(min_x, max_x);
+    let y = y.clamp(min_y, max_y);
+    ComputedHudPlacement {
+        x,
+        y,
+        center_x: x + w / 2.0,
+        center_y: y + h / 2.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +268,33 @@ mod tests {
         let expected_y = mon.work_area.y + mon.work_area.height - 172.0 - 28.0;
         assert!((p.x - expected_x).abs() < 0.01);
         assert!((p.y - expected_y).abs() < 0.01);
+    }
+
+    #[test]
+    fn auto_word_toast_sits_above_text_cursor_and_stays_on_its_monitor() {
+        let mon = left_external_1x();
+        let caret = |x: f64, y: f64| {
+            Some(LogicalRect {
+                x,
+                y,
+                width: 2.0,
+                height: 18.0,
+            })
+        };
+        let p = compute_auto_word_toast_placement(mon, caret(-1200.0, 400.0));
+        assert!((p.center_x - (-1199.0)).abs() < 0.01);
+        assert!((p.y - (400.0 - 56.0 - 2.0)).abs() < 0.01);
+
+        // No room above: below the line instead of on top of it.
+        let top = mon.work_area.y + 20.0;
+        let p = compute_auto_word_toast_placement(mon, caret(-2555.0, top));
+        assert!((p.y - (top + 18.0 + 2.0)).abs() < 0.01);
+        assert!((p.x - (mon.work_area.x + 12.0)).abs() < 0.01);
+
+        // Unknown cursor: bottom centre as before.
+        assert_eq!(
+            compute_auto_word_toast_placement(mon, None),
+            compute_dictation_hud_placement(AUTO_WORD_TOAST, mon, None)
+        );
     }
 }

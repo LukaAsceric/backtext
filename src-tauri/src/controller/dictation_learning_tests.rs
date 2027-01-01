@@ -423,6 +423,32 @@ async fn auto_add_survives_app_switch_editor_whitespace_sending_and_learns_twice
     watcher_done(&ctrl).await;
     assert!(term(&ctrl, "Siobhan").is_some());
 
+    // The toast gets the position of the text cursor at the moment of learning.
+    let (_dir, ctrl, script) = setup("bt_auto_anchor", "Hi Shavon");
+    let anchor = ScreenRect {
+        x: 300.0,
+        y: 200.0,
+        width: 1.0,
+        height: 18.0,
+    };
+    script.lock().fields = VecDeque::from([
+        field("Hi Shavon"),
+        FocusedFieldSnapshot {
+            anchor: Some(anchor),
+            ..field("Hi Siobhan")
+        },
+    ]);
+    let mut rx = ctrl.events.subscribe();
+    dictate(&ctrl).await;
+    watcher_done(&ctrl).await;
+    let mut seen = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let BacktextEvent::DictationWordAutoAdded { anchor, .. } = ev {
+            seen = anchor;
+        }
+    }
+    assert_eq!(seen, Some(anchor));
+
     // A field that can never be read is reported instead of failing silently.
     let (_dir, ctrl, script) = setup("bt_auto_unreadable", "Hi Shavon");
     script.lock().fields = VecDeque::from([away()]);
