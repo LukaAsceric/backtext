@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   History,
   Maximize2,
-  MessageSquare,
   Minimize2,
   Plus,
   Sparkles,
@@ -139,11 +138,15 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
 
   const placeholderText = isScoped
     ? lang === 'de'
-      ? `Frage zu „${scopeLabel}“ oder / Recipe…`
-      : `Ask about “${scopeLabel}” or type / for Recipes…`
+      ? meetingId
+        ? 'Frag etwas oder /rewrite für Notizen…'
+        : 'Frag etwas…'
+      : meetingId
+        ? 'Ask anything or /rewrite the notes…'
+        : 'Ask anything…'
     : lang === 'de'
-      ? 'Frag backtext etwas oder tippe / für Recipes…'
-      : 'Ask backtext anything or type / for Recipes…';
+      ? 'Frag backtext…'
+      : 'Ask backtext…';
 
   return (
     <>
@@ -181,32 +184,34 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
             <span className="unified-dock-pill-placeholder">
               {busy
                 ? lang === 'de'
-                  ? 'KI verarbeitet deine Anfrage…'
-                  : 'AI is thinking…'
+                  ? 'Antwortet…'
+                  : 'Replying…'
                 : lang === 'de'
-                  ? 'backtext fragen oder / Recipe…'
-                  : 'Ask backtext or / Recipe…'}
+                  ? 'Frag backtext…'
+                  : 'Ask backtext…'}
             </span>
           </button>
 
           <div className="unified-dock-pill-actions">
-            <button
-              type="button"
-              id="unified-dock-pill-scope"
-              className={`unified-dock-scope-pill ${isScoped ? 'scoped' : ''}`}
-              tabIndex={open ? -1 : 0}
-              title={
-                lang === 'de'
-                  ? `Aktiver Kontext: ${scopeLabel}`
-                  : `Active context: ${scopeLabel}`
-              }
-              onClick={() => {
-                onOpenChange(true);
-                setFocusSignal((n) => n + 1);
-              }}
-            >
-              <span className="truncate">{scopeLabel}</span>
-            </button>
+            {isScoped && (
+              <button
+                type="button"
+                id="unified-dock-pill-scope"
+                className="unified-dock-scope-pill"
+                tabIndex={open ? -1 : 0}
+                title={
+                  lang === 'de'
+                    ? `Aktiver Kontext: ${scopeLabel}`
+                    : `Active context: ${scopeLabel}`
+                }
+                onClick={() => {
+                  onOpenChange(true);
+                  setFocusSignal((n) => n + 1);
+                }}
+              >
+                <span className="truncate">{scopeLabel}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -232,13 +237,8 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
             {/* Unified Sheet Top Bar */}
             <div className="unified-dock-header">
               <div className="unified-dock-header-left">
-                <span className="unified-dock-brand-badge" id="unified-dock-title">
-                  <Sparkles size={12} />
-                  {lang === 'de' ? 'KI-Chat' : 'AI Chat'}
-                </span>
-
                 <span
-                  className={`unified-dock-scope-chip ${isScoped ? 'scoped' : ''}`}
+                  className="unified-dock-scope-chip"
                   id="unified-dock-scope-chip"
                 >
                   <span className="truncate">{scopeLabel}</span>
@@ -252,6 +252,11 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
                           ? 'Auf gesamten Workspace erweitern'
                           : 'Broaden to entire workspace'
                       }
+                      aria-label={
+                        lang === 'de'
+                          ? 'Auf gesamten Workspace erweitern'
+                          : 'Broaden to entire workspace'
+                      }
                       onClick={onClearScope}
                     >
                       <X size={11} />
@@ -261,48 +266,21 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
               </div>
 
               <div className="unified-dock-header-right">
-                {aiSettings && onSaveAiSettings && onFetchProviderModels && (
-                  <ChatModelSwitcher
-                    idPrefix="dock-chat-model"
-                    lang={lang}
-                    aiSettings={aiSettings}
-                    ollamaModels={ollamaModels}
-                    placement="up"
-                    onSaveAiSettings={onSaveAiSettings}
-                    onFetchProviderModels={onFetchProviderModels}
-                  />
-                )}
-
                 <div style={{ position: 'relative' }}>
                   <button
                     type="button"
                     id="unified-dock-threads-btn"
-                    className={`mini-btn ${threadsOpen ? 'active-choice' : ''}`}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    className={`hover-close-btn ${threadsOpen ? 'active' : ''}`}
                     onClick={() => setThreadsOpen((prev) => !prev)}
                     title={lang === 'de' ? 'Chat-Verlauf' : 'Chat history'}
+                    aria-label={lang === 'de' ? 'Chat-Verlauf' : 'Chat history'}
+                    aria-expanded={threadsOpen}
                   >
-                    <History size={11} />
-                    <span>{lang === 'de' ? 'Verlauf' : 'Threads'}</span>
+                    <History size={14} />
                   </button>
 
                   {threadsOpen && (
                     <div className="unified-dock-threads-popover" id="unified-dock-threads-popover">
-                      <div className="unified-dock-threads-head">
-                        <span>{lang === 'de' ? 'Letzte Chats' : 'Recent Chats'}</span>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={() => {
-                            onNewThread();
-                            setThreadsOpen(false);
-                          }}
-                        >
-                          <Plus size={10} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-                          {lang === 'de' ? 'Neu' : 'New'}
-                        </button>
-                      </div>
-
                       {threads.length === 0 ? (
                         <div className="unified-dock-threads-empty">
                           {lang === 'de'
@@ -326,17 +304,14 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
                                     setThreadsOpen(false);
                                   }}
                                 >
-                                  <MessageSquare size={11} style={{ flexShrink: 0 }} />
                                   <span className="truncate">{th.title}</span>
-                                  <span className="mono-ts" style={{ flexShrink: 0 }}>
-                                    {th.message_count}
-                                  </span>
                                 </button>
                                 {!th.meeting_id && (
                                   <button
                                     type="button"
                                     className="unified-dock-thread-del"
-                                    title={lang === 'de' ? 'Thread löschen' : 'Delete thread'}
+                                    title={lang === 'de' ? 'Chat löschen' : 'Delete chat'}
+                                    aria-label={lang === 'de' ? 'Chat löschen' : 'Delete chat'}
                                     onClick={async (e) => {
                                       e.stopPropagation();
                                       await onDeleteThread(th.thread_id);
@@ -357,16 +332,15 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
                 <button
                   type="button"
                   id="unified-dock-new-thread-btn"
-                  className="mini-btn"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                  className="hover-close-btn"
                   title={lang === 'de' ? 'Neuen Chat starten' : 'Start new chat'}
+                  aria-label={lang === 'de' ? 'Neuen Chat starten' : 'Start new chat'}
                   onClick={() => {
                     onNewThread();
                     setThreadsOpen(false);
                   }}
                 >
-                  <Plus size={11} />
-                  <span>{lang === 'de' ? 'Neu' : 'New'}</span>
+                  <Plus size={15} />
                 </button>
 
                 <button
@@ -412,13 +386,17 @@ export const UnifiedCommandDock: React.FC<UnifiedCommandDockProps> = ({
                 autoFocus
                 focusSignal={focusSignal}
                 placeholderOverride={placeholderText}
-                hoverContextSlot={
-                  meetingId ? (
-                    <span className="unified-dock-composer-hint">
-                      {lang === 'de'
-                        ? 'Tipp: /rewrite für Notizen · Quellen anklickbar'
-                        : 'Tip: /rewrite edits notes · clickable sources'}
-                    </span>
+                composerTrailingSlot={
+                  aiSettings && onSaveAiSettings && onFetchProviderModels ? (
+                    <ChatModelSwitcher
+                      idPrefix="dock-chat-model"
+                      lang={lang}
+                      aiSettings={aiSettings}
+                      ollamaModels={ollamaModels}
+                      placement="up"
+                      onSaveAiSettings={onSaveAiSettings}
+                      onFetchProviderModels={onFetchProviderModels}
+                    />
                   ) : undefined
                 }
                 recipes={recipes}

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Cpu, RotateCcw } from 'lucide-react';
+import { ChevronDown, RotateCcw } from 'lucide-react';
 import type { AiProviderSettings, Language } from '../types';
 import { ModelCombobox } from './ModelCombobox';
 
@@ -166,16 +166,15 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
         if (!cancelled) {
           setFetchedModels(list);
           setFetchedForProvider(effectiveProvider);
+          setLoading(false);
         }
       })
       .catch(() => {
         if (!cancelled) {
           setFetchedModels([]);
           setFetchedForProvider(effectiveProvider);
+          setLoading(false);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
@@ -250,7 +249,7 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
       <button
         type="button"
         id={`${idPrefix}-switcher-btn`}
-        className={`mini-btn chat-model-trigger-btn ${open || hasCustomOverride ? 'active-choice' : ''}`}
+        className={`chat-model-trigger-btn ${open ? 'active' : ''}`}
         title={
           lang === 'de'
             ? 'Chat-Modell wählen (unabhängig vom Diktat-Modell)'
@@ -258,7 +257,6 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
         }
         onClick={() => setOpen((prev) => !prev)}
       >
-        <Cpu size={11} style={{ flexShrink: 0 }} />
         <span className="truncate" style={{ maxWidth: 132 }}>
           {badgeText}
         </span>
@@ -270,6 +268,10 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
           id={`${idPrefix}-popover`}
           className={`chat-model-popover ${placement === 'down' ? 'placement-down' : 'placement-up'}`}
           onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            // The dock renders this popover inside the composer form: Enter must never send the draft.
+            if (e.key === 'Enter' && e.target instanceof HTMLInputElement) e.preventDefault();
+          }}
         >
           <div className="unified-dock-threads-head">
             <span>{lang === 'de' ? 'Chat-Modell' : 'Chat Model'}</span>
@@ -291,12 +293,6 @@ export const ChatModelSwitcher: React.FC<ChatModelSwitcherProps> = ({
                 {lang === 'de' ? 'Standard' : 'Default'}
               </button>
             )}
-          </div>
-
-          <div className="mono-ts" style={{ fontSize: 10.8, lineHeight: 1.35 }}>
-            {lang === 'de'
-              ? 'Gilt nur für den Chat — Diktat-Feinschliff bleibt unabhängig.'
-              : 'Applies to Chat only — Dictation polish stays independent.'}
           </div>
 
           <label className="settings-field-label" style={{ gap: 4 }}>
