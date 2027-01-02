@@ -215,6 +215,12 @@ export async function setNativeHideDockIcon(hidden: boolean): Promise<boolean> {
   return res.hidden;
 }
 
+/** Native macOS file dialog for audio/video import; null when cancelled or outside Tauri. */
+export async function pickMediaFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<string | null>('pick_media_file');
+}
+
 export async function setNativeWindowZoom(scale: number): Promise<number> {
   const clamped = Math.max(0.75, Math.min(1.5, Math.round(scale * 100) / 100));
   if (isTauriRuntime()) {

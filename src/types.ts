@@ -834,6 +834,22 @@ export interface BootstrapPayload {
   context_diagnostics?: ContextDiagnosticEntry[];
 }
 
+export type MediaImportStage =
+  | 'converting'
+  | 'transcribing'
+  | 'summarizing'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export interface MediaImportState {
+  meeting_id: string;
+  file_name: string;
+  stage: MediaImportStage;
+  progress_pct: number;
+  error?: string | null;
+}
+
 export type BacktextRealtimeEvent =
   | {
       event: 'chat_stream_delta';
@@ -849,6 +865,7 @@ export type BacktextRealtimeEvent =
   | { event: 'update_install_progress'; payload: UpdateInstallProgressPayload }
   | { event: 'granola_import_progress'; payload: GranolaImportProgressPayload }
   | { event: 'calendar_synced'; payload: { imported_count: number } }
+  | { event: 'media_import_progress'; payload: MediaImportState }
   | { event: 'capture_status_changed'; payload: CaptureStatus }
   | { event: 'recording_audio_level'; payload: RecordingAudioLevel }
   | { event: 'transcript_segment_added'; payload: TranscriptSegment }
