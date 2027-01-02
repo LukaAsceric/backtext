@@ -198,6 +198,36 @@ fn deleting_a_live_meeting_declines_the_running_call() {
     assert!(!ctrl.take_capture_status_and_decline().1, "reported once");
 }
 
+#[test]
+fn tasks_of_a_trashed_meeting_cannot_be_changed() {
+    let tmp_dir = TempDirGuard::new("bt_trash_tasks");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let id = "mtg_arch_sync";
+    let action = {
+        let detail = ctrl.storage.get_meeting_detail(id).unwrap().unwrap();
+        let open = detail.meeting.action_items.iter().find(|a| !a.completed);
+        open.unwrap().id.clone()
+    };
+    let item = ctrl.delete_meeting(id).unwrap().unwrap();
+
+    assert!(ctrl
+        .edit_action_item(id, &action, "Neuer Text", None, None)
+        .is_err());
+    assert!(ctrl.toggle_action_item(id, &action).is_err());
+    assert!(ctrl.delete_action_item(id, &action).is_err());
+    // The daemon's automatic completion
+    assert!(ctrl
+        .auto_complete_meeting_action_item(id, &action, "erledigt", "Mail")
+        .unwrap()
+        .is_none());
+
+    assert!(ctrl.storage.get_meeting_detail(id).unwrap().is_none());
+    assert!(ctrl.storage.restore_trash_item(&item.id).unwrap());
+    let detail = ctrl.storage.get_meeting_detail(id).unwrap().unwrap();
+    let restored = detail.meeting.action_items.iter().find(|a| a.id == action);
+    assert!(!restored.unwrap().completed);
+}
+
 #[tokio::test]
 async fn trash_rpcs_restore_and_empty() {
     let tmp_dir = TempDirGuard::new("bt_trash_rpc");

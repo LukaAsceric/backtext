@@ -91,6 +91,30 @@ pub(super) fn merge_utterance_text(prev: &str, next: &str) -> String {
     format!("{a} {b}")
 }
 
+/// Where the transcript timestamps of a piece of audio come from.
+#[derive(Clone, Copy)]
+pub(super) enum AudioTiming {
+    /// Just recorded: the piece ends now.
+    Live,
+    /// Read from a file: the piece starts at this position.
+    File { base_ms: u64 },
+}
+
+impl AudioTiming {
+    fn chunk_base_ms(self, rt: &LiveMeetingRuntime, chunk_dur_ms: u64) -> u64 {
+        match self {
+            Self::File { base_ms } => base_ms,
+            Self::Live => {
+                let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
+                rt.session_offset_ms
+                    .saturating_add(wall_ms.saturating_sub(chunk_dur_ms))
+                    .max(rt.elapsed_ms.saturating_sub(1500))
+                    .max(rt.session_offset_ms)
+            }
+        }
+    }
+}
+
 impl AppController {
     /// Applies dictionary misspellings to freshly transcribed meeting utterances and tracks usage.
     pub(super) fn correct_transcribed_misspellings(
@@ -165,6 +189,12 @@ impl AppController {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "general".into());
         let now = Utc::now();
+        if existing_meeting_id
+            .as_deref()
+            .is_some_and(|id| self.is_importing_meeting(id))
+        {
+            anyhow::bail!("Diese Datei wird noch importiert.");
+        }
 
         let mut resume_offset_ms = 0u64;
         let mut prior_system_tail = String::new();
@@ -342,7 +372,7 @@ impl AppController {
         }
     }
 
-    fn meeting_recordings_dir(&self, meeting_id: &str) -> PathBuf {
+    pub(super) fn meeting_recordings_dir(&self, meeting_id: &str) -> PathBuf {
         let base = std::env::var("HOME")
             .map(|h| PathBuf::from(h).join(".backtext-data").join("recordings"))
             .unwrap_or_else(|_| std::env::temp_dir().join("backtext-recordings"));
@@ -419,7 +449,7 @@ impl AppController {
                         let _ = tokio::time::timeout(std::time::Duration::from_millis(3200), async {
                             while let Some(ev) = session.rx.recv().await {
                                 if let DualAudioStreamEvent::Chunk { mic_wav_path, system_wav_path, .. } = ev {
-                                    let _ = ctrl.process_recorded_audio_pair(&mid, mic_wav_path, system_wav_path).await;
+                                    let _ = ctrl.process_recorded_audio_pair(&mid, mic_wav_path, system_wav_path, AudioTiming::Live).await;
                                 }
                             }
                         }).await;
@@ -462,7 +492,12 @@ impl AppController {
                                 ..
                             } => {
                                 match ctrl
-                                    .process_recorded_audio_pair(&mid, mic_wav_path, system_wav_path)
+                                    .process_recorded_audio_pair(
+                                        &mid,
+                                        mic_wav_path,
+                                        system_wav_path,
+                                        AudioTiming::Live,
+                                    )
                                     .await
                                 {
                                     Ok(_) => {
@@ -679,11 +714,12 @@ impl AppController {
         self.storage.get_meeting_detail(meeting_id)
     }
 
-    async fn process_recorded_audio_pair(
+    pub(super) async fn process_recorded_audio_pair(
         &self,
         meeting_id: &str,
         mic_wav_path: Option<String>,
         system_wav_path: Option<String>,
+        timing: AudioTiming,
     ) -> Result<usize> {
         let profile = self.storage.get_user_profile()?;
         let profile_lang = profile.preferred_output_language.as_code().to_string();
@@ -702,12 +738,16 @@ impl AppController {
             .unwrap_or_default();
         let vocab_prompt = build_stt_vocabulary_prompt(&profile, &vocab, &attendee_names);
 
-        let visual_speaker_hint = self
-            .sensors
-            .observe_active_window()
-            .await
-            .ok()
-            .and_then(|w| w.detected_active_speaker_tile);
+        // The window on screen says nothing about who speaks in a file.
+        let visual_speaker_hint = match timing {
+            AudioTiming::Live => self
+                .sensors
+                .observe_active_window()
+                .await
+                .ok()
+                .and_then(|w| w.detected_active_speaker_tile),
+            AudioTiming::File { .. } => None,
+        };
 
         // Preload both WAV tracks so we can suppress loudspeaker bleed from the mic track BEFORE STT
         let sys_loaded = system_wav_path.as_ref().and_then(|p| {
@@ -797,15 +837,9 @@ impl AppController {
             if !spans.is_empty() {
                 let (chunk_vp, chunk_vp_model) = extract_best_voiceprint_256(samples, *sr, false);
                 let sys_prompt = build_rolling_stt_prompt(&vocab_prompt, &sys_tail_snapshot);
-                let mut utterances = transcribe_wav_file(
-                    self.ai.http_client(),
-                    sys_path,
-                    &sys_prompt,
-                    &profile_lang,
-                    &ai_settings,
-                    self.storage.secrets(),
-                )
-                .await?;
+                let mut utterances = self
+                    .transcribe_system_wav(sys_path, &sys_prompt, &profile_lang, &ai_settings)
+                    .await?;
                 self.correct_transcribed_misspellings(&mut utterances, &vocab);
 
                 let chunk_base_ms = {
@@ -819,11 +853,7 @@ impl AppController {
                         )
                     });
                     rt.attribution.begin_audio_chunk();
-                    let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
-                    rt.session_offset_ms
-                        .saturating_add(wall_ms.saturating_sub(chunk_dur_ms))
-                        .max(rt.elapsed_ms.saturating_sub(1500))
-                        .max(rt.session_offset_ms)
+                    timing.chunk_base_ms(rt, chunk_dur_ms)
                 };
 
                 for utt in utterances {
@@ -897,7 +927,10 @@ impl AppController {
                     let (final_seg, is_update) = coalesce_or_commit(rt, seg);
                     drop(sessions);
 
-                    self.storage.insert_transcript_segment(&final_seg)?;
+                    if !self.storage.insert_transcript_segment(&final_seg)? {
+                        // The meeting was deleted while this piece was being transcribed.
+                        return Ok(added);
+                    }
                     if is_update {
                         self.events
                             .publish(BacktextEvent::TranscriptSegmentUpdated(final_seg));
@@ -911,7 +944,7 @@ impl AppController {
                             &mut detail.meeting.participants,
                             participant.clone(),
                         );
-                        self.storage.save_meeting(&detail.meeting)?;
+                        self.storage.update_meeting(&detail.meeting)?;
                         if let Some((ref cent, ref cent_model)) = cluster_centroid {
                             let _ = self.storage.save_meeting_participant_voiceprint_with_model(
                                 meeting_id,
@@ -988,11 +1021,7 @@ impl AppController {
                                 Utc::now(),
                             )
                         });
-                        let wall_ms = (Utc::now() - rt.started_at).num_milliseconds().max(0) as u64;
-                        rt.session_offset_ms
-                            .saturating_add(wall_ms.saturating_sub(chunk_dur_ms))
-                            .max(rt.elapsed_ms.saturating_sub(1500))
-                            .max(rt.session_offset_ms)
+                        timing.chunk_base_ms(rt, chunk_dur_ms)
                     };
 
                     for utt in utterances {
@@ -1041,7 +1070,10 @@ impl AppController {
                         let (final_seg, is_update) = coalesce_or_commit(rt, seg);
                         drop(sessions);
 
-                        self.storage.insert_transcript_segment(&final_seg)?;
+                        if !self.storage.insert_transcript_segment(&final_seg)? {
+                            // The meeting was deleted while this piece was being transcribed.
+                            return Ok(added);
+                        }
                         if is_update {
                             self.events
                                 .publish(BacktextEvent::TranscriptSegmentUpdated(final_seg));
@@ -1055,7 +1087,7 @@ impl AppController {
                                 &mut detail.meeting.participants,
                                 participant.clone(),
                             );
-                            self.storage.save_meeting(&detail.meeting)?;
+                            self.storage.update_meeting(&detail.meeting)?;
                             self.events.publish(BacktextEvent::ParticipantUpdated {
                                 meeting_id: meeting_id.to_string(),
                                 participant,
@@ -1069,6 +1101,31 @@ impl AppController {
         }
 
         Ok(added)
+    }
+
+    async fn transcribe_system_wav(
+        &self,
+        wav_path: &std::path::Path,
+        prompt: &str,
+        profile_lang: &str,
+        ai_settings: &AiProviderSettings,
+    ) -> Result<Vec<backtext_ai::TranscribedUtterance>> {
+        #[cfg(test)]
+        {
+            let fake = self.import_fakes.lock().stt.clone();
+            if let Some(fake) = fake {
+                return fake(wav_path.to_path_buf()).await;
+            }
+        }
+        transcribe_wav_file(
+            self.ai.http_client(),
+            wav_path,
+            prompt,
+            profile_lang,
+            ai_settings,
+            self.storage.secrets(),
+        )
+        .await
     }
 
     /// Records a single dual-channel audio turn (Mic + ScreenCaptureKit System Audio),
@@ -1087,7 +1144,12 @@ impl AppController {
             .await?;
 
         let _ = self
-            .process_recorded_audio_pair(meeting_id, capture.mic_wav_path, capture.system_wav_path)
+            .process_recorded_audio_pair(
+                meeting_id,
+                capture.mic_wav_path,
+                capture.system_wav_path,
+                AudioTiming::Live,
+            )
             .await;
 
         let _ = std::fs::remove_dir_all(&chunk_dir);
@@ -1210,13 +1272,13 @@ impl AppController {
             self.storage.insert_transcript_segment(&seg_final)?;
             if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
                 upsert_participant_vec(&mut detail.meeting.participants, promoted_part);
-                self.storage.save_meeting(&detail.meeting)?;
+                self.storage.update_meeting(&detail.meeting)?;
             }
         } else {
             self.storage.insert_transcript_segment(&seg)?;
             if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
                 upsert_participant_vec(&mut detail.meeting.participants, participant);
-                self.storage.save_meeting(&detail.meeting)?;
+                self.storage.update_meeting(&detail.meeting)?;
             }
         }
 
@@ -1245,35 +1307,17 @@ impl AppController {
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        // Release warm local Metal STT servers immediately once live transcription ends
-        stop_whisper_server().await;
-        stop_crispasr_server().await;
+        self.release_stt_servers().await;
 
         let finished_runtime = self.live_sessions.lock().remove(meeting_id);
-
-        // Recording-wide neural speaker diarization (`speakrs` CoreML/CPU -> CMVN fallback)
-        // BEFORE optional LLM transcript correction and AI summarization!
         if let Some(rt) = finished_runtime {
-            if rt.raw_system_utterances.len() >= 2
-                && rt.sys_pcm_full.len() >= (rt.sys_sample_rate as usize * 2)
-            {
-                let storage_clone = self.storage.clone();
-                let rec_dir = self.meeting_recordings_dir(meeting_id);
-                let mid = meeting_id.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    finalize_recording_wide_diarization(&storage_clone, &rec_dir, &mid, rt, false)
-                })
-                .await;
-                let tel = self.get_telemetry();
-                self.events
-                    .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
-            }
+            self.diarize_finished_audio(meeting_id, rt).await;
         }
 
         if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
             detail.meeting.status = MeetingStatus::Completed;
             detail.meeting.ended_at = Some(Utc::now());
-            self.storage.save_meeting(&detail.meeting)?;
+            self.storage.update_meeting(&detail.meeting)?;
         }
 
         {
@@ -1286,8 +1330,49 @@ impl AppController {
         self.events
             .publish(BacktextEvent::CaptureStatusChanged(CaptureStatus::Active));
 
-        // Optional provider-agnostic LLM Transcript Polish + AI Summary (both cancellable via cancel_ai_run;
-        // recording is already stopped & persisted as Completed above so cancellation leaves the meeting intact).
+        // The recording is already stopped & persisted as Completed above, so cancellation leaves the meeting intact.
+        self.polish_and_summarize(meeting_id).await?;
+
+        self.storage
+            .get_meeting_detail(meeting_id)?
+            .ok_or_else(|| anyhow::anyhow!("Meeting not found after summary"))
+    }
+
+    /// Frees the warm local Metal STT server once live transcription ends. A running file import
+    /// still needs it; afterwards the daemon's idle reaper stops it.
+    async fn release_stt_servers(&self) {
+        if self.get_media_import().is_none() {
+            stop_whisper_server().await;
+            stop_crispasr_server().await;
+        }
+    }
+
+    /// Recording-wide neural speaker diarization (`speakrs` CoreML/CPU -> CMVN fallback).
+    /// Runs BEFORE optional LLM transcript correction and AI summarization!
+    pub(super) async fn diarize_finished_audio(&self, meeting_id: &str, rt: LiveMeetingRuntime) {
+        if rt.raw_system_utterances.len() < 2
+            || rt.sys_pcm_full.len() < (rt.sys_sample_rate as usize * 2)
+        {
+            return;
+        }
+        let storage_clone = self.storage.clone();
+        let rec_dir = self.meeting_recordings_dir(meeting_id);
+        let mid = meeting_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            finalize_recording_wide_diarization(&storage_clone, &rec_dir, &mid, rt, false)
+        })
+        .await;
+        let tel = self.get_telemetry();
+        self.events
+            .publish(BacktextEvent::DaemonTelemetryUpdated(tel));
+    }
+
+    /// Optional provider-agnostic LLM Transcript Polish + AI Summary (both cancellable via cancel_ai_run).
+    pub(super) async fn polish_and_summarize(&self, meeting_id: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.import_fakes.lock().summary_fails {
+            anyhow::bail!("summary failed");
+        }
         let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("meeting:{meeting_id}"));
         let ai_settings = self.storage.get_ai_settings().unwrap_or_default();
         let mut cancelled_by_user = false;
@@ -1331,14 +1416,12 @@ impl AppController {
                 }
             }
         }
-
-        self.storage
-            .get_meeting_detail(meeting_id)?
-            .ok_or_else(|| anyhow::anyhow!("Meeting not found after summary"))
+        Ok(())
     }
 
     /// Stops a running recording and moves the meeting into the trash.
     pub fn delete_meeting(&self, meeting_id: &str) -> Result<Option<TrashItem>> {
+        let was_importing = self.stop_import_of_meeting(meeting_id);
         self.stop_recorder_for_meeting(meeting_id);
         self.live_sessions.lock().remove(meeting_id);
         let was_active = {
@@ -1358,11 +1441,13 @@ impl AppController {
             self.events
                 .publish(BacktextEvent::CaptureStatusChanged(CaptureStatus::Active));
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async {
-                    stop_whisper_server().await;
-                    stop_crispasr_server().await;
-                });
+                let ctrl = self.clone();
+                rt.spawn(async move { ctrl.release_stt_servers().await });
             }
+        }
+        // An import without a transcript leaves nothing worth restoring.
+        if was_importing && self.remove_meeting_without_transcript(meeting_id)? {
+            return Ok(None);
         }
         self.storage.trash_meeting(meeting_id)
     }
@@ -1384,12 +1469,16 @@ impl AppController {
 
     fn remove_trashed_recordings(&self, removed: &[TrashItem]) {
         for item in removed.iter().filter(|item| item.kind == "meeting") {
-            let rec_dir = self.meeting_recordings_dir(&item.item_id);
-            if rec_dir.exists() {
-                std::thread::spawn(move || {
-                    let _ = std::fs::remove_dir_all(&rec_dir);
-                });
-            }
+            self.remove_recordings(&item.item_id);
+        }
+    }
+
+    pub(super) fn remove_recordings(&self, meeting_id: &str) {
+        let rec_dir = self.meeting_recordings_dir(meeting_id);
+        if rec_dir.exists() {
+            std::thread::spawn(move || {
+                let _ = std::fs::remove_dir_all(&rec_dir);
+            });
         }
     }
 

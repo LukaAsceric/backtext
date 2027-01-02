@@ -1,6 +1,7 @@
 pub mod audio_dsp;
 pub mod diarizer;
 pub mod neural_embeddings;
+pub mod wav_chunks;
 
 pub use audio_dsp::{
     detect_speech_spans, extract_acoustic_voiceprint_256, extract_voiceprint_for_window,

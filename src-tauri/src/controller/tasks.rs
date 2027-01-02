@@ -161,7 +161,7 @@ impl AppController {
             item.owner = owner;
         }
         let updated = item.clone();
-        self.storage.save_meeting(&detail.meeting)?;
+        self.update_existing_meeting(&detail.meeting)?;
         self.events
             .publish(BacktextEvent::MeetingActionItemUpdated {
                 meeting_id: meeting_id.to_string(),

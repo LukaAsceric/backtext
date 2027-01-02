@@ -565,6 +565,15 @@ pub trait PlatformSensors: Send + Sync {
     }
     async fn paste_text_at_cursor(&self, text: &str) -> anyhow::Result<bool>;
     async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> anyhow::Result<bool>;
+    /// Writes the audio of a media file to `output` as 16 kHz mono PCM16 WAV.
+    /// Without a native converter only PCM16 WAV input works, and it is copied as it is.
+    async fn convert_media_to_wav(
+        &self,
+        input: &std::path::Path,
+        output: &std::path::Path,
+    ) -> anyhow::Result<crate::MediaConversion> {
+        crate::media::copy_pcm16_wav(input, output)
+    }
     async fn upcoming_calendar_events(&self) -> anyhow::Result<Vec<CalendarMeetingEvent>>;
     async fn read_safe_clipboard(&self) -> anyhow::Result<Option<SafeClipboardObservation>>;
     async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> anyhow::Result<String>;

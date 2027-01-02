@@ -390,6 +390,15 @@ impl AppController {
                     "meetings": meetings
                 }))
             }
+            "start_media_import" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let meeting_id = self.start_media_import(path).await?;
+                Ok(serde_json::json!({ "meeting_id": meeting_id }))
+            }
+            "cancel_media_import" => {
+                Ok(serde_json::json!({ "cancelled": self.cancel_media_import() }))
+            }
+            "get_media_import" => Ok(serde_json::to_value(self.get_media_import())?),
             "enhance_meeting" => {
                 let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let res = self.enhance_meeting(id).await?;

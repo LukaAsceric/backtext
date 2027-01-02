@@ -1210,6 +1210,8 @@ pub fn run() {
 
     let controller = AppController::open_default().expect("Failed to initialize backtext storage");
     let setup_controller = controller.clone();
+    // Left over when the app was quit during an import.
+    controller.remove_media_import_files();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -1909,6 +1911,7 @@ pub fn run() {
             set_voice_typing_trigger_mode,
             start_shortcut_recording,
             stop_shortcut_recording,
+            file_commands::pick_media_file,
             file_commands::save_markdown_file,
             file_commands::print_window,
             file_commands::create_backup,
@@ -1927,6 +1930,9 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = event {
+                if let Some(ctrl) = app_handle.try_state::<AppController>() {
+                    ctrl.remove_media_import_files();
+                }
                 let _ = tauri::async_runtime::block_on(tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     async {

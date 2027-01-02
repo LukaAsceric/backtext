@@ -796,6 +796,24 @@ export interface GranolaImportResult {
   imported_meeting_ids: string[];
 }
 
+export type MediaImportStage =
+  | 'converting'
+  | 'transcribing'
+  | 'summarizing'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export interface MediaImportState {
+  /** The meeting exists from the `transcribing` stage on. */
+  meeting_id: string;
+  file_name: string;
+  stage: MediaImportStage;
+  /** Progress of the whole import, not of the stage. */
+  progress_pct: number;
+  error: string | null;
+}
+
 export interface GranolaImportProgressPayload {
   stage: string;
   current_meeting: number;
@@ -885,6 +903,7 @@ export type BacktextRealtimeEvent =
       payload: { model_id: string; progress_pct: number; installed: boolean; error: string | null };
     }
   | { event: 'update_install_progress'; payload: UpdateInstallProgressPayload }
+  | { event: 'media_import_progress'; payload: MediaImportState }
   | { event: 'granola_import_progress'; payload: GranolaImportProgressPayload }
   | { event: 'calendar_synced'; payload: { imported_count: number } }
   | { event: 'recipe_schedule_updated'; payload: { schedule_id: string } }

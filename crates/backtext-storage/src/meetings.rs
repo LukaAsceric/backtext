@@ -10,6 +10,13 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
 
+/// A trashed meeting does not exist here: its rows live in `trash_items` only.
+fn meeting_exists(conn: &rusqlite::Connection, meeting_id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM meetings WHERE id = ?1")?
+        .exists(params![meeting_id])?)
+}
+
 fn compute_meeting_duration_ms(
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
@@ -31,7 +38,18 @@ impl StorageEngine {
     // Meetings, Transcripts & Screen-Sharing Frames
     // -------------------------------------------------------------------------
 
+    /// Creates or updates a meeting.
     pub fn save_meeting(&self, meeting: &Meeting) -> Result<()> {
+        self.write_meeting(meeting, false).map(|_| ())
+    }
+
+    /// Updates a meeting that was read before. Writes nothing and returns `false` when it is gone,
+    /// so that slow work (AI, import) cannot bring back a meeting the user trashed meanwhile.
+    pub fn update_meeting(&self, meeting: &Meeting) -> Result<bool> {
+        self.write_meeting(meeting, true)
+    }
+
+    fn write_meeting(&self, meeting: &Meeting, only_existing: bool) -> Result<bool> {
         let actions_json = serde_json::to_string(&meeting.action_items)?;
         let ended_str = meeting.ended_at.map(|d| d.to_rfc3339());
         let should_index = !meeting.executive_summary.is_empty()
@@ -62,6 +80,9 @@ impl StorageEngine {
 
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
+        if only_existing && !meeting_exists(&tx, &meeting.id)? {
+            return Ok(false);
+        }
         tx.execute(
             "INSERT INTO meetings (
                 id, title, calendar_event_id, detected_app, project_tag,
@@ -175,7 +196,7 @@ impl StorageEngine {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     fn reindex_meeting_summary_by_id(&self, meeting_id: &str) -> Result<()> {
@@ -340,6 +361,9 @@ impl StorageEngine {
             return Ok(None);
         }
         let conn = self.conn.lock();
+        if !meeting_exists(&conn, meeting_id)? {
+            return Ok(None);
+        }
         let latest: Option<(String, u32, String, String, String, DateTime<Utc>)> = conn
             .query_row(
                 "SELECT id, version_number, enhanced_markdown, provider_model, trigger_kind, created_at
@@ -706,6 +730,9 @@ impl StorageEngine {
         let precomputed = prepare_transcript_index_batch(new_segments)?;
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
+        if !meeting_exists(&tx, meeting_id)? {
+            return Ok(());
+        }
         let old_doc_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM transcript_segments
@@ -863,8 +890,18 @@ impl StorageEngine {
         Ok(())
     }
 
-    pub fn insert_transcript_segment(&self, seg: &TranscriptSegment) -> Result<()> {
-        self.insert_transcript_segments_batch(std::slice::from_ref(seg))
+    /// Adds or updates one line. Stores nothing and returns `false` when the meeting is gone.
+    pub fn insert_transcript_segment(&self, seg: &TranscriptSegment) -> Result<bool> {
+        let segments = std::slice::from_ref(seg);
+        let precomputed = prepare_transcript_index_batch(segments)?;
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        if !meeting_exists(&tx, &seg.meeting_id)? {
+            return Ok(false);
+        }
+        write_precomputed_segments_in_tx(&tx, segments, &precomputed, Utc::now())?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Updates only the text of existing transcript segments (preserving IDs, speakers, channels,
@@ -927,6 +964,9 @@ impl StorageEngine {
     pub fn insert_screenshare_frame(&self, frame: &ScreenShareFrame) -> Result<()> {
         {
             let conn = self.conn.lock();
+            if !meeting_exists(&conn, &frame.meeting_id)? {
+                return Ok(());
+            }
             conn.execute(
                 "INSERT OR REPLACE INTO screenshare_frames (
                     id, meeting_id, captured_at_ms, presenter_name, dhash_hex,

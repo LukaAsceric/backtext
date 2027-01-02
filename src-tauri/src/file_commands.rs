@@ -1,6 +1,6 @@
 //! Commands that need a native file dialog, the system print dialog or an app restart. They are
 //! Tauri commands on purpose: the local HTTP bridge must not reach files or backups.
-use crate::controller::AppController;
+use crate::controller::{AppController, MEDIA_IMPORT_EXTENSIONS};
 use backtext_core::CaptureStatus;
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -28,6 +28,25 @@ fn clean_file_name(raw: &str) -> String {
     } else {
         trimmed.into()
     }
+}
+
+/// Asks for an audio or video file to import. `None` when the user cancels.
+#[tauri::command]
+pub async fn pick_media_file(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("Audio & Video", MEDIA_IMPORT_EXTENSIONS)
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(text_error)?;
+        Ok(Some(path.display().to_string()))
+    })
+    .await
+    .map_err(text_error)?
 }
 
 /// Asks where to save and writes the file. `None` when the user cancels.

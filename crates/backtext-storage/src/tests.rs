@@ -2406,6 +2406,53 @@ fn trash_restores_a_contact_with_voiceprint_and_links() {
     assert_eq!(state(&store), before);
 }
 
+/// Slow work (AI summary, import, a last audio piece) can end after the user deleted the meeting.
+#[test]
+fn late_writes_do_not_bring_back_a_trashed_meeting() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let id = "mtg_arch_sync";
+    let before = store.get_meeting_detail(id).unwrap().unwrap();
+    assert!(!before.transcript.is_empty() && !before.screenshares.is_empty());
+    let item = store.trash_meeting(id).unwrap().unwrap();
+
+    assert!(!store.update_meeting(&before.meeting).unwrap());
+    assert!(!store
+        .insert_transcript_segment(&before.transcript[0])
+        .unwrap());
+    store
+        .replace_system_transcript_segments(id, &before.transcript, &before.meeting.participants)
+        .unwrap();
+    store
+        .insert_screenshare_frame(&before.screenshares[0])
+        .unwrap();
+    assert!(store
+        .record_meeting_note_revision(id, "neu", "neu", "general", "x", "enhance", None)
+        .unwrap()
+        .is_none());
+
+    {
+        let conn = store.conn.lock();
+        let rows = |sql: &str| conn.query_row(sql, [id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(rows("SELECT COUNT(*) FROM meetings WHERE id = ?1"), 0);
+        for table in [
+            "transcript_segments",
+            "meeting_participants",
+            "screenshare_frames",
+            "meeting_note_revisions",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE meeting_id = ?1");
+            assert_eq!(rows(&sql), 0, "{table}");
+        }
+        let docs =
+            "SELECT COUNT(*) FROM memory_vectors WHERE metadata_json LIKE '%' || ?1 || '\"%'";
+        assert_eq!(rows(docs), 0);
+    }
+    assert!(store.restore_trash_item(&item.id).unwrap());
+    let after = store.get_meeting_detail(id).unwrap().unwrap();
+    assert_eq!(after.transcript.len(), before.transcript.len());
+    assert!(store.update_meeting(&after.meeting).unwrap());
+}
+
 #[test]
 fn trash_expires_and_can_be_emptied() {
     let store = StorageEngine::open_in_memory().unwrap();

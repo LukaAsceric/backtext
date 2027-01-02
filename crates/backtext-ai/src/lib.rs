@@ -341,7 +341,9 @@ impl HybridAiEngine {
             updated.enhanced_markdown = cleaned_md.clone();
             // Always trust LLM's parsed action items (even if empty -> replaces stale false positives!)
             updated.action_items = parsed_llm_actions;
-            storage.save_meeting(&updated)?;
+            if !storage.update_meeting(&updated)? {
+                anyhow::bail!("Meeting not found");
+            }
             let tpl_note = format!("Template: {template_name}");
             let _ = storage.record_meeting_note_revision(
                 meeting_id,
@@ -510,7 +512,9 @@ impl HybridAiEngine {
         updated.executive_summary = executive_summary.clone();
         updated.enhanced_markdown = md.clone();
         updated.action_items = extracted_actions;
-        storage.save_meeting(&updated)?;
+        if !storage.update_meeting(&updated)? {
+            anyhow::bail!("Meeting not found");
+        }
         let tpl_note = format!("Template: {template_name}");
         let _ = storage.record_meeting_note_revision(
             meeting_id,
@@ -652,7 +656,9 @@ impl HybridAiEngine {
         }
         updated.enhanced_markdown = cleaned_md.clone();
         updated.action_items = next_actions;
-        storage.save_meeting(&updated)?;
+        if !storage.update_meeting(&updated)? {
+            anyhow::bail!("Meeting not found");
+        }
         let _ = storage.record_meeting_note_revision(
             meeting_id,
             &cleaned_md,
