@@ -1,0 +1,67 @@
+/* Zeitplan im Recipe-Detail */
+.recipe-schedule {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.recipe-schedule .section-heading {
+  margin: 0;
+}
+
+.recipe-schedule-note,
+.recipe-schedule-error {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.recipe-schedule-error {
+  color: var(--accent-terracotta-text);
+  overflow-wrap: anywhere;
+}
+
+.recipe-schedule-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.recipe-schedule-item + .recipe-schedule-item {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.recipe-schedule-row,
+.recipe-schedule-days {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.recipe-schedule-days {
+  gap: 4px;
+}
+
+.recipe-schedule .recipe-schedule-time {
+  width: auto;
+}
+
+.recipe-schedule-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.recipe-schedule-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.recipe-schedule-delete {
+  margin-left: auto;
+}

@@ -46,6 +46,8 @@ interface UseBacktextEventStreamOptions {
   setUpdateInfo: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
   onOpenContextTasks?: () => void;
   onOpenTasksRoute?: (filter: 'suggested' | 'completed') => void;
+  onRecipeSchedulesChanged?: () => void;
+  onOpenChatThread?: (threadId: string) => void;
 }
 
 export function useBacktextEventStream({
@@ -64,6 +66,8 @@ export function useBacktextEventStream({
   setUpdateInfo,
   onOpenContextTasks,
   onOpenTasksRoute,
+  onRecipeSchedulesChanged,
+  onOpenChatThread,
 }: UseBacktextEventStreamOptions): void {
   const vtClearTimerRef = useRef<number | null>(null);
   const ambientRefreshTimerRef = useRef<number | null>(null);
@@ -124,6 +128,7 @@ export function useBacktextEventStream({
             ambientRefreshTimerRef.current = null;
           }
           runAmbientRefresh();
+          onRecipeSchedulesChanged?.();
         });
 
     const unsub = subscribeBacktextEvents((ev) => {
@@ -474,6 +479,8 @@ export function useBacktextEventStream({
               }
             : prev,
         );
+      } else if (ev.event === 'recipe_schedule_updated') {
+        onRecipeSchedulesChanged?.();
       } else if (ev.event === 'context_task_updated') {
         const updated = ev.payload as ContextTask;
         setData((prev) => {
@@ -513,6 +520,7 @@ export function useBacktextEventStream({
     };
   }, [
     isHoverStandalone,
+    onRecipeSchedulesChanged,
     refreshAmbientBootstrap,
     refreshBootstrap,
     setData,
@@ -562,10 +570,13 @@ export function useBacktextEventStream({
       } else if (route === 'tasks:completed') {
         setActiveNav('tasks');
         onOpenTasksRoute?.('completed');
+      } else if (route.startsWith('chat:')) {
+        onOpenChatThread?.(route.slice('chat:'.length));
       }
     });
   }, [
     isHoverStandalone,
+    onOpenChatThread,
     onOpenContextTasks,
     onOpenTasksRoute,
     setActiveNav,
