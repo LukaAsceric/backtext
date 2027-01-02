@@ -150,6 +150,35 @@ describe('dueDate', () => {
     }
   });
 
+  it('reads a year-less number pair among date-context words', () => {
+    const january = new Date(2027, 0, 2);
+    const expected: Record<string, string> = {
+      'bis Freitag, 15.1': '2027-01-15',
+      'Fr 15.1': '2027-01-15',
+      '15.1 EOD': '2027-01-15',
+      'bis spätestens 30.9': '2027-09-30',
+      'bis Ende 30.09': '2027-09-30',
+      'am 15.12 um 10 Uhr': '2026-12-15',
+      'by Fri, 15.1 at 14:30': '2027-01-15',
+      'due 12/15': '2026-12-15',
+    };
+    for (const [hint, day] of Object.entries(expected)) {
+      const due = resolveDueDate(hint, january, january);
+      expect(due && toIsoDay(due.date), hint).toBe(day);
+      expect(due?.explicit, hint).toBe(true);
+    }
+    for (const hint of [
+      'nach Release 2.4',
+      'Version 2.4',
+      'v2.4',
+      'Kapitel 3.2',
+      'Sprint 12/15',
+      '1.9.20',
+    ]) {
+      expect(resolveDueDate(hint, january, january), hint).toBeNull();
+    }
+  });
+
   it.each(['Europe/Berlin', 'America/Los_Angeles'])('keeps the local day in %s', (tz) => {
     vi.stubEnv('TZ', tz);
     expect(new Date(2027, 2, 28, 12).getTimezoneOffset()).toBe(tz === 'Europe/Berlin' ? -120 : 420);

@@ -182,11 +182,27 @@ function explicitDay(
   return null;
 }
 
+const DATE_CONTEXT_WORDS = new Set([
+  ...Object.keys(FULL_WEEKDAY_MAP),
+  ...Object.keys(SHORT_DE_WEEKDAY_MAP),
+  ...['bis', 'spätestens', 'spaetestens', 'ende', 'am', 'zum', 'den', 'ab', 'um', 'uhr'],
+  ...['due', 'by', 'until', 'on', 'at', 'latest', 'the', 'eod', 'eob', 'fällig', 'frist', 'deadline'],
+]);
+
+/** "10", "14:30", "14.30uhr", "5pm". */
+const CLOCK_TIME = /^\d{1,2}(?:[:.]\d{2})?(?:uhr|h|am|pm)?$/;
+
 /**
- * "2.4" or "2/4" alone may be a version or a ratio. Without a year it counts as a date only with
- * a trailing dot, or if the hint is nothing but that date.
+ * "2.4" or "2/4" may be a version or a chapter. Without a year or a trailing dot it counts as a
+ * date only if everything around it is about dates.
  */
-const BARE_DATE_HINT = /^(?:(?:bis zum|bis|am|by|until|on)\s+)?\d{1,2}[./]\d{1,2}$/;
+function hasOnlyDateContext(hint: string, pair: string): boolean {
+  return hint
+    .replace(pair, ' ')
+    .split(/[\s,;()–-]+/)
+    .map((word) => word.replace(/\.+$/, ''))
+    .every((word) => !word || DATE_CONTEXT_WORDS.has(word) || CLOCK_TIME.test(word));
+}
 
 /**
  * Resolves a due hint to a calendar day. Relative hints (`"Heute"`, `"Freitag"`) count from
@@ -213,7 +229,9 @@ export function resolveDueDate(
 
   // 2. German/European dotted date: DD.MM.YYYY, DD.MM.YY, or DD.MM(.)
   const eu = clean.match(/\b(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\.?(?!\d)/);
-  if (eu && (eu[3] || eu[0].endsWith('.') || BARE_DATE_HINT.test(clean))) {
+  // A two-digit year before last year is no deadline but a version number ("1.9.20")
+  const isVersion = eu?.[3]?.length === 2 && 2000 + Number(eu[3]) < base.getFullYear() - 1;
+  if (eu && !isVersion && (eu[3] || eu[0].endsWith('.') || hasOnlyDateContext(clean, eu[0]))) {
     const d = Number(eu[1]);
     const m = Number(eu[2]);
     if (m >= 1 && m <= 12 && d >= 1 && d <= 31) return explicitDay(eu[3], m, d, base);
@@ -221,7 +239,7 @@ export function resolveDueDate(
 
   // 3. Slash date: DD/MM/YYYY or MM/DD/YYYY (when year or day/month present)
   const slash = clean.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b\.?/);
-  if (slash && (slash[3] || slash[0].endsWith('.') || BARE_DATE_HINT.test(clean))) {
+  if (slash && (slash[3] || slash[0].endsWith('.') || hasOnlyDateContext(clean, slash[0]))) {
     const a = Number(slash[1]);
     const b = Number(slash[2]);
     const isUsOrder = b > 12 && a <= 12;
