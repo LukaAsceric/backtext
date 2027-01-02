@@ -2803,10 +2803,7 @@ async fn editing_context_task_keeps_provenance_and_reindexes_the_text() {
     assert_eq!(edited.status, "accepted");
     assert_eq!(edited.created_at, created.created_at);
     assert!(edited.has_screenshot);
-    assert_eq!(
-        edited.fingerprint_hash,
-        compute_task_fingerprint("manual", "backtext", None, "", "Giraffengehege planen")
-    );
+    assert_eq!(edited.fingerprint_hash, created.fingerprint_hash);
     assert!(matches!(
         rx.try_recv(),
         Ok(BacktextEvent::ContextTaskUpdated(t)) if t.task == "Giraffengehege planen"
@@ -2943,4 +2940,129 @@ async fn editing_action_item_changes_only_that_item_and_keeps_completion() {
             .await;
         assert!(res.is_err(), "{meeting_id}/{action_id}");
     }
+}
+
+#[tokio::test]
+async fn editing_extracted_task_keeps_origin_and_dedup_fingerprint() {
+    let tmp_dir = TempDirGuard::new("backtext_edit_extracted_task_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let mut task = create_task_rpc(
+        &ctrl,
+        serde_json::json!({ "task": "Angebot an Max senden" }),
+    )
+    .await
+    .unwrap();
+    task.id = "ctx_task_extracted".into();
+    task.source_kind = "email".into();
+    task.extraction_mode = "offline_rule".into();
+    task.source_app = "Mail".into();
+    task.source_url = Some("https://mail.example.com/inbox".into());
+    task.rationale = "Direkte Bitte".into();
+    task.fingerprint_hash =
+        compute_task_fingerprint("email", "Mail", task.source_url.as_deref(), "", &task.task);
+    ctrl.storage.upsert_context_task(&task, &[]).unwrap();
+
+    let value = ctrl
+        .dispatch_rpc(
+            "edit_context_task",
+            serde_json::json!({
+                "id": task.id,
+                "task": "Quartalszahlen für den Beirat aufbereiten",
+                "dueHint": null,
+                "owner": "Max",
+                "projectTag": null,
+            }),
+        )
+        .await
+        .unwrap();
+    let edited: ContextTask = serde_json::from_value(value).unwrap();
+    assert_eq!(edited.source_kind, "email");
+    assert_eq!(edited.source_url, task.source_url);
+    assert_eq!(edited.rationale, "Direkte Bitte");
+
+    // Thresholds above 1.0 rule out similarity, so only the exact fingerprint can hit.
+    let hit = ctrl
+        .storage
+        .find_duplicate_or_dismissed_context_task(
+            &task.fingerprint_hash,
+            &embed_text_local_256("Angebot an Max senden"),
+            1.1,
+            1.1,
+        )
+        .unwrap();
+    assert_eq!(hit.map(|h| h.0), Some(task.id));
+}
+
+#[tokio::test]
+async fn editing_with_blank_owner_or_untouched_long_hint_keeps_the_stored_values() {
+    let tmp_dir = TempDirGuard::new("backtext_edit_keeps_stored_values_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let long_hint = "ä".repeat(150);
+    let other_long_hint = "ö".repeat(150);
+
+    let mut task = create_task_rpc(&ctrl, serde_json::json!({ "task": "Alt", "owner": "Max" }))
+        .await
+        .unwrap();
+    task.due_hint = Some(long_hint.clone());
+    ctrl.storage.upsert_context_task(&task, &[]).unwrap();
+    let context_args = |due_hint: &str| {
+        serde_json::json!({
+            "id": task.id,
+            "task": "Neu",
+            "dueHint": due_hint,
+            "owner": "  ",
+            "projectTag": null,
+        })
+    };
+    let value = ctrl
+        .dispatch_rpc("edit_context_task", context_args(&long_hint))
+        .await
+        .unwrap();
+    let edited: ContextTask = serde_json::from_value(value).unwrap();
+    assert_eq!(edited.owner, "Max");
+    assert_eq!(edited.due_hint.as_deref(), Some(long_hint.as_str()));
+    assert!(ctrl
+        .dispatch_rpc("edit_context_task", context_args(&other_long_hint))
+        .await
+        .is_err());
+
+    let mut meeting = ctrl
+        .start_live_meeting(None, Some("Sync".into()), Some("Teams".into()))
+        .unwrap()
+        .meeting;
+    meeting.action_items = vec![ActionItem {
+        id: "ai_1".into(),
+        owner: "Max".into(),
+        task: "Alt".into(),
+        due_hint: Some(long_hint.clone()),
+        completed: false,
+        completed_at: None,
+        completion_source: None,
+        completion_evidence: None,
+        completion_app: None,
+    }];
+    ctrl.storage.save_meeting(&meeting).unwrap();
+    let action_args = |due_hint: &str| {
+        serde_json::json!({
+            "meetingId": meeting.id,
+            "actionId": "ai_1",
+            "task": "Neu",
+            "dueHint": due_hint,
+            "owner": "",
+        })
+    };
+    let value = ctrl
+        .dispatch_rpc("edit_action_item", action_args(&long_hint))
+        .await
+        .unwrap();
+    let detail: MeetingDetail = serde_json::from_value(value).unwrap();
+    assert_eq!(detail.meeting.action_items[0].owner, "Max");
+    assert_eq!(
+        detail.meeting.action_items[0].due_hint.as_deref(),
+        Some(long_hint.as_str())
+    );
+    assert!(ctrl
+        .dispatch_rpc("edit_action_item", action_args(&other_long_hint))
+        .await
+        .is_err());
 }

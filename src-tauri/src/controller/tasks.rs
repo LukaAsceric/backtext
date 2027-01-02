@@ -36,9 +36,13 @@ fn picked_date(raw: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// Edits also accept extracted hints such as "Nächster Sync", so they come back unchanged.
-fn due_hint_text(raw: Option<&str>) -> Result<Option<String>> {
+/// Edits also accept extracted hints such as "Nächster Sync". An unchanged hint comes back
+/// as stored, so the length limit applies to changed hints only.
+fn edited_due_hint(raw: Option<&str>, stored: Option<&str>) -> Result<Option<String>> {
     let hint = non_blank(raw);
+    if hint.as_deref() == stored.map(str::trim) {
+        return Ok(stored.map(str::to_string));
+    }
     if hint
         .as_ref()
         .is_some_and(|h| h.chars().count() > MAX_DUE_HINT_CHARS)
@@ -49,6 +53,7 @@ fn due_hint_text(raw: Option<&str>) -> Result<Option<String>> {
 }
 
 impl AppController {
+    /// Default owner of a newly created task.
     fn owner_or_self(&self, owner: Option<&str>) -> Result<String> {
         if let Some(owner) = non_blank(owner) {
             return Ok(owner);
@@ -112,25 +117,20 @@ impl AppController {
         owner: Option<&str>,
         project_tag: Option<&str>,
     ) -> Result<ContextTask> {
+        let stored = self
+            .storage
+            .get_context_task(id)?
+            .ok_or_else(|| anyhow!("Aufgabe nicht gefunden"))?;
         let edit = ContextTaskEdit {
             task: task_text(task)?,
-            due_hint: due_hint_text(due_hint)?,
-            owner: self.owner_or_self(owner)?,
+            due_hint: edited_due_hint(due_hint, stored.due_hint.as_deref())?,
+            owner: non_blank(owner).unwrap_or(stored.owner),
             project_tag: non_blank(project_tag),
         };
-        let mut updated = self
+        let updated = self
             .storage
             .edit_context_task(id, &edit)?
             .ok_or_else(|| anyhow!("Aufgabe nicht gefunden"))?;
-        updated.fingerprint_hash = compute_task_fingerprint(
-            &updated.source_kind,
-            &updated.source_app,
-            updated.source_url.as_deref(),
-            &updated.source_window_title,
-            &updated.task,
-        );
-        self.storage
-            .set_context_task_fingerprint(id, &updated.fingerprint_hash)?;
         self.events
             .publish(BacktextEvent::ContextTaskUpdated(Box::new(updated.clone())));
         Ok(updated)
@@ -145,8 +145,6 @@ impl AppController {
         owner: Option<&str>,
     ) -> Result<MeetingDetail> {
         let text = task_text(task)?;
-        let due_hint = due_hint_text(due_hint)?;
-        let owner = self.owner_or_self(owner)?;
         let mut detail = self
             .storage
             .get_meeting_detail(meeting_id)?
@@ -157,9 +155,11 @@ impl AppController {
             .iter_mut()
             .find(|a| a.id == action_id)
             .ok_or_else(|| anyhow!("Aufgabe nicht gefunden"))?;
+        item.due_hint = edited_due_hint(due_hint, item.due_hint.as_deref())?;
         item.task = text;
-        item.due_hint = due_hint;
-        item.owner = owner;
+        if let Some(owner) = non_blank(owner) {
+            item.owner = owner;
+        }
         let updated = item.clone();
         self.storage.save_meeting(&detail.meeting)?;
         self.events

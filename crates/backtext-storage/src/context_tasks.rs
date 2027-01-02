@@ -338,6 +338,16 @@ impl StorageEngine {
         Ok(task_opt)
     }
 
+    pub fn get_context_task(&self, task_id: &str) -> Result<Option<ContextTask>> {
+        let conn = self.conn.lock();
+        let sql = format!("SELECT {CONTEXT_TASK_COLUMNS} FROM context_tasks WHERE id = ?1");
+        let task = conn
+            .prepare(&sql)?
+            .query_row(params![task_id], row_to_context_task)
+            .optional()?;
+        Ok(task)
+    }
+
     /// Applies a user edit. Returns `None` if no task has this id.
     pub fn edit_context_task(
         &self,
@@ -372,16 +382,6 @@ impl StorageEngine {
             index_context_task_in_conn(&conn, &task);
         }
         Ok(Some(task))
-    }
-
-    /// The dedup fingerprint is derived from the task text by `backtext-context`,
-    /// so the caller sets it after an edit.
-    pub fn set_context_task_fingerprint(&self, task_id: &str, fingerprint: &str) -> Result<()> {
-        self.conn.lock().execute(
-            "UPDATE context_tasks SET fingerprint_hash = ?2 WHERE id = ?1",
-            params![task_id, fingerprint],
-        )?;
-        Ok(())
     }
 
     /// Automatically marks an open (`accepted`) context task as completed with verbatim provenance.
