@@ -2584,6 +2584,23 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         Ok(Some(snap))
     }
 
+    async fn read_selection(
+        &self,
+        pid: i32,
+    ) -> Result<Option<crate::selection::SelectionSnapshot>> {
+        if pid <= 0 {
+            return Ok(None);
+        }
+        let pid_str = pid.to_string();
+        let args = ["read-selection", "--pid", &pid_str];
+        let read = self.run_sensor_json(&args);
+        let Ok(raw) = tokio::time::timeout(Duration::from_millis(900), read).await else {
+            tracing::debug!("read-selection timed out after 900ms");
+            return Ok(None);
+        };
+        Ok(raw.and_then(crate::selection::parse_selection_snapshot))
+    }
+
     async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
         let switched = tokio::task::spawn_blocking(move || in_process_restore_app_focus(pid))
             .await

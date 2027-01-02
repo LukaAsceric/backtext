@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, Mic, ScanEye, Sparkles, Square, X } from 'lucide-react';
 import type { AiProviderSettings, Language, VoiceTypingStatePayload } from '../types';
 import { callRpc, subscribeBacktextEvents } from '../lib/ipc';
+import { parseVoiceEditStatus } from '../lib/voiceEditStatus';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
   RadialDictationHud,
@@ -95,13 +96,17 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
   }
 
   if (hudDetail !== 'detailed') {
-    const isProcessing = !voiceTypingState.active && voiceTypingState.status.includes('Transkribiert');
+    const voiceEdit = parseVoiceEditStatus(voiceTypingState, lang);
+    const isProcessing =
+      voiceEdit?.phase === 'working' ||
+      (!voiceTypingState.active && voiceTypingState.status.includes('Transkribiert'));
     const isCancelled = !voiceTypingState.active && voiceTypingState.status === 'Abgebrochen';
     const isError =
       !voiceTypingState.active &&
       !isProcessing &&
       !isCancelled &&
-      (voiceTypingState.status.startsWith('STT-Fehler') ||
+      (voiceEdit?.phase === 'unchanged' ||
+        voiceTypingState.status.startsWith('STT-Fehler') ||
         voiceTypingState.status.includes('Keine Sprache') ||
         voiceTypingState.status.includes('Fehler'));
 
@@ -123,25 +128,27 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
         : lang === 'de'
           ? 'Diktat läuft'
           : 'Dictating'
-      : isProcessing
-        ? lang === 'de'
-          ? 'Verarbeite…'
-          : 'Processing…'
-        : isCancelled
+      : voiceEdit
+        ? voiceEdit.label
+        : isProcessing
           ? lang === 'de'
-            ? 'Abgebrochen'
-            : 'Cancelled'
-          : isError
+            ? 'Verarbeite…'
+            : 'Processing…'
+          : isCancelled
             ? lang === 'de'
-              ? 'Fehler'
-              : 'Error'
-            : voiceTypingState.status.toLowerCase().includes('eingefügt')
+              ? 'Abgebrochen'
+              : 'Cancelled'
+            : isError
               ? lang === 'de'
-                ? 'Eingefügt'
-                : 'Inserted'
-              : lang === 'de'
-                ? 'Fertig'
-                : 'Done';
+                ? 'Fehler'
+                : 'Error'
+              : voiceTypingState.status.toLowerCase().includes('eingefügt')
+                ? lang === 'de'
+                  ? 'Eingefügt'
+                  : 'Inserted'
+                : lang === 'de'
+                  ? 'Fertig'
+                  : 'Done';
 
     return (
       <div
@@ -211,7 +218,7 @@ export const VoiceTypingWebPill: React.FC<VoiceTypingWebPillProps> = ({
             whiteSpace: 'nowrap',
           }}
         >
-          {voiceTypingState.status}
+          {parseVoiceEditStatus(voiceTypingState, lang)?.label ?? voiceTypingState.status}
         </span>
         {voiceTypingState.active && (
           <>

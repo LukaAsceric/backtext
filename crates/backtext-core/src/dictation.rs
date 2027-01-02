@@ -2447,6 +2447,16 @@ mod tests {
         let defaults = AiProviderSettings::default();
         assert!(defaults.voice_typing_smart_context);
         assert!(defaults.voice_typing_auto_add_words);
+        assert!(defaults.voice_typing_edit_selection);
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("voice_typing_edit_selection");
+        let legacy: AiProviderSettings = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.voice_typing_edit_selection);
+        let info = serde_json::to_value(crate::DictationContextInfo::default()).unwrap();
+        assert!(info.get("edited_selection").is_none());
         assert_eq!(
             defaults.voice_typing_app_styles,
             DictationAppStyles::default()

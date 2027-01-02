@@ -322,6 +322,8 @@ export interface DictationContextInfo {
     | 'text_not_found'
     | 'blocked'
     | null;
+  /** The entry is a spoken instruction for selected text. */
+  edited_selection?: boolean;
 }
 
 export interface VoiceTypingStatePayload {
@@ -607,6 +609,7 @@ export interface AiProviderSettings {
   voice_typing_templates?: DictationPolishTemplate[];
   voice_typing_smart_context?: boolean;
   voice_typing_auto_add_words?: boolean;
+  voice_typing_edit_selection?: boolean;
   voice_typing_app_styles?: DictationAppStyles;
   voice_typing_replacements?: DictationReplacement[];
   default_meeting_template_id?: string;

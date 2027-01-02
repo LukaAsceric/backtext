@@ -2487,6 +2487,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     feedback={vtContextFeedback}
                     onApply={handleApplyVtContextShortcut}
                   />
+                  <label className="settings-row-split">
+                    <span>
+                      <strong className="vt-row-title">
+                        {lang === 'de'
+                          ? 'Markierten Text per Sprache ändern'
+                          : 'Change selected text by voice'}
+                      </strong>
+                      <span className="mono-ts vt-row-hint">
+                        {lang === 'de'
+                          ? 'Text markieren, diesen Shortcut drücken und z. B. „mach das kürzer“ sagen.'
+                          : 'Select text, press this shortcut and say e.g. “make this shorter”.'}
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      id="voice-edit-selection-toggle"
+                      checked={aiForm.voice_typing_edit_selection ?? true}
+                      onChange={(e) =>
+                        void saveAiPatch({ voice_typing_edit_selection: e.target.checked })
+                      }
+                    />
+                  </label>
                 </div>
 
                 {!permissions.accessibility_granted && (

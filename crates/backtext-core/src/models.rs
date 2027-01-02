@@ -453,6 +453,9 @@ pub struct DictationContextInfo {
     pub name_hints: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_learn: Option<DictationAutoLearnStatus>,
+    /// The entry holds a spoken instruction for selected text, not dictated text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited_selection: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1055,6 +1058,9 @@ pub struct AiProviderSettings {
     pub voice_typing_smart_context: bool,
     #[serde(default = "default_voice_typing_auto_add_words")]
     pub voice_typing_auto_add_words: bool,
+    /// With selected text, the context shortcut treats the spoken words as an instruction for it.
+    #[serde(default = "default_voice_typing_edit_selection")]
+    pub voice_typing_edit_selection: bool,
     #[serde(default)]
     pub voice_typing_app_styles: DictationAppStyles,
     #[serde(default)]
@@ -1222,6 +1228,10 @@ fn default_voice_typing_auto_add_words() -> bool {
     true
 }
 
+fn default_voice_typing_edit_selection() -> bool {
+    true
+}
+
 fn default_context_tasks_enabled() -> bool {
     true
 }
@@ -1292,6 +1302,7 @@ impl Default for AiProviderSettings {
             voice_typing_templates: default_dictation_polish_templates(),
             voice_typing_smart_context: default_voice_typing_smart_context(),
             voice_typing_auto_add_words: default_voice_typing_auto_add_words(),
+            voice_typing_edit_selection: default_voice_typing_edit_selection(),
             voice_typing_app_styles: DictationAppStyles::default(),
             voice_typing_replacements: Vec::new(),
             openai_api_key_set: false,
