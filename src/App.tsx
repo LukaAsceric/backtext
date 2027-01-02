@@ -1036,6 +1036,69 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               const context_tasks = await callRpc('delete_context_task', { id });
               setData((prev) => (prev ? { ...prev, context_tasks } : prev));
             }}
+            onCreateTask={async ({ task, dueHint, owner, projectTag }) => {
+              const created = await callRpc('create_manual_task', {
+                task,
+                dueDate: dueHint,
+                owner,
+                projectTag,
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      context_tasks: [
+                        created,
+                        ...(prev.context_tasks ?? []).filter((t) => t.id !== created.id),
+                      ],
+                    }
+                  : prev,
+              );
+              return created;
+            }}
+            onEditTask={async (item, { task, dueHint, owner, projectTag }) => {
+              if (item.contextTaskId) {
+                const edited = await callRpc('edit_context_task', {
+                  id: item.contextTaskId,
+                  task,
+                  dueHint,
+                  owner,
+                  projectTag,
+                });
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        context_tasks: (prev.context_tasks ?? []).map((t) =>
+                          t.id === edited.id ? edited : t,
+                        ),
+                      }
+                    : prev,
+                );
+              } else if (item.meetingId && item.actionId) {
+                const { meetingId, actionId } = item;
+                const detail = await callRpc('edit_action_item', {
+                  meetingId,
+                  actionId,
+                  task,
+                  dueHint,
+                  owner,
+                });
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        meetings: prev.meetings.map((m) =>
+                          m.id === meetingId ? detail.meeting : m,
+                        ),
+                      }
+                    : prev,
+                );
+                if (selectedMeeting?.meeting.id === meetingId) {
+                  setSelectedMeeting(detail);
+                }
+              }
+            }}
             onLoadContextTaskScreenshot={async (id) => {
               const res = await callRpc('get_context_task_screenshot', { id });
               return res?.image_data_url ?? null;

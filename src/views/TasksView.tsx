@@ -8,6 +8,8 @@ import {
   CheckSquare,
   ExternalLink,
   Loader2,
+  Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -29,6 +31,8 @@ import {
   type TaskStatusFilter,
   type UnifiedTaskItem,
 } from '../lib/tasksViewModel';
+import { formatDueHint } from '../lib/dueDate';
+import { TaskEditDialog, type TaskFormValues } from '../components/TaskEditDialog';
 
 interface TasksViewProps {
   lang: Language;
@@ -45,6 +49,9 @@ interface TasksViewProps {
     status: 'accepted' | 'completed' | 'dismissed',
   ) => Promise<void>;
   onDeleteContextTask: (id: string) => Promise<void>;
+  /** `dueHint` is `null` or the picked `YYYY-MM-DD` day. */
+  onCreateTask?: (values: TaskFormValues) => Promise<ContextTask>;
+  onEditTask?: (item: UnifiedTaskItem, values: TaskFormValues) => Promise<void>;
   onLoadContextTaskScreenshot?: (id: string) => Promise<string | null>;
   onLoadDismissedContextTasks: () => Promise<ContextTask[]>;
   onScanContextTasks: () => Promise<{ created: number; completed: number } | void>;
@@ -79,6 +86,8 @@ export const TasksView: React.FC<TasksViewProps> = ({
   onDeleteMeetingActionItem,
   onUpdateContextTaskStatus,
   onDeleteContextTask,
+  onCreateTask,
+  onEditTask,
   onLoadContextTaskScreenshot,
   onLoadDismissedContextTasks,
   onScanContextTasks,
@@ -98,6 +107,8 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const [screenshotCache, setScreenshotCache] = useState<Record<string, string | null>>({});
   const [loadingScreenshotId, setLoadingScreenshotId] = useState<string | null>(null);
   const [screenshotLightboxOpen, setScreenshotLightboxOpen] = useState(false);
+  /** Open dialog: `null` item means a new task. */
+  const [editing, setEditing] = useState<{ item: UnifiedTaskItem | null } | null>(null);
 
   useEffect(() => {
     if (initialFilter) {
@@ -304,6 +315,30 @@ export const TasksView: React.FC<TasksViewProps> = ({
     }
   };
 
+  const canEditItem = (item: UnifiedTaskItem): boolean =>
+    Boolean(onEditTask) && (item.status === 'open' || item.status === 'completed');
+
+  const handleSaveTask = async (values: TaskFormValues) => {
+    const item = editing?.item;
+    if (item) {
+      await onEditTask?.(item, values);
+      return;
+    }
+    if (!onCreateTask) return;
+    const created = await onCreateTask(values);
+    // Show the new task even if a filter would hide it
+    setStatusFilter('open');
+    setSourceFilter('all');
+    setSearchQuery('');
+    setSelectedKey(`ctx:${created.id}`);
+  };
+
+  const now = new Date();
+  const dueLabel = (item: UnifiedTaskItem) =>
+    formatDueHint(item.dueDate ?? item.dueHint, now, lang);
+  const overdueLabel = lang === 'de' ? 'Überfällig' : 'Overdue';
+  const isManual = selectedItem?.sourceKind === 'manual';
+
   const statusLabel = (s: UnifiedTaskItem['status']) => {
     if (s === 'open') return lang === 'de' ? 'Offen' : 'Open';
     if (s === 'suggested') return lang === 'de' ? 'Vorschlag' : 'Suggestion';
@@ -325,6 +360,17 @@ export const TasksView: React.FC<TasksViewProps> = ({
           </p>
         </div>
         <div className="header-actions">
+          {onCreateTask && (
+            <button
+              type="button"
+              id="new-task-btn"
+              className="btn btn-primary"
+              onClick={() => setEditing({ item: null })}
+            >
+              <Plus size={13} />
+              {lang === 'de' ? 'Neue Aufgabe' : 'New task'}
+            </button>
+          )}
           <button
             type="button"
             id="tasks-scan-now-btn"
@@ -492,6 +538,8 @@ export const TasksView: React.FC<TasksViewProps> = ({
                     tabIndex={0}
                     onClick={() => setSelectedKey(item.key)}
                     onKeyDown={(e) => {
+                      // Buttons inside the row keep their own Enter and Space
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         setSelectedKey(item.key);
@@ -534,9 +582,14 @@ export const TasksView: React.FC<TasksViewProps> = ({
                         <span className={`pill ${item.origin === 'meeting' ? '' : 'pill-sage'}`}>
                           {item.origin === 'meeting'
                             ? item.meetingTitle || 'Meeting'
-                            : item.sourceApp || (lang === 'de' ? 'Kontext' : 'Context')}
+                            : item.sourceKind === 'manual'
+                              ? sourceKindLabel(item.sourceKind, lang)
+                              : item.sourceApp || (lang === 'de' ? 'Kontext' : 'Context')}
                         </span>
-                        {item.dueHint && <span className="pill pill-ochre">{item.dueHint}</span>}
+                        {item.overdue && (
+                          <span className="pill pill-terracotta">{overdueLabel}</span>
+                        )}
+                        {item.dueHint && <span className="pill pill-ochre">{dueLabel(item)}</span>}
                         {item.origin === 'context' && item.hasScreenshot && (
                           <span
                             className="mono-ts tasks-row-shot-badge"
@@ -578,6 +631,19 @@ export const TasksView: React.FC<TasksViewProps> = ({
                             <X size={12} />
                           </button>
                         </div>
+                      )}
+                      {canEditItem(item) && (
+                        <button
+                          type="button"
+                          className="tasks-row-edit-btn"
+                          data-edit-task-key={item.key}
+                          disabled={busy}
+                          title={lang === 'de' ? 'Aufgabe bearbeiten' : 'Edit task'}
+                          aria-label={lang === 'de' ? 'Aufgabe bearbeiten' : 'Edit task'}
+                          onClick={() => setEditing({ item })}
+                        >
+                          <Pencil size={13} />
+                        </button>
                       )}
                       {canDeleteItem(item) && (
                         <button
@@ -626,7 +692,9 @@ export const TasksView: React.FC<TasksViewProps> = ({
                     ? lang === 'de'
                       ? 'Meeting-Aufgabe'
                       : 'Meeting Task'
-                    : lang === 'de'
+                    : isManual
+                      ? sourceKindLabel('manual', lang)
+                      : lang === 'de'
                       ? 'Kontext-Aufgabe'
                       : 'Context Task'}
                 </span>
@@ -718,6 +786,19 @@ export const TasksView: React.FC<TasksViewProps> = ({
                   </button>
                 )}
 
+                {canEditItem(selectedItem) && (
+                  <button
+                    type="button"
+                    id="task-detail-edit-btn"
+                    className="btn"
+                    disabled={busyKey === selectedItem.key}
+                    onClick={() => setEditing({ item: selectedItem })}
+                  >
+                    <Pencil size={13} />
+                    {lang === 'de' ? 'Bearbeiten' : 'Edit'}
+                  </button>
+                )}
+
                 {canDeleteItem(selectedItem) && (
                   <button
                     type="button"
@@ -750,7 +831,10 @@ export const TasksView: React.FC<TasksViewProps> = ({
                   {selectedItem.dueHint && (
                     <>
                       <dt>{lang === 'de' ? 'Frist' : 'Due'}</dt>
-                      <dd>{selectedItem.dueHint}</dd>
+                      <dd>
+                        {dueLabel(selectedItem)}
+                        {selectedItem.overdue ? ` · ${overdueLabel}` : ''}
+                      </dd>
                     </>
                   )}
 
@@ -779,7 +863,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
                       <dt>{lang === 'de' ? 'Quelle' : 'Source'}</dt>
                       <dd>
                         {sourceKindLabel(selectedItem.sourceKind, lang)}
-                        {selectedItem.sourceApp ? ` · ${selectedItem.sourceApp}` : ''}
+                        {selectedItem.sourceApp && !isManual ? ` · ${selectedItem.sourceApp}` : ''}
                       </dd>
                       {selectedItem.sourceWindowTitle && (
                         <>
@@ -803,13 +887,13 @@ export const TasksView: React.FC<TasksViewProps> = ({
                           </dd>
                         </>
                       )}
-                      {selectedItem.direction && (
+                      {selectedItem.direction && !isManual && (
                         <>
                           <dt>{lang === 'de' ? 'Richtung' : 'Direction'}</dt>
                           <dd>{directionLabel(selectedItem.direction, lang)}</dd>
                         </>
                       )}
-                      {selectedItem.extractionMode && (
+                      {selectedItem.extractionMode && !isManual && (
                         <>
                           <dt>{lang === 'de' ? 'Erkennung' : 'Mode'}</dt>
                           <dd>
@@ -823,13 +907,15 @@ export const TasksView: React.FC<TasksViewProps> = ({
                           </dd>
                         </>
                       )}
-                      {typeof selectedItem.confidence === 'number' && (
+                      {typeof selectedItem.confidence === 'number' && !isManual && (
                         <>
                           <dt>{lang === 'de' ? 'Konfidenz' : 'Confidence'}</dt>
                           <dd>{Math.round(selectedItem.confidence * 100)} %</dd>
                         </>
                       )}
-                      <dt>{lang === 'de' ? 'Erkannt am' : 'Created'}</dt>
+                      <dt>
+                        {lang === 'de' ? (isManual ? 'Angelegt am' : 'Erkannt am') : 'Created'}
+                      </dt>
                       <dd>{formatTimestamp(selectedItem.createdAt, lang)}</dd>
                       {selectedItem.expiresAt && selectedItem.status === 'suggested' && (
                         <>
@@ -931,6 +1017,28 @@ export const TasksView: React.FC<TasksViewProps> = ({
           )}
         </aside>
       </div>
+
+      {editing && (
+        <TaskEditDialog
+          lang={lang}
+          mode={editing.item ? 'edit' : 'create'}
+          initial={
+            editing.item
+              ? {
+                  task: editing.item.task,
+                  dueHint: editing.item.dueHint,
+                  owner: editing.item.owner,
+                  projectTag: editing.item.projectTag,
+                }
+              : undefined
+          }
+          anchor={editing.item?.createdAt}
+          ownerPlaceholder={currentUserName}
+          showProject={editing.item?.origin !== 'meeting'}
+          onSave={handleSaveTask}
+          onClose={() => setEditing(null)}
+        />
+      )}
 
       {screenshotLightboxOpen && selectedScreenshotUrl && selectedItem && (
         <div
