@@ -160,7 +160,9 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 - **Branching:** Niemals direkt auf `main` pushen — immer über Feature-Branch → PR → CI-Prüfung → Squash-Merge (`gh pr merge <N> --squash --delete-branch`).
 - **Docs-only PRs:** Enthält ein PR ausschließlich `*.md`, `docs/**` oder `LICENSE`, setzt `prepare` automatisch `should_build_macos=false` und überspringt den macOS-Runner-Build.
-- **macOS Runner (`macos_runner`):** Standardmäßig `auto` (nutzt selbstgehostetes MacBook-Runner-Setup, falls online; sonst GitHub `macos-26`/`macos-15`).
+- **macOS Runner (`macos_runner`):** Standardmäßig `auto`: nimmt den eigenen MacBook-Runner (`self-hosted`, `macOS`, `ARM64`), wenn er online und frei ist, sonst GitHub `macos-26`/`macos-15`. Die Erkennung braucht das Repo-Secret `RUNNER_CHECK_TOKEN` (Fine-grained Token nur für dieses Repo, `Administration: Read`); ohne oder mit abgelaufenem Token läuft immer der GitHub-Runner.
+  - PR-Builds auf dem MacBook behalten `target/` zwischen den Läufen (ab 15 GB wird neu begonnen). Releases bauen immer aus einem vollständig geleerten Arbeitsordner.
+  - **Öffentliches Repo:** Fork- und Dependabot-PRs laufen nie auf dem MacBook. Ein Fork kann diese Prüfung im Workflow aber selbst ändern. Wirksam schützt nur die Repo-Einstellung *Actions → General → Require approval for all external contributors*; sie muss an bleiben, solange der Runner registriert ist.
 - **Release-Sicherheit (Fail-Closed):** Merges einer neuen Version auf `main` publizieren nur dann ein Release, wenn **Apple Developer ID Signatur (`SIGNING_MODE=developer_id`) + Apple-Notarisierung (`NOTARIZE_ENABLED=true`)** aktiv sind (`allow_unsigned_release` greift nur über expliziten manuellen `workflow_dispatch`). Tags werden mit `--target "$GITHUB_SHA"` exakt auf den gebauten Commit gesetzt; Assets erhalten Build-Provenance-Attestierung via `actions/attest-build-provenance`.
 
 ---
