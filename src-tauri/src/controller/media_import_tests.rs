@@ -1,3 +1,4 @@
+use super::recording::AudioTiming;
 use super::*;
 use backtext_ai::TranscribedUtterance;
 use backtext_meeting::write_wav_pcm16;
@@ -7,11 +8,15 @@ use std::path::Path;
 pub(crate) type FakeStt =
     Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<Vec<TranscribedUtterance>>> + Send + Sync>;
 
+/// Gets the real speaker separation and decides when to run it.
+pub(crate) type FakeDiarization = Arc<dyn Fn(Box<dyn FnOnce() + '_>) + Send + Sync>;
+
 /// Replaces the parts of an import that need a model or a network.
 #[derive(Default)]
 pub(crate) struct ImportFakes {
     pub(crate) stt: Option<FakeStt>,
     pub(crate) summary_fails: bool,
+    pub(crate) diarization: Option<FakeDiarization>,
 }
 
 const RATE: u32 = 16_000;
@@ -557,4 +562,138 @@ async fn rpcs_use_the_agreed_field_names() {
         .await
         .unwrap();
     assert_eq!(cancelled, serde_json::json!({ "cancelled": true }));
+}
+
+/// Runs an import into the speaker separation, calls `stop`, lets the separation go on and
+/// returns once it is through.
+async fn stop_during_diarization(
+    setup: &mut Setup,
+    stop: impl FnOnce(&AppController, &str),
+) -> String {
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let (through_tx, through) = std::sync::mpsc::channel();
+    let pipes = Mutex::new((reached_tx, go_rx, through_tx));
+    setup.ctrl.import_fakes.lock().diarization = Some(Arc::new(move |separate| {
+        let (reached, go, through) = &*pipes.lock();
+        reached.send(()).unwrap();
+        go.recv().unwrap();
+        separate();
+        through.send(()).unwrap();
+    }));
+    let id = setup
+        .start(&setup.file("a.wav", &speech(30)))
+        .await
+        .unwrap();
+    let reached = tokio::task::spawn_blocking(move || reached.recv().unwrap());
+    reached.await.unwrap();
+    stop(&setup.ctrl, &id);
+    assert_eq!(setup.end().await.stage, MediaImportStage::Cancelled);
+    go.send(()).unwrap();
+    tokio::task::spawn_blocking(move || through.recv().unwrap())
+        .await
+        .unwrap();
+    id
+}
+
+fn two_lines(_: usize) -> Result<Vec<TranscribedUtterance>> {
+    Ok(vec![utterance(1_000, LINE), utterance(20_000, LINE)])
+}
+
+#[tokio::test]
+async fn cancelled_import_is_not_relabelled_afterwards() {
+    let mut setup = Setup::with_stt(two_lines);
+    let before = Arc::new(Mutex::new(None));
+    let kept = before.clone();
+    let id = stop_during_diarization(&mut setup, |ctrl, id| {
+        *kept.lock() = ctrl.storage.get_meeting_detail(id).unwrap();
+        assert!(ctrl.cancel_media_import());
+    })
+    .await;
+    let json = |d: Option<MeetingDetail>| serde_json::to_value(d.unwrap()).unwrap();
+    let before = json(before.lock().take());
+    assert_eq!(json(setup.meeting(&id)), before);
+    setup.assert_cleaned_up(&id);
+}
+
+#[tokio::test]
+async fn meeting_trashed_during_diarization_stays_gone() {
+    let mut setup = Setup::with_stt(two_lines);
+    let id = stop_during_diarization(&mut setup, |ctrl, id| {
+        assert!(ctrl.delete_meeting(id).unwrap().is_some());
+    })
+    .await;
+    assert!(setup.meeting(&id).is_none());
+    assert!(setup.transcript_hits().is_empty());
+    let item = setup.ctrl.storage.list_trash().unwrap().pop().unwrap();
+    assert!(setup.ctrl.storage.restore_trash_item(&item.id).unwrap());
+    assert_eq!(setup.meeting(&id).unwrap().transcript.len(), 2);
+}
+
+#[tokio::test]
+async fn unreadable_piece_or_missing_engine_is_an_error_only_for_files() {
+    let setup = Setup::new();
+    let broken = setup.dir.join("chunk.wav");
+    std::fs::write(&broken, "text").unwrap();
+    let id = "mtg_arch_sync";
+    let run = |timing| {
+        let wav = Some(broken.display().to_string());
+        setup
+            .ctrl
+            .process_recorded_audio_pair(id, None, wav, timing)
+    };
+    assert_eq!(run(AudioTiming::Live).await.unwrap(), 0);
+    assert!(run(AudioTiming::File { base_ms: 0 }).await.is_err());
+
+    let settings = setup.ctrl.storage.get_ai_settings().unwrap();
+    let missing = setup.dir.join("missing.wav");
+    let transcribe = |timing| {
+        setup
+            .ctrl
+            .transcribe_system_wav(&missing, "", "de", &settings, timing)
+    };
+    assert!(transcribe(AudioTiming::Live).await.unwrap().is_empty());
+    assert!(transcribe(AudioTiming::File { base_ms: 0 }).await.is_err());
+}
+
+#[tokio::test]
+async fn backup_is_not_restored_during_an_import_or_recording() {
+    let mut setup = Setup::new();
+    let (stt, hangs) = hanging_stt(0);
+    setup.set_stt(stt);
+    setup.ctrl.ensure_restore_allowed().unwrap();
+    setup.start(&setup.file("a.wav", &speech(3))).await.unwrap();
+    hangs.notified().await;
+    let err = setup.ctrl.ensure_restore_allowed().unwrap_err();
+    assert!(err.to_string().contains("Import"), "{err}");
+    setup.ctrl.cancel_media_import();
+    setup.end().await;
+    setup.ctrl.ensure_restore_allowed().unwrap();
+
+    setup.ctrl.start_live_meeting(None, None, None).unwrap();
+    let err = setup.ctrl.ensure_restore_allowed().unwrap_err();
+    assert!(err.to_string().contains("Aufnahme"), "{err}");
+}
+
+/// Quitting stops everything at once; only the database and the import folder remain.
+#[tokio::test]
+async fn quitting_during_an_import_leaves_no_empty_meeting() {
+    for (answered, notes, kept) in [(0, "", false), (1, "", true), (0, "Wichtig", true)] {
+        let setup = Setup::new();
+        let (stt, hangs) = hanging_stt(answered);
+        setup.set_stt(stt);
+        let path = setup.file("a.wav", &speech_in_two_pieces());
+        let id = setup.start(&path).await.unwrap();
+        hangs.notified().await;
+        let mut meeting = setup.meeting(&id).unwrap().meeting;
+        meeting.raw_user_notes = notes.into();
+        setup.ctrl.storage.update_meeting(&meeting).unwrap();
+
+        let restarted = AppController::open_at(setup.dir.join("backtext.db")).unwrap();
+        restarted.clean_up_interrupted_import();
+        let found = restarted.storage.get_meeting_detail(&id).unwrap();
+        assert_eq!(found.is_some(), kept, "{answered} {notes}");
+        assert!(!setup.dir.join("media-import").exists());
+        assert!(restarted.storage.list_trash().unwrap().is_empty());
+    }
 }

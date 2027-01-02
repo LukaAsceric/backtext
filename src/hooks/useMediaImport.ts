@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { MediaImportState } from '../types';
 import { callRpc, pickMediaFile, subscribeMainWindowShown } from '../lib/ipc';
 
@@ -14,16 +14,22 @@ export function isImportRunning(state: MediaImportState | null): boolean {
 export function useMediaImport(
   enabled: boolean,
   refreshBootstrap: (preferredMeetingId?: string) => Promise<void>,
+  selectedMeetingIdRef: RefObject<string | undefined>,
 ) {
   const [state, setState] = useState<MediaImportState | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const cancelRequestedRef = useRef(false);
 
   // Restore the progress line after a reload, and catch up after the window was hidden
   useEffect(() => {
     if (!enabled) return;
     const load = () => {
-      callRpc('get_media_import').then(setState, () => {});
+      // No import running: drop a progress line, but keep an error nobody may have seen yet
+      callRpc('get_media_import').then(
+        (running) => setState((prev) => running ?? (isImportRunning(prev) ? null : prev)),
+        () => {},
+      );
     };
     load();
     return subscribeMainWindowShown(() => {
@@ -39,6 +45,8 @@ export function useMediaImport(
       if (!path) return;
       fileName = path.split('/').pop() ?? path;
       setState(null);
+      cancelRequestedRef.current = false;
+      const selectedBefore = selectedMeetingIdRef.current;
       const { meeting_id } = await callRpc('start_media_import', { path });
       // A progress event can arrive before the command returns; it wins
       setState((prev) =>
@@ -46,11 +54,14 @@ export function useMediaImport(
           ? prev
           : { meeting_id, file_name: fileName, stage: 'converting', progress_pct: 0, error: null },
       );
-      await refreshBootstrap(meeting_id);
+      // Open the new meeting, unless the user went to another one during the conversion
+      const stayed = selectedMeetingIdRef.current === selectedBefore;
+      await refreshBootstrap(stayed ? meeting_id : undefined);
     } catch (err) {
-      // Cancelling during the conversion also rejects the command; that is no error
+      // Cancelling during the conversion also rejects the command, before or after the final
+      // event. That event then says how the import ended.
       setState((prev) =>
-        prev?.stage === 'cancelled'
+        prev?.stage === 'cancelled' || (cancelRequestedRef.current && prev)
           ? prev
           : {
               meeting_id: '',
@@ -61,9 +72,10 @@ export function useMediaImport(
             },
       );
     }
-  }, [refreshBootstrap]);
+  }, [refreshBootstrap, selectedMeetingIdRef]);
 
   const onCancel = useCallback(() => {
+    cancelRequestedRef.current = true;
     // Fails only if the import has already finished
     callRpc('cancel_media_import').catch(() => {});
   }, []);

@@ -9,6 +9,7 @@ const m = vi.hoisted(() => ({
   pick: vi.fn(),
   tauri: vi.fn(() => true),
   emit: (_ev: unknown) => {},
+  windowShown: new Set<() => void>(),
 }));
 vi.mock('../lib/ipc', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/ipc')>()),
@@ -19,7 +20,10 @@ vi.mock('../lib/ipc', async (importOriginal) => ({
     m.emit = cb as (ev: unknown) => void;
     return () => {};
   },
-  subscribeMainWindowShown: () => () => {},
+  subscribeMainWindowShown: (cb: () => void) => {
+    m.windowShown.add(cb);
+    return () => m.windowShown.delete(cb);
+  },
   subscribeOpenMeeting: () => () => {},
   subscribeOpenRoute: () => () => {},
   subscribeHoverShown: () => () => {},
@@ -231,6 +235,74 @@ describe('Media import', () => {
     m.rpc.mockImplementation(rpc);
     await click('#import-media-btn');
     expect($('#media-import-progress')!.textContent).toContain(startError);
+  });
+
+  /** Starts an import whose conversion ends only when the returned functions are called. */
+  async function startConversion() {
+    let resolve: (value: unknown) => void = () => {};
+    let reject: (err: Error) => void = () => {};
+    const rpc = m.rpc.getMockImplementation()!;
+    m.rpc.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === 'start_media_import'
+        ? new Promise((res, rej) => ([resolve, reject] = [res, rej]))
+        : rpc(cmd, args),
+    );
+    await click('#import-media-btn');
+    await emit(progress({ stage: 'converting', progress_pct: 0 }));
+    return {
+      finish: () => act(async () => resolve({ meeting_id: 'imp' })),
+      fail: (message: string) => act(async () => reject(new Error(message))),
+    };
+  }
+
+  it('shows no error either if the command is rejected before the event arrives', async () => {
+    await openMeetings();
+    const conversion = await startConversion();
+    await click('#media-import-cancel-btn');
+    await conversion.fail('Der Import wurde abgebrochen.');
+    expect($('#media-import-progress [role="alert"]')).toBeNull();
+    await emit(progress({ stage: 'cancelled' }));
+    expect($('#media-import-progress')).toBeNull();
+    expect(button()!.disabled).toBe(false);
+  });
+
+  it('shows the error if the import failed before the cancel reached it', async () => {
+    await openMeetings();
+    const conversion = await startConversion();
+    await click('#media-import-cancel-btn');
+    await conversion.fail('Nicht lesbar.');
+    await emit(progress({ stage: 'error', error: 'Nicht lesbar.' }));
+    expect($('#media-import-progress [role="alert"]')!.textContent).toContain('Nicht lesbar.');
+  });
+
+  it('keeps an error when the window is shown again, but not an ended import', async () => {
+    await openMeetings();
+    await emit(progress({ stage: 'error', error: 'Keine Sprache erkannt.' }));
+    await act(async () => m.windowShown.forEach((cb) => cb()));
+    expect($('#media-import-progress [role="alert"]')!.textContent).toContain('Keine Sprache');
+
+    await emit(progress());
+    await act(async () => m.windowShown.forEach((cb) => cb()));
+    expect($('#media-import-progress')).toBeNull();
+  });
+
+  it('does not leave a meeting that the user opened during the conversion', async () => {
+    const other = meeting('other', 'Anderes Meeting');
+    meetings = [old, other];
+    await openMeetings();
+    const conversion = await startConversion();
+    const card = [...container.querySelectorAll<HTMLElement>('.meeting-list-card')].find((c) =>
+      c.textContent!.includes('Anderes Meeting'),
+    )!;
+    await act(async () => card.click());
+    expect(title()).toBe('Anderes Meeting');
+
+    meetings = [imported, old, other];
+    await conversion.finish();
+    expect(title()).toBe('Anderes Meeting');
+    expect(
+      [...container.querySelectorAll('.meeting-list-card')].map((c) => c.textContent).join(),
+    ).toContain('Interview');
   });
 
   it('restores the progress line after a reload', async () => {

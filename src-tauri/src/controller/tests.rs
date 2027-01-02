@@ -153,8 +153,15 @@ fn recording_wide_diarization_splits_two_speaker_podcast_in_storage() {
 
     let tmp_dir =
         std::env::temp_dir().join(format!("bt_diar_test_{}", uuid::Uuid::new_v4().simple()));
-    let speakers =
-        finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt, false).unwrap();
+    let speakers = finalize_recording_wide_diarization(
+        &storage,
+        &tmp_dir,
+        meeting_id,
+        rt,
+        false,
+        &Mutex::default(),
+    )
+    .unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     assert_eq!(speakers, 2, "Expected 2 distinct podcast speakers");
@@ -374,8 +381,15 @@ fn resuming_transcribed_meeting_appends_timestamps_and_preserves_prior_transcrip
 
     let tmp_rec =
         std::env::temp_dir().join(format!("bt_resume_rec_{}", uuid::Uuid::new_v4().simple()));
-    finalize_recording_wide_diarization(&ctrl.storage, &tmp_rec, "mtg_arch_sync", rt, false)
-        .unwrap();
+    finalize_recording_wide_diarization(
+        &ctrl.storage,
+        &tmp_rec,
+        "mtg_arch_sync",
+        rt,
+        false,
+        &Mutex::default(),
+    )
+    .unwrap();
     let _ = std::fs::remove_dir_all(&tmp_rec);
 
     let after = ctrl
@@ -479,8 +493,15 @@ fn post_recording_nemotron_rebuild_preserves_visual_hints_and_commits_refined_te
         "bt_nemotron_post_{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let speakers =
-        finalize_recording_wide_diarization(&storage, &tmp_dir, meeting_id, rt, true).unwrap();
+    let speakers = finalize_recording_wide_diarization(
+        &storage,
+        &tmp_dir,
+        meeting_id,
+        rt,
+        true,
+        &Mutex::default(),
+    )
+    .unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     assert_eq!(speakers, 1);

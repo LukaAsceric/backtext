@@ -429,6 +429,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const { setState: setMediaImport, ...mediaImport } = useMediaImport(
     !isHoverStandalone,
     refreshBootstrap,
+    selectedMeetingIdRef,
   );
 
   useBacktextEventStream({

@@ -11,7 +11,9 @@ use backtext_core::*;
 use backtext_meeting::wav_chunks::WavChunkReader;
 use backtext_meeting::write_wav_pcm16;
 use chrono::{DateTime, Duration, Utc};
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::{oneshot, watch};
 
 pub const MEDIA_IMPORT_EXTENSIONS: &[&str] = &[
@@ -20,6 +22,8 @@ pub const MEDIA_IMPORT_EXTENSIONS: &[&str] = &[
 
 const MAX_DURATION_MS: u64 = 4 * 60 * 60 * 1000;
 const MAX_CHUNK_SECS: u32 = 60;
+/// Next to the temporary audio; names the meeting of the running import.
+const MEETING_ID_FILE: &str = "meeting-id";
 
 /// Share of the whole import that is done when a stage begins.
 const TRANSCRIBING_PCT: u64 = 5;
@@ -184,8 +188,32 @@ impl AppController {
             .unwrap_or_else(|| std::env::temp_dir().join("backtext-media-import"))
     }
 
-    /// Deletes the temporary audio of an import.
-    pub fn remove_media_import_files(&self) {
+    /// For app start and exit: an import that was cut off before its first transcript line leaves
+    /// no meeting behind, unless the user has already written notes into it.
+    pub fn clean_up_interrupted_import(&self) {
+        if let Ok(id) = std::fs::read_to_string(self.media_import_dir().join(MEETING_ID_FILE)) {
+            if let Err(err) = self.remove_interrupted_meeting(&id) {
+                // The id file stays, so the next start tries again.
+                tracing::warn!("Meeting of the interrupted import {id} was not deleted: {err}");
+                return;
+            }
+        }
+        self.remove_media_import_files();
+    }
+
+    fn remove_interrupted_meeting(&self, meeting_id: &str) -> Result<()> {
+        let has_notes = self
+            .storage
+            .get_meeting_detail(meeting_id)?
+            .is_some_and(|d| !d.meeting.raw_user_notes.trim().is_empty());
+        if !has_notes {
+            self.remove_meeting_without_transcript(meeting_id)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the temporary files of an import.
+    fn remove_media_import_files(&self) {
         let dir = self.media_import_dir();
         if let Err(err) = std::fs::remove_dir_all(&dir) {
             if err.kind() != std::io::ErrorKind::NotFound {
@@ -244,7 +272,7 @@ impl AppController {
         source: MediaSource,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<PreparedImport, ImportEnd> {
-        self.remove_media_import_files();
+        self.clean_up_interrupted_import();
         let dir = self.media_import_dir();
         create_private_dir(&dir).context("Der Import konnte nicht vorbereitet werden.")?;
         let wav = dir.join("audio.wav");
@@ -291,6 +319,8 @@ impl AppController {
             duration_ms: None,
             folder_ids: vec![],
         };
+        std::fs::write(dir.join(MEETING_ID_FILE), &meeting.id)
+            .context("Der Import konnte nicht vorbereitet werden.")?;
         self.storage.save_meeting(&meeting)?;
         self.set_media_import_progress(MediaImportStage::Transcribing, TRANSCRIBING_PCT);
         Ok(PreparedImport {
@@ -333,6 +363,7 @@ impl AppController {
                 biased;
                 _ = Self::wait_for_ai_cancel(&mut cancel_rx) => return Err(ImportEnd::Cancelled),
                 res = transcribed => res.map_err(|err| {
+                    tracing::warn!("Import transcription failed: {err:#}");
                     ImportEnd::Failed(format!("Transkription fehlgeschlagen: {err}"))
                 })?,
             };
@@ -360,9 +391,11 @@ impl AppController {
             .lock()
             .remove(meeting_id)
             .filter(|rt| rt.sys_pcm_full.len() == total_samples);
+        let stopped = Arc::new(Mutex::new(false));
         let finish = async {
             if let Some(rt) = runtime {
-                self.diarize_finished_audio(meeting_id, rt).await;
+                self.diarize_finished_audio(meeting_id, rt, stopped.clone())
+                    .await;
             }
             if let Err(err) = self.polish_and_summarize(meeting_id).await {
                 tracing::warn!("Summary of the imported file {meeting_id} failed: {err}");
@@ -370,7 +403,11 @@ impl AppController {
         };
         tokio::select! {
             biased;
-            _ = Self::wait_for_ai_cancel(&mut cancel_rx) => Err(ImportEnd::Cancelled),
+            _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
+                // The speaker separation runs on a thread of its own and cannot be aborted.
+                *stopped.lock() = true;
+                Err(ImportEnd::Cancelled)
+            }
             _ = finish => Ok(()),
         }
     }
@@ -399,16 +436,17 @@ impl AppController {
     /// The only way an import ends: cleans up, frees the slot and reports the final stage.
     fn finish_media_import(&self, meeting_id: &str, result: Result<(), ImportEnd>) {
         self.live_sessions.lock().remove(meeting_id);
-        self.remove_media_import_files();
-
-        let Some(active) = self.media_import.lock().take() else {
-            return;
-        };
+        // The meeting first: its id file goes with the other files.
         if result.is_err() {
             if let Err(err) = self.remove_meeting_without_transcript(meeting_id) {
                 tracing::warn!("Meeting of the stopped import {meeting_id} was not deleted: {err}");
             }
         }
+        self.remove_media_import_files();
+
+        let Some(active) = self.media_import.lock().take() else {
+            return;
+        };
 
         let mut state = active.state;
         match result {
