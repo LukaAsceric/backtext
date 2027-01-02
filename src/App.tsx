@@ -46,6 +46,7 @@ import { UsageStatsNotice } from './components/UsageStatsNotice';
 import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
 import { useBacktextEventStream } from './hooks/useBacktextEventStream';
+import { useMediaImport } from './hooks/useMediaImport';
 import { TodayView } from './views/TodayView';
 import { TasksView } from './views/TasksView';
 import type { TaskStatusFilter } from './lib/tasksViewModel';
@@ -416,7 +417,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     return () => window.removeEventListener('focus', onFocus);
   }, [isHoverStandalone, refreshPermissions]);
 
+  const { setState: setMediaImport, ...mediaImport } = useMediaImport(
+    !isHoverStandalone,
+    refreshBootstrap,
+  );
+
   useBacktextEventStream({
+    setMediaImport,
     isHoverStandalone,
     refreshBootstrap,
     refreshAmbientBootstrap,
@@ -1135,6 +1142,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
         {activeNav === 'meetings' && (
           <MeetingWorkspace
+            mediaImport={{ ...mediaImport, recording: status.mode === 'recording_meeting' }}
             lang={lang}
             platform={data.permissions.platform}
             contentWidth={meetingContentWidth}
