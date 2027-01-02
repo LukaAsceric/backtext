@@ -59,6 +59,7 @@ jobs:
           VAR_DEFAULT_GITHUB_MACOS_RUNNER: ${{ vars.DEFAULT_GITHUB_MACOS_RUNNER }}
           INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           PKG_VER=$(jq -r '.version' package.json)
@@ -111,6 +112,10 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ] && [ "$PR_HEAD_REPO" != "${{ github.repository }}" ]; then
             IS_TRUSTED_REF="false"
           fi
+          # Dependabot PRs execute freshly updated third-party code: keep them off the personal MacBook too.
+          if [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            IS_TRUSTED_REF="false"
+          fi
 
           FALLBACK_GH_RUNNER="${VAR_DEFAULT_GITHUB_MACOS_RUNNER:-macos-26}"
           case "$FALLBACK_GH_RUNNER" in
@@ -123,7 +128,7 @@ jobs:
           MACOS_RUNNER_LABEL="${FALLBACK_GH_RUNNER}"
 
           if [ "$IS_TRUSTED_REF" != "true" ]; then
-            echo "External fork PR ($PR_HEAD_REPO) — forcing GitHub-hosted runner ($FALLBACK_GH_RUNNER) for self-hosted security."
+            echo "External fork or Dependabot PR ($PR_HEAD_REPO, $PR_AUTHOR) — forcing GitHub-hosted runner ($FALLBACK_GH_RUNNER) for self-hosted security."
           else
             case "$REQUESTED_RUNNER" in
               macos-26|macos-15)
@@ -140,6 +145,9 @@ jobs:
                     -H "Authorization: Bearer ${RUNNER_CHECK_TOKEN}" \
                     -H "Accept: application/vnd.github+json" \
                     "https://api.github.com/repos/${{ github.repository }}/actions/runners" 2>/dev/null || true)"
+                  if [ -z "$RUNNERS_JSON" ]; then
+                    echo "::warning::RUNNER_CHECK_TOKEN konnte die Runner nicht abfragen (abgelaufen oder ohne Administration: Read?). Der Mac-Build läuft auf GitHub."
+                  fi
                   IDLE_SELF_HOSTED="$(printf '%s' "$RUNNERS_JSON" | jq -r '
                     [.runners[]? | select(
                       .status == "online"
@@ -235,7 +243,29 @@ jobs:
       # Anonymous user count (usage-worker/). Only releases count; without the variable nothing is sent.
       BACKTEXT_USAGE_ENDPOINT: ${{ needs.prepare.outputs.should_release == 'true' && vars.BACKTEXT_USAGE_ENDPOINT || '' }}
     steps:
+      # Self-hosted PR builds keep target/ so Cargo only recompiles what changed.
+      # Releases and GitHub-hosted runs always start from a fully clean tree.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: ${{ runner.environment != 'self-hosted' || needs.prepare.outputs.should_release == 'true' }}
+
+      - name: Clean workspace but keep Cargo target (self-hosted PR builds)
+        if: runner.environment == 'self-hosted' && needs.prepare.outputs.should_release != 'true'
+        timeout-minutes: 5
+        run: |
+          git reset --hard HEAD
+          git clean -ffdxq -e /target
+          if [ -d target ]; then
+            TARGET_GB="$(( $(du -sk target | awk '{print $1}') / 1024 / 1024 ))"
+            echo "Kept Cargo target: ${TARGET_GB} GB"
+            if [ "$TARGET_GB" -ge 15 ]; then
+              echo "Cargo target exceeds 15 GB, starting fresh."
+              rm -rf target
+            fi
+          fi
+          # Never test a stale bundle or stale embedded frontend: always rebuild the desktop crate itself.
+          rm -rf target/aarch64-apple-darwin/release/bundle
+          touch src-tauri/build.rs src-tauri/src/lib.rs src-tauri/src/main.rs
 
       - name: Configure macOS Runner Environment & Preflight (GitHub + Self-Hosted)
         timeout-minutes: 2
@@ -269,16 +299,18 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: pnpm
+          # A persistent runner already has its local pnpm store; uploading it cost about 20 s per run.
+          cache: ${{ runner.environment != 'self-hosted' && 'pnpm' || '' }}
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: runner.environment != 'self-hosted'
         with:
           shared-key: "macos-arm64-deploy13"
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
