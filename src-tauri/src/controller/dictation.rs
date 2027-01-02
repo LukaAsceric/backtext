@@ -1,3 +1,4 @@
+use super::voice_edit::{VoiceEditCheck, VoiceEditDictation, VOICE_EDIT_WORKING_STATUS};
 use super::{ActiveDictationState, AppController};
 use anyhow::Result;
 use backtext_ai::{
@@ -163,12 +164,35 @@ impl AppController {
             None
         };
 
+        // With selected text the 2nd trigger edits the selection instead (`voice_edit.rs`). The
+        // check runs while the user speaks; the screenshot waits until it says "no edit".
+        let (voice_edit_handle, screenshot_allowed) = match target_pid
+            .filter(|_| with_screen_context && ai_settings.voice_typing_edit_selection)
+        {
+            Some(pid) => {
+                let (allow_tx, allow_rx) = tokio::sync::oneshot::channel();
+                let ctrl = self.clone();
+                let handle = tokio::spawn(async move {
+                    let check = ctrl.check_voice_edit_selection(pid).await;
+                    let _ = allow_tx.send(check == VoiceEditCheck::NoEdit);
+                    check
+                });
+                (Some(handle), Some(allow_rx))
+            }
+            None => (None, None),
+        };
+
         // For Screen-Context Dictation (2nd trigger), capture the active window screenshot +
         // Apple Vision OCR concurrently right at start while the user speaks, guarded by Privacy Shield.
         let screen_context_handle = if with_screen_context {
             let ctrl = self.clone();
             let fallback_app = target_app.clone();
             Some(tokio::spawn(async move {
+                if let Some(allowed) = screenshot_allowed {
+                    if !allowed.await.unwrap_or(false) {
+                        return None;
+                    }
+                }
                 let rules = ctrl.storage.list_privacy_rules().unwrap_or_default();
                 let shield = ctrl
                     .storage
@@ -340,6 +364,7 @@ impl AppController {
                 radial_wheel_selected: false,
                 screen_context_handle,
                 smart_context_handle,
+                voice_edit_handle,
                 audio_duck_handle,
                 meeting_mute_handle,
                 meeting_mute_mode,
@@ -362,6 +387,9 @@ impl AppController {
             }
             if let Some(old_smart) = old.smart_context_handle {
                 old_smart.abort();
+            }
+            if let Some(old_edit) = old.voice_edit_handle {
+                old_edit.abort();
             }
             self.restore_dictation_audio_and_meeting(
                 old.audio_duck_handle,
@@ -657,6 +685,7 @@ impl AppController {
             with_screen_context,
             screen_context_handle,
             smart_context_handle,
+            voice_edit_handle,
             audio_duck_handle,
             meeting_mute_handle,
             meeting_mute_mode,
@@ -678,6 +707,9 @@ impl AppController {
             handle.abort();
         }
         if let Some(handle) = smart_context_handle {
+            handle.abort();
+        }
+        if let Some(handle) = voice_edit_handle {
             handle.abort();
         }
         let capture = session.stop_and_finish().await;
@@ -722,6 +754,7 @@ impl AppController {
             session_polish_override,
             screen_context_handle,
             smart_context_handle,
+            voice_edit_handle,
             audio_duck_handle,
             meeting_mute_handle,
             meeting_mute_mode,
@@ -766,6 +799,18 @@ impl AppController {
             None => None,
         };
         let is_secure_field = smart_context.as_ref().is_some_and(|c| c.is_secure_field);
+        // The sensor call is time-limited, so this wait is too.
+        let voice_edit = match voice_edit_handle {
+            Some(handle) if !is_secure_field => match handle.await {
+                Ok(VoiceEditCheck::Edit(selection)) => Some(Ok(selection)),
+                Ok(VoiceEditCheck::Refused(failure)) => Some(Err(failure)),
+                Ok(VoiceEditCheck::NoEdit) | Err(_) => None,
+            },
+            _ => None,
+        };
+        if voice_edit.is_some() {
+            self.publish_voice_edit_status(VOICE_EDIT_WORKING_STATUS.into(), &target_app);
+        }
         let screen_context = if let Some(handle) = screen_context_handle {
             match tokio::time::timeout(std::time::Duration::from_millis(1800), handle).await {
                 Ok(Ok(ctx)) => ctx,
@@ -874,6 +919,16 @@ impl AppController {
             });
             anyhow::bail!(err_msg);
         };
+
+        if let Some(selection) = voice_edit {
+            let dictation = VoiceEditDictation {
+                instruction: raw_text,
+                target_app,
+                duration_ms: capture.duration_ms,
+                context: context_info,
+            };
+            return self.finish_voice_edit(selection, dictation).await;
+        }
 
         let cleaned_text = if raw_text.trim().is_empty() {
             String::new()

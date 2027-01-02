@@ -14,6 +14,9 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 mod usage_stats;
+mod voice_edit;
+#[cfg(test)]
+mod voice_edit_tests;
 
 use anyhow::Result;
 use backtext_ai::{
@@ -48,6 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use media_import::MEDIA_IMPORT_EXTENSIONS;
+pub use voice_edit::{VOICE_EDIT_UNCHANGED_SUFFIX, VOICE_EDIT_WORKING_STATUS};
 
 pub const AI_RUN_CANCELLED_ERR: &str = "AI_RUN_CANCELLED";
 
@@ -164,6 +168,7 @@ pub(super) struct ActiveDictationState {
         Option<tokio::task::JoinHandle<Option<backtext_ai::DictationScreenContext>>>,
     pub(super) smart_context_handle:
         Option<tokio::task::JoinHandle<Option<backtext_ai::DictationSmartContext>>>,
+    pub(super) voice_edit_handle: Option<tokio::task::JoinHandle<voice_edit::VoiceEditCheck>>,
     pub(super) audio_duck_handle:
         Option<tokio::task::JoinHandle<Option<backtext_platform::AudioDuckSnapshot>>>,
     pub(super) meeting_mute_handle:

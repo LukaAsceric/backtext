@@ -876,7 +876,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             target_app: null,
             with_screen_context: withScreenContext,
           }
-        : res.entry
+        : // The status of a voice edit arrives as an event and says more than the entry.
+          res.entry && !res.entry.context?.edited_selection
           ? {
               active: false,
               mode: 'system',

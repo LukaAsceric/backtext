@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { DictationPolishTemplate, VoiceTypingStatePayload } from '../types';
 import { subscribeRadialPointer } from '../lib/ipc';
+import { parseVoiceEditStatus } from '../lib/voiceEditStatus';
 
 /** Maximum number of user-configured polish templates rendered per Radial HUD ring page. */
 export const MAX_RADIAL_SLICES = 6;
@@ -424,13 +425,16 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
     }
   }, [safePage, currentPage]);
 
-  const isProcessing = !state.active && state.status.includes('Transkribiert');
+  const voiceEdit = parseVoiceEditStatus(state);
+  const isProcessing =
+    voiceEdit?.phase === 'working' || (!state.active && state.status.includes('Transkribiert'));
   const isCancelled = !state.active && state.status === 'Abgebrochen';
   const isError =
     !state.active &&
     !isProcessing &&
     !isCancelled &&
-    (state.status.startsWith('STT-Fehler') ||
+    (voiceEdit?.phase === 'unchanged' ||
+      state.status.startsWith('STT-Fehler') ||
       state.status.includes('Keine Sprache') ||
       state.status.includes('Fehler'));
   const isDone = !state.active && !isProcessing && !isCancelled && !isError;
@@ -826,20 +830,22 @@ export const RadialDictationHud: React.FC<RadialDictationHudProps> = ({
       : withScreenContext
         ? 'Kontext'
         : 'Rohtext'
-    : isProcessing
-      ? withScreenContext
-        ? 'Kontext…'
-        : 'Verarbeite…'
-      : isCancelled
-        ? 'Abgebrochen'
-        : isError
-          ? 'Fehler'
-          : state.status.toLowerCase().includes('eingefügt')
-            ? 'Eingefügt'
-            : 'Fertig';
+    : voiceEdit
+      ? voiceEdit.shortLabel
+      : isProcessing
+        ? withScreenContext
+          ? 'Kontext…'
+          : 'Verarbeite…'
+        : isCancelled
+          ? 'Abgebrochen'
+          : isError
+            ? 'Fehler'
+            : state.status.toLowerCase().includes('eingefügt')
+              ? 'Eingefügt'
+              : 'Fertig';
 
   const centerSubLabel =
-    !state.active && isDone && selectedTemplate
+    !state.active && isDone && !voiceEdit && selectedTemplate
       ? truncateSliceLabel(selectedTemplate.name, 14)
       : null;
 

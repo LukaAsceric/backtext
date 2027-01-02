@@ -540,6 +540,14 @@ pub trait PlatformSensors: Send + Sync {
     ) -> anyhow::Result<Option<FocusedFieldSnapshot>> {
         Ok(None)
     }
+    /// Reads the complete selection of the focused field while `pid` is the frontmost app.
+    /// Returns `Ok(None)` when unavailable.
+    async fn read_selection(
+        &self,
+        _pid: i32,
+    ) -> anyhow::Result<Option<crate::selection::SelectionSnapshot>> {
+        Ok(None)
+    }
     /// Ducks or mutes system media output during dictation and returns a snapshot for exact restoration.
     async fn duck_system_audio(&self, _mode: &str) -> anyhow::Result<AudioDuckSnapshot> {
         Ok(AudioDuckSnapshot::default())
@@ -811,6 +819,7 @@ mod dictation_context_tests {
         );
         assert_eq!(sensors.observe_dictation_context(None).await.unwrap(), None);
         assert_eq!(sensors.read_focused_field_text(1234).await.unwrap(), None);
+        assert_eq!(sensors.read_selection(1234).await.unwrap(), None);
     }
 
     #[test]

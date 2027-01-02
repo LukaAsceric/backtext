@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod ics;
 pub mod media;
+pub mod selection;
 pub mod simulator;
 pub mod traits;
 
@@ -9,6 +10,7 @@ pub mod macos;
 
 pub use ics::{fetch_and_parse_ics_url, parse_ics_events};
 pub use media::MediaConversion;
+pub use selection::*;
 pub use simulator::SimulatorPlatformSensors;
 pub use traits::*;
 

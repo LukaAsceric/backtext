@@ -1610,6 +1610,101 @@ func handleReadFocusedText(expectedPid: Int32) {
     JSONOut.emit(payload)
 }
 
+/// Emits the complete selection of the focused field (up to 8000 UTF-16 units) while
+/// `expectedPid` is the frontmost app. `selected_text` stays empty whenever the field, its role
+/// or its privacy state cannot be read, so the caller never edits on incomplete information.
+func handleReadSelection(expectedPid: Int32) {
+    let front = NSWorkspace.shared.frontmostApplication
+    var payload: [String: Any] = [
+        "pid": Int(front?.processIdentifier ?? 0),
+        "app_bundle_id": front?.bundleIdentifier ?? "",
+        "app_name": front?.localizedName ?? "",
+        "window_title": "",
+        "browser_url": NSNull(),
+        "is_secure_field": false,
+        "is_private_browsing": false,
+        "selected_text": "",
+        "truncated": false
+    ]
+    guard expectedPid > 0,
+          let app = front,
+          app.processIdentifier == expectedPid,
+          isAccessibilityGranted()
+    else {
+        JSONOut.emit(payload)
+        return
+    }
+    let bundleID = app.bundleIdentifier ?? "unknown"
+    let appName = app.localizedName ?? "macOS App"
+
+    let appEl = AXUIElementCreateApplication(expectedPid)
+    if needsManualAccessibility(app, bundleID: bundleID, appName: appName) {
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    var focusedElRef: AnyObject?
+    guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedElRef) == .success,
+          let focObj = focusedElRef,
+          CFGetTypeID(focObj) == AXUIElementGetTypeID()
+    else {
+        JSONOut.emit(payload)
+        return
+    }
+    let field = focObj as! AXUIElement
+    guard let role = axStringAttr(field, kAXRoleAttribute), !role.isEmpty else {
+        JSONOut.emit(payload)
+        return
+    }
+    if role == "AXSecureTextField" || axStringAttr(field, "AXSubrole") == "AXSecureTextField" {
+        payload["is_secure_field"] = true
+        JSONOut.emit(payload)
+        return
+    }
+
+    var axWin: AXUIElement? = nil
+    var windowTitle = ""
+    var focusedWinRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+       let winObj = focusedWinRef,
+       CFGetTypeID(winObj) == AXUIElementGetTypeID() {
+        let win = winObj as! AXUIElement
+        axWin = win
+        windowTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+    }
+    if windowTitle.isEmpty {
+        windowTitle = frontmostCGWindowTitle(for: expectedPid)
+    }
+    payload["window_title"] = windowTitle
+    if isBrowserBundleID(bundleID.lowercased()) && axWin == nil {
+        // Safari shows a private window only in its toolbar: without the window it stays unknown.
+        JSONOut.emit(payload)
+        return
+    }
+    if detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: axWin) {
+        payload["is_private_browsing"] = true
+        JSONOut.emit(payload)
+        return
+    }
+
+    var selected = axStringAttr(field, kAXSelectedTextAttribute) ?? ""
+    if selected.isEmpty,
+       let range = axSelectedTextRange(field), range.location >= 0, range.length > 0,
+       let value = focusedFieldText(field) {
+        let ns = value as NSString
+        if range.location <= ns.length, range.length <= ns.length - range.location {
+            selected = ns.substring(with: NSRange(location: range.location, length: range.length))
+        }
+    }
+    if !selected.isEmpty {
+        payload["browser_url"] = jsonNullable(
+            queryBrowserURL(bundleID: bundleID, appName: appName, axWin: axWin, osaTimeoutMs: 250)
+        )
+        payload["truncated"] = (selected as NSString).length > 8000
+        payload["selected_text"] = safeUTF16Prefix(selected, maxUnits: 8000)
+    }
+    JSONOut.emit(payload)
+}
+
 func runOsaWithTimeout(_ script: String, timeoutMs: Int = 1200) -> String {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -7064,6 +7159,8 @@ case "observe-dictation-context":
 case "read-focused-text":
     let expectedPid = Int32(argValue("--pid", defaultVal: "0")) ?? 0
     handleReadFocusedText(expectedPid: expectedPid)
+case "read-selection":
+    handleReadSelection(expectedPid: Int32(argValue("--pid", defaultVal: "0")) ?? 0)
 case "audio-env":
     handleAudioEnvironment()
 case "capture-window-ocr":

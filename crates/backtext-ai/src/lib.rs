@@ -1,6 +1,7 @@
 pub mod providers;
 pub mod stt;
 pub mod stt_catalog;
+pub mod voice_edit;
 
 pub use providers::{
     compute_embedding_256, detect_subscription_cli_path, list_ollama_models, list_provider_models,

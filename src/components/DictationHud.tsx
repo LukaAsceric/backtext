@@ -11,6 +11,7 @@ import {
   subscribeBacktextEvents,
   subscribeHudHidden,
 } from '../lib/ipc';
+import { parseVoiceEditStatus } from '../lib/voiceEditStatus';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
   RadialDictationHud,
@@ -426,13 +427,16 @@ export const DictationHud: React.FC = () => {
     );
   }
 
-  const isProcessing = !state.active && state.status.includes('Transkribiert');
+  const voiceEdit = parseVoiceEditStatus(state);
+  const isProcessing =
+    voiceEdit?.phase === 'working' || (!state.active && state.status.includes('Transkribiert'));
   const isCancelled = !state.active && state.status === 'Abgebrochen';
   const isError =
     !state.active &&
     !isProcessing &&
     !isCancelled &&
-    (state.status.startsWith('STT-Fehler') ||
+    (voiceEdit?.phase === 'unchanged' ||
+      state.status.startsWith('STT-Fehler') ||
       state.status.includes('Keine Sprache') ||
       state.status.includes('Fehler'));
   const isDone = !state.active && !isProcessing && !isCancelled && !isError;
@@ -472,15 +476,17 @@ export const DictationHud: React.FC = () => {
     ? withScreenContext
       ? 'Kontext-Diktat'
       : 'Diktat läuft'
-    : isProcessing
-      ? 'Verarbeite…'
-      : isCancelled
-        ? 'Abgebrochen'
-        : isError
-          ? 'Fehler'
-          : state.status.toLowerCase().includes('eingefügt')
-            ? 'Eingefügt'
-            : 'Fertig';
+    : voiceEdit
+      ? voiceEdit.label
+      : isProcessing
+        ? 'Verarbeite…'
+        : isCancelled
+          ? 'Abgebrochen'
+          : isError
+            ? 'Fehler'
+            : state.status.toLowerCase().includes('eingefügt')
+              ? 'Eingefügt'
+              : 'Fertig';
 
   const minimalBarWeights = [0.55, 1.0, 0.78, 0.48];
   const minimalLiveAudio = audioLevel > 0.015;
@@ -554,7 +560,7 @@ export const DictationHud: React.FC = () => {
 
   const displayPlaceholder = isCancelled
     ? 'Diktat abgebrochen — nichts eingefügt.'
-    : isError
+    : isError || voiceEdit
       ? state.status
       : isProcessing
         ? withScreenContext

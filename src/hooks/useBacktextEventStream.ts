@@ -24,6 +24,7 @@ import {
   subscribeOpenMeeting,
   subscribeOpenRoute,
 } from '../lib/ipc';
+import { parseVoiceEditStatus } from '../lib/voiceEditStatus';
 import type { GuideNavKey } from '../components/SetupGuide';
 import type { SettingsTab } from '../views/SettingsView';
 
@@ -330,7 +331,11 @@ export function useBacktextEventStream({
           window.clearTimeout(vtClearTimerRef.current);
           vtClearTimerRef.current = null;
         }
-        if (!p.active && !p.status.includes('Transkribiert & bereinigt')) {
+        if (
+          !p.active &&
+          !p.status.includes('Transkribiert & bereinigt') &&
+          parseVoiceEditStatus(p)?.phase !== 'working'
+        ) {
           const delayMs = p.status === 'Abgebrochen' ? 180 : 1000;
           vtClearTimerRef.current = window.setTimeout(() => {
             vtClearTimerRef.current = null;

@@ -1661,6 +1661,7 @@ pub fn run() {
                                     if !active
                                         && !still_active_or_starting
                                         && !status.contains("Transkribiert & bereinigt")
+                                        && status != controller::VOICE_EDIT_WORKING_STATUS
                                     {
                                         hud_session_open.store(false, Ordering::SeqCst);
                                         if let Some(b) =
@@ -1668,8 +1669,16 @@ pub fn run() {
                                         {
                                             *b.radial_origin.lock() = None;
                                         }
-                                        let delay_ms =
-                                            if status == "Abgebrochen" { 220 } else { 1000 };
+                                        let delay_ms = if status == "Abgebrochen" {
+                                            220
+                                        } else if status
+                                            .ends_with(controller::VOICE_EDIT_UNCHANGED_SUFFIX)
+                                        {
+                                            // Long enough to read why nothing was changed.
+                                            2600
+                                        } else {
+                                            1000
+                                        };
                                         let handle_hide = app_handle_for_events.clone();
                                         let gen_ref = hud_gen.clone();
                                         tauri::async_runtime::spawn(async move {
