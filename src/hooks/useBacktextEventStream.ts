@@ -6,6 +6,7 @@ import type {
   CaptureStatus,
   ContextTask,
   GranolaImportProgressPayload,
+  MediaImportState,
   MeetingDetail,
   MeetingParticipant,
   RecordingAudioLevel,
@@ -41,6 +42,7 @@ interface UseBacktextEventStreamOptions {
   setGranolaImportProgress: React.Dispatch<
     React.SetStateAction<GranolaImportProgressPayload | null>
   >;
+  setMediaImport?: React.Dispatch<React.SetStateAction<MediaImportState | null>>;
   setActiveNav: React.Dispatch<React.SetStateAction<GuideNavKey>>;
   setSettingsInitialTab: React.Dispatch<React.SetStateAction<SettingsTab | undefined>>;
   setUpdateInfo: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
@@ -61,6 +63,7 @@ export function useBacktextEventStream({
   setVoiceTypingState,
   setUpdateProgress,
   setGranolaImportProgress,
+  setMediaImport,
   setActiveNav,
   setSettingsInitialTab,
   setUpdateInfo,
@@ -364,6 +367,14 @@ export function useBacktextEventStream({
         setUpdateProgress(ev.payload as UpdateInstallProgressPayload);
       } else if (ev.event === 'granola_import_progress') {
         setGranolaImportProgress(ev.payload as GranolaImportProgressPayload);
+      } else if (ev.event === 'media_import_progress') {
+        const state = ev.payload as MediaImportState;
+        setMediaImport?.(state);
+        // A failed or cancelled import may have deleted its meeting; the refresh then
+        // drops it from the list and clears the selection.
+        if (state.stage === 'done' || state.stage === 'error' || state.stage === 'cancelled') {
+          void refreshBootstrap();
+        }
       } else if (ev.event === 'model_download_progress') {
         const p = ev.payload as {
           model_id: string;
@@ -525,6 +536,7 @@ export function useBacktextEventStream({
     refreshBootstrap,
     setData,
     setGranolaImportProgress,
+    setMediaImport,
     setRecordingLevel,
     setSelectedMeeting,
     setStreamingByThread,
