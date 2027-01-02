@@ -3764,7 +3764,8 @@ func handleSelfTestMicDownmix() {
         }
         let samples = MicDownmixer().convert(buf)
         let peak = samples.map { abs(Int($0)) }.max() ?? 0
-        if samples.count < 1400 || peak < 12000 {
+        // The resampler holds back the first ~15 ms of 100 ms until more audio arrives.
+        if samples.count < 1200 || peak < 12000 {
             JSONOut.emit(["ok": false, "channels": channelCount, "samples": samples.count, "peak": peak])
             exit(1)
         }
