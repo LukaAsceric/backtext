@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.23`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.24`**).
 
 ---
 
@@ -98,6 +98,9 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 4. **Diktat-Rennen & persistenter Audio-Worker:**
    - `dictation_starting` / `pending_hold_release` (`src-tauri/src/controller/{mod,dictation}.rs`) synchronisieren ultraschnelles Drücken/Loslassen (Minimum `80 ms` Hold vor Mic-Warmup-Abschluss); `is_dictation_active_or_starting()` schützt das HUD vor verspäteten `!active`-Events.
    - Langlebige Helfer ohne Run-Loop (`dictation-daemon`) dürfen `NSWorkspace.frontmostApplication` nie direkt auswerten: Der Wert friert ein. Maßgeblich ist die In-Process-Abfrage der Haupt-App (`resolve_dictation_target`), im Sensor `freshFrontmostApplication()`.
+   - Mikrofonpuffer immer über `MicDownmixer` nach 16 kHz Mono wandeln, nie direkt mit `AVAudioConverter`: Während eines Anrufs mit Sprachverarbeitung (z. B. FaceTime) kann das Mikrofon mehrere Kanäle haben und viel leiser sein. `QuietMicGain` hebt nur Ton an, der sich vom Grundrauschen abhebt, sonst unterschreitet Sprache die festen Schwellen (`0.015`/`0.032`) und das Meeting-Transkript bleibt leer. Als stumm gilt nur digitale Null, nie ein leises Signal. CI prüft beides mit `backtext-macos-sensor self-test-mic-downmix`.
+   - **Gegenseite bei FaceTime/iPhone-Anrufen:** ScreenCaptureKit hört nur Apps; diese Anrufe spielt `avconferenced` bzw. `callservicesd` ab, die Systemspur bleibt digitale Null (macOS 27.2.1). `CallAudioTap` (ab macOS 14.2) tappt genau diese Prozesse, solange sie Audio nutzen, und wird in die Systemspur gemischt. Nie global tappen, sonst wäre Ton doppelt und fremder Ton dabei. Braucht `NSAudioCaptureUsageDescription`; ohne Erlaubnis liefert der Tap Nullen ohne Fehler. `systemAudioRecordingAllowed()` fragt sie deshalb über das private `TCCAccessPreflight` ab; die Pegel-Events melden dann `call_tap: denied` und einen Hinweis in `error`, den das Meeting als Warnung zeigt. Aufrufe an Core Audio nur auf `controlQueue`, der Erlaubnis-Dialog kann sie blockieren.
+   - Eine `AVAudioEngine` wird nie für eine zweite Aufnahme wiederverwendet (`ContinuousMicRecorder::replaceEngine`): Sie kann „läuft“ melden und nichts liefern. Jede Aufnahmeschleife ruft `keepAlive()` auf (öffnet das Mikrofon neu, wenn macOS die Engine stoppt oder 1,5 s nichts kam). Bleibt ein Diktat stumm, meldet der `dictation-daemon` „Mikrofon-Aufnahme ohne Ton“ und beendet sich, damit die App einen frischen Prozess startet.
    - `crates/backtext-platform/src/macos.rs::start_dictation_capture` darf nicht unbegrenzt auf `dictation_worker` warten (`250 ms` Timeout → One-Shot `record-dictation`-Fallback).
    - Multi-Monitor-HUD-Geometrie (`src-tauri/src/hud_geometry.rs` + `src-tauri/src/lib.rs`) rechnet in globalen macOS-Logical-Points (`set_size(Logical)` vor `set_position(Logical)`) und vermeidet dadurch Mixed-DPI-Versätze in `tao`.
 5. **Privacy Gate, Abo-CLI-Isolation, Custom-LLMs & MCP:**
@@ -151,7 +154,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 13. **Datei-Import (`controller/media_import.rs`):**
    - Ein Import ist keine Aufnahme: Er ändert nie `capture_status` oder `pending_call_decline` (siehe 9), liest nie das aktive Fenster und verändert nie die Quelldatei. `process_recorded_audio_pair` bekommt dafür `AudioTiming::File`; Zeitstempel sind Positionen in der Datei.
    - Jeder Import endet in `finish_media_import` (temporäre Dateien unter `media-import/` löschen, Slot freigeben, Endstatus melden). Hat das Meeting bei Fehler oder Abbruch weder Transkriptzeilen noch Notizen, wird es dabei endgültig gelöscht, am Papierkorb vorbei (`remove_empty_import_meeting`). Löscht der User es während des Imports, endet der Import; mit Transkriptzeilen oder Notizen liegt es dann im Papierkorb. Eine fehlgeschlagene Zusammenfassung ist kein Fehler.
-   - Nur `transcribe_wav_file_strict` unterscheidet „Engine ausgefallen“ von „keine Sprache“ und gibt langen Stücken mehr Zeit; `transcribe_wav_file` (Live, Diktat) liefert bei einem lokalen Ausfall weiter ein leeres Ergebnis. Auch ein unlesbares Stück beendet den Import mit Fehler statt mit einer stillen Lücke.
+   - `transcribe_wav_file_strict` gibt langen Stücken mehr Zeit und meldet auch eine fehlende Datei als Fehler; `transcribe_wav_file` (Live, Diktat) meldet einen Ausfall ebenfalls als Fehler, liefert aber für eine fehlende Datei ein leeres Ergebnis. Auch ein unlesbares Stück beendet den Import mit Fehler statt mit einer stillen Lücke.
    - Die Sprechertrennung läuft in `spawn_blocking` nach einem Abbruch weiter. Ihr `stopped`-Lock verhindert, dass sie danach noch etwas schreibt; `replace_system_transcript_segments_from` schreibt für ein gelöschtes Meeting nichts.
    - `media-import/meeting-id` nennt das Meeting des laufenden Imports und wird vor dem Meeting geschrieben. `clean_up_interrupted_import` (App-Start und -Ende) löscht ein Meeting, das beim Beenden noch weder Transkriptzeilen noch Notizen hatte. `ensure_restore_allowed` sperrt die Backup-Wiederherstellung während Import und Aufnahme.
    - Nach der Umwandlung öffnet die UI das neue Meeting nur, wenn der User inzwischen kein anderes gewählt hat. Ein Importfehler bleibt stehen, bis der User ihn schließt oder neu importiert.
@@ -175,6 +178,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Kürzel sind nur Tastenkombinationen und scheitern nie zulasten von Hover oder Diktat. `Esc` gehört der Karte nur, solange sie sichtbar ist und kein Diktat läuft. Die Fenster haben `"create": false`, entstehen beim Aufnahmestart und verschwinden danach.
    - `LiveAssistUpdated` geht nur an das Fenster `assist`, nie ans Hauptfenster oder in den Chat.
 
+16. **Lokaler STT-Server (`crates/backtext-ai/src/stt.rs`):**
+   - Jeder `crispasr`-Server bekommt einen freien Port (`free_local_port`), nie einen festen. Mit festem Port konnte ein Server aus einem abgestürzten App-Lauf statt des eigenen antworten, auch auf `/health`.
+   - `kill_orphaned_crispasr_servers` (App-Start) beendet nur Server mit unserem Modellordner und Elternprozess 1, `kill_own_crispasr_servers` (`RunEvent::Exit`) nur die des eigenen Prozesses. Nie pauschal nach Namen beenden.
+   - Ein Ausfall der Engine darf nie als „Keine Sprache erkannt“ erscheinen. Die Pop-ups benennen den Grund über `src/lib/dictationError.ts`; neue Fehlerstatus des Diktats dort ergänzen.
+   - Scheitert live die Systemtonspur, wird die Mikrofonspur trotzdem transkribiert und der Fehler danach gemeldet. Beim Datei-Import bricht er sofort ab.
+
 ---
 
 ## 5. CI-, Runner- & Release-Workflow (`.github/workflows/ci-and-macos-release.yml`)
@@ -188,9 +197,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.23`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.24`)
 
-### Zuletzt in `v1.9.23` ausgeliefert
+### Zuletzt in `v1.9.24` ausgeliefert
+- **Stummer Diktat-Prozess, zuverlässigere lokale Transkription & klare Fehlergründe:** Regeln in Invarianten 4 und 16.
+
+### Vorher in `v1.9.23` ausgeliefert
 - **Antworthilfe im Termin (Antwort per Tastendruck und Spickzettel):** Aufbau und Regeln in Invariante 15. Eine automatische Fragenerkennung (Variante B) ist bewusst zurückgestellt.
 
 ### Vorher in `v1.9.22` ausgeliefert

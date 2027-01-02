@@ -2135,8 +2135,10 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
                 {
                     let mut target_app: Option<String> = None;
                     let mut target_pid: Option<i32> = None;
+                    // Opening the microphone on a fresh engine can take over a second when macOS
+                    // has not used it for a while; killing the daemon then would only start over.
                     let started_ok =
-                        tokio::time::timeout(std::time::Duration::from_millis(600), async {
+                        tokio::time::timeout(std::time::Duration::from_millis(2500), async {
                             while let Ok(Some(line)) = worker.lines.next_line().await {
                                 if let Ok(v) =
                                     serde_json::from_str::<serde_json::Value>(line.trim())

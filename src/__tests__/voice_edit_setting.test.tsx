@@ -138,6 +138,27 @@ describe('voice edit status', () => {
     expect(hud.textContent).not.toContain('Sprich jetzt');
   });
 
+  it.each([
+    ['STT-Fehler: Metal crashed', 'Spracherkennung ausgefallen', 'Ausgefallen'],
+    ['Keine Sprache erkannt', 'Keine Sprache erkannt', 'Keine Sprache'],
+    ['Mikrofon-Aufnahme ohne Ton. Bitte noch einmal.', 'Kein Ton vom Mikrofon', 'Kein Ton'],
+    ['Kein aktives Mikrofon-Eingabegerät gefunden.', 'Mikrofon nicht verfügbar', 'Mikrofon'],
+    [
+      'Mikrofon-Berechtigung in macOS Systemeinstellungen nicht erteilt.',
+      'Mikrofon nicht erlaubt',
+      'Mikrofon',
+    ],
+  ])('names the reason of a failed dictation: %s', (status, label, shortLabel) => {
+    for (const detail of ['minimal', 'radial']) {
+      localStorage.setItem('backtext-hud-detail', detail);
+      act(() => root.render(<DictationHud key={detail} />));
+      act(() => emit?.({ event: 'voice_typing_state_changed', payload: payload(status) }));
+      const hud = container.querySelector('#global-dictation-hud')!;
+      expect(hud.textContent).toContain(detail === 'radial' ? shortLabel : label);
+      expect(hud.querySelector('.error')).not.toBeNull();
+    }
+  });
+
   it('is translated in the pill of the main window', () => {
     act(() =>
       root.render(

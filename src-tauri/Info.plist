@@ -6,6 +6,8 @@
     <string>backtext nutzt dein Mikrofon ausschließlich während erkannter oder gestarteter Meetings, um deine eigene Stimme ohne Meeting-Bot lokal zu transkribieren.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>backtext nutzt ScreenCaptureKit für bot-freies System-Audio in Meetings, geteilte Präsentationsfolien und lokale Texterkennung aktiver Arbeitsfenster.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>backtext nimmt bei FaceTime- und iPhone-Anrufen während einer Meeting-Aufnahme den Ton der Gegenseite lokal auf, um ihn zu transkribieren.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>backtext gleicht anstehende Termine und Teilnehmerlisten ab, um Meetings automatisch zuzuordnen und Vorbereitungs-Briefings zu erstellen.</string>
     <key>NSAppleEventsUsageDescription</key>

@@ -822,6 +822,9 @@ impl AppController {
                 (seg, false)
             };
 
+        // A failed system track must not cost the microphone track; it is reported at the end.
+        let mut system_error = None;
+
         // 1. Always transcribe System Audio FIRST so we can deduplicate residual loudspeaker echo on the mic channel
         if let Some((sys_path, (sr, samples, spans))) = sys_loaded.as_ref() {
             let chunk_dur_ms =
@@ -854,7 +857,7 @@ impl AppController {
             if !spans.is_empty() {
                 let (chunk_vp, chunk_vp_model) = extract_best_voiceprint_256(samples, *sr, false);
                 let sys_prompt = build_rolling_stt_prompt(&vocab_prompt, &sys_tail_snapshot);
-                let mut utterances = self
+                let transcribed = self
                     .transcribe_system_wav(
                         sys_path,
                         &sys_prompt,
@@ -862,7 +865,15 @@ impl AppController {
                         &ai_settings,
                         timing,
                     )
-                    .await?;
+                    .await;
+                let mut utterances = match (transcribed, timing) {
+                    (Ok(utterances), _) => utterances,
+                    (Err(err), AudioTiming::File { .. }) => return Err(err),
+                    (Err(err), AudioTiming::Live) => {
+                        system_error = Some(err);
+                        Vec::new()
+                    }
+                };
                 self.correct_transcribed_misspellings(&mut utterances, &vocab);
 
                 let chunk_base_ms = {
@@ -1129,7 +1140,10 @@ impl AppController {
             }
         }
 
-        Ok(added)
+        match system_error {
+            Some(err) => Err(err),
+            None => Ok(added),
+        }
     }
 
     pub(super) async fn transcribe_system_wav(

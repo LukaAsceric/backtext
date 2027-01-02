@@ -333,6 +333,7 @@ jobs:
           chmod 755 macos-sensor/build/backtext-macos-sensor
           file macos-sensor/build/backtext-macos-sensor
           ./macos-sensor/build/backtext-macos-sensor permissions
+          ./macos-sensor/build/backtext-macos-sensor self-test-mic-downmix
           ./macos-sensor/build/backtext-macos-sensor watch-hotkey --hover none --voice none | grep -q '"event":"idle"'
 
           # Media import: m4a -> 16 kHz mono WAV, and a clear refusal for a file without audio

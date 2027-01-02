@@ -11,6 +11,7 @@ import {
   subscribeBacktextEvents,
   subscribeHudHidden,
 } from '../lib/ipc';
+import { parseDictationError } from '../lib/dictationError';
 import { parseVoiceEditStatus } from '../lib/voiceEditStatus';
 import {
   DEFAULT_DICTATION_POLISH_TEMPLATES,
@@ -428,6 +429,7 @@ export const DictationHud: React.FC = () => {
   }
 
   const voiceEdit = parseVoiceEditStatus(state);
+  const dictationError = parseDictationError(state);
   const isProcessing =
     voiceEdit?.phase === 'working' || (!state.active && state.status.includes('Transkribiert'));
   const isCancelled = !state.active && state.status === 'Abgebrochen';
@@ -435,10 +437,7 @@ export const DictationHud: React.FC = () => {
     !state.active &&
     !isProcessing &&
     !isCancelled &&
-    (voiceEdit?.phase === 'unchanged' ||
-      state.status.startsWith('STT-Fehler') ||
-      state.status.includes('Keine Sprache') ||
-      state.status.includes('Fehler'));
+    (voiceEdit?.phase === 'unchanged' || dictationError !== null);
   const isDone = !state.active && !isProcessing && !isCancelled && !isError;
   const withScreenContext = Boolean(state.with_screen_context);
 
@@ -483,7 +482,7 @@ export const DictationHud: React.FC = () => {
         : isCancelled
           ? 'Abgebrochen'
           : isError
-            ? 'Fehler'
+            ? dictationError?.label
             : state.status.toLowerCase().includes('eingefügt')
               ? 'Eingefügt'
               : 'Fertig';

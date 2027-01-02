@@ -1038,6 +1038,8 @@ impl TelemetryPublishState {
 /// and periodic calendar synchronization loop.
 pub fn spawn_background_daemon(controller: AppController) {
     let _ = controller.recover_interrupted_recipe_schedules();
+    // Left over when the app crashed; each one keeps the whole speech model in memory.
+    std::thread::spawn(backtext_ai::kill_orphaned_crispasr_servers);
     tokio::spawn(async move {
         let mut detector = MeetingDetector::default();
         let mut ambient_state = AmbientTickState::default();

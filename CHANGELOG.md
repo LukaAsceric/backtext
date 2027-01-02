@@ -2,6 +2,16 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.24 — FaceTime-Anrufe vollständig im Transkript, Diktat verstummt nicht mehr
+
+- **Diktat verstummt nicht mehr dauerhaft:** Der Aufnahmeprozess fürs Diktat konnte still werden und blieb es bis zum Neustart von backtext. Jetzt öffnet jedes Diktat das Mikrofon neu. Kommt trotzdem kein Ton an, versucht backtext es während der Aufnahme noch einmal, meldet „Kein Ton vom Mikrofon“ und startet den Prozess für das nächste Diktat neu.
+- **Deine Stimme in FaceTime-Anrufen:** Solange ein Anruf läuft, liefert macOS das Mikrofon mit mehreren Kanälen und viel leiser. Im Meeting-Transkript fehlte deine Stimme dann ganz. backtext nimmt jetzt den richtigen Kanal und hebt ein zu leises Mikrofon automatisch an.
+- **Die Gegenseite in FaceTime- und iPhone-Anrufen:** Ihren Ton gibt macOS nicht an die Bildschirmaufnahme weiter, auch diese Spur blieb leer. backtext nimmt ihn jetzt direkt auf (ab macOS 14.2). macOS fragt dafür beim ersten Anruf einmal nach der Erlaubnis, Systemton aufzunehmen. Fehlt sie, steht das im laufenden Meeting.
+- **Mikrofonwechsel während der Aufnahme:** Wechselst du mitten in Meeting oder Diktat das Mikrofon, nimmt backtext mit dem neuen weiter auf.
+- **Keine alten Engine-Server mehr:** Nach einem Absturz konnten Server der lokalen Spracherkennung weiterlaufen, Speicher belegen und statt des neuen Servers antworten. backtext beendet sie jetzt beim Start und fragt nur noch den eigenen Server.
+- **Der Grund statt nur „Fehler“:** Beim Diktat steht jetzt, ob die Spracherkennung ausgefallen ist, keine Sprache erkannt wurde oder das Mikrofon fehlt. Fällt die lokale Spracherkennung aus, wird das nicht mehr als „keine Sprache“ angezeigt.
+- **Dein Mikrofon geht nicht mit verloren:** Scheitert in einem Meeting die Transkription des Computertons, wird deine eigene Stimme trotzdem mitgeschrieben.
+
 ## v1.9.23 — Antworthilfe im Kundentermin: Antwort per Tastendruck und Spickzettel
 
 - **Antwort per Tastendruck (⌥⇧Leertaste):** Stellt jemand in der laufenden Aufnahme eine Frage, zeigt eine Karte oben am Bildschirm eine Antwort zum Aussprechen, bis zu drei Stichpunkte und eine Rückfrage. An jeder Aussage steht, ob sie aus diesem Termin, aus einem früheren Termin oder aus Allgemeinwissen der KI stammt. Esc schliesst die Karte.

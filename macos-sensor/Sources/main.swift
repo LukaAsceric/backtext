@@ -790,6 +790,7 @@ func handlePermissions() {
         "microphone_granted": mic,
         "accessibility_granted": ax,
         "calendar_granted": cal,
+        "system_audio_granted": jsonNullable(systemAudioRecordingAllowed()),
         "idle_seconds": idleSecs,
         "screen_locked": screenLocked
     ]
@@ -3606,6 +3607,213 @@ func computeRmsNormalized(_ samples: [Int16]) -> Double {
     return samples.withUnsafeBufferPointer { computeRmsNormalized($0) }
 }
 
+/// Raises a microphone that is far too quiet, as it is while a call app such as FaceTime runs.
+/// Without it speech stays below the fixed speech thresholds and the meeting transcript stays empty.
+///
+/// Only sound that stands out from the background noise counts as speech and sets the gain, so a
+/// silent room is not turned up. A microphone with normal speech level is left unchanged.
+final class QuietMicGain {
+    private static let speechTarget: Float = 0.02
+    private static let maxGain: Float = 32.0
+    private var noiseFloor: Float = 0.0
+    private var speechLevel: Float = 0.0
+    private var gain: Float = 1.0
+
+    func apply(to data: UnsafeMutablePointer<Float>, frames: Int, sampleRate: Double) {
+        guard frames > 0 else { return }
+        var sumSq: Float = 0.0
+        var peak: Float = 0.0
+        for i in 0..<frames {
+            sumSq += data[i] * data[i]
+            peak = max(peak, abs(data[i]))
+        }
+        let rms = sqrtf(sumSq / Float(frames))
+        guard rms > 0.0 else { return }
+        let seconds = Float(Double(frames) / sampleRate)
+        if noiseFloor == 0.0 {
+            // If speech starts right away, the first short pause corrects this.
+            noiseFloor = rms
+        } else if rms < noiseFloor {
+            noiseFloor = rms
+        } else {
+            noiseFloor += (rms - noiseFloor) * min(1.0, seconds / 20.0)
+        }
+        if rms >= max(0.0002, noiseFloor * 4.0) {
+            let release = min(1.0, seconds / 3.0)
+            speechLevel = rms > speechLevel ? rms : speechLevel + (rms - speechLevel) * release
+        }
+        var target: Float = 1.0
+        if speechLevel > 0.0 {
+            target = min(QuietMicGain.maxGain, max(1.0, QuietMicGain.speechTarget / speechLevel))
+        }
+        target = max(1.0, min(target, 0.9 / max(peak, 0.0001)))
+        let start = gain
+        gain = target
+        guard start > 1.0 || target > 1.0 else { return }
+        for i in 0..<frames {
+            let g = start + (target - start) * Float(i + 1) / Float(frames)
+            data[i] = max(-1.0, min(1.0, data[i] * g))
+        }
+    }
+}
+
+/// Turns microphone buffers of any channel count into 16 kHz mono samples.
+///
+/// While FaceTime or another call app uses voice processing, macOS hands every other app the
+/// microphone with several channels (3 during FaceTime on a MacBook Pro). `AVAudioConverter` turns
+/// those into digital silence, so exactly one channel is taken before converting.
+final class MicDownmixer {
+    private static let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
+    private var monoFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var channel: Int = 0
+    private let gain: QuietMicGain?
+    /// `false` while the microphone delivers nothing but digital zeros. Quiet sound counts as sound.
+    private(set) var hadSignal: Bool = false
+
+    init(raisesQuietSound: Bool = true) {
+        gain = raisesQuietSound ? QuietMicGain() : nil
+    }
+
+    private func peak(_ data: UnsafeMutablePointer<Float>, frames: Int, step: Int) -> Float {
+        var result: Float = 0.0
+        for i in 0..<frames {
+            result = max(result, abs(data[i * step]))
+        }
+        return result
+    }
+
+    /// The first channel, unless it is completely dead. Later ones can hold the other side of the call.
+    private func selectChannel(_ buf: AVAudioPCMBuffer, _ channels: UnsafePointer<UnsafeMutablePointer<Float>>) {
+        let count = Int(buf.format.channelCount)
+        let frames = Int(buf.frameLength)
+        if channel >= count {
+            channel = 0
+        }
+        guard count > 1, peak(channels[channel], frames: frames, step: buf.stride) == 0.0 else { return }
+        for k in 0..<count where peak(channels[k], frames: frames, step: buf.stride) >= 0.001 {
+            channel = k
+            return
+        }
+    }
+
+    func convert(_ buf: AVAudioPCMBuffer) -> [Int16] {
+        let frames = Int(buf.frameLength)
+        let rate = buf.format.sampleRate
+        guard frames > 0, rate > 0, let channels = buf.floatChannelData, let target = MicDownmixer.targetFormat else { return [] }
+        if monoFormat?.sampleRate != rate {
+            monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)
+            converter = monoFormat.flatMap { AVAudioConverter(from: $0, to: target) }
+        }
+        selectChannel(buf, channels)
+        guard let mono = monoFormat, let conv = converter,
+              let input = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buf.frameLength),
+              let inputData = input.floatChannelData?[0],
+              let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(Double(frames) * 16000.0 / rate) + 64) else { return [] }
+        let source = channels[channel]
+        let step = buf.stride
+        hadSignal = peak(source, frames: frames, step: step) > 0.0
+        for i in 0..<frames {
+            inputData[i] = source[i * step]
+        }
+        input.frameLength = buf.frameLength
+        gain?.apply(to: inputData, frames: frames, sampleRate: rate)
+
+        var consumed = false
+        var err: NSError?
+        conv.convert(to: output, error: &err) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return input
+        }
+        guard err == nil, let ptr = output.int16ChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: ptr, count: Int(output.frameLength)))
+    }
+}
+
+/// CI check without a microphone: a tone on one channel must survive, whatever the channel count.
+func handleSelfTestMicDownmix() {
+    for (channelCount, toneChannel) in [(1, 0), (2, 1), (3, 0), (9, 0), (9, 2)] {
+        guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channelCount)),
+              let buf = AVAudioPCMBuffer(
+                pcmFormat: AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, interleaved: false, channelLayout: layout),
+                frameCapacity: 4800),
+              let channels = buf.floatChannelData else {
+            JSONOut.emit(["ok": false, "error": "no \(channelCount)-channel buffer"])
+            exit(1)
+        }
+        buf.frameLength = 4800
+        for k in 0..<channelCount {
+            for i in 0..<4800 {
+                channels[k][i] = k == toneChannel ? 0.5 * sinf(Float(i) * 0.0576) : 0.0
+            }
+        }
+        // For the log: what the converter alone would have made of it.
+        var plainPeak = -1
+        if let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+           let plain = AVAudioConverter(from: buf.format, to: target),
+           let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 2000) {
+            var used = false
+            plain.convert(to: out, error: nil) { _, status in
+                status.pointee = used ? .noDataNow : .haveData
+                defer { used = true }
+                return used ? nil : buf
+            }
+            if let ptr = out.int16ChannelData?[0] {
+                plainPeak = UnsafeBufferPointer(start: ptr, count: Int(out.frameLength)).map { abs(Int($0)) }.max() ?? 0
+            }
+        }
+        let samples = MicDownmixer().convert(buf)
+        let peak = samples.map { abs(Int($0)) }.max() ?? 0
+        // The resampler holds back the first ~15 ms of 100 ms until more audio arrives.
+        if samples.count < 1200 || peak < 12000 {
+            JSONOut.emit(["ok": false, "channels": channelCount, "samples": samples.count, "peak": peak])
+            exit(1)
+        }
+        JSONOut.emit(["ok": true, "channels": channelCount, "tone_channel": toneChannel, "peak": peak, "peak_without_downmix": plainPeak])
+    }
+
+    // 6 s of 0.3 s "words" with 0.2 s pauses over constant background noise.
+    func loudestLevel(speech: Float, noise: Float) -> Double {
+        let gain = QuietMicGain()
+        var loudest = 0.0
+        var seed: UInt32 = 1
+        for block in 0..<600 {
+            var data = [Float](repeating: 0.0, count: 480)
+            let speaking = block % 50 >= 20
+            for i in 0..<480 {
+                seed = seed &* 1_664_525 &+ 1_013_904_223
+                let random = Float(seed >> 16) / 32768.0 - 1.0
+                data[i] = noise * random + (speaking ? speech * sinf(Float(i) * 0.0576) : 0.0)
+            }
+            data.withUnsafeMutableBufferPointer { gain.apply(to: $0.baseAddress!, frames: 480, sampleRate: 48000) }
+            if block >= 300 {
+                loudest = max(loudest, computeRmsNormalized(data.map { Int16($0 * 32767.0) }))
+            }
+        }
+        return loudest
+    }
+    let mixed = mixAlignedAtEnd([1, 2, 30_000], [5, 10_000]) == [1, 7, 32_767] && mixAlignedAtEnd([3], [1, 1]) == [1, 4]
+    if !mixed {
+        JSONOut.emit(["ok": false, "error": "mixAlignedAtEnd"])
+        exit(1)
+    }
+
+    let quietSpeech = loudestLevel(speech: 0.002, noise: 0.00005)
+    let normalSpeech = loudestLevel(speech: 0.1, noise: 0.001)
+    let emptyRoom = loudestLevel(speech: 0.0, noise: 0.001)
+    // 0.032 is the speech threshold of meetings, 0.015 the one for any sound at all.
+    let gainOk = quietSpeech >= 0.05 && abs(normalSpeech - 0.2475) < 0.02 && emptyRoom < 0.015
+    JSONOut.emit(["ok": gainOk, "quiet_speech": quietSpeech, "normal_speech": normalSpeech, "empty_room": emptyRoom])
+    if !gainOk {
+        exit(1)
+    }
+}
+
 final class ContinuousMicRecorder {
     private var engine = AVAudioEngine()
     private let lock = NSLock()
@@ -3613,29 +3821,28 @@ final class ContinuousMicRecorder {
     private var latestRms: Double = 0.0
     private var peakRmsSinceCheck: Double = 0.0
     private var tapInstalled: Bool = false
-    private var configDirty: Bool = false
-    private var configObserver: NSObjectProtocol?
+    private var tapFrames: AVAudioFrameCount = 512
+    private var heardSignal: Bool = false
+    private var captureStartedAt = Date.distantPast
+    private var lastRestartAt = Date.distantPast
+    private var lastSignalAt = Date.distantPast
+    private var silentLimit: TimeInterval = 1.5
     private(set) var isRunning: Bool = false
     private(set) var errorMessage: String? = nil
 
     init() {
         buffer.reserveCapacity(16_000 * 15)
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            guard let self = self else { return }
-            self.lock.lock()
-            self.configDirty = true
-            self.lock.unlock()
-        }
     }
 
-    deinit {
-        if let obs = configObserver {
-            NotificationCenter.default.removeObserver(obs)
+    /// An engine keeps the input device and format it first saw. After a device change or a long
+    /// idle time it can report "running" and still deliver nothing, so it is never reused.
+    private func replaceEngine() {
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
         }
+        engine.stop()
+        engine = AVAudioEngine()
     }
 
     /// Pre-allocates the CoreAudio graph without opening the microphone or lighting the orange mic indicator.
@@ -3643,18 +3850,7 @@ final class ContinuousMicRecorder {
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         guard auth == .authorized else { return }
         if isRunning { return }
-        lock.lock()
-        let dirty = configDirty
-        configDirty = false
-        lock.unlock()
-        if dirty {
-            if tapInstalled {
-                engine.inputNode.removeTap(onBus: 0)
-                tapInstalled = false
-            }
-            engine.stop()
-            engine.reset()
-        }
+        replaceEngine()
         _ = engine.inputNode.outputFormat(forBus: 0)
         engine.prepare()
     }
@@ -3669,21 +3865,22 @@ final class ContinuousMicRecorder {
             stop()
         }
         lock.lock()
-        let dirty = configDirty
-        configDirty = false
         buffer.removeAll(keepingCapacity: true)
         latestRms = 0.0
         peakRmsSinceCheck = 0.0
+        heardSignal = false
         lock.unlock()
+        tapFrames = bufferSize
+        silentLimit = 1.5
+        lastRestartAt = Date.distantPast
+        beginCapture()
+    }
 
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        if dirty {
-            engine.stop()
-            engine.reset()
-        }
+    /// Opens the microphone on a fresh engine. Samples recorded so far stay in the buffer.
+    private func beginCapture() {
+        replaceEngine()
+        isRunning = false
+        captureStartedAt = Date()
 
         // NOTE: Never enable `input.setVoiceProcessingEnabled(true)` here!
         // Apple's VoiceProcessingIO aggressively ducks all other macOS system audio (-12 to -24 dB)
@@ -3695,44 +3892,26 @@ final class ContinuousMicRecorder {
             errorMessage = "Kein aktives Mikrofon-Eingabegerät gefunden."
             return
         }
-        guard let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-              let converter = AVAudioConverter(from: inputFmt, to: targetFmt) else {
-            errorMessage = "Audio-Konverter konnte nicht initialisiert werden."
-            return
-        }
+        let downmixer = MicDownmixer()
 
         // Low-latency 512-frame tap (~10.6ms at 48kHz) for Voice Typing, or 2048-frame tap (~42.6ms)
         // for long meetings (4x fewer audio thread wakeups) with zero intermediate Array allocations.
-        input.installTap(onBus: 0, bufferSize: bufferSize, format: inputFmt) { [weak self] pcmBuf, _ in
+        input.installTap(onBus: 0, bufferSize: tapFrames, format: nil) { [weak self] pcmBuf, _ in
             guard let self = self else { return }
-            let ratio = 16000.0 / max(1.0, inputFmt.sampleRate)
-            let outFrames = AVAudioFrameCount(Double(pcmBuf.frameLength) * ratio) + 64
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else { return }
-            var consumed = false
-            var err: NSError?
-            converter.convert(to: outBuf, error: &err) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return pcmBuf
+            let samples = downmixer.convert(pcmBuf)
+            guard !samples.isEmpty else { return }
+            let rms = computeRmsNormalized(samples)
+            self.lock.lock()
+            self.buffer.append(contentsOf: samples)
+            self.latestRms = rms
+            if downmixer.hadSignal {
+                self.heardSignal = true
+                self.lastSignalAt = Date()
             }
-            if err == nil, let ptr = outBuf.int16ChannelData?[0] {
-                let count = Int(outBuf.frameLength)
-                if count > 0 {
-                    let bufPtr = UnsafeBufferPointer(start: ptr, count: count)
-                    let rms = computeRmsNormalized(bufPtr)
-                    self.lock.lock()
-                    self.buffer.append(contentsOf: bufPtr)
-                    self.latestRms = rms
-                    if rms > self.peakRmsSinceCheck {
-                        self.peakRmsSinceCheck = rms
-                    }
-                    self.lock.unlock()
-                }
+            if rms > self.peakRmsSinceCheck {
+                self.peakRmsSinceCheck = rms
             }
+            self.lock.unlock()
         }
         tapInstalled = true
 
@@ -3759,6 +3938,34 @@ final class ContinuousMicRecorder {
             engine.stop()
             isRunning = false
         }
+        captureStartedAt = Date.distantPast
+    }
+
+    /// `false` while only digital silence or nothing at all arrived. A real microphone always
+    /// delivers some noise.
+    func hasHeardSignal() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return heardSignal
+    }
+
+    /// Call regularly while recording. Reopens the microphone when macOS stopped the engine (e.g.
+    /// another input device, or a call that starts) and when only digital silence arrives: after
+    /// 1.5 s at the start (Bluetooth needs that long), 5 s later on, then ever less often.
+    func keepAlive() {
+        let now = Date()
+        guard captureStartedAt != Date.distantPast, now.timeIntervalSince(lastRestartAt) >= 0.5 else { return }
+        lock.lock()
+        let heard = heardSignal
+        let silentSince = max(lastSignalAt, captureStartedAt)
+        lock.unlock()
+        let silent = now.timeIntervalSince(silentSince) >= (heard ? max(5.0, silentLimit) : silentLimit)
+        guard !engine.isRunning || silent else { return }
+        if silent {
+            silentLimit = min(60.0, silentLimit * 2.0)
+        }
+        beginCapture()
+        lastRestartAt = Date()
     }
 
     func currentRms() -> Double {
@@ -3874,6 +4081,267 @@ final class SystemAudioCollector: NSObject, SCStreamOutput {
         defer { lock.unlock() }
         return samples
     }
+}
+
+/// Whether macOS lets this app record system audio through a tap. There is no public API for it, and
+/// without the permission a tap delivers zeros and no error. `nil` when macOS does not say.
+func systemAudioRecordingAllowed() -> Bool? {
+    typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
+    guard let tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW),
+          let symbol = dlsym(tcc, "TCCAccessPreflight") else { return nil }
+    let preflight = unsafeBitCast(symbol, to: Preflight.self)
+    return preflight("kTCCServiceAudioCapture" as CFString, nil) == 0
+}
+
+/// The other side of FaceTime and iPhone calls.
+///
+/// ScreenCaptureKit only hears apps. These calls are played by system processes, so its track stays
+/// digitally silent. A Core Audio tap on exactly those processes adds the missing sound and hears
+/// nothing else. macOS asks once for permission (`NSAudioCaptureUsageDescription`); without it the
+/// tap runs, but delivers zeros.
+@available(macOS 14.2, *)
+final class CallAudioTap {
+    private static let callProcesses: Set<String> = ["com.apple.avconferenced", "com.apple.telephonyutilities.callservicesd"]
+
+    private let lock = NSLock()
+    private var samples: [Int16] = []
+    private var latestRms: Double = 0.0
+    private var heardSignal: Bool = false
+    private var gotBuffers: Bool = false
+    private var permissionMissing: Bool = false
+    private var lastError: String?
+    /// Everything that talks to Core Audio; the permission prompt may block it.
+    private let controlQueue = DispatchQueue(label: "ai.backtext.call-tap.control")
+    private let ioQueue = DispatchQueue(label: "ai.backtext.call-tap.io", qos: .userInitiated)
+    private var updatePending: Bool = false
+
+    // Only used on controlQueue.
+    private var tappedProcesses: [AudioObjectID] = []
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var deviceID = AudioObjectID(kAudioObjectUnknown)
+    private var procID: AudioDeviceIOProcID?
+    private var startedAt = Date.distantPast
+    private var retryDelay: TimeInterval = 15.0
+
+    /// Call regularly while recording: follows the start and the end of calls.
+    func update() {
+        lock.lock()
+        let busy = updatePending
+        updatePending = true
+        lock.unlock()
+        guard !busy else { return }
+        controlQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.followCalls()
+            self.lock.lock()
+            self.updatePending = false
+            self.lock.unlock()
+        }
+    }
+
+    func stop() {
+        // Never wait for an unanswered permission prompt; the process ends soon anyway.
+        let done = DispatchSemaphore(value: 0)
+        controlQueue.async {
+            self.tearDown()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 1)
+    }
+
+    func currentRms() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestRms
+    }
+
+    func drainSamples() -> [Int16] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = samples
+        samples.removeAll(keepingCapacity: true)
+        return out
+    }
+
+    /// `off`, `waiting` (no buffer yet), `silent` (only zeros), `denied`, `running` or the error.
+    func status() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if let error = lastError { return error }
+        if heardSignal { return "running" }
+        guard startedFlag else { return "off" }
+        if permissionMissing { return "denied" }
+        return gotBuffers ? "silent" : "waiting"
+    }
+
+    /// What the user should know while the other side is missing.
+    func problem() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if heardSignal { return nil }
+        if let error = lastError { return "Die Gegenseite des Anrufs wird nicht aufgenommen (\(error))." }
+        guard startedFlag && permissionMissing else { return nil }
+        return "Die Gegenseite des Anrufs fehlt. Erlaube backtext die Aufnahme von Systemton unter Systemeinstellungen → Datenschutz & Sicherheit → Bildschirm- & Systemaudioaufnahme."
+    }
+    private var startedFlag: Bool = false
+
+    private func followCalls() {
+        let active = CallAudioTap.activeCallProcesses()
+        if active.isEmpty {
+            if !tappedProcesses.isEmpty {
+                tearDown()
+            }
+            retryDelay = 15.0
+            return
+        }
+        lock.lock()
+        let heard = heardSignal
+        let wasMissing = permissionMissing
+        lock.unlock()
+        let isMissing = !heard && systemAudioRecordingAllowed() == false
+        // A tap from before the permission was granted keeps delivering zeros.
+        let retry = !heard && ((wasMissing && !isMissing) || Date().timeIntervalSince(startedAt) >= retryDelay)
+        guard active != tappedProcesses || retry else {
+            lock.lock()
+            permissionMissing = isMissing
+            lock.unlock()
+            return
+        }
+        if retry {
+            retryDelay = min(120.0, retryDelay * 2.0)
+        }
+        tearDown()
+        let error = setUp(active)
+        if error != nil {
+            tearDown()
+        }
+        tappedProcesses = active
+        startedAt = Date()
+        // Asked again: starting the tap may have shown the permission prompt.
+        let stillMissing = systemAudioRecordingAllowed() == false
+        lock.lock()
+        permissionMissing = stillMissing
+        lastError = error
+        startedFlag = error == nil
+        lock.unlock()
+    }
+
+    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        return AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func activeCallProcesses() -> [AudioObjectID] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var listAddr = address(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &listAddr, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &listAddr, 0, nil, &size, &ids) == noErr else { return [] }
+        ids = Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+        return ids.filter { id in
+            var running: UInt32 = 0
+            var runningSize = UInt32(MemoryLayout<UInt32>.size)
+            var runningAddr = address(kAudioProcessPropertyIsRunning)
+            guard AudioObjectGetPropertyData(id, &runningAddr, 0, nil, &runningSize, &running) == noErr, running != 0 else { return false }
+            var bundle: Unmanaged<CFString>?
+            var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            var bundleAddr = address(kAudioProcessPropertyBundleID)
+            guard AudioObjectGetPropertyData(id, &bundleAddr, 0, nil, &bundleSize, &bundle) == noErr,
+                  let name = bundle?.takeRetainedValue() as String? else { return false }
+            return callProcesses.contains(name.lowercased())
+        }.sorted()
+    }
+
+    private func setUp(_ processes: [AudioObjectID]) -> String? {
+        let description = CATapDescription(monoMixdownOfProcesses: processes)
+        description.uuid = UUID()
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+        var status = AudioHardwareCreateProcessTap(description, &tapID)
+        guard status == noErr else { return "Anruf-Ton: Tap \(status)" }
+
+        let config: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "backtext call audio",
+            kAudioAggregateDeviceUIDKey: "ai.backtext.call-audio.\(UUID().uuidString)",
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapAutoStartKey: false,
+            kAudioAggregateDeviceTapListKey: [[
+                kAudioSubTapUIDKey: description.uuid.uuidString,
+                kAudioSubTapDriftCompensationKey: true
+            ]]
+        ]
+        status = AudioHardwareCreateAggregateDevice(config as CFDictionary, &deviceID)
+        guard status == noErr else { return "Anruf-Ton: Gerät \(status)" }
+
+        var asbd = AudioStreamBasicDescription()
+        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var formatAddr = CallAudioTap.address(kAudioTapPropertyFormat)
+        status = AudioObjectGetPropertyData(tapID, &formatAddr, 0, nil, &asbdSize, &asbd)
+        guard status == noErr else { return "Anruf-Ton: Format \(status)" }
+        // The device, not the tap, sets the real rate (e.g. 16 kHz with a Bluetooth headset).
+        var rate: Float64 = 0.0
+        var rateSize = UInt32(MemoryLayout<Float64>.size)
+        var rateAddr = CallAudioTap.address(kAudioDevicePropertyNominalSampleRate)
+        if AudioObjectGetPropertyData(deviceID, &rateAddr, 0, nil, &rateSize, &rate) == noErr, rate > 1000.0 {
+            asbd.mSampleRate = rate
+        }
+        guard let format = AVAudioFormat(streamDescription: &asbd) else { return "Anruf-Ton: Format unbekannt" }
+
+        let converter = MicDownmixer(raisesQuietSound: false)
+        status = AudioDeviceCreateIOProcIDWithBlock(&procID, deviceID, ioQueue) { [weak self] _, input, _, _, _ in
+            guard let self = self,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: input, deallocator: nil) else { return }
+            let converted = converter.convert(buffer)
+            guard !converted.isEmpty else { return }
+            let rms = computeRmsNormalized(converted)
+            self.lock.lock()
+            self.samples.append(contentsOf: converted)
+            self.latestRms = rms
+            self.gotBuffers = true
+            if converter.hadSignal {
+                self.heardSignal = true
+            }
+            self.lock.unlock()
+        }
+        guard status == noErr, let proc = procID else { return "Anruf-Ton: Aufnahme \(status)" }
+        status = AudioDeviceStart(deviceID, proc)
+        return status == noErr ? nil : "Anruf-Ton: Start \(status)"
+    }
+
+    private func tearDown() {
+        if let proc = procID {
+            AudioDeviceStop(deviceID, proc)
+            AudioDeviceDestroyIOProcID(deviceID, proc)
+            procID = nil
+        }
+        if deviceID != AudioObjectID(kAudioObjectUnknown) {
+            AudioHardwareDestroyAggregateDevice(deviceID)
+            deviceID = AudioObjectID(kAudioObjectUnknown)
+        }
+        if tapID != AudioObjectID(kAudioObjectUnknown) {
+            AudioHardwareDestroyProcessTap(tapID)
+            tapID = AudioObjectID(kAudioObjectUnknown)
+        }
+        tappedProcesses = []
+        lock.lock()
+        latestRms = 0.0
+        heardSignal = false
+        gotBuffers = false
+        permissionMissing = false
+        startedFlag = false
+        lastError = nil
+        lock.unlock()
+    }
+}
+
+/// Adds `extra` to `base`. Both run up to now, so they are aligned at the end.
+func mixAlignedAtEnd(_ base: [Int16], _ extra: [Int16]) -> [Int16] {
+    var out = base.count >= extra.count ? base : [Int16](repeating: 0, count: extra.count - base.count) + base
+    let offset = out.count - extra.count
+    for i in 0..<extra.count {
+        out[offset + i] = Int16(clamping: Int(out[offset + i]) + Int(extra[i]))
+    }
+    return out
 }
 
 func recordMicrophoneSamples(durationSecs: Double) -> [Int16] {
@@ -4046,6 +4514,11 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         }
     }
 
+    var callTap: AnyObject? = nil
+    if #available(macOS 14.2, *) {
+        callTap = CallAudioTap()
+    }
+
     let startTime = Date()
     var lastFlush = Date()
     var chunkSeq: Int = 0
@@ -4055,6 +4528,12 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         var sysSamples: [Int16] = []
         if #available(macOS 13.0, *), let collector = sysCollector as? SystemAudioCollector {
             sysSamples = collector.drainSamples()
+        }
+        if #available(macOS 14.2, *), let tap = callTap as? CallAudioTap {
+            let callSamples = tap.drainSamples()
+            if !callSamples.isEmpty {
+                sysSamples = mixAlignedAtEnd(sysSamples, callSamples)
+            }
         }
         if !forceFinal && !hadAudio {
             return
@@ -4092,11 +4571,22 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
     while !isStopping() {
         Thread.sleep(forTimeInterval: 0.2)
         loopIter += 1
+        micRec.keepAlive()
         let elapsed = Int(Date().timeIntervalSince(startTime))
         let micRms = micRec.currentRms()
         var sysRms = 0.0
         if #available(macOS 13.0, *), let collector = sysCollector as? SystemAudioCollector {
             sysRms = collector.currentRms()
+        }
+        var callTapStatus = "off"
+        var callTapProblem: String? = nil
+        if #available(macOS 14.2, *), let tap = callTap as? CallAudioTap {
+            if loopIter % 10 == 1 {
+                tap.update()
+            }
+            sysRms = max(sysRms, tap.currentRms())
+            callTapStatus = tap.status()
+            callTapProblem = tap.problem()
         }
 
         let peakRms = max(micRms, sysRms)
@@ -4111,13 +4601,14 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         }
 
         if loopIter % 2 == 0 {
-            let combinedErr: String? = micRec.errorMessage ?? sysError
+            let combinedErr: String? = micRec.errorMessage ?? sysError ?? callTapProblem
             let levelPayload: [String: Any] = [
                 "type": "level",
                 "mic_rms": micRms,
                 "system_rms": sysRms,
                 "mic_active": micRec.isRunning,
                 "system_active": sysActive,
+                "call_tap": callTapStatus,
                 "elapsed_secs": elapsed,
                 "error": jsonNullable(combinedErr)
             ]
@@ -4154,6 +4645,9 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 2)
+    }
+    if #available(macOS 14.2, *), let tap = callTap as? CallAudioTap {
+        tap.stop()
     }
     emitChunk(forceFinal: true, hadAudio: true)
     sigTermSrc.cancel()
@@ -4567,6 +5061,7 @@ func handleRecordDictation(outPath: String) {
 
         let now = Date()
         let elapsedMs: Int = Int(now.timeIntervalSince(startTime) * 1000.0)
+        micRec.keepAlive()
         let rms: Double = micRec.currentRms()
         let peakRms: Double = micRec.takePeakRms()
         let instantLevel = max(rms, peakRms)
@@ -4762,6 +5257,7 @@ func handleDictationDaemon() {
 
             let now = Date()
             let elapsedMs: Int = Int(now.timeIntervalSince(startTime) * 1000.0)
+            micRec.keepAlive()
             let rms: Double = micRec.currentRms()
             let peakRms: Double = micRec.takePeakRms()
             let instantLevel = max(rms, peakRms)
@@ -4820,16 +5316,20 @@ func handleDictationDaemon() {
         let samples = micRec.drainSamples()
         let sampleCount: Int = samples.count
         let durMs: Int = Int(Date().timeIntervalSince(startTime) * 1000.0)
-        let ok = !wasCancelled && sampleCount > 1600 && (try? writeMono16kWav(samples: samples, to: outPath)) != nil
+        // Silent although keepAlive() reopened the microphone: say so, and let the app start a fresh
+        // process for the next dictation instead of staying silent until the app is restarted.
+        let wentSilent = durMs >= 700 && !micRec.hasHeardSignal()
+        let ok = !wasCancelled && !wentSilent && sampleCount > 1600 && (try? writeMono16kWav(samples: samples, to: outPath)) != nil
         let donePayload: [String: Any] = [
             "type": "done",
             "ok": ok,
             "wav_path": jsonNullable(ok ? outPath : nil),
             "samples": sampleCount,
             "duration_ms": durMs,
-            "error": jsonNullable(micRec.errorMessage)
+            "error": jsonNullable(micRec.errorMessage ?? (wentSilent ? "Mikrofon-Aufnahme ohne Ton. Bitte noch einmal diktieren." : nil))
         ]
         JSONOut.emit(donePayload)
+        if wentSilent { break }
 
         // Re-prepare CoreAudio graph for the next dictation while keeping the mic hardware OFF
         micRec.prepare()
@@ -7262,6 +7762,8 @@ case "stream-dual-audio":
 case "record-dictation":
     let outWav = args.count > 2 ? args[2] : secureTempFilePath("backtext-dictation.wav")
     handleRecordDictation(outPath: outWav)
+case "self-test-mic-downmix":
+    handleSelfTestMicDownmix()
 case "dictation-daemon":
     handleDictationDaemon()
 case "clipboard-guard":
