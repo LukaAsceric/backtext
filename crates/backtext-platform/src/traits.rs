@@ -571,6 +571,10 @@ pub trait PlatformSensors: Send + Sync {
     async fn restore_app_focus(&self, _pid: i32) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Process id of the frontmost app, asked in this process. `None` when it is unknown.
+    async fn frontmost_app_pid(&self) -> Option<i32> {
+        None
+    }
     async fn paste_text_at_cursor(&self, text: &str) -> anyhow::Result<bool>;
     async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> anyhow::Result<bool>;
     /// Writes the audio of a media file to `output` as 16 kHz mono PCM16 WAV.

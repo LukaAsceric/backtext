@@ -216,6 +216,7 @@ pub struct AppController {
     pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     pub(super) dictation_starting: Arc<AtomicBool>,
     pub(super) pending_hold_release: Arc<AtomicBool>,
+    pub(super) voice_edit_generation: Arc<voice_edit::VoiceEditGeneration>,
     pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
     pub(super) context_diagnostics: Arc<Mutex<std::collections::VecDeque<ContextDiagnosticEntry>>>,
     pub(super) pending_call_decline: Arc<Mutex<bool>>,
@@ -588,6 +589,7 @@ impl AppController {
             dictation_started_at: Arc::new(Mutex::new(None)),
             dictation_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_hold_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            voice_edit_generation: Arc::new(tokio::sync::watch::channel(0).0),
             telemetry: Arc::new(Mutex::new(initial_telemetry)),
             context_diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(
                 64,

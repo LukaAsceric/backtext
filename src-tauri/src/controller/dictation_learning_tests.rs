@@ -18,6 +18,8 @@ impl Drop for TempDir {
     }
 }
 
+pub(super) type Hook = Box<dyn FnOnce(&mut Script) + Send>;
+
 #[derive(Default)]
 pub(super) struct Script {
     pub(super) spoken: String,
@@ -28,6 +30,12 @@ pub(super) struct Script {
     /// Successive selection reads; the last one repeats.
     pub(super) selections: VecDeque<Option<SelectionSnapshot>>,
     pub(super) selection_reads: usize,
+    /// Runs inside the second selection read, the one right before the paste.
+    pub(super) during_recheck: Option<Hook>,
+    pub(super) selection_check_crashes: bool,
+    /// Process id of the frontmost app; `restore_app_focus` changes it.
+    pub(super) frontmost: Option<i32>,
+    pub(super) focus_changes: Vec<i32>,
     pub(super) screenshots: usize,
     pub(super) pasted: Vec<String>,
 }
@@ -100,17 +108,35 @@ impl PlatformSensors for ScriptedSensors {
             Ok(script.fields.front().cloned())
         }
     }
-    async fn read_selection(&self, _pid: i32) -> Result<Option<SelectionSnapshot>> {
+    async fn read_selection(&self, pid: i32) -> Result<Option<SelectionSnapshot>> {
         let mut script = self.script.lock();
         script.selection_reads += 1;
+        assert!(!script.selection_check_crashes, "scripted crash");
+        // Like the sensor: only the frontmost app is read.
+        if script.frontmost != Some(pid) {
+            return Ok(None);
+        }
+        if script.selection_reads == 2 {
+            if let Some(hook) = script.during_recheck.take() {
+                hook(&mut script);
+            }
+        }
         if script.selections.len() > 1 {
             Ok(script.selections.pop_front().flatten())
         } else {
             Ok(script.selections.front().cloned().flatten())
         }
     }
-    async fn restore_app_focus(&self, _pid: i32) -> Result<bool> {
-        Ok(false)
+    async fn frontmost_app_pid(&self) -> Option<i32> {
+        self.script.lock().frontmost
+    }
+    async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+        let mut script = self.script.lock();
+        let changed = script.frontmost.replace(pid) != Some(pid);
+        if changed {
+            script.focus_changes.push(pid);
+        }
+        Ok(changed)
     }
     async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
         self.script.lock().pasted.push(text.to_string());
@@ -139,6 +165,7 @@ pub(super) fn setup(name: &str, spoken: &str) -> (TempDir, AppController, Arc<Mu
     let mut ctrl = AppController::open_at(dir.0.join("backtext.db")).unwrap();
     let script = Arc::new(Mutex::new(Script {
         spoken: spoken.into(),
+        frontmost: Some(PID),
         ..Default::default()
     }));
     ctrl.sensors = Arc::new(ScriptedSensors {

@@ -331,12 +331,15 @@ export function useBacktextEventStream({
           window.clearTimeout(vtClearTimerRef.current);
           vtClearTimerRef.current = null;
         }
+        const voiceEditPhase = parseVoiceEditStatus(p)?.phase;
         if (
           !p.active &&
           !p.status.includes('Transkribiert & bereinigt') &&
-          parseVoiceEditStatus(p)?.phase !== 'working'
+          voiceEditPhase !== 'working'
         ) {
-          const delayMs = p.status === 'Abgebrochen' ? 180 : 1000;
+          // The reason why nothing was changed needs as long as in the HUD (`src-tauri/src/lib.rs`).
+          const delayMs =
+            p.status === 'Abgebrochen' ? 180 : voiceEditPhase === 'unchanged' ? 2600 : 1000;
           vtClearTimerRef.current = window.setTimeout(() => {
             vtClearTimerRef.current = null;
             setVoiceTypingState((cur) => (cur && !cur.active ? null : cur));

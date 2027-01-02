@@ -99,13 +99,12 @@ impl HybridAiEngine {
         };
         let boundary = uuid::Uuid::new_v4().simple().to_string();
         let (system, user) = build_voice_edit_prompts(selected, &instruction, &boundary);
-        let outcome = providers::stream_completion(
+        let outcome = providers::complete_answer(
             self.http_client(),
             &resolve_dictation_llm_settings(&ai_settings, mode),
             storage.secrets(),
             &system,
             &user,
-            None,
         )
         .await;
         let Some((answer, _)) = outcome.result else {

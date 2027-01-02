@@ -2602,6 +2602,15 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         Ok(raw.and_then(crate::selection::parse_selection_snapshot))
     }
 
+    async fn frontmost_app_pid(&self) -> Option<i32> {
+        tokio::task::spawn_blocking(in_process_frontmost_app_identity)
+            .await
+            .ok()
+            .flatten()
+            .map(|(pid, _, _)| pid)
+            .filter(|&pid| pid > 0)
+    }
+
     async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
         let switched = tokio::task::spawn_blocking(move || in_process_restore_app_focus(pid))
             .await

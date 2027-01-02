@@ -1,4 +1,4 @@
-use super::voice_edit::{VoiceEditCheck, VoiceEditDictation, VOICE_EDIT_WORKING_STATUS};
+use super::voice_edit::{VoiceEditCheck, VoiceEditDictation, VoiceEditFailure};
 use super::{ActiveDictationState, AppController};
 use anyhow::Result;
 use backtext_ai::{
@@ -83,6 +83,7 @@ impl AppController {
             return Ok(false);
         }
         let starting_guard = ResetFlagOnDrop(&self.dictation_starting);
+        self.cancel_voice_edit();
         self.abort_auto_learn_watcher();
         self.pending_hold_release.store(false, Ordering::SeqCst);
         let press_started_at = std::time::Instant::now();
@@ -670,8 +671,10 @@ impl AppController {
         }
     }
 
-    /// Cancels an active Voice Typing session without transcribing or pasting anything.
+    /// Cancels an active Voice Typing session without transcribing or pasting anything, or the
+    /// edit of selected text that the last one started.
     pub async fn cancel_dictation(&self) -> Result<bool> {
+        let edit_cancelled = self.cancel_voice_edit();
         self.abort_auto_learn_watcher();
         self.pending_hold_release.store(false, Ordering::SeqCst);
         let taken = {
@@ -695,7 +698,7 @@ impl AppController {
             ..
         }) = taken
         else {
-            return Ok(false);
+            return Ok(edit_cancelled);
         };
         if let Some(handle) = preview_handle {
             handle.abort();
@@ -742,6 +745,8 @@ impl AppController {
     /// Radial template override + screen context), pastes at cursor in `system` mode, and stores a `DictationEntry`.
     pub async fn stop_dictation(&self) -> Result<DictationEntry> {
         self.pending_hold_release.store(false, Ordering::SeqCst);
+        // Before the recording is taken, so that no cancellation is missed.
+        let edit_cancelled = self.voice_edit_generation.subscribe();
         let taken = {
             *self.dictation_started_at.lock() = None;
             self.active_dictation.lock().take()
@@ -804,13 +809,13 @@ impl AppController {
             Some(handle) if !is_secure_field => match handle.await {
                 Ok(VoiceEditCheck::Edit(selection)) => Some(Ok(selection)),
                 Ok(VoiceEditCheck::Refused(failure)) => Some(Err(failure)),
-                Ok(VoiceEditCheck::NoEdit) | Err(_) => None,
+                Ok(VoiceEditCheck::NoEdit) => None,
+                // The check crashed, so there may be a selection that must not be replaced.
+                Err(_) => Some(Err(VoiceEditFailure::CheckFailed)),
             },
             _ => None,
         };
-        if voice_edit.is_some() {
-            self.publish_voice_edit_status(VOICE_EDIT_WORKING_STATUS.into(), &target_app);
-        }
+        let voice_edit = voice_edit.map(|selection| (selection, edit_cancelled));
         let screen_context = if let Some(handle) = screen_context_handle {
             match tokio::time::timeout(std::time::Duration::from_millis(1800), handle).await {
                 Ok(Ok(ctx)) => ctx,
@@ -920,12 +925,13 @@ impl AppController {
             anyhow::bail!(err_msg);
         };
 
-        if let Some(selection) = voice_edit {
+        if let Some((selection, cancelled)) = voice_edit {
             let dictation = VoiceEditDictation {
                 instruction: raw_text,
                 target_app,
                 duration_ms: capture.duration_ms,
                 context: context_info,
+                cancelled,
             };
             return self.finish_voice_edit(selection, dictation).await;
         }

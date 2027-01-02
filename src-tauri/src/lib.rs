@@ -577,7 +577,7 @@ fn sync_modifier_hotkey_watcher(
                         let _ = toggle_hover_overlay(app_handle.clone());
                     }
                     "dictation_escape" => {
-                        set_dictation_action_shortcuts(&app_handle, false);
+                        set_dictation_action_shortcuts(&app_handle, DictationKeys::Off);
                         if let Some(ctrl_state) = app_handle.try_state::<AppController>() {
                             let ctrl = ctrl_state.inner().clone();
                             tauri::async_runtime::spawn(async move {
@@ -679,10 +679,33 @@ fn send_modifier_watcher_cancel(app: &tauri::AppHandle) {
     }
 }
 
+/// Global keys that a system-wide dictation takes over for a moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictationKeys {
+    Off,
+    /// The recording is over, but the edit of selected text can still be cancelled.
+    Escape,
+    EnterAndEscape,
+}
+
+impl DictationKeys {
+    fn for_state(active: bool, status: &str) -> Self {
+        if active {
+            Self::EnterAndEscape
+        } else if status == controller::VOICE_EDIT_WORKING_STATUS {
+            Self::Escape
+        } else {
+            Self::Off
+        }
+    }
+}
+
 /// Temporarily binds global `Enter` (finish & paste in Toggle mode) and `Escape` (cancel) ONLY while
 /// system-wide Voice Typing is actively listening (because the floating HUD is non-activating
-/// so keyboard focus stays in Word/Safari/etc.). Immediately unregisters both when dictation stops.
-fn set_dictation_action_shortcuts(app: &tauri::AppHandle, enable: bool) {
+/// so keyboard focus stays in Word/Safari/etc.), and `Escape` alone while selected text is edited.
+/// Immediately unregisters both afterwards.
+fn set_dictation_action_shortcuts(app: &tauri::AppHandle, keys: DictationKeys) {
+    let enable = keys != DictationKeys::Off;
     let Some(bindings) = app.try_state::<ShortcutBindings>() else {
         return;
     };
@@ -698,8 +721,13 @@ fn set_dictation_action_shortcuts(app: &tauri::AppHandle, enable: bool) {
     }
     let is_hold_mode = bindings.voice_typing_trigger_mode.lock().as_str() == "hold";
     let gs = app.global_shortcut();
+    if keys != DictationKeys::EnterAndEscape {
+        if let Some(sc) = bindings.dictation_enter.lock().take() {
+            let _ = gs.unregister(sc);
+        }
+    }
     if enable {
-        if !is_hold_mode {
+        if keys == DictationKeys::EnterAndEscape && !is_hold_mode {
             let enter_sc = Shortcut::new(None, Code::Enter);
             let mut enter_guard = bindings.dictation_enter.lock();
             if enter_guard.is_none() && gs.register(enter_sc).is_ok() {
@@ -711,13 +739,8 @@ fn set_dictation_action_shortcuts(app: &tauri::AppHandle, enable: bool) {
         if esc_guard.is_none() && gs.register(esc_sc).is_ok() {
             *esc_guard = Some(esc_sc);
         }
-    } else {
-        if let Some(sc) = bindings.dictation_enter.lock().take() {
-            let _ = gs.unregister(sc);
-        }
-        if let Some(sc) = bindings.dictation_escape.lock().take() {
-            let _ = gs.unregister(sc);
-        }
+    } else if let Some(sc) = bindings.dictation_escape.lock().take() {
+        let _ = gs.unregister(sc);
     }
 }
 
@@ -1272,7 +1295,7 @@ pub fn run() {
                             }
                         }
                         CarbonShortcutAction::FinishDictationEnter => {
-                            set_dictation_action_shortcuts(app, false);
+                            set_dictation_action_shortcuts(app, DictationKeys::Off);
                             if let Some(ctrl_state) = app.try_state::<AppController>() {
                                 let ctrl = ctrl_state.inner().clone();
                                 tauri::async_runtime::spawn(async move {
@@ -1283,7 +1306,7 @@ pub fn run() {
                             }
                         }
                         CarbonShortcutAction::CancelDictationEscape => {
-                            set_dictation_action_shortcuts(app, false);
+                            set_dictation_action_shortcuts(app, DictationKeys::Off);
                             if let Some(ctrl_state) = app.try_state::<AppController>() {
                                 let ctrl = ctrl_state.inner().clone();
                                 tauri::async_runtime::spawn(async move {
@@ -1491,7 +1514,7 @@ pub fn run() {
                                     if active || !still_active_or_starting {
                                         set_dictation_action_shortcuts(
                                             &app_handle_for_events,
-                                            active,
+                                            DictationKeys::for_state(active, status),
                                         );
                                     }
                                     if !active
@@ -1952,4 +1975,26 @@ pub fn run() {
             }
             let _ = (&app_handle, &event);
         });
+}
+
+#[cfg(test)]
+mod dictation_keys_tests {
+    use super::*;
+
+    #[test]
+    fn escape_stays_available_while_selected_text_is_edited() {
+        let keys = DictationKeys::for_state;
+        assert_eq!(keys(true, "Diktat · Notes"), DictationKeys::EnterAndEscape);
+        assert_eq!(
+            keys(false, controller::VOICE_EDIT_WORKING_STATUS),
+            DictationKeys::Escape
+        );
+        for status in [
+            "Transkribiert & bereinigt…",
+            "Auswahl geändert",
+            "Abgebrochen",
+        ] {
+            assert_eq!(keys(false, status), DictationKeys::Off, "{status}");
+        }
+    }
 }
