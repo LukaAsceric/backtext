@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.21`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.22`**).
 
 ---
 
@@ -177,9 +177,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.21`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.22`)
 
-### Zuletzt in `v1.9.21` ausgeliefert
+### Zuletzt in `v1.9.22` ausgeliefert
+- **Aufgaben anlegen & bearbeiten, Recipe-Zeitpläne, Datei-Import, Markierung per Sprache ändern:** Regeln in Invarianten 6 und 12 bis 14, Aufbau in Abschnitt 2, Konzept in `docs/superpowers/specs/2027-01-02-tasks-schedules-import-voice-edit-design.md`.
+
+### Vorher in `v1.9.21` ausgeliefert
 - **Papierkorb mit Rückgängig, Export, Backup, Suche über alles, Aufbewahrung und Firmenlogos ohne Google:** Regeln in Invariante 11, Aufbau in Abschnitt 2.
 - **Aufgeräumte Oberfläche:** Eine Leiste im Meeting-Kopf mit „⋯“-Menü, lesbarere Schrift, weniger Fachbegriffe. Gestaltungsregeln in Abschnitt 2.
 

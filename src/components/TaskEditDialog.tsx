@@ -165,7 +165,7 @@ export const TaskEditDialog: React.FC<TaskEditDialogProps> = ({
                   setHintRemoved(true);
                 }}
               >
-                {lang === 'de' ? 'Frist entfernen' : 'Remove due date'}
+                {lang === 'de' ? 'Datum entfernen' : 'Remove date'}
               </button>
             </div>
           )}

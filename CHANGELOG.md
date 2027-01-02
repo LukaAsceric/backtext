@@ -2,6 +2,14 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.22 — Eigene Aufgaben, geplante Recipes, Datei-Import & Texte per Sprache ändern
+
+- **Aufgaben selbst anlegen und bearbeiten:** „Neue Aufgabe“ auf der Aufgaben-Seite, mit Datum, Zuständigen und Projekt. Auch erkannte Aufgaben lassen sich ändern. Offene Aufgaben sind nach Fälligkeit sortiert, überfällige sind markiert und stehen auf „Heute“.
+- **Recipes nach Zeitplan:** Recipes über mehrere Meetings oder den Arbeitskontext laufen an festen Wochentagen zu einer festen Uhrzeit. Eine Mitteilung führt zum Ergebnis. Recipes über mehrere Meetings werten dabei die letzten 7 Tage aus. backtext muss laufen; verpasste Läufe werden bis zu 4 Stunden nachgeholt.
+- **Audio- und Videodateien transkribieren:** Der neue Knopf über der Meeting-Liste macht aus einer Datei ein Meeting mit Transkript, Sprechern und KI-Notizen. Bis 4 Stunden Länge, mit Fortschritt und Abbrechen. Die Originaldatei bleibt unverändert.
+- **Markierten Text per Sprache ändern:** Text markieren, das Kürzel für das Kontext-Diktat (⌥⇧C) drücken und sagen, was sich ändern soll, zum Beispiel „kürzer und freundlicher“. Eingefügt wird nur, wenn die Markierung noch dieselbe ist. Passwortfelder, private Fenster und gesperrte Apps bleiben außen vor. Abschalten unter *Einstellungen → Shortcuts*.
+- **Gelöschtes bleibt gelöscht:** Ein Meeting, das während seiner Zusammenfassung gelöscht wird, taucht danach nicht wieder auf.
+
 ## v1.9.21 — Ruhigere Oberfläche, Papierkorb, Export & Suche über alles
 
 - **Löschen mit Rückgängig:** Gelöschte Meetings und Kontakte landen 30 Tage im Papierkorb unter *Einstellungen → System & Updates*. Direkt nach dem Löschen holt „Rückgängig“ sie zurück.

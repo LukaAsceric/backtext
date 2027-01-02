@@ -41,7 +41,8 @@ export const MediaImportProgress: React.FC<{
     <div id="media-import-progress" className="media-import-line">
       <span className="media-import-text" role="status" title={state.file_name}>
         {STAGE_LABELS[state.stage][de ? 0 : 1]} · {state.progress_pct}
-        {de ? ' %' : '%'} · {state.file_name}
+        {de ? ' %' : '%'}
+        <span className="media-import-file">{state.file_name}</span>
       </span>
       <button type="button" id="media-import-cancel-btn" className="mini-btn" onClick={onCancel}>
         {de ? 'Abbrechen' : 'Cancel'}

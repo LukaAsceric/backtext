@@ -261,7 +261,13 @@ export const RecipeScheduleSection: React.FC<RecipeScheduleSectionProps> = ({
                     onClick={() => onOpenThread(lastThreadId)}
                   >
                     <MessageSquare size={11} />
-                    {de ? 'Letztes Ergebnis öffnen' : 'Open last result'}
+                    {s.last_status === 'error'
+                      ? de
+                        ? 'Chat öffnen'
+                        : 'Open chat'
+                      : de
+                        ? 'Letztes Ergebnis öffnen'
+                        : 'Open last result'}
                   </button>
                 )}
                 {deleteButton}
