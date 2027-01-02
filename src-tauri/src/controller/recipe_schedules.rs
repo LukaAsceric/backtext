@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 mod tests;
 
 const INTERRUPTED: &str = "Durch Neustart unterbrochen";
+const NO_AI_MODEL: &str = "Kein KI-Modell erreichbar. Geplante Rezepte brauchen ein KI-Modell.";
 
 impl AppController {
     pub fn recipe_schedule_views(&self) -> Result<Vec<RecipeScheduleView>> {
@@ -170,7 +171,7 @@ impl AppController {
             .ok_or_else(|| anyhow::anyhow!("Rezept nicht gefunden."))?;
         // Same key as a manual chat, so the stop button of this chat cancels the run.
         let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("chat:{}", run.thread_id));
-        let chat_fut = self.ai.run_chat_or_recipe_with_thread_streaming(
+        let chat_fut = self.ai.run_chat_or_recipe_with_thread_outcome(
             &self.storage,
             Some(&self.events),
             None,
@@ -179,13 +180,21 @@ impl AppController {
             None,
             Some(&run.thread_id),
         );
-        tokio::select! {
+        let (reply, fallback) = tokio::select! {
             biased;
             _ = Self::wait_for_ai_cancel(&mut cancel_rx) => {
                 anyhow::bail!("{}", super::AI_RUN_CANCELLED_ERR)
             }
-            res = chat_fut => res,
+            res = chat_fut => res?,
+        };
+        // A chat shows the offline answer with a hint; for a scheduled run it is a failure.
+        if let Some(fallback) = fallback {
+            anyhow::bail!(
+                "{}",
+                fallback.provider_error.as_deref().unwrap_or(NO_AI_MODEL)
+            );
         }
+        Ok(reply)
     }
 
     fn finish_recipe_schedule_run(&self, run: &ClaimedRun, outcome: Result<ChatMessage>) {

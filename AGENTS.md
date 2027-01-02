@@ -128,6 +128,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 11. **Recipe-Zeitpläne (`recipe_schedule.rs`, `controller/recipe_schedules.rs`):**
    - Fällig ist nur der jüngste geplante Zeitpunkt, höchstens 4 h alt und neuer als `last_run_at` und `created_at`. Änderungen an Uhrzeit, Wochentagen oder An/Aus setzen `created_at` neu, damit Bearbeiten nie sofort auslöst.
    - `last_run_at` und Status `running` werden vor dem Lauf unter einem DB-Lock gespeichert (höchstens ein Lauf je Zeitpunkt, nie zwei parallel). Läufe werden gespawnt und blockieren die Daemon-Schleife nicht; `running` beim App-Start wird zu `error`.
+   - Ein Lauf ist nur `ok`, wenn ein LLM geantwortet hat: `run_chat_or_recipe_with_thread_outcome` meldet den Offline-Fallback (Anbieterfehler oder kein Modell), der Zeitplan speichert dann `error` und benachrichtigt. Der Chat selbst zeigt weiter die Offline-Antwort.
    - Die Zeitfunktionen bekommen die Zeitzone über `now` hinein (produktiv `chrono::Local`). Zeitpläne werden nicht in die Cloud-Replik synchronisiert.
 
 ---
