@@ -40,6 +40,7 @@ interface HarnessProps {
   refreshAmbientBootstrap: () => Promise<void>;
   setData: React.Dispatch<React.SetStateAction<never>>;
   setStreamingByThread: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  setVoiceTypingState?: () => void;
 }
 
 const EventStreamHarness: React.FC<HarnessProps> = ({
@@ -48,6 +49,7 @@ const EventStreamHarness: React.FC<HarnessProps> = ({
   refreshAmbientBootstrap,
   setData,
   setStreamingByThread,
+  setVoiceTypingState = vi.fn(),
 }) => {
   useBacktextEventStream({
     isHoverStandalone,
@@ -57,7 +59,7 @@ const EventStreamHarness: React.FC<HarnessProps> = ({
     setSelectedMeeting: vi.fn(),
     setStreamingByThread,
     setRecordingLevel: vi.fn(),
-    setVoiceTypingState: vi.fn(),
+    setVoiceTypingState,
     setUpdateProgress: vi.fn(),
     setGranolaImportProgress: vi.fn(),
     setActiveNav: vi.fn(),
@@ -91,6 +93,47 @@ describe('useBacktextEventStream resource budgeting & visibility throttling', ()
   afterEach(() => {
     setDocumentHidden(false);
     vi.useRealTimers();
+  });
+
+  it('keeps the reason for an unchanged selection readable as long as the HUD does', () => {
+    let eventHandler: ((ev: BacktextRealtimeEvent) => void) | null = null;
+    subscribeBacktextEventsMock.mockImplementation((cb) => {
+      eventHandler = cb;
+      return () => {};
+    });
+    const setVoiceTypingState = vi.fn();
+    const root = createRoot(document.createElement('div'));
+    act(() => {
+      root.render(
+        <EventStreamHarness
+          isHoverStandalone={false}
+          refreshBootstrap={vi.fn()}
+          refreshAmbientBootstrap={vi.fn()}
+          setData={vi.fn()}
+          setStreamingByThread={vi.fn()}
+          setVoiceTypingState={setVoiceTypingState}
+        />,
+      );
+    });
+    // Same duration as `delay_ms` for these statuses in `src-tauri/src/lib.rs`.
+    for (const [status, visibleMs] of [
+      ['Andere App aktiv · nichts geändert', 2600],
+      ['Auswahl geändert', 1000],
+      ['Abgebrochen', 180],
+    ] as const) {
+      act(() => {
+        eventHandler?.({
+          event: 'voice_typing_state_changed',
+          payload: { active: false, mode: 'system', status, text: null, target_app: 'Notes' },
+        } as BacktextRealtimeEvent);
+      });
+      setVoiceTypingState.mockClear();
+      act(() => void vi.advanceTimersByTime(visibleMs - 1));
+      expect(setVoiceTypingState, status).not.toHaveBeenCalled();
+      act(() => void vi.advanceTimersByTime(1));
+      expect(setVoiceTypingState, status).toHaveBeenCalledTimes(1);
+    }
+    act(() => root.unmount());
   });
 
   it('coalesces ambient snapshot/episode/calendar bursts into one lightweight refresh and defers while document.hidden', () => {

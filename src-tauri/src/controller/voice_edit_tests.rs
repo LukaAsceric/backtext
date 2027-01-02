@@ -1,4 +1,5 @@
-use super::dictation_learning_tests::{edit_settings, setup, Script, TempDir, PID};
+use super::dictation_learning_tests::{edit_settings, setup, Hook, Script, TempDir, PID};
+use super::voice_edit::{selection_state, SelectionState, VoiceEditFailure};
 use super::*;
 use axum::{extract::State, routing::post, Json, Router};
 use backtext_platform::{DictationTargetContext, SelectionSnapshot};
@@ -7,10 +8,15 @@ const SELECTED: &str = " Grüße 👋🏽 aus Köln\n";
 /// Worded like a task, so a wrongly running task extraction would find one.
 const INSTRUCTION: &str = "Ich schicke dir das Angebot bis Freitag.";
 
+const OTHER_PID: i32 = PID + 1;
+
 type Requests = Arc<Mutex<Vec<String>>>;
+
+const NEVER: &str = "never";
 
 /// Local OpenAI-compatible server that records every request and always gives `answer`.
 /// `None` lets it fail instead.
+/// The server answers `NEVER` not at all, like a slow model.
 async fn use_model(ctrl: &AppController, answer: Option<&str>) -> Requests {
     type Shared = (Requests, Option<String>);
     async fn reply(
@@ -21,6 +27,9 @@ async fn use_model(ctrl: &AppController, answer: Option<&str>) -> Requests {
             requests
                 .lock()
                 .push(message["content"].as_str().unwrap().to_string());
+        }
+        if answer.as_deref() == Some(NEVER) {
+            std::future::pending::<()>().await;
         }
         answer
             .map(|a| Json(serde_json::json!({ "choices": [{ "message": { "content": a } }] })))
@@ -80,11 +89,29 @@ impl Run {
     }
     /// Nothing was pasted and the HUD says why.
     fn assert_unchanged(&self, reason: &str) {
-        assert!(self.pasted().is_empty(), "{reason}: {:?}", self.pasted());
+        self.assert_not_pasted();
         assert_eq!(self.last_status, format!("{reason} · nichts geändert"));
-        assert!(!self.entry.pasted);
         assert_eq!(self.screenshots(), 0, "{reason}");
     }
+    fn assert_not_pasted(&self) {
+        assert!(self.pasted().is_empty(), "{:?}", self.pasted());
+        assert!(!self.entry.pasted);
+    }
+    fn showed_working(&self) -> bool {
+        self.events.iter().any(|e| e.contains("Bearbeite Auswahl…"))
+    }
+}
+
+/// All events so far as JSON, and the last dictation status.
+fn drain(rx: &mut tokio::sync::broadcast::Receiver<BacktextEvent>) -> (Vec<String>, String) {
+    let (mut events, mut last_status) = (Vec::new(), String::new());
+    while let Ok(ev) = rx.try_recv() {
+        events.push(serde_json::to_string(&ev).unwrap());
+        if let BacktextEvent::VoiceTypingStateChanged { status, .. } = ev {
+            last_status = status;
+        }
+    }
+    (events, last_status)
 }
 
 /// One dictation with the context shortcut unless `prepare` returns `false`.
@@ -103,13 +130,7 @@ async fn run(
         .unwrap();
     let entry = ctrl.stop_dictation().await.unwrap();
 
-    let (mut events, mut last_status) = (Vec::new(), String::new());
-    while let Ok(ev) = rx.try_recv() {
-        events.push(serde_json::to_string(&ev).unwrap());
-        if let BacktextEvent::VoiceTypingStateChanged { status, .. } = ev {
-            last_status = status;
-        }
-    }
+    let (events, last_status) = drain(&mut rx);
     Run {
         _dir: dir,
         ctrl,
@@ -208,41 +229,85 @@ async fn without_an_editable_selection_the_dictation_works_as_before() {
     }
 }
 
+fn block_secret_app(ctrl: &AppController) {
+    ctrl.storage
+        .upsert_privacy_rule(&PrivacyRule {
+            id: "r_test".into(),
+            kind: "app_bundle".into(),
+            pattern: "com.example.geheim".into(),
+            is_enabled: true,
+            description: "Test".into(),
+            is_builtin: false,
+        })
+        .unwrap();
+}
+
 #[tokio::test]
-async fn protected_or_unknown_windows_are_never_edited() {
+async fn protected_windows_are_never_edited_and_dictate_as_before() {
     type Change = fn(&mut SelectionSnapshot);
-    let cases: [(&str, Change); 5] = [
+    let cases: [(&str, Change); 4] = [
         ("secure field", |s| s.is_secure_field = true),
         ("private window", |s| s.is_private_browsing = true),
         ("blocked app", |s| {
             s.app_bundle_id = "com.example.geheim".into()
         }),
-        ("browser without address", |s| {
-            s.app_bundle_id = "com.google.Chrome".into()
-        }),
-        ("other app", |s| s.pid = PID + 1),
+        ("other app", |s| s.pid = OTHER_PID),
     ];
     for (name, change) in cases {
         let mut selected = selection(SELECTED);
         change(&mut selected);
-        let run = run(vec![Some(selected)], Some("KI-Text"), |ctrl, _| {
-            ctrl.storage
-                .upsert_privacy_rule(&PrivacyRule {
-                    id: "r_test".into(),
-                    kind: "app_bundle".into(),
-                    pattern: "com.example.geheim".into(),
-                    is_enabled: true,
-                    description: "Test".into(),
-                    is_builtin: false,
-                })
-                .unwrap();
+        // The dictation polish fails, so the spoken words themselves are pasted.
+        let run = run(vec![Some(selected)], None, |ctrl, _| {
+            block_secret_app(ctrl);
             true
         })
         .await;
+        assert_eq!(run.pasted(), vec![INSTRUCTION], "{name}");
+        // The screenshot has its own privacy check.
+        assert_eq!(run.screenshots(), 1, "{name}");
+        assert!(run.last_status.contains("eingefügt"), "{name}");
+        assert!(!run.showed_working(), "{name}");
         assert!(!run.model_saw("Köln"), "{name}");
         assert_eq!(run.script.lock().selection_reads, 1, "{name}");
         assert!(!run.entry.context.as_ref().unwrap().edited_selection);
     }
+}
+
+#[tokio::test]
+async fn selections_in_an_uncertain_state_are_refused_with_a_reason() {
+    let chrome = SelectionSnapshot {
+        app_bundle_id: "com.google.Chrome".into(),
+        ..selection(SELECTED)
+    };
+    for (selected, crashes, reason) in [
+        (chrome, false, "Webseite nicht erkannt"),
+        (selection(SELECTED), true, "Prüfung fehlgeschlagen"),
+    ] {
+        let run = run(vec![Some(selected)], Some("KI-Text"), |_, script| {
+            script.selection_check_crashes = crashes;
+            true
+        })
+        .await;
+        run.assert_unchanged(reason);
+        assert!(run.requests.lock().is_empty(), "{reason}");
+        assert!(!run.showed_working(), "{reason}");
+        assert_eq!(run.entry.cleaned_text, INSTRUCTION);
+    }
+}
+
+#[test]
+fn a_storage_error_refuses_only_windows_that_are_not_protected_anyway() {
+    let failed = || Err(anyhow::anyhow!("database is locked"));
+    let state = |s: &SelectionSnapshot| selection_state(s, failed());
+    assert_eq!(
+        state(&selection(SELECTED)),
+        SelectionState::Uncertain(VoiceEditFailure::CheckFailed)
+    );
+    let secure = SelectionSnapshot {
+        is_secure_field: true,
+        ..selection("")
+    };
+    assert_eq!(state(&secure), SelectionState::Protected);
 }
 
 #[tokio::test]
@@ -279,6 +344,7 @@ async fn unsafe_selections_stay_untouched_and_never_reach_the_model() {
         let run = run(vec![Some(selected)], Some("KI-Text"), |_, _| true).await;
         run.assert_unchanged(reason);
         assert!(run.requests.lock().is_empty());
+        assert!(!run.showed_working(), "{reason}");
         assert_eq!(run.entry.cleaned_text, INSTRUCTION);
         assert!(!run.events.iter().any(|e| e.contains("SuperGeheim123")));
     }
@@ -314,7 +380,7 @@ async fn changes_during_the_edit_prevent_the_paste() {
             other(|s| s.is_private_browsing = true),
             "Auswahl nicht mehr aktiv",
         ),
-        (other(|s| s.pid = PID + 1), "Andere App aktiv"),
+        (other(|s| s.pid = OTHER_PID), "Andere App aktiv"),
     ] {
         let run = run(
             vec![Some(selection(SELECTED)), later],
@@ -340,4 +406,135 @@ async fn silence_changes_nothing() {
     .await;
     assert!(run.pasted().is_empty() && run.requests.lock().is_empty());
     assert_eq!(run.last_status, "Keine Sprache erkannt");
+}
+
+/// The model answers, but `frontmost` is the active app before the paste.
+async fn run_with_frontmost(before: Option<i32>, during_recheck: Option<Hook>) -> Run {
+    let (dir, ctrl, script) = setup("bt_voice_edit_focus", INSTRUCTION);
+    let requests = use_model(&ctrl, Some("neu")).await;
+    script.lock().selections = vec![Some(selection(SELECTED))].into();
+    script.lock().during_recheck = during_recheck;
+    let mut rx = ctrl.events.subscribe();
+    ctrl.start_dictation_with_options("system", true)
+        .await
+        .unwrap();
+    while script.lock().selection_reads == 0 {
+        tokio::task::yield_now().await;
+    }
+    script.lock().frontmost = before;
+    let entry = ctrl.stop_dictation().await.unwrap();
+    let (events, last_status) = drain(&mut rx);
+    Run {
+        _dir: dir,
+        ctrl,
+        script,
+        requests,
+        entry,
+        events,
+        last_status,
+    }
+}
+
+#[tokio::test]
+async fn another_active_app_gets_no_paste_and_keeps_the_focus() {
+    let run = run_with_frontmost(Some(OTHER_PID), None).await;
+    run.assert_unchanged("Andere App aktiv");
+    assert!(run.script.lock().focus_changes.is_empty());
+    assert_eq!(run.script.lock().frontmost, Some(OTHER_PID));
+
+    // The user switches while the selection is read again.
+    let switch: Hook = Box::new(|script| script.frontmost = Some(OTHER_PID));
+    let run = run_with_frontmost(Some(PID), Some(switch)).await;
+    run.assert_unchanged("Andere App aktiv");
+    assert!(run.script.lock().focus_changes.is_empty());
+
+    let run = run_with_frontmost(None, None).await;
+    run.assert_unchanged("Prüfung fehlgeschlagen");
+    assert!(run.script.lock().focus_changes.is_empty());
+}
+
+#[tokio::test]
+async fn focus_returns_to_the_target_only_from_backtext_itself() {
+    let run = run_with_frontmost(Some(std::process::id() as i32), None).await;
+    assert_eq!(run.pasted(), vec![" neu\n"]);
+    assert_eq!(run.script.lock().focus_changes, vec![PID]);
+
+    let run = run_with_frontmost(Some(PID), None).await;
+    assert_eq!(run.pasted(), vec![" neu\n"]);
+    assert!(run.script.lock().focus_changes.is_empty());
+}
+
+/// Starts an edit whose model never answers and waits until the model was asked.
+async fn hanging_edit() -> (
+    TempDir,
+    AppController,
+    Arc<Mutex<Script>>,
+    tokio::task::JoinHandle<Result<DictationEntry>>,
+) {
+    let (dir, ctrl, script) = setup("bt_voice_edit_cancel", INSTRUCTION);
+    let requests = use_model(&ctrl, Some(NEVER)).await;
+    script.lock().selections = vec![Some(selection(SELECTED))].into();
+    ctrl.start_dictation_with_options("system", true)
+        .await
+        .unwrap();
+    let stopping = ctrl.clone();
+    let edit = tokio::spawn(async move { stopping.stop_dictation().await });
+    while requests.lock().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    (dir, ctrl, script, edit)
+}
+
+async fn finished(edit: tokio::task::JoinHandle<Result<DictationEntry>>) -> DictationEntry {
+    tokio::time::timeout(std::time::Duration::from_secs(3), edit)
+        .await
+        .expect("the edit must end at once")
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn escape_cancels_the_edit_while_the_model_works() {
+    let (_dir, ctrl, script, edit) = hanging_edit().await;
+    let before = ctrl.storage.list_dictation_history(50).unwrap().len();
+    let mut rx = ctrl.events.subscribe();
+    assert!(ctrl.cancel_dictation().await.unwrap());
+    let entry = finished(edit).await;
+    assert!(!entry.pasted && script.lock().pasted.is_empty());
+    assert_eq!(drain(&mut rx).1, "Abgebrochen");
+    let after = ctrl.storage.list_dictation_history(50).unwrap().len();
+    assert_eq!(after, before);
+    // Nothing is left to cancel.
+    assert!(!ctrl.cancel_dictation().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_new_dictation_cancels_the_edit_and_keeps_its_own_status() {
+    let (_dir, ctrl, script, edit) = hanging_edit().await;
+    let mut rx = ctrl.events.subscribe();
+    ctrl.start_dictation("system").await.unwrap();
+    assert!(!finished(edit).await.pasted && script.lock().pasted.is_empty());
+    assert!(ctrl.is_dictation_active());
+    let (events, last_status) = drain(&mut rx);
+    assert!(last_status.starts_with("Diktat · "), "{events:?}");
+    assert!(!events.iter().any(|e| e.contains("Abgebrochen")));
+    ctrl.cancel_dictation().await.unwrap();
+}
+
+#[tokio::test]
+async fn escape_directly_before_the_paste_still_cancels() {
+    let (_dir, ctrl, script) = setup("bt_voice_edit_late", INSTRUCTION);
+    use_model(&ctrl, Some("neu")).await;
+    script.lock().selections = vec![Some(selection(SELECTED))].into();
+    let canceller = ctrl.clone();
+    script.lock().during_recheck = Some(Box::new(move |_| {
+        assert!(canceller.cancel_voice_edit());
+    }));
+    ctrl.start_dictation_with_options("system", true)
+        .await
+        .unwrap();
+    let mut rx = ctrl.events.subscribe();
+    assert!(!ctrl.stop_dictation().await.unwrap().pasted);
+    assert!(script.lock().pasted.is_empty());
+    assert_eq!(drain(&mut rx).1, "Abgebrochen");
 }

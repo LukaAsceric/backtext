@@ -105,7 +105,7 @@ describe('voice edit status', () => {
   it('knows every status the backend sends', () => {
     const rust = readFileSync('src-tauri/src/controller/voice_edit.rs', 'utf8');
     const reasons = [...rust.matchAll(/Self::\w+ => "([^"]+)"/g)].map((m) => m[1]);
-    expect(reasons).toHaveLength(6);
+    expect(reasons).toHaveLength(8);
     for (const reason of reasons) {
       expect(parseVoiceEditStatus(payload(`${reason} · ${UNCHANGED}`))?.phase).toBe('unchanged');
     }

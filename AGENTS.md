@@ -150,8 +150,11 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Die Dateiformate stehen nur in `MEDIA_IMPORT_EXTENSIONS`. `tauri-plugin-dialog` wird nur aus Rust genutzt (`pick_media_file`), ohne Webview-Capability.
 
 14. **Markierten Text per Sprache ändern (`controller/voice_edit.rs`, `#voice-edit-selection-toggle`):**
-   - Auslöser ist der Kontext-Shortcut mit markiertem Text. Passwortfeld, privates Fenster, Privacy-Shield-Sperre oder unbekannter Zustand (auch Browser ohne lesbare Adresse) heißt: keine Bearbeitung, Verhalten wie ohne Markierung.
-   - Eingefügt wird nur, wenn die Markierung vollständig gelesen wurde, der Scrubber nichts ersetzen würde, das LLM geantwortet hat und `read_selection` nach `restore_app_focus` **direkt vor dem Einfügen** denselben Text in derselben App liefert. Die Anweisung selbst darf die Markierung nie ersetzen.
+   - Auslöser ist der Kontext-Shortcut mit markiertem Text. Passwortfeld, privates Fenster, Privacy-Shield-Sperre oder gar nicht lesbare Markierung heißt: keine Bearbeitung, Verhalten wie ohne Markierung. Wurde eine Markierung gelesen, ihr Zustand ist aber unklar (Browser ohne lesbare Adresse, Speicherfehler, abgestürzte Prüfung), wird abgelehnt: nichts einfügen, nichts ans LLM, Grund im HUD.
+   - Eingefügt wird nur, wenn die Markierung vollständig gelesen wurde, der Scrubber nichts ersetzen würde, das LLM **vollständig** geantwortet hat und `read_selection` **direkt vor dem Einfügen** denselben Text in derselben App liefert. Die Anweisung selbst darf die Markierung nie ersetzen.
+   - Ist vor dem Einfügen eine andere App als das Ziel vorn (`PlatformSensors::frontmost_app_pid`, immer im eigenen Prozess abgefragt), wird nichts eingefügt und kein Fokus geholt. `restore_app_focus` läuft hier nur, wenn backtext selbst vorn ist.
+   - `providers::complete_answer` (`AnswerMode::CompleteOnly`) wertet abgeschnittene Antworten als Fehler (Längen-/Filter-Stopp, fehlendes Endsignal, CLI-Exit ungleich 0). Neue Adapter müssen `AnswerEnd` füllen. Chat, Zusammenfassung und Feinschliff bleiben bei `BestEffort`.
+   - `Esc` (bleibt während „Bearbeite Auswahl…“ registriert, `DictationKeys::Escape`) und jedes neue Diktat erhöhen `voice_edit_generation`; das beendet den LLM-Lauf und wird unmittelbar vor dem Einfügen geprüft. Abgebrochene Bearbeitungen kommen nicht in die Historie.
    - Markierung und Ergebnis erscheinen nie in Historie, Events oder Logs. Bearbeitungen machen keinen Screenshot und lösen weder Auto-Lernen noch Aufgaben-Erkennung aus. Die Prüfung startet erst nach dem Mikrofon; der Screenshot wartet auf ihr Ergebnis.
 
 ---

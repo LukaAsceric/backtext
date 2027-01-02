@@ -34,6 +34,13 @@ const STATUSES: Record<string, [Phase, string, string, string]> = {
     'Check Accessibility access',
     'Kein Zugriff',
   ],
+  'Webseite nicht erkannt': [
+    'unchanged',
+    'Webseite nicht erkannt',
+    'Website not recognized',
+    'Unbekannt',
+  ],
+  'Prüfung fehlgeschlagen': ['unchanged', 'Prüfung fehlgeschlagen', 'Check failed', 'Ungeprüft'],
 };
 
 /** Returns `null` for every status that does not come from a voice edit. */
