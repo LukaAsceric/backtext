@@ -85,11 +85,67 @@ fn notifications(
     out
 }
 
+/// Points the chat at a local OpenAI-compatible server that always gives the same reply.
+async fn use_llm(ctrl: &AppController, status: &'static str, body: &'static str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                let complete = text.split_once("\r\n\r\n").is_some_and(|(head, rest)| {
+                    let len = head
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    rest.len() >= len
+                });
+                if complete || n == 0 {
+                    break;
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.llm_provider = "custom:mock".into();
+    ai.llm_model = "mock-model".into();
+    ai.custom_llm_endpoints = vec![CustomLlmEndpoint {
+        id: "mock".into(),
+        name: "Mock".into(),
+        base_url,
+        api_format: "openai_chat_completions".into(),
+        default_model: "mock-model".into(),
+        api_key_set: false,
+    }];
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+}
+
+async fn use_working_llm(ctrl: &AppController) {
+    use_llm(
+        ctrl,
+        "200 OK",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"## Zusagen\\n- **Anna** schickt das Angebot\"}}]}\n\ndata: [DONE]\n\n",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_due_schedule_runs_once_and_notifies() {
     let (ctrl, _db) = controller();
     let recipe = recipe_id(&ctrl, "/weekly-commitments");
     store(&ctrl, "s1", &recipe, true);
+    use_working_llm(&ctrl).await;
     let mut rx = ctrl.events.subscribe();
 
     let first = ctrl.check_due_recipe_schedules(monday_morning()).unwrap();
@@ -135,11 +191,61 @@ async fn a_due_schedule_runs_once_and_notifies() {
     let sent = notifications(&mut rx);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, recipe_name);
-    assert!(!sent[0].1.is_empty() && sent[0].1.chars().count() <= 140);
+    assert_eq!(sent[0].1, "Zusagen Anna schickt das Angebot");
     assert_eq!(
         sent[0].2.as_deref(),
         Some(format!("chat:{thread}").as_str())
     );
+}
+
+/// Runs the due schedule and returns it together with the notification that was sent.
+async fn run_due(ctrl: &AppController) -> (RecipeSchedule, String) {
+    let mut rx = ctrl.events.subscribe();
+    for handle in ctrl.check_due_recipe_schedules(monday_morning()).unwrap() {
+        handle.await.unwrap();
+    }
+    let sent = notifications(&mut rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].2.as_deref(), Some("chat:schedule:s1:2027-01-04"));
+    (stored(ctrl, "s1"), sent[0].1.clone())
+}
+
+#[tokio::test]
+async fn a_failing_ai_provider_is_an_error_and_keeps_the_thread() {
+    let (ctrl, _db) = controller();
+    store(&ctrl, "s1", &recipe_id(&ctrl, "/weekly-commitments"), true);
+    use_llm(&ctrl, "500 Internal Server Error", "model exploded").await;
+
+    let (failed, body) = run_due(&ctrl).await;
+
+    assert_eq!(failed.last_status.as_deref(), Some("error"));
+    let error = failed.last_error.unwrap();
+    assert!(error.contains("Mock") && error.contains("500"), "{error}");
+    assert!(body.starts_with("Lauf fehlgeschlagen: Mock"), "{body}");
+    let messages = ctrl
+        .storage
+        .list_chat_messages("schedule:s1:2027-01-04")
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_without_any_ai_model_is_an_error() {
+    let (ctrl, _db) = controller();
+    store(&ctrl, "s1", &recipe_id(&ctrl, "/weekly-commitments"), true);
+    let mut ai = ctrl.storage.get_ai_settings().unwrap();
+    ai.llm_provider = "hybrid_auto".into();
+    ai.ollama_url = "http://127.0.0.1:1".into();
+    ctrl.storage.save_ai_settings(&ai).unwrap();
+
+    let (failed, body) = run_due(&ctrl).await;
+
+    assert_eq!(failed.last_status.as_deref(), Some("error"));
+    assert_eq!(
+        failed.last_error.as_deref(),
+        Some("Kein KI-Modell erreichbar. Geplante Rezepte brauchen ein KI-Modell.")
+    );
+    assert!(body.contains("KI-Modell"), "{body}");
 }
 
 #[tokio::test]
@@ -167,6 +273,7 @@ async fn a_disabled_schedule_does_not_run_but_can_be_run_by_hand() {
     let (ctrl, _db) = controller();
     let recipe = recipe_id(&ctrl, "/weekly-commitments");
     store(&ctrl, "s1", &recipe, false);
+    use_working_llm(&ctrl).await;
     assert!(ctrl
         .check_due_recipe_schedules(monday_morning())
         .unwrap()

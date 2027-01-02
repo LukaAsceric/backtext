@@ -790,6 +790,13 @@ pub fn resolve_dictation_template_prompt(
     }
 }
 
+/// Why a chat reply is the offline fallback instead of an LLM answer.
+#[derive(Debug, Clone)]
+pub struct LlmFallback {
+    /// `None` if no provider reported an error, e.g. because none is set up.
+    pub provider_error: Option<String>,
+}
+
 /// Resolves the effective `AiProviderSettings` for AI Chat & Recipes, applying
 /// `chat_llm_provider` / `chat_llm_model` overrides without affecting Dictation or Meetings.
 pub fn resolve_chat_llm_settings(ai_settings: &AiProviderSettings) -> AiProviderSettings {
@@ -2128,6 +2135,33 @@ impl HybridAiEngine {
         scope: Option<ChatScope>,
         thread_id_override: Option<&str>,
     ) -> Result<ChatMessage> {
+        let (reply, _fallback) = self
+            .run_chat_or_recipe_with_thread_outcome(
+                storage,
+                events,
+                meeting_id,
+                user_input,
+                explicit_recipe_slug,
+                scope,
+                thread_id_override,
+            )
+            .await?;
+        Ok(reply)
+    }
+
+    /// Like `run_chat_or_recipe_with_thread_streaming`, but also tells the caller when no
+    /// LLM answered and the reply is the offline fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_chat_or_recipe_with_thread_outcome(
+        &self,
+        storage: &StorageEngine,
+        events: Option<&EventBus>,
+        meeting_id: Option<&str>,
+        user_input: &str,
+        explicit_recipe_slug: Option<&str>,
+        scope: Option<ChatScope>,
+        thread_id_override: Option<&str>,
+    ) -> Result<(ChatMessage, Option<LlmFallback>)> {
         let profile = storage.get_user_profile()?;
         let vocab = storage.list_vocabulary()?;
         let prefs = storage.list_learned_preferences()?;
@@ -2229,7 +2263,7 @@ impl HybridAiEngine {
                         created_at: Utc::now(),
                     };
                     storage.insert_chat_message(&assistant_msg)?;
-                    return Ok(assistant_msg);
+                    return Ok((assistant_msg, None));
                 }
             }
         }
@@ -2435,6 +2469,9 @@ impl HybridAiEngine {
         )
         .await;
 
+        let fallback = outcome.result.is_none().then(|| LlmFallback {
+            provider_error: outcome.last_error.clone(),
+        });
         let reply_markdown = if let Some((ext_reply, _provider)) = outcome.result {
             ext_reply
         } else {
@@ -2515,7 +2552,7 @@ impl HybridAiEngine {
             created_at: Utc::now(),
         };
         storage.insert_chat_message(&assistant_msg)?;
-        Ok(assistant_msg)
+        Ok((assistant_msg, fallback))
     }
 
     pub async fn run_chat_or_recipe(
