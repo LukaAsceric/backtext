@@ -32,6 +32,7 @@ import type {
   PrivacyShieldState,
   ProviderTestResult,
   Recipe,
+  RecipeScheduleView,
   ScrubberPreview,
   TextSearchHit,
   TrashItem,
@@ -278,6 +279,21 @@ export interface RpcContract {
   delete_chat_thread: { args: { threadId: string }; result: ChatThreadSummary[] };
   save_recipe: { args: { recipe: Recipe }; result: Recipe[] };
   delete_recipe: { args: { id: string }; result: Recipe[] };
+  list_recipe_schedules: { args: EmptyRpcArgs; result: RecipeScheduleView[] };
+  save_recipe_schedule: {
+    args: {
+      schedule: {
+        id?: string;
+        recipe_id: string;
+        time: string;
+        weekdays: number[];
+        enabled: boolean;
+      };
+    };
+    result: RecipeScheduleView[];
+  };
+  delete_recipe_schedule: { args: { id: string }; result: RecipeScheduleView[] };
+  run_recipe_schedule_now: { args: { id: string }; result: { thread_id: string } };
   search_memory: {
     args: { query: string; sourceKind?: string; project?: string };
     result: MemorySearchHit[];

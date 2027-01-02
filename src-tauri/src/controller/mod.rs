@@ -4,6 +4,7 @@ mod dictation_learning;
 #[cfg(test)]
 mod dictation_learning_tests;
 mod favicons;
+mod recipe_schedules;
 mod recording;
 mod rpc;
 mod tasks;

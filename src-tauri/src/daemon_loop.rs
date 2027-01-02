@@ -1004,12 +1004,14 @@ impl TelemetryPublishState {
 /// Spawns the autonomous background context capture, meeting auto-detection,
 /// and periodic calendar synchronization loop.
 pub fn spawn_background_daemon(controller: AppController) {
+    let _ = controller.recover_interrupted_recipe_schedules();
     tokio::spawn(async move {
         let mut detector = MeetingDetector::default();
         let mut ambient_state = AmbientTickState::default();
         let mut notified_meeting_ids: HashSet<String> = HashSet::new();
         let mut last_notified_update_version: Option<String> = None;
         let mut last_cloud_sync_check: Option<Instant> = None;
+        let mut last_recipe_schedule_check: Option<Instant> = None;
         let mut tick_count: u64 = 0;
 
         let start_instant = Instant::now();
@@ -1118,6 +1120,16 @@ pub fn spawn_background_daemon(controller: AppController) {
                             );
                         }
                     }
+                }
+            }
+
+            // Scheduled recipes; the runs themselves are spawned and never block this loop
+            if last_recipe_schedule_check
+                .is_none_or(|t| tick_started.duration_since(t) >= Duration::from_secs(30))
+            {
+                last_recipe_schedule_check = Some(tick_started);
+                if let Err(e) = controller.check_due_recipe_schedules(chrono::Local::now()) {
+                    tracing::warn!("Recipe schedule check failed: {e}");
                 }
             }
 

@@ -9,6 +9,7 @@ mod context_store;
 mod context_tasks;
 mod meetings;
 mod persons;
+mod recipe_schedules;
 mod search;
 mod settings;
 #[cfg(test)]

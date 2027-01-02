@@ -829,6 +829,21 @@ impl AppController {
                 self.storage.delete_recipe(id)?;
                 Ok(serde_json::to_value(self.storage.list_recipes()?)?)
             }
+            "list_recipe_schedules" => Ok(serde_json::to_value(self.recipe_schedule_views()?)?),
+            "save_recipe_schedule" => {
+                let input: RecipeScheduleInput =
+                    serde_json::from_value(args.get("schedule").cloned().unwrap_or_default())?;
+                Ok(serde_json::to_value(self.save_recipe_schedule(input)?)?)
+            }
+            "delete_recipe_schedule" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(serde_json::to_value(self.delete_recipe_schedule(id)?)?)
+            }
+            "run_recipe_schedule_now" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let (thread_id, _run) = self.run_recipe_schedule_now(id)?;
+                Ok(serde_json::json!({ "thread_id": thread_id }))
+            }
             "search_memory" => {
                 let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let kind = args.get("sourceKind").and_then(|v| v.as_str());
