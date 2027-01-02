@@ -474,7 +474,7 @@ export const PersonalizationView: React.FC<PersonalizationViewProps> = ({
                 </button>
 
                 {telemetry && !telemetry.neural_voiceprints_ready && !calibrating && (
-                  <span className="mono-ts" style={{ color: 'var(--text-muted)', fontSize: 11, textAlign: 'center' }}>
+                  <span className="mono-ts" style={{ color: 'var(--text-muted)', fontSize: 11.5, textAlign: 'center' }}>
                     {lang === 'de'
                       ? 'Lädt WeSpeaker-Modell automatisch'
                       : 'Auto-downloads WeSpeaker model'}

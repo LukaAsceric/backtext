@@ -2,6 +2,14 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## Nächste Version
+
+- **Ruhigere Meeting-Seite:** Über den Notizen steht nur noch eine Leiste. Hervorgehoben ist der nächste sinnvolle Schritt: erst „Aufnahme starten“, danach „Mit KI verdichten“. Alles Seltene liegt im neuen Menü „⋯“, auch „Aufnahme fortsetzen“, frühere Versionen und der Fokus-Modus. Das Vorgänger-Meeting einer Serie ist eingeklappt.
+- **Lange Titel und Chat-Feld:** Meeting-Titel brechen um, statt abgeschnitten zu werden. Text läuft vor dem Chat-Feld weich aus, und das Feld liegt nicht mehr über der Meeting-Liste.
+- **Besser lesbar:** Graue und farbige Schrift hat jetzt genug Kontrast, in Hell und Dunkel. Kein Text ist kleiner als 11,5 px (ausser im Radial-Diktat).
+- **Verständlichere Begriffe:** Im Kontext-Gedächtnis liegen Diagnose und Filtertest hinter „Erweitert“. Fachbegriffe wie „3-Stufen-Filter“, „Ticks“ oder „Hash-256“ sind aus den normalen Ansichten verschwunden.
+- **Aufgaben** haben dieselbe Überschrift und dieselben Abstände wie die übrigen Seiten.
+
 ## v1.9.20 — „Gelernt“ erscheint direkt am Textcursor
 
 - **Animation am Cursor:** Die „Gelernt“-Animation erscheint jetzt direkt über der Stelle, an der du schreibst, auf dem richtigen Monitor. Gibt eine App die Position des Cursors nicht preis, erscheint sie über dem Textfeld, sonst wie bisher unten am Bildschirm.

@@ -262,7 +262,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 {(
                   [
-                    ['screen', 'ScreenCaptureKit', permissions.screen_capture_granted],
+                    ['screen', lang === 'de' ? 'Bildschirmaufnahme' : 'Screen Recording', permissions.screen_capture_granted],
                     ['microphone', 'Mikrofon', permissions.microphone_granted],
                     ['accessibility', 'Bedienungshilfen', permissions.accessibility_granted],
                     ['calendar', 'Kalender', permissions.calendar_granted],
@@ -748,8 +748,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                 <Layers size={14} />
                 {lang === 'de'
-                  ? `${todayEpisodesCount} ${todayEpisodesCount === 1 ? 'Arbeits-Episode' : 'Arbeits-Episoden'} im Kontext-Gedächtnis`
-                  : `${todayEpisodesCount} ${todayEpisodesCount === 1 ? 'work episode' : 'work episodes'} in Context Memory`}
+                  ? `${todayEpisodesCount} ${todayEpisodesCount === 1 ? 'Arbeitsphase' : 'Arbeitsphasen'} im Kontext-Gedächtnis`
+                  : `${todayEpisodesCount} ${todayEpisodesCount === 1 ? 'work session' : 'work sessions'} in Context Memory`}
               </span>
               <ArrowRight size={13} />
             </button>

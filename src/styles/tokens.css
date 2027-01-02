@@ -11,7 +11,7 @@
 
   --text-primary: hsl(218, 18%, 12%);
   --text-secondary: hsl(218, 10%, 36%);
-  --text-tertiary: hsl(218, 8%, 52%);
+  --text-tertiary: hsl(218, 9%, 41.5%);
   --text-inverse: hsl(40, 25%, 98%);
 
   --border-subtle: hsla(218, 16%, 14%, 0.085);
@@ -24,10 +24,14 @@
   /* Semantic Calm Accents (No Violet/Neon) */
   --accent-sage: hsl(154, 48%, 32%);
   --accent-sage-soft: hsla(154, 48%, 32%, 0.10);
-  --accent-terracotta: hsl(16, 62%, 48%);
+  --accent-terracotta: hsl(16, 62%, 46.5%);
   --accent-terracotta-soft: hsla(16, 62%, 48%, 0.11);
   --accent-ochre: hsl(36, 72%, 39%);
   --accent-ochre-soft: hsla(36, 72%, 39%, 0.12);
+  /* Dunklere Varianten für Text auf hellen Flächen (mind. 4,5:1) */
+  --accent-sage-text: hsl(154, 50%, 29%);
+  --accent-terracotta-text: hsl(16, 64%, 39%);
+  --accent-ochre-text: hsl(36, 74%, 30%);
   --accent-ink: hsl(218, 20%, 16%);
 
   --shadow-xs: 0 1px 2px hsla(218, 20%, 10%, 0.04);
@@ -57,7 +61,7 @@
 
   --text-primary: hsl(40, 18%, 93%);
   --text-secondary: hsl(216, 9%, 68%);
-  --text-tertiary: hsl(216, 8%, 48%);
+  --text-tertiary: hsl(216, 8%, 62%);
   --text-inverse: hsl(216, 16%, 10%);
 
   --border-subtle: hsla(40, 20%, 94%, 0.08);
@@ -72,6 +76,9 @@
   --accent-terracotta-soft: hsla(16, 70%, 60%, 0.15);
   --accent-ochre: hsl(38, 76%, 56%);
   --accent-ochre-soft: hsla(38, 76%, 56%, 0.15);
+  --accent-sage-text: hsl(154, 46%, 52%);
+  --accent-terracotta-text: hsl(16, 74%, 66%);
+  --accent-ochre-text: hsl(38, 76%, 58%);
   --accent-ink: hsl(40, 20%, 92%);
 
   --shadow-xs: 0 1px 2px hsla(0, 0%, 0%, 0.28);

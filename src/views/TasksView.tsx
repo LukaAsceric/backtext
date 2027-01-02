@@ -314,17 +314,17 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const safeUrl = isSafeHttpUrl(selectedItem?.sourceUrl);
 
   return (
-    <div id="tasks-page" className="tasks-page">
-      <header className="view-header tasks-header">
+    <div id="tasks-page" className="page-container tasks-page">
+      <header className="page-header">
         <div>
-          <h1 className="view-title">{lang === 'de' ? 'Aufgaben' : 'Tasks'}</h1>
-          <p className="view-subtitle">
+          <h1 className="page-title">{lang === 'de' ? 'Aufgaben' : 'Tasks'}</h1>
+          <p className="page-subtitle">
             {lang === 'de'
-              ? 'Alle Meeting-Action-Items, Kontext-Aufgaben und Vorschläge mit vollständiger Herkunft.'
-              : 'All meeting action items, context tasks, and suggestions with full provenance.'}
+              ? 'Aufgaben aus Meetings und deinem Arbeitskontext, jeweils mit Quelle.'
+              : 'Tasks from meetings and your work context, each with its source.'}
           </p>
         </div>
-        <div className="tasks-header-actions">
+        <div className="header-actions">
           <button
             type="button"
             id="tasks-scan-now-btn"

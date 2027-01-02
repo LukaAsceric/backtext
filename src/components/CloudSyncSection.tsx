@@ -95,8 +95,8 @@ const CATEGORY_OPTIONS: CategoryOption[] = [
   },
   {
     key: 'include_context_snapshots',
-    labelDe: 'Desktop-Kontext & Arbeits-Episoden',
-    labelEn: 'Desktop context & work episodes',
+    labelDe: 'Desktop-Kontext & Arbeitsphasen',
+    labelEn: 'Desktop context & work sessions',
     countOf: (c) => c.context_snapshots + c.context_episodes,
   },
   {
@@ -448,7 +448,7 @@ export const CloudSyncSection: React.FC<CloudSyncSectionProps> = ({ lang }) => {
             <KeyRound size={12} />
             {isDe ? 'SYNC-Token (BACKTEXT_SYNC_TOKEN)' : 'SYNC token (BACKTEXT_SYNC_TOKEN)'}
             {state.has_sync_token && !clearToken && (
-              <span className="pill pill-sage" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+              <span className="pill pill-sage" style={{ fontSize: 11.5, padding: '1px 6px' }}>
                 {isDe ? 'Gespeichert' : 'Saved'}
               </span>
             )}
@@ -575,7 +575,7 @@ export const CloudSyncSection: React.FC<CloudSyncSectionProps> = ({ lang }) => {
             >
               <span style={{ fontSize: 12.8, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 {isDe ? opt.labelDe : opt.labelEn}
-                <span className="mono-ts" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                <span className="mono-ts" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                   {count}
                 </span>
               </span>
