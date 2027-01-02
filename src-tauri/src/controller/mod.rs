@@ -215,6 +215,8 @@ pub struct AppController {
     pub(super) recently_undone_terms: Arc<Mutex<std::collections::HashSet<String>>>,
     pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     pub(super) dictation_starting: Arc<AtomicBool>,
+    /// Only meaningful while `dictation_starting` is set.
+    pub(super) dictation_starting_in_chat: Arc<AtomicBool>,
     pub(super) pending_hold_release: Arc<AtomicBool>,
     pub(super) voice_edit_generation: Arc<voice_edit::VoiceEditGeneration>,
     pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
@@ -588,6 +590,7 @@ impl AppController {
             active_dictation: Arc::new(Mutex::new(None)),
             dictation_started_at: Arc::new(Mutex::new(None)),
             dictation_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dictation_starting_in_chat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_hold_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             voice_edit_generation: Arc::new(tokio::sync::watch::channel(0).0),
             telemetry: Arc::new(Mutex::new(initial_telemetry)),
@@ -874,9 +877,14 @@ impl AppController {
             mcp_snippets: self.mcp.client_config_snippets(bin_hint.as_deref())?,
             mcp_audit_logs: self.storage.list_mcp_audit_logs(40)?,
             ai_settings,
-            context_tasks: self.storage.list_context_tasks(None, 50)?,
+            context_tasks: self.context_tasks_overview()?,
             context_diagnostics: self.list_context_diagnostics(),
         })
+    }
+
+    /// Every list the UI gets comes from here, so that no open task is ever cut off.
+    pub(super) fn context_tasks_overview(&self) -> Result<Vec<ContextTask>> {
+        self.storage.list_context_tasks_overview(50)
     }
 
     /// Restoring a backup restarts the app, so it must not cut off a recording or an import.
@@ -1177,7 +1185,7 @@ impl AppController {
     /// Saves changes to a meeting that was read before. Fails when it was deleted meanwhile.
     pub(super) fn update_existing_meeting(&self, meeting: &Meeting) -> Result<()> {
         if !self.storage.update_meeting(meeting)? {
-            anyhow::bail!("Meeting not found");
+            anyhow::bail!("Meeting nicht gefunden");
         }
         Ok(())
     }
@@ -1368,6 +1376,25 @@ impl AppController {
             &profile,
             &vocab,
         ))
+    }
+
+    /// Dictation and file imports use the local STT server; an import may pause between two pieces.
+    pub(crate) fn may_stop_idle_stt_server(&self) -> bool {
+        !self.is_dictation_active_or_starting() && self.get_media_import().is_none()
+    }
+
+    /// Like `is_dictation_active_or_starting`, but only for the dictation that owns the HUD and
+    /// the global keys. A dictation into the chat uses neither.
+    pub fn is_system_dictation_active_or_starting(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // The session is stored before the starting flag is cleared, so check the flag first.
+        (self.dictation_starting.load(Ordering::SeqCst)
+            && !self.dictation_starting_in_chat.load(Ordering::SeqCst))
+            || self
+                .active_dictation
+                .lock()
+                .as_ref()
+                .is_some_and(|d| d.mode == "system")
     }
 
     pub fn is_dictation_active_or_starting(&self) -> bool {

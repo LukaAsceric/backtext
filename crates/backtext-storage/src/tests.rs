@@ -1327,6 +1327,56 @@ fn independent_models_media_ducking_and_meeting_mute_settings_persist_and_normal
 }
 
 #[test]
+fn task_overview_limits_only_suggestions_and_completed_tasks() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+    let add = |id: String, status: &str, age_days: i64, completed: Option<i64>, expired: bool| {
+        let task: ContextTask = serde_json::from_value(serde_json::json!({
+            "id": id, "task": id, "owner": "Ich", "status": status, "confidence": 1.0,
+            "direction": "self_commitment", "extraction_mode": "manual", "rationale": "",
+            "evidence_quote": "", "source_kind": "manual", "source_app": "backtext",
+            "source_window_title": "", "fingerprint_hash": id,
+            "created_at": now - chrono::Duration::days(age_days),
+            "updated_at": now,
+            "expires_at": expired.then(|| now - chrono::Duration::hours(1)),
+            "completed_at": completed.map(|d| now - chrono::Duration::days(d)),
+        }))
+        .unwrap();
+        store.upsert_context_task(&task, &[]).unwrap();
+    };
+    for i in 0..5 {
+        add(format!("accepted_{i}"), "accepted", 90 + i, None, false);
+        add(format!("suggested_{i}"), "suggested", i, None, false);
+        add(format!("completed_{i}"), "completed", 1, Some(i + 1), false);
+    }
+    // An old task that was checked off just now.
+    add("just_done".into(), "completed", 200, Some(0), false);
+    add("expired".into(), "suggested", 0, None, true);
+    add("dismissed".into(), "dismissed", 0, None, false);
+
+    let ids: Vec<String> = store
+        .list_context_tasks_overview(2)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "suggested_0",
+            "suggested_1",
+            "accepted_0",
+            "accepted_1",
+            "accepted_2",
+            "accepted_3",
+            "accepted_4",
+            "completed_0",
+            "just_done"
+        ]
+    );
+}
+
+#[test]
 fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
     let store = StorageEngine::open_in_memory().unwrap();
     let now = Utc::now();

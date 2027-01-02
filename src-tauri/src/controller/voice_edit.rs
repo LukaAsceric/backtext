@@ -31,7 +31,7 @@ fn is_cancelled(cancelled: &Cancelled) -> bool {
 /// Decided once when the context dictation starts.
 #[derive(Debug, PartialEq)]
 pub(crate) enum VoiceEditCheck {
-    /// No selection, or one that must not be read: the dictation behaves as without this feature.
+    /// No selection, one that must not be read or one in a terminal: the dictation behaves as without this feature.
     NoEdit,
     Edit(SelectionSnapshot),
     /// There is a selection, but it cannot be edited safely. The dictation must not replace it.
@@ -150,6 +150,10 @@ impl AppController {
             return VoiceEditCheck::NoEdit;
         };
         if selection.pid != target_pid || selection.selected_text.trim().is_empty() {
+            return VoiceEditCheck::NoEdit;
+        }
+        // Selected terminal output is no input: the result would end up at the shell prompt.
+        if is_terminal_app(&selection.app_bundle_id, &selection.app_name) {
             return VoiceEditCheck::NoEdit;
         }
         match selection_state(&selection, self.privacy_settings()) {
@@ -286,8 +290,9 @@ impl AppController {
             self.storage.insert_dictation_entry(&entry)
         };
         // Publish first: a storage error must not leave the HUD in its working state.
-        // A newer dictation already shows its own status.
-        if !(cancelled && self.is_dictation_active_or_starting()) {
+        // A newer system dictation already shows its own status. One into the chat does not use the
+        // HUD, so the edit has to release it.
+        if !(cancelled && self.is_system_dictation_active_or_starting()) {
             self.publish_voice_edit_status(status, &dictation.target_app);
         }
         stored?;

@@ -83,6 +83,8 @@ impl AppController {
             return Ok(false);
         }
         let starting_guard = ResetFlagOnDrop(&self.dictation_starting);
+        self.dictation_starting_in_chat
+            .store(mode == "chat", Ordering::SeqCst);
         self.cancel_voice_edit();
         self.abort_auto_learn_watcher();
         self.pending_hold_release.store(false, Ordering::SeqCst);

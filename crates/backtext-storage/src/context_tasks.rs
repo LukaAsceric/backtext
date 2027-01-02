@@ -225,6 +225,37 @@ impl StorageEngine {
         }
     }
 
+    /// The task list of the app: every accepted task, and the newest `limit` suggestions and
+    /// completed tasks each.
+    pub fn list_context_tasks_overview(&self, limit: usize) -> Result<Vec<ContextTask>> {
+        let now_str = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {CONTEXT_TASK_COLUMNS}
+             FROM context_tasks
+             WHERE status = 'accepted'
+                OR id IN (
+                    SELECT id FROM context_tasks
+                    WHERE status = 'suggested' AND (expires_at IS NULL OR expires_at >= ?1)
+                    ORDER BY created_at DESC LIMIT ?2)
+                OR id IN (
+                    SELECT id FROM context_tasks
+                    WHERE status = 'completed'
+                    ORDER BY COALESCE(completed_at, updated_at) DESC LIMIT ?2)
+             ORDER BY CASE status
+                WHEN 'suggested' THEN 0
+                WHEN 'accepted' THEN 1
+                ELSE 2
+             END ASC,
+             created_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![now_str, limit as i64], row_to_context_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn list_unnotified_context_tasks(
         &self,
         min_confidence: f32,

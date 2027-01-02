@@ -148,7 +148,7 @@ impl AppController {
         let mut detail = self
             .storage
             .get_meeting_detail(meeting_id)?
-            .ok_or_else(|| anyhow!("Meeting not found"))?;
+            .ok_or_else(|| anyhow!("Meeting nicht gefunden"))?;
         let item = detail
             .meeting
             .action_items

@@ -245,13 +245,18 @@ fn block_secret_app(ctrl: &AppController) {
 #[tokio::test]
 async fn protected_windows_are_never_edited_and_dictate_as_before() {
     type Change = fn(&mut SelectionSnapshot);
-    let cases: [(&str, Change); 4] = [
+    let cases: [(&str, Change); 5] = [
         ("secure field", |s| s.is_secure_field = true),
         ("private window", |s| s.is_private_browsing = true),
         ("blocked app", |s| {
             s.app_bundle_id = "com.example.geheim".into()
         }),
         ("other app", |s| s.pid = OTHER_PID),
+        // Its selection is no input: the result would end up at the shell prompt.
+        ("terminal", |s| {
+            s.app_bundle_id = "com.googlecode.iterm2".into();
+            s.app_name = "iTerm2".into();
+        }),
     ];
     for (name, change) in cases {
         let mut selected = selection(SELECTED);
@@ -271,6 +276,17 @@ async fn protected_windows_are_never_edited_and_dictate_as_before() {
         assert_eq!(run.script.lock().selection_reads, 1, "{name}");
         assert!(!run.entry.context.as_ref().unwrap().edited_selection);
     }
+}
+
+#[tokio::test]
+async fn code_editors_stay_editable_and_get_no_extra_line_break() {
+    let editor = SelectionSnapshot {
+        app_bundle_id: "com.microsoft.VSCode".into(),
+        app_name: "Code".into(),
+        ..selection("alt")
+    };
+    let run = run(vec![Some(editor)], Some("neu\r\n\n"), |_, _| true).await;
+    assert_eq!(run.pasted(), vec!["neu"]);
 }
 
 #[tokio::test]
@@ -514,10 +530,28 @@ async fn a_new_dictation_cancels_the_edit_and_keeps_its_own_status() {
     let mut rx = ctrl.events.subscribe();
     ctrl.start_dictation("system").await.unwrap();
     assert!(!finished(edit).await.pasted && script.lock().pasted.is_empty());
-    assert!(ctrl.is_dictation_active());
+    assert!(ctrl.is_system_dictation_active_or_starting());
     let (events, last_status) = drain(&mut rx);
     assert!(last_status.starts_with("Diktat · "), "{events:?}");
     assert!(!events.iter().any(|e| e.contains("Abgebrochen")));
+    ctrl.cancel_dictation().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_chat_dictation_cancels_the_edit_and_releases_its_hud() {
+    let (_dir, ctrl, script, edit) = hanging_edit().await;
+    let mut rx = ctrl.events.subscribe();
+    ctrl.start_dictation("chat").await.unwrap();
+    assert!(!finished(edit).await.pasted && script.lock().pasted.is_empty());
+    assert!(ctrl.is_dictation_active());
+    let mut released = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let BacktextEvent::VoiceTypingStateChanged { mode, status, .. } = ev {
+            released |= mode == "system" && status == "Abgebrochen";
+        }
+    }
+    assert!(released);
+    assert!(!ctrl.is_system_dictation_active_or_starting());
     ctrl.cancel_dictation().await.unwrap();
 }
 

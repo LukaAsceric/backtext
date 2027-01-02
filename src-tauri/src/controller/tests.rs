@@ -2826,6 +2826,60 @@ async fn manual_task_is_stored_as_accepted_own_commitment_without_notification()
 }
 
 #[tokio::test]
+async fn every_open_task_stays_in_the_list() {
+    let tmp_dir = TempDirGuard::new("backtext_open_tasks_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let mut old = create_task_rpc(&ctrl, serde_json::json!({ "task": "Alte Aufgabe" }))
+        .await
+        .unwrap();
+    old.created_at = Utc::now() - chrono::Duration::days(90);
+    ctrl.storage.upsert_context_task(&old, &[]).unwrap();
+    for status in ["suggested", "accepted"] {
+        for i in 0..60 {
+            let task = ContextTask {
+                id: format!("{status}_{i}"),
+                status: status.into(),
+                fingerprint_hash: format!("fp_{status}_{i}"),
+                created_at: Utc::now(),
+                ..old.clone()
+            };
+            ctrl.storage.upsert_context_task(&task, &[]).unwrap();
+        }
+    }
+
+    let missing = serde_json::json!({ "id": "missing" });
+    let same = serde_json::json!({ "id": "accepted_0", "status": "accepted" });
+    let mut lists = vec![
+        serde_json::to_value(ctrl.bootstrap().await.unwrap()).unwrap()["context_tasks"].clone(),
+    ];
+    for (cmd, args) in [
+        ("update_context_task_status", same),
+        ("delete_context_task", missing),
+        ("purge_expired_context_tasks", Value::Null),
+        ("scan_context_tasks_now", Value::Null),
+    ] {
+        let res = ctrl.dispatch_rpc(cmd, args).await.unwrap();
+        lists.push(res.get("tasks").unwrap_or(&res).clone());
+    }
+    for list in lists {
+        let list = list.as_array().unwrap();
+        let accepted = list.iter().filter(|t| t["status"] == "accepted").count();
+        assert_eq!(accepted, 61);
+        assert!(list.iter().any(|t| t["id"] == old.id.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn editing_a_task_of_a_deleted_meeting_fails_in_german() {
+    let tmp_dir = TempDirGuard::new("backtext_edit_deleted_meeting_test");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let err = ctrl
+        .edit_action_item("missing", "a1", "Text", None, None)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Meeting nicht gefunden");
+}
+
+#[tokio::test]
 async fn manual_task_rejects_bad_text_and_dates() {
     let tmp_dir = TempDirGuard::new("backtext_manual_task_validation_test");
     let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();

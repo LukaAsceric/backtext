@@ -10,6 +10,7 @@ mod tests;
 const SINGLE_MEETING: &str = "Recipes für ein einzelnes Meeting lassen sich nicht planen.";
 const SCOPE_DAYS: i64 = 7;
 const SCOPE_MEETINGS: usize = 12;
+const NO_RECENT_MEETINGS: &str = "Keine Meetings in den letzten 7 Tagen.";
 const INTERRUPTED: &str = "Durch Neustart unterbrochen";
 const NO_AI_MODEL: &str = "Kein KI-Modell erreichbar. Geplante Recipes brauchen ein KI-Modell.";
 
@@ -161,8 +162,7 @@ impl AppController {
             .collect())
     }
 
-    /// The completed meetings of the last week, newest first. Without a scope a recipe only
-    /// reads the newest meeting.
+    /// The completed meetings of the last week, newest first. `None` when there are none.
     fn recent_meetings_scope(&self) -> Result<Option<ChatScope>> {
         let since = Utc::now() - chrono::Duration::days(SCOPE_DAYS);
         let meeting_ids: Vec<String> = self
@@ -209,7 +209,11 @@ impl AppController {
             .ok_or_else(|| anyhow::anyhow!("Recipe nicht gefunden."))?;
         let scope = match recipe.scope {
             RecipeScope::SingleMeeting => anyhow::bail!(SINGLE_MEETING),
-            RecipeScope::MultiMeeting => self.recent_meetings_scope()?,
+            // Without a scope the chat would answer from an older meeting.
+            RecipeScope::MultiMeeting => Some(
+                self.recent_meetings_scope()?
+                    .ok_or_else(|| anyhow::anyhow!(NO_RECENT_MEETINGS))?,
+            ),
             RecipeScope::AmbientWorkspace => None,
         };
         // Same key as a manual chat, so the stop button of this chat cancels the run.

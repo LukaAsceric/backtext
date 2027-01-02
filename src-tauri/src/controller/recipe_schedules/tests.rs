@@ -553,15 +553,27 @@ async fn the_recipe_prompt_keeps_its_active_context_across_meetings() {
 }
 
 #[tokio::test]
-async fn without_meetings_this_week_and_for_work_context_recipes_there_is_no_scope() {
+async fn without_meetings_this_week_a_cross_meeting_recipe_asks_no_model() {
     let (ctrl, _db) = controller();
     remove_all_meetings(&ctrl);
     add_meeting(&ctrl, "old", 8, MeetingStatus::Completed);
+    store(&ctrl, "s1", &recipe_id(&ctrl, "/weekly-commitments"), true);
+    let requests = use_working_llm(&ctrl).await;
 
-    let (sources, request) = run_and_collect(&ctrl, "/weekly-commitments").await;
-    assert_eq!(sources, vec!["old".to_string()]);
-    assert!(!request.contains("MULTI-MEETING-SCOPE"));
+    let (run, body) = run_due(&ctrl).await;
 
+    assert!(requests.lock().is_empty());
+    assert_eq!(run.last_status.as_deref(), Some("error"));
+    assert_eq!(
+        run.last_error.as_deref(),
+        Some("Keine Meetings in den letzten 7 Tagen.")
+    );
+    assert!(body.contains("Keine Meetings"), "{body}");
+}
+
+#[tokio::test]
+async fn work_context_recipes_have_no_meeting_scope() {
+    let (ctrl, _db) = controller();
     add_meeting(&ctrl, "recent", 1, MeetingStatus::Completed);
     let (_, request) = run_and_collect(&ctrl, "/morning-brief").await;
     assert!(!request.contains("MULTI-MEETING-SCOPE"));

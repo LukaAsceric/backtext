@@ -165,18 +165,18 @@ impl AppController {
         }
     }
 
-    /// Deletes the meeting for good, bypassing the trash, if it has no transcript line. A meeting
-    /// that is already in the trash is not touched.
-    pub(super) fn remove_meeting_without_transcript(&self, meeting_id: &str) -> Result<bool> {
-        let without_lines = self
+    /// Deletes the meeting for good, bypassing the trash, if it has neither a transcript line nor
+    /// notes of the user. A meeting that is already in the trash is not touched.
+    pub(super) fn remove_empty_import_meeting(&self, meeting_id: &str) -> Result<bool> {
+        let is_empty = self
             .storage
             .get_meeting_detail(meeting_id)?
-            .is_some_and(|d| d.transcript.is_empty());
-        if without_lines {
+            .is_some_and(|d| d.transcript.is_empty() && d.meeting.raw_user_notes.trim().is_empty());
+        if is_empty {
             self.storage.delete_meeting(meeting_id)?;
             self.remove_recordings(meeting_id);
         }
-        Ok(without_lines)
+        Ok(is_empty)
     }
 
     fn media_import_dir(&self) -> PathBuf {
@@ -192,24 +192,13 @@ impl AppController {
     /// no meeting behind, unless the user has already written notes into it.
     pub fn clean_up_interrupted_import(&self) {
         if let Ok(id) = std::fs::read_to_string(self.media_import_dir().join(MEETING_ID_FILE)) {
-            if let Err(err) = self.remove_interrupted_meeting(&id) {
+            if let Err(err) = self.remove_empty_import_meeting(&id) {
                 // The id file stays, so the next start tries again.
                 tracing::warn!("Meeting of the interrupted import {id} was not deleted: {err}");
                 return;
             }
         }
         self.remove_media_import_files();
-    }
-
-    fn remove_interrupted_meeting(&self, meeting_id: &str) -> Result<()> {
-        let has_notes = self
-            .storage
-            .get_meeting_detail(meeting_id)?
-            .is_some_and(|d| !d.meeting.raw_user_notes.trim().is_empty());
-        if !has_notes {
-            self.remove_meeting_without_transcript(meeting_id)?;
-        }
-        Ok(())
     }
 
     /// Deletes the temporary files of an import.
@@ -438,7 +427,7 @@ impl AppController {
         self.live_sessions.lock().remove(meeting_id);
         // The meeting first: its id file goes with the other files.
         if result.is_err() {
-            if let Err(err) = self.remove_meeting_without_transcript(meeting_id) {
+            if let Err(err) = self.remove_empty_import_meeting(meeting_id) {
                 tracing::warn!("Meeting of the stopped import {meeting_id} was not deleted: {err}");
             }
         }

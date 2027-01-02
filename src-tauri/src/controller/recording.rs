@@ -1486,8 +1486,8 @@ impl AppController {
                 rt.spawn(async move { ctrl.release_stt_servers().await });
             }
         }
-        // An import without a transcript leaves nothing worth restoring.
-        if was_importing && self.remove_meeting_without_transcript(meeting_id)? {
+        // An import without transcript and notes leaves nothing worth restoring.
+        if was_importing && self.remove_empty_import_meeting(meeting_id)? {
             return Ok(None);
         }
         self.storage.trash_meeting(meeting_id)

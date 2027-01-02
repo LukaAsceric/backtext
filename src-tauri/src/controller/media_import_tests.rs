@@ -320,6 +320,7 @@ async fn cancel_before_the_first_line_deletes_the_meeting() {
     let id = setup.start(&path).await.unwrap();
     hangs.notified().await;
     assert!(setup.meeting(&id).is_some());
+    assert!(!setup.ctrl.may_stop_idle_stt_server());
     assert_eq!(setup.ctrl.get_media_import().unwrap().meeting_id, id);
 
     // The one slot is taken, and the meeting cannot be recorded into.
@@ -334,6 +335,7 @@ async fn cancel_before_the_first_line_deletes_the_meeting() {
     assert_eq!(setup.end().await.stage, MediaImportStage::Cancelled);
     assert!(path.exists());
     setup.assert_gone(&id);
+    assert!(setup.ctrl.may_stop_idle_stt_server());
     assert!(!setup.ctrl.cancel_media_import());
 }
 
@@ -479,6 +481,63 @@ async fn transcription_error_keeps_only_a_meeting_with_lines() {
     assert_eq!(setup.end().await.stage, MediaImportStage::Error);
     assert_eq!(setup.meeting(&id).unwrap().transcript.len(), 1);
     setup.assert_cleaned_up(&id);
+}
+
+fn type_notes(ctrl: &AppController, id: &str) {
+    let mut meeting = ctrl
+        .storage
+        .get_meeting_detail(id)
+        .unwrap()
+        .unwrap()
+        .meeting;
+    meeting.raw_user_notes = "Wichtig".into();
+    ctrl.storage.update_meeting(&meeting).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_import_keeps_a_meeting_with_notes() {
+    let mut setup = Setup::new();
+    let ctrl = setup.ctrl.clone();
+    setup.set_stt(Arc::new(move |_| {
+        type_notes(&ctrl, &ctrl.get_media_import().unwrap().meeting_id);
+        Box::pin(async { Err(anyhow::anyhow!("HTTP 500")) })
+    }));
+    let id = setup.start(&setup.file("a.wav", &speech(3))).await.unwrap();
+    assert_eq!(setup.end().await.stage, MediaImportStage::Error);
+    assert_eq!(
+        setup.meeting(&id).unwrap().meeting.raw_user_notes,
+        "Wichtig"
+    );
+    setup.assert_cleaned_up(&id);
+}
+
+#[tokio::test]
+async fn cancelling_or_trashing_an_import_keeps_the_notes() {
+    for trash in [false, true] {
+        let mut setup = Setup::new();
+        let (stt, hangs) = hanging_stt(0);
+        setup.set_stt(stt);
+        let id = setup.start(&setup.file("a.wav", &speech(3))).await.unwrap();
+        hangs.notified().await;
+        type_notes(&setup.ctrl, &id);
+
+        if trash {
+            let item = setup.ctrl.delete_meeting(&id).unwrap();
+            assert_eq!(setup.end().await.stage, MediaImportStage::Cancelled);
+            assert!(setup.meeting(&id).is_none());
+            let item = item.expect("the notes are in the trash");
+            assert!(setup.ctrl.storage.restore_trash_item(&item.id).unwrap());
+        } else {
+            assert!(setup.ctrl.cancel_media_import());
+            assert_eq!(setup.end().await.stage, MediaImportStage::Cancelled);
+        }
+        assert_eq!(
+            setup.meeting(&id).unwrap().meeting.raw_user_notes,
+            "Wichtig",
+            "trash: {trash}"
+        );
+        setup.assert_cleaned_up(&id);
+    }
 }
 
 #[tokio::test]

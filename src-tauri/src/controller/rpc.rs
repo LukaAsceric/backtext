@@ -1823,9 +1823,7 @@ impl AppController {
                     self.events
                         .publish(BacktextEvent::ContextTaskUpdated(Box::new(updated)));
                 }
-                Ok(serde_json::to_value(
-                    self.storage.list_context_tasks(None, 50)?,
-                )?)
+                Ok(serde_json::to_value(self.context_tasks_overview()?)?)
             }
             "create_manual_task" => {
                 let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
@@ -1862,13 +1860,11 @@ impl AppController {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
                 self.storage.delete_context_task(id)?;
-                Ok(serde_json::to_value(
-                    self.storage.list_context_tasks(None, 50)?,
-                )?)
+                Ok(serde_json::to_value(self.context_tasks_overview()?)?)
             }
             "scan_context_tasks_now" => {
                 let (created, completed_count) = self.scan_recent_context_for_tasks_now().await?;
-                let tasks = self.storage.list_context_tasks(None, 50)?;
+                let tasks = self.context_tasks_overview()?;
                 let meetings = self.storage.list_meetings()?;
                 Ok(serde_json::json!({
                     "created": created,
@@ -1879,7 +1875,7 @@ impl AppController {
             }
             "purge_expired_context_tasks" => {
                 let purged = self.storage.purge_expired_context_tasks()?;
-                let tasks = self.storage.list_context_tasks(None, 50)?;
+                let tasks = self.context_tasks_overview()?;
                 Ok(serde_json::json!({
                     "purged": purged,
                     "tasks": tasks

@@ -178,16 +178,62 @@ fn path_starts_with_segment(path: &str, segment: &str) -> bool {
             .is_some_and(|rem| rem.starts_with('/'))
 }
 
+fn bundle_in(bundle: &str, known: &[&str]) -> bool {
+    known.iter().any(|b| {
+        bundle
+            .strip_prefix(b)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+fn is_terminal_native(bundle: &str, app: &str) -> bool {
+    bundle.starts_with("dev.warp.")
+        || bundle_in(
+            bundle,
+            &[
+                "com.apple.terminal",
+                "com.googlecode.iterm2",
+                "com.mitchellh.ghostty",
+                "com.github.wez.wezterm",
+                "org.alacritty",
+                "io.alacritty",
+                "net.kovidgoyal.kitty",
+                "co.zeit.hyper",
+            ],
+        )
+        || matches!(
+            app,
+            "terminal"
+                | "iterm"
+                | "iterm2"
+                | "ghostty"
+                | "warp"
+                | "wezterm"
+                | "alacritty"
+                | "kitty"
+                | "hyper"
+        )
+}
+
+/// Terminal apps, where selected text is output and cannot be replaced. Code editors are not
+/// included, and their integrated terminals cannot be told apart.
+pub fn is_terminal_app(bundle_id: &str, app_name: &str) -> bool {
+    is_terminal_native(
+        &bundle_id.trim().to_ascii_lowercase(),
+        &app_name.trim().to_ascii_lowercase(),
+    )
+}
+
 fn is_code_terminal_native(bundle: &str, app: &str) -> bool {
-    if bundle.starts_with("com.jetbrains.")
+    if is_terminal_native(bundle, app)
+        || bundle.starts_with("com.jetbrains.")
         || bundle.starts_with("com.sublimetext.")
-        || bundle.starts_with("dev.warp.")
         || bundle.starts_with("dev.zed.zed")
     {
         return true;
     }
 
-    let bundle_matches = [
+    let editor_bundles = [
         "com.microsoft.vscode",
         "com.microsoft.vscodeinsiders",
         "com.visualstudio.code",
@@ -199,19 +245,8 @@ fn is_code_terminal_native(bundle: &str, app: &str) -> bool {
         "com.google.android.studio",
         "com.panic.nova",
         "com.neovide.neovide",
-        "com.apple.terminal",
-        "com.googlecode.iterm2",
-        "com.mitchellh.ghostty",
-        "com.github.wez.wezterm",
-        "org.alacritty",
-        "io.alacritty",
-        "net.kovidgoyal.kitty",
-        "co.zeit.hyper",
     ];
-    if bundle_matches
-        .iter()
-        .any(|b| bundle == *b || bundle.starts_with(&format!("{b}.")))
-    {
+    if bundle_in(bundle, &editor_bundles) {
         return true;
     }
 
@@ -229,15 +264,6 @@ fn is_code_terminal_native(bundle: &str, app: &str) -> bool {
             | "xcode"
             | "nova"
             | "neovide"
-            | "terminal"
-            | "iterm"
-            | "iterm2"
-            | "ghostty"
-            | "warp"
-            | "wezterm"
-            | "alacritty"
-            | "kitty"
-            | "hyper"
             | "intellij idea"
             | "rustrover"
             | "pycharm"

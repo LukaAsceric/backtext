@@ -1509,7 +1509,7 @@ pub fn run() {
                                     let still_active_or_starting = !active
                                         && app_handle_for_events
                                             .try_state::<AppController>()
-                                            .map(|c| c.is_dictation_active_or_starting())
+                                            .map(|c| c.is_system_dictation_active_or_starting())
                                             .unwrap_or(false);
                                     if active || !still_active_or_starting {
                                         set_dictation_action_shortcuts(
