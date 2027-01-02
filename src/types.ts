@@ -698,6 +698,25 @@ export interface MemorySearchHit {
   metadata: Record<string, unknown>;
 }
 
+/** Matches in `excerpt` are wrapped in U+0002 / U+0003. */
+export interface TextSearchHit {
+  doc_id: string;
+  source_kind: string;
+  title: string;
+  excerpt: string;
+  timestamp: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface TrashItem {
+  id: string;
+  kind: 'meeting' | 'person';
+  item_id: string;
+  title: string;
+  deleted_at: string;
+  expires_at: string;
+}
+
 export interface ScrubberPreview {
   blocked: boolean;
   block_reason: string | null;

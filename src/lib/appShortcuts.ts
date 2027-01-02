@@ -22,6 +22,7 @@ export type AppShortcutAction =
   | { type: 'stop-meeting' }
   | { type: 'focus-search' }
   | { type: 'search-settings' }
+  | { type: 'search-all' }
   | { type: 'toggle-sidebar' }
   | { type: 'toggle-help' }
   | { type: 'move-row'; delta: 1 | -1; viaArrow: boolean }
@@ -51,6 +52,7 @@ export function resolveAppShortcut(e: ShortcutKeyEvent, typing: boolean): AppSho
       if (e.altKey) return null;
       if (key === 'e') return { type: 'stop-meeting' };
       if (key === 'p') return { type: 'search-settings' };
+      if (key === 'f') return { type: 'search-all' };
       return null;
     }
     if (digit) {
@@ -144,6 +146,7 @@ export function getShortcutHelp(lang: Language): ShortcutHelpGroup[] {
     {
       title: de ? 'Allgemein' : 'General',
       items: [
+        { label: de ? 'Alles durchsuchen' : 'Search everything', keys: ['⇧⌘F'] },
         { label: de ? 'Einstellungen durchsuchen' : 'Search settings', keys: ['⇧⌘P'] },
         { label: de ? 'KI-Chat' : 'AI chat', keys: ['⌘K'] },
         { label: de ? 'Seitenleiste' : 'Sidebar', keys: ['⌃⌘S'] },

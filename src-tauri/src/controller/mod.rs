@@ -499,6 +499,9 @@ impl AppController {
     }
 
     pub fn open_at(db_path: PathBuf) -> Result<Self> {
+        if let Err(err) = StorageEngine::apply_pending_restore(&db_path) {
+            tracing::error!("Restoring the backup failed, keeping the current database: {err:#}");
+        }
         let storage = StorageEngine::open(db_path)?;
         let http_auth_token = storage.get_or_create_http_token()?;
         let events = EventBus::default();
@@ -681,6 +684,10 @@ impl AppController {
         &self,
         domains: Vec<String>,
     ) -> HashMap<String, Option<String>> {
+        // Fail closed: no readable setting means no request to anyone
+        if !self.storage.get_company_logos_enabled().unwrap_or(false) {
+            return HashMap::new();
+        }
         let cache_dir = self
             .storage
             .db_path()

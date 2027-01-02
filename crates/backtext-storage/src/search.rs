@@ -583,6 +583,59 @@ impl StorageEngine {
         Ok(results)
     }
 
+    /// Literal search behind the search field: every word must occur (as a word start), best
+    /// matches first, with the matching passage as excerpt. Unlike `search_hybrid` it never
+    /// returns loosely related entries.
+    pub fn search_text(
+        &self,
+        query: &str,
+        source_kinds: &[&str],
+        limit: usize,
+    ) -> Result<Vec<TextSearchHit>> {
+        let fts_query = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .take(12)
+            .map(|t| format!("\"{t}\"*"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<rusqlite::types::Value> =
+            vec![format!("{{title body}} : ({fts_query})").into()];
+        let mut kind_filter = String::new();
+        if !source_kinds.is_empty() {
+            args.extend(source_kinds.iter().map(|k| k.to_string().into()));
+            let marks = vec!["?"; source_kinds.len()].join(",");
+            kind_filter = format!("AND v.source_kind IN ({marks})");
+        }
+        args.push((limit.clamp(1, 500) as i64).into());
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT v.doc_id, v.source_kind, v.title,
+                    snippet(memory_fts, 3, char(2), char(3), '…', 22), v.timestamp, v.metadata_json
+             FROM memory_fts
+             JOIN memory_vectors v ON v.doc_id = memory_fts.doc_id
+             WHERE memory_fts MATCH ? {kind_filter}
+             ORDER BY bm25(memory_fts, 0.0, 0.0, 6.0, 1.0, 0.0), v.timestamp DESC
+             LIMIT ?"
+        ))?;
+        let hits = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                Ok(TextSearchHit {
+                    doc_id: r.get(0)?,
+                    source_kind: r.get(1)?,
+                    title: r.get(2)?,
+                    excerpt: r.get(3)?,
+                    timestamp: parse_dt(&r.get::<_, String>(4)?),
+                    metadata: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(hits)
+    }
+
     pub fn update_memory_vector_embedding(&self, doc_id: &str, embedding: &[f32]) -> Result<()> {
         if embedding.len() != EMBEDDING_DIM {
             return Ok(());

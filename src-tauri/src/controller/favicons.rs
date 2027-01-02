@@ -197,14 +197,8 @@ async fn fetch_single_domain_favicon(http: &reqwest::Client, domain: &str) -> Op
     {
         return Some(data_url);
     }
-    // 2. Fallback: high-res 64px PNG favicon service (handles redirects/root domain resolution reliably)
-    let s2_url = format!("https://www.google.com/s2/favicons?domain={domain}&sz=64");
-    if let Some(data_url) =
-        try_fetch_raster_data_url(http, &s2_url, Duration::from_millis(2800), 220).await
-    {
-        return Some(data_url);
-    }
-    // 3. Direct /favicon.ico fallback
+    // 2. Direct /favicon.ico fallback. Never ask a third-party icon service: it would learn who
+    //    the user meets with.
     let direct_ico = format!("https://{domain}/favicon.ico");
     try_fetch_raster_data_url(http, &direct_ico, Duration::from_millis(2200), 64).await
 }

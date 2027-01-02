@@ -87,6 +87,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   entry('privacy', 'Apps ausschließen', 'Exclude apps', 'ausnahme blockieren datenschutz', '#privacy-section-apps'),
   entry('privacy', 'Websites ausschließen', 'Exclude websites', 'ausnahme blockieren domain browser datenschutz', '#privacy-section-websites'),
   entry('privacy', 'Fenstertitel-Regeln', 'Window title rules', 'muster blockieren pattern datenschutz', '#privacy-section-windows'),
+  entry('privacy', 'Kontext aufbewahren', 'Keep context for', 'aufbewahrung löschen frist tage retention automatisch datenschutz', '#retention-days-select'),
+  entry('privacy', 'Firmenlogos laden', 'Load company logos', 'favicon internet datenschutz bilder', '#company-logos-toggle'),
 
   entry('mcp', 'MCP-Server aktivieren', 'Enable MCP server', 'agenten stdio http', '#mcp-policy-enabled'),
   entry('mcp', 'Live-Arbeitskontext für Agenten', 'Live context for agents', 'freigeben zugriff get_live_context', '#mcp-policy-allow_live_context'),
@@ -103,6 +105,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   entry('system', 'Bei neuen Versionen benachrichtigen', 'Notify about new versions', 'update mitteilung', '#notify-updates-toggle'),
   entry('system', 'Anonyme Nutzerzahlen', 'Anonymous user count', 'statistik nutzungsstatistik telemetrie tracking datenschutz analytics', '#usage-stats-toggle', '#autostart-toggle'),
   entry('system', 'Nach Updates suchen', 'Check for updates', 'version installieren aktualisieren', '#in-app-updater-card'),
+  entry('system', 'Papierkorb', 'Trash', 'gelöscht wiederherstellen rückgängig meetings kontakte restore undo', '#trash-card'),
+  entry('system', 'Backup', 'Backup', 'sicherung sichern export wiederherstellen einspielen datenbank restore', '#backup-card', '#trash-card'),
   entry('system', 'Setup-Guide', 'Setup guide', 'einrichtung tour anleitung', '#settings-setup-guide-card', '#updates-card'),
   entry('system', 'Berechtigung: Bedienungshilfen', 'Permission: Accessibility', 'macos rechte freigabe', '#permission-accessibility'),
   entry('system', 'Berechtigung: Bildschirmaufnahme', 'Permission: Screen recording', 'macos rechte freigabe system-audio', '#permission-screen'),

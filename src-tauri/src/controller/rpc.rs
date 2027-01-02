@@ -378,15 +378,15 @@ impl AppController {
                     .unwrap_or("")
                     .to_string();
                 let ctrl = self.clone();
-                let (deleted, meetings) = tokio::task::spawn_blocking(move || {
-                    let deleted = ctrl.delete_meeting(&id)?;
+                let (trash_item, meetings) = tokio::task::spawn_blocking(move || {
+                    let trash_item = ctrl.delete_meeting(&id)?;
                     let meetings = ctrl.storage.list_meetings()?;
-                    Ok::<_, anyhow::Error>((deleted, meetings))
+                    Ok::<_, anyhow::Error>((trash_item, meetings))
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("Meeting-Löschen fehlgeschlagen: {e}"))??;
                 Ok(serde_json::json!({
-                    "deleted": deleted,
+                    "trash_item": trash_item,
                     "meetings": meetings
                 }))
             }
@@ -672,8 +672,34 @@ impl AppController {
             }
             "delete_person" => {
                 let pid = args.get("personId").and_then(|v| v.as_str()).unwrap_or("");
-                self.storage.delete_person(pid)?;
-                Ok(serde_json::to_value(self.storage.list_persons()?)?)
+                let trash_item = self.storage.trash_person(pid)?;
+                Ok(serde_json::json!({
+                    "trash_item": trash_item,
+                    "persons": self.storage.list_persons()?
+                }))
+            }
+            "list_trash" => Ok(serde_json::to_value(self.storage.list_trash()?)?),
+            "restore_trash_item" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let restored = self.storage.restore_trash_item(id)?;
+                Ok(serde_json::json!({
+                    "restored": restored,
+                    "meetings": self.storage.list_meetings()?,
+                    "persons": self.storage.list_persons()?,
+                    "trash": self.storage.list_trash()?
+                }))
+            }
+            "delete_trash_item" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("id fehlt"))?;
+                self.delete_trash(Some(id))?;
+                Ok(serde_json::to_value(self.storage.list_trash()?)?)
+            }
+            "empty_trash" => {
+                self.delete_trash(None)?;
+                Ok(serde_json::to_value(self.storage.list_trash()?)?)
             }
             "run_chat_or_recipe" => {
                 let mid = args
@@ -800,6 +826,20 @@ impl AppController {
                 Ok(serde_json::to_value(
                     self.storage.search_hybrid(q, 20, kind, proj, None)?,
                 )?)
+            }
+            "search_text" => {
+                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let kinds: Vec<&str> = args
+                    .get("sourceKinds")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|k| k.as_str()).collect())
+                    .unwrap_or_default();
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(60);
+                Ok(serde_json::to_value(self.storage.search_text(
+                    q,
+                    &kinds,
+                    limit as usize,
+                )?)?)
             }
             "capture_ambient_sample" => {
                 let app = args
@@ -1912,6 +1952,17 @@ impl AppController {
                 let target_id = args.get("targetId").and_then(|v| v.as_str());
                 let cancelled = self.cancel_ai_run(scope, target_id);
                 Ok(serde_json::json!({ "cancelled": cancelled }))
+            }
+            "get_company_logos_enabled" => Ok(serde_json::json!({
+                "enabled": self.storage.get_company_logos_enabled()?
+            })),
+            "set_company_logos_enabled" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| anyhow::anyhow!("enabled fehlt"))?;
+                self.storage.set_company_logos_enabled(enabled)?;
+                Ok(serde_json::json!({ "enabled": enabled }))
             }
             "get_company_favicons" => {
                 let domains: Vec<String> = args

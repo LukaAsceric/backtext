@@ -50,6 +50,13 @@ import type {
 } from '../types';
 import { UsageStatsToggle } from '../components/UsageStatsNotice';
 import { McpAndPrivacyView } from './McpAndPrivacyView';
+import {
+  BackupCard,
+  CompanyLogosCard,
+  RetentionCard,
+  TrashCard,
+  type RestoredLists,
+} from '../components/DataSettingsCards';
 import { PrivacyShieldView } from './PrivacyShieldView';
 import { ModelCombobox } from '../components/ModelCombobox';
 import { FormattedMarkdown } from '../components/FormattedMarkdown';
@@ -144,6 +151,8 @@ interface SettingsViewProps {
   onToggleHideDockIcon?: (hidden: boolean) => Promise<void>;
   usageStats?: UsageStatsInfo | null;
   onSetUsageStatsEnabled?: (enabled: boolean) => void;
+  onTrashRestored?: (lists: RestoredLists) => void;
+  onCompanyLogosChanged?: () => void;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallUpdate: (downloadUrl: string, assetName?: string | null) => Promise<void>;
   onRequestPermission: (kind: string) => Promise<void>;
@@ -273,6 +282,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onToggleHideDockIcon,
   usageStats,
   onSetUsageStatsEnabled,
+  onTrashRestored,
+  onCompanyLogosChanged,
   onCheckUpdates,
   onInstallUpdate,
   onRequestPermission,
@@ -3411,21 +3422,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               PRIVACY SHIELD
               ================================================================ */}
           {activeTab === 'privacy' && (
-            <PrivacyShieldView
-              lang={lang}
-              state={privacyShield}
-              onUpdateSettings={onUpdatePrivacyShieldSettings}
-              onToggleApp={onTogglePrivacyApp}
-              onToggleWebsite={onTogglePrivacyWebsite}
-              onAddApp={onAddPrivacyApp}
-              onAddWebsite={onAddPrivacyWebsite}
-              onRemoveCustomItem={onRemovePrivacyCustomItem}
-              onToggleWindowRule={onTogglePrivacyRule}
-              onAddWindowRule={(pattern, description) =>
-                onAddPrivacyRule('window_title', pattern, description)
-              }
-              onDeleteWindowRule={onDeletePrivacyRule}
-            />
+            <>
+              <PrivacyShieldView
+                lang={lang}
+                state={privacyShield}
+                onUpdateSettings={onUpdatePrivacyShieldSettings}
+                onToggleApp={onTogglePrivacyApp}
+                onToggleWebsite={onTogglePrivacyWebsite}
+                onAddApp={onAddPrivacyApp}
+                onAddWebsite={onAddPrivacyWebsite}
+                onRemoveCustomItem={onRemovePrivacyCustomItem}
+                onToggleWindowRule={onTogglePrivacyRule}
+                onAddWindowRule={(pattern, description) =>
+                  onAddPrivacyRule('window_title', pattern, description)
+                }
+                onDeleteWindowRule={onDeletePrivacyRule}
+              />
+              <div className="data-settings-stack">
+                <RetentionCard lang={lang} profile={profile} onSaveProfile={onSaveProfile} />
+                <CompanyLogosCard lang={lang} onChanged={onCompanyLogosChanged} />
+              </div>
+            </>
           )}
 
           {/* ================================================================
@@ -3656,6 +3673,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 )}
               </section>
+
+              <TrashCard lang={lang} onRestored={onTrashRestored} />
+              <BackupCard lang={lang} />
 
               <section className="surface-sheet settings-card">
                 <h2 className="section-heading">

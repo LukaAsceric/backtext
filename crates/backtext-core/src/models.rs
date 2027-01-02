@@ -1368,6 +1368,29 @@ pub struct MemorySearchHit {
     pub metadata: serde_json::Value,
 }
 
+/// One deleted meeting or contact that can still be restored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashItem {
+    pub id: String,
+    /// `meeting` or `person`
+    pub kind: String,
+    pub item_id: String,
+    pub title: String,
+    pub deleted_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Full-text hit for the app-wide search. Matches in `excerpt` are wrapped in U+0002 / U+0003.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextSearchHit {
+    pub doc_id: String,
+    pub source_kind: String,
+    pub title: String,
+    pub excerpt: String,
+    pub timestamp: DateTime<Utc>,
+    pub metadata: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryDocumentDetail {
     pub doc_id: String,

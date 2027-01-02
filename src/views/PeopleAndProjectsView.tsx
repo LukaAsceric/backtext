@@ -39,6 +39,8 @@ export type ActiveContactSelection =
 interface PeopleAndProjectsViewProps {
   lang: Language;
   persons: Person[];
+  /** Contact to show first, e.g. one picked in the app-wide search. */
+  initialPersonId?: string;
   projects?: string[];
   meetings: Meeting[];
   episodes?: ContextEpisode[];
@@ -102,6 +104,7 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
   lang,
   persons,
   meetings,
+  initialPersonId,
   onUpsertPerson,
   onDeletePerson,
   onResetPersonVoiceprint,
@@ -111,9 +114,10 @@ export const PeopleAndProjectsView: React.FC<PeopleAndProjectsViewProps> = ({
   onActiveContextChange,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [selection, setSelection] = useState<SelectionState>(() =>
-    persons[0] ? { kind: 'person', id: persons[0].id } : null,
-  );
+  const [selection, setSelection] = useState<SelectionState>(() => {
+    const first = persons.find((p) => p.id === initialPersonId) ?? persons[0];
+    return first ? { kind: 'person', id: first.id } : null;
+  });
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | undefined>(undefined);

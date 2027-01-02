@@ -7,6 +7,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Search,
   Settings,
   Sliders,
   Sparkles,
@@ -40,6 +41,7 @@ interface AppSidebarProps {
   onPause: (minutes: number | null) => void;
   onSelectNav: (nav: GuideNavKey) => void;
   onOpenRecipes: () => void;
+  onOpenSearch: () => void;
 }
 
 export const AppSidebar: React.FC<AppSidebarProps> = ({
@@ -58,6 +60,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   onPause,
   onSelectNav,
   onOpenRecipes,
+  onOpenSearch,
 }) => (
   <aside className={`sidebar ${navCollapsed ? 'collapsed' : ''}`}>
     {/* Integrated macOS Overlay Titlebar Drag Strip */}
@@ -178,6 +181,19 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
 
     <div className="nav-section-label">{t(lang, 'navWorkspace')}</div>
     <nav className="nav-list">
+      <button
+        type="button"
+        id="open-search-btn"
+        title={`${lang === 'de' ? 'Alles durchsuchen' : 'Search everything'} (⇧⌘F)`}
+        className="nav-item"
+        onClick={onOpenSearch}
+      >
+        <span className="nav-item-left">
+          <Search size={15} />
+          <span className="nav-label-text">{lang === 'de' ? 'Suchen' : 'Search'}</span>
+        </span>
+      </button>
+
       <button
         type="button"
         id="nav-today"

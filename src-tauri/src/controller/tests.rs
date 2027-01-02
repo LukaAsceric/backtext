@@ -197,6 +197,51 @@ fn deleting_a_live_meeting_declines_the_running_call() {
     assert!(!ctrl.take_capture_status_and_decline().1, "reported once");
 }
 
+#[tokio::test]
+async fn trash_rpcs_restore_and_empty() {
+    let tmp_dir = TempDirGuard::new("bt_trash_rpc");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    let rpc = |cmd: &'static str, args: serde_json::Value| {
+        let ctrl = ctrl.clone();
+        async move { ctrl.dispatch_rpc(cmd, args).await.unwrap() }
+    };
+    let deleted = rpc(
+        "delete_meeting",
+        serde_json::json!({ "meetingId": "mtg_arch_sync" }),
+    )
+    .await;
+    let id = deleted["trash_item"]["id"].as_str().unwrap();
+    let restored = rpc("restore_trash_item", serde_json::json!({ "id": id })).await;
+    assert_eq!(restored["restored"], true);
+    assert!(restored["meetings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "mtg_arch_sync"));
+
+    rpc(
+        "delete_meeting",
+        serde_json::json!({ "meetingId": "mtg_arch_sync" }),
+    )
+    .await;
+    assert_eq!(
+        rpc("empty_trash", serde_json::json!({})).await,
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn company_logos_switch_stops_every_request() {
+    let tmp_dir = TempDirGuard::new("bt_logos_off");
+    let ctrl = AppController::open_at(tmp_dir.0.join("backtext.db")).unwrap();
+    assert!(ctrl.storage.get_company_logos_enabled().unwrap());
+    ctrl.storage.set_company_logos_enabled(false).unwrap();
+    assert!(ctrl
+        .get_company_favicons(vec!["example.com".into()])
+        .await
+        .is_empty());
+}
+
 /// Regression: the decline used to be reported while the stop was still draining audio and the
 /// status still said `RecordingMeeting`. The daemon then re-activated its detector, which dropped
 /// the decline, and restarted the recording a few seconds later.

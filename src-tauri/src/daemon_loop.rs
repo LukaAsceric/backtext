@@ -1460,6 +1460,9 @@ pub fn spawn_background_daemon(controller: AppController) {
             if task_purge_due {
                 last_task_purge = Some(tick_started);
                 let _ = controller.storage.purge_expired_context_tasks();
+                if let Err(err) = controller.purge_expired_trash() {
+                    tracing::warn!("Trash cleanup failed: {err}");
+                }
             }
 
             let current_status_after = controller.current_capture_status();
