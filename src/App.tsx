@@ -66,6 +66,7 @@ import { SettingsView, type SettingsTab } from './views/SettingsView';
 import { HoverModal } from './components/HoverModal';
 import { UnifiedCommandDock } from './components/UnifiedCommandDock';
 import { DictationHud } from './components/DictationHud';
+import { CheatSheetOverlay, LiveAnswerOverlay } from './components/LiveAssistOverlays';
 import { GranolaImportModal } from './components/GranolaImportModal';
 import {
   SetupGuide,
@@ -93,6 +94,12 @@ export const App: React.FC = () => {
 
   if (winParam === 'dictation') {
     return <DictationHud />;
+  }
+  if (winParam === 'assist') {
+    return <LiveAnswerOverlay />;
+  }
+  if (winParam === 'cheatsheet') {
+    return <CheatSheetOverlay />;
   }
 
   return <MainApp isHoverStandalone={winParam === 'hover'} />;

@@ -1,3 +1,4 @@
+use crate::live_assist::{CheatSheetOverlayState, LiveAssistState};
 use crate::models::{
     ActionItem, CaptureStatus, ContextDiagnosticEntry, ContextEpisode, ContextTask,
     DaemonTelemetry, McpAuditEntry, MeetingParticipant, ScreenShareFrame, TranscriptSegment,
@@ -142,6 +143,8 @@ pub enum BacktextEvent {
         meeting_id: String,
         enhanced_markdown: String,
     },
+    LiveAssistUpdated(Box<LiveAssistState>),
+    CheatSheetOverlayUpdated(Box<CheatSheetOverlayState>),
     MeetingPrepUpdated {
         meeting_id: String,
         prep_brief: String,

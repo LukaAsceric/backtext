@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.22`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.23`**).
 
 ---
 
@@ -166,6 +166,15 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - `Esc` (bleibt während „Bearbeite Auswahl…“ registriert, `DictationKeys::Escape`) und jedes neue Diktat erhöhen `voice_edit_generation`; das beendet den LLM-Lauf und wird unmittelbar vor dem Einfügen geprüft. Abgebrochene Bearbeitungen kommen nicht in die Historie. HUD und globale Tasten gehören nur dem System-Diktat (`is_system_dictation_active_or_starting`): Bricht ein Chat-Diktat die Bearbeitung ab, meldet sie trotzdem „Abgebrochen“ und gibt beides frei.
    - Markierung und Ergebnis erscheinen nie in Historie, Events oder Logs. Bearbeitungen machen keinen Screenshot und lösen weder Auto-Lernen noch Aufgaben-Erkennung aus. Die Prüfung startet erst nach dem Mikrofon; der Screenshot wartet auf ihr Ergebnis.
 
+15. **Antworthilfe im Termin (`live_assist`):**
+   - Aufbau: reine Logik in `backtext-core/src/live_assist.rs` (Abgleich, Passagen-Auswahl, Zustände), Speicher und Firmenfilter in `backtext-storage/src/live_assist.rs`, Prompts in `backtext-ai/src/live_assist.rs`, Ablauf in `controller/live_assist.rs`, Fenster und Kürzel in `src-tauri/src/live_overlays.rs`. UI: `LiveAssistOverlays.tsx` (`?window=assist`, `?window=cheatsheet`), `CheatSheetTab.tsx` (`#meeting-tab-cheatsheet`, `⌥⌘5`), `LiveAssistCard.tsx` (`#live-assist-card`), `src/lib/liveAssist.ts`, `src/styles/live-assist.css`.
+   - **Firmenfilter:** Inhalte anderer Meetings kommen nur über `company_passages` / `same_company_meetings` (genau dieselben externen Firmen, unbekannte Firma = nichts). Nie `search_hybrid`, das `prep_brief`, Kontext-Snapshots oder Zwischenablage verwenden, sie mischen Kunden.
+   - **Bildschirmfreigabe fail-closed:** Sichtbar nur bei `ScreenShareState::NotSharing` (Sensor-Befehl `share-state`), ausser der User schaltet `hide_while_sharing` ab. `set_content_protected` allein reicht nicht, ScreenCaptureKit beachtet es ab macOS 15.4 wohl nicht mehr. Abfrage alle 2 s und nur, solange ein Overlay offen ist.
+   - Antworten liegen nur im Speicher. Einstellungen und Spickzettel stehen ohne Schema-Änderung in `kv_settings` (`live_assist_settings`, `cheat_sheet:<meeting_id>`), der Spickzettel wandert über `MEETING_TABLES` mit in den Papierkorb. Live erscheinen nur Einträge mit `approved`.
+   - **Sofort-Mitschrift:** `flush` an den Sensor-Stream liefert das bisherige Audio sofort und bestätigt mit `flush_done` (`DualAudioStreamEvent::FlushDone`). Gewartet wird höchstens 6 s.
+   - Kürzel sind nur Tastenkombinationen und scheitern nie zulasten von Hover oder Diktat. `Esc` gehört der Karte nur, solange sie sichtbar ist und kein Diktat läuft. Die Fenster haben `"create": false`, entstehen beim Aufnahmestart und verschwinden danach.
+   - `LiveAssistUpdated` geht nur an das Fenster `assist`, nie ans Hauptfenster oder in den Chat.
+
 ---
 
 ## 5. CI-, Runner- & Release-Workflow (`.github/workflows/ci-and-macos-release.yml`)
@@ -179,9 +188,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.22`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.23`)
 
-### Zuletzt in `v1.9.22` ausgeliefert
+### Zuletzt in `v1.9.23` ausgeliefert
+- **Antworthilfe im Termin (Antwort per Tastendruck und Spickzettel):** Aufbau und Regeln in Invariante 15. Eine automatische Fragenerkennung (Variante B) ist bewusst zurückgestellt.
+
+### Vorher in `v1.9.22` ausgeliefert
 - **Aufgaben anlegen & bearbeiten, Recipe-Zeitpläne, Datei-Import, Markierung per Sprache ändern:** Regeln in Invarianten 6 und 12 bis 14, Aufbau in Abschnitt 2, Konzept in `docs/superpowers/specs/2027-01-02-tasks-schedules-import-voice-edit-design.md`.
 
 ### Vorher in `v1.9.21` ausgeliefert

@@ -2668,6 +2668,46 @@ func detectActiveLocalShare(cgWins: [OnScreenCGWindowInfo], meetingPIDs: Set<pid
     return (active, borders, label)
 }
 
+/// Tells whether the user shares their own screen. `sharing` is null when a permission is missing,
+/// because window titles and meeting controls cannot be read then.
+func handleShareState() {
+    guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+        JSONOut.emit(["sharing": NSNull()])
+        return
+    }
+    let cgWins = onScreenCGWindows()
+    let meetingApps = ["teams", "zoom", "webex", "slack"]
+    let browsers = ["chrome", "edge", "safari", "firefox", "brave", "arc", "opera", "vivaldi"]
+    let meetingTitles = ["teams", "meet", "zoom", "webex", "whereby", "jitsi"]
+    var pids = Set<pid_t>()
+    var candidates: [OnScreenCGWindowInfo] = []
+    for w in cgWins {
+        let owner = w.ownerName.lowercased()
+        let title = w.title.lowercased()
+        let isMeetingApp = meetingApps.contains { owner.contains($0) }
+        let isMeetingTab = browsers.contains { owner.contains($0) } && meetingTitles.contains { title.contains($0) }
+        if isMeetingApp || isMeetingTab {
+            pids.insert(w.ownerPID)
+            if w.frame.width >= 120.0 && w.frame.height >= 24.0 {
+                candidates.append(w)
+            }
+        }
+    }
+    var sharing = detectActiveLocalShare(cgWins: cgWins, meetingPIDs: pids).active
+    for w in candidates.prefix(5) where !sharing {
+        let app = NSRunningApplication(processIdentifier: w.ownerPID)
+        sharing = inspectMeetingWindowShareAX(
+            pid: w.ownerPID,
+            bundleID: app?.bundleIdentifier ?? "",
+            appName: w.ownerName,
+            windowTitle: w.title,
+            windowFrame: w.frame,
+            isIdleNavTab: false
+        ).localShareActive
+    }
+    JSONOut.emit(["sharing": sharing])
+}
+
 func framesClose(_ a: CGRect, _ b: CGRect, tol: CGFloat = 22.0) -> Bool {
     return abs(a.minX - b.minX) <= tol
         && abs(a.minY - b.minY) <= tol
@@ -3922,8 +3962,21 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         defer { stopLock.unlock() }
         return shouldStop
     }
+    var flushRequested = false
+    func requestFlush() {
+        stopLock.lock()
+        flushRequested = true
+        stopLock.unlock()
+    }
+    func takeFlushRequest() -> Bool {
+        stopLock.lock()
+        defer { stopLock.unlock() }
+        let requested = flushRequested
+        flushRequested = false
+        return requested
+    }
 
-    // Listen for stdin EOF or "stop" command from parent Rust process
+    // Listen for stdin EOF, "stop" or "flush" from parent Rust process
     DispatchQueue.global(qos: .utility).async {
         while true {
             let data = FileHandle.standardInput.availableData
@@ -3931,9 +3984,13 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
                 requestStop()
                 break
             }
-            if let text = String(data: data, encoding: .utf8), text.lowercased().contains("stop") {
+            let text = (String(data: data, encoding: .utf8) ?? "").lowercased()
+            if text.contains("stop") {
                 requestStop()
                 break
+            }
+            if text.contains("flush") {
+                requestFlush()
             }
         }
     }
@@ -4073,13 +4130,18 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         // At effectiveChunkSecs, allow up to +3.0s grace for a brief inter-word dip so words are never cut in half
         let softMaxFlush = sinceFlush >= effectiveChunkSecs && (silenceAfterSpeechMs >= 350.0 || peakRms < 0.028)
         let hardMaxFlush = sinceFlush >= (effectiveChunkSecs + 3.0)
-        if naturalPauseFlush || softMaxFlush || hardMaxFlush {
+        // Live answer help: hand over everything spoken so far without waiting for a pause
+        let flushNow = takeFlushRequest()
+        if naturalPauseFlush || softMaxFlush || hardMaxFlush || flushNow {
             let emitAudio = hadAnyAudioSinceFlush
             lastFlush = Date()
             speechMsSinceFlush = 0.0
             silenceAfterSpeechMs = 0.0
             hadAnyAudioSinceFlush = false
             emitChunk(forceFinal: false, hadAudio: emitAudio)
+        }
+        if flushNow {
+            JSONOut.emit(["type": "flush_done"])
         }
     }
 
@@ -7183,6 +7245,8 @@ case "capture-window-ocr":
         customWords: customWords,
         lastDhash: lastDhash
     )
+case "share-state":
+    handleShareState()
 case "clipboard":
     handleClipboard()
 case "calendar":

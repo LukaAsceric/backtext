@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "live-assist",
+  "description": "Minimal capability for the live answer card and the cheat sheet overlay",
+  "windows": ["assist", "cheatsheet"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging"
+  ]
+}

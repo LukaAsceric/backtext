@@ -697,6 +697,67 @@ impl AppController {
                     "persons": self.storage.list_persons()?
                 }))
             }
+            "get_live_assist_state" => {
+                let (answer, cheat_sheet) = self.live_assist_state();
+                let language = self.storage.get_user_profile()?.ui_language;
+                Ok(serde_json::json!({
+                    "answer": answer,
+                    "cheat_sheet": cheat_sheet,
+                    "language": language
+                }))
+            }
+            "start_live_assist" => {
+                let force_ai = args
+                    .get("force_ai")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.start_live_assist(force_ai);
+                Ok(serde_json::json!({ "started": true }))
+            }
+            "close_live_assist" => {
+                self.close_live_answer();
+                Ok(serde_json::json!({ "closed": true }))
+            }
+            "toggle_cheat_sheet_overlay" => {
+                let meeting_id = args.get("meeting_id").and_then(|v| v.as_str());
+                self.toggle_cheat_sheet_overlay(meeting_id);
+                Ok(serde_json::to_value(self.live_assist_state().1)?)
+            }
+            "get_cheat_sheet" => {
+                let id = args
+                    .get("meeting_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                Ok(serde_json::to_value(self.storage.get_cheat_sheet(id)?)?)
+            }
+            "save_cheat_sheet" => {
+                let sheet: CheatSheet =
+                    serde_json::from_value(args.get("sheet").cloned().unwrap_or_default())?;
+                Ok(serde_json::to_value(self.save_cheat_sheet(sheet)?)?)
+            }
+            "generate_cheat_sheet" => {
+                let id = args
+                    .get("meeting_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                Ok(serde_json::to_value(self.generate_cheat_sheet(id).await?)?)
+            }
+            "get_live_assist_settings" => Ok(serde_json::to_value(
+                self.storage.get_live_assist_settings()?,
+            )?),
+            "save_live_assist_settings" => {
+                // Shortcuts only change through the native command that also registers them.
+                let current = self.storage.get_live_assist_settings()?;
+                let incoming: LiveAssistSettings =
+                    serde_json::from_value(args.get("settings").cloned().unwrap_or_default())?;
+                let next = LiveAssistSettings {
+                    shortcut: current.shortcut,
+                    cheat_sheet_shortcut: current.cheat_sheet_shortcut,
+                    ..incoming
+                };
+                self.storage.save_live_assist_settings(&next)?;
+                Ok(serde_json::to_value(next)?)
+            }
             "list_trash" => Ok(serde_json::to_value(self.storage.list_trash()?)?),
             "restore_trash_item" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");

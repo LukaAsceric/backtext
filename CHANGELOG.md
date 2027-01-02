@@ -2,6 +2,15 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.23 — Antworthilfe im Kundentermin: Antwort per Tastendruck und Spickzettel
+
+- **Antwort per Tastendruck (⌥⇧Leertaste):** Stellt jemand in der laufenden Aufnahme eine Frage, zeigt eine Karte oben am Bildschirm eine Antwort zum Aussprechen, bis zu drei Stichpunkte und eine Rückfrage. An jeder Aussage steht, ob sie aus diesem Termin, aus einem früheren Termin oder aus Allgemeinwissen der KI stammt. Esc schliesst die Karte.
+- **Spickzettel (⌥⇧S):** Im neuen Reiter „Spickzettel“ bereitest du Fragen und Antworten vor, auf Wunsch mit Vorschlägen der KI. Nur was du als geprüft markierst, erscheint im Termin. Passt eine geprüfte Antwort zur Frage, wird sie hervorgehoben und auf Tastendruck ohne Wartezeit gezeigt.
+- **Beides zugleich nutzbar:** Die Antwort steht oben in der Mitte, der Spickzettel unten rechts. Der Fokus bleibt in deinem Meeting-Programm.
+- **Kunden bleiben getrennt:** Aus früheren Terminen nutzt die Antworthilfe nur solche mit genau denselben Firmen. Ist die Firma unbekannt, bleibt es beim laufenden Termin.
+- **Schutz bei Bildschirmfreigabe:** Beide Fenster verschwinden, sobald du deinen Bildschirm teilst oder backtext das nicht erkennen kann. Nach dem Beginn einer Freigabe kann das rund zwei Sekunden dauern.
+- **Einstellungen:** Kürzel, Schutz und KI-Anbieter stehen unter *Einstellungen → Meetings & Kalender*.
+
 ## v1.9.22 — Eigene Aufgaben, geplante Recipes, Datei-Import & Texte per Sprache ändern
 
 - **Aufgaben selbst anlegen und bearbeiten:** „Neue Aufgabe“ auf der Aufgaben-Seite, mit Datum, Verantwortlichen und Projekt. Auch erkannte Aufgaben lassen sich ändern. Offene Aufgaben sind nach Fälligkeit sortiert, überfällige sind markiert und stehen auf „Heute“.

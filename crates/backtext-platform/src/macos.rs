@@ -8,7 +8,7 @@ use crate::media::{parse_media_conversion, MediaConversion};
 use crate::traits::*;
 use anyhow::Result;
 use async_trait::async_trait;
-use backtext_core::ExtractionMethod;
+use backtext_core::{ExtractionMethod, ScreenShareState};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_void, CStr};
@@ -1990,6 +1990,21 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
         })
     }
 
+    async fn screen_share_state(&self) -> ScreenShareState {
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            self.run_sensor_json(&["share-state"]),
+        )
+        .await
+        .ok()
+        .flatten();
+        match answer.and_then(|v| v["sharing"].as_bool()) {
+            Some(true) => ScreenShareState::Sharing,
+            Some(false) => ScreenShareState::NotSharing,
+            None => ScreenShareState::Unknown,
+        }
+    }
+
     async fn start_dual_audio_stream(
         &self,
         out_dir: &str,
@@ -2017,12 +2032,19 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (flush_tx, mut flush_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
 
             loop {
                 tokio::select! {
+                    Some(()) = flush_rx.recv() => {
+                        if let Some(stdin) = child_stdin.as_mut() {
+                            let _ = stdin.write_all(b"flush\n").await;
+                            let _ = stdin.flush().await;
+                        }
+                    }
                     _ = &mut stop_rx => {
                         if let Some(mut stdin) = child_stdin.take() {
                             let _ = stdin.write_all(b"stop\n").await;
@@ -2056,7 +2078,7 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             let _ = child.kill().await;
         });
 
-        Ok(DualAudioStreamSession::new(rx, stop_tx))
+        Ok(DualAudioStreamSession::new(rx, stop_tx).with_flush(flush_tx))
     }
 
     async fn warmup_dictation(&self) {
@@ -3027,6 +3049,7 @@ fn parse_stream_json_line(line: &str) -> Option<DualAudioStreamEvent> {
             elapsed_secs: v["elapsed_secs"].as_u64().unwrap_or(0),
             error: v["error"].as_str().map(|s| s.to_string()),
         }),
+        "flush_done" => Some(DualAudioStreamEvent::FlushDone),
         "chunk" => Some(DualAudioStreamEvent::Chunk {
             seq: v["seq"].as_u64().unwrap_or(1),
             mic_wav_path: v["mic_wav_path"].as_str().map(|s| s.to_string()),

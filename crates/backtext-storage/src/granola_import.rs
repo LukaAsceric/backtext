@@ -13,7 +13,7 @@ const FOLDER_PALETTE: &[&str] = &[
     "#2F6B53", "#B87C2E", "#3B6FA8", "#7A5AF8", "#B45309", "#0E7490", "#9D174D",
 ];
 
-const FREEMAIL_DOMAINS: &[&str] = &[
+pub(crate) const FREEMAIL_DOMAINS: &[&str] = &[
     "gmail.com",
     "googlemail.com",
     "outlook.com",

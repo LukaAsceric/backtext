@@ -7,10 +7,10 @@ use backtext_ai::TranscribedUtterance;
 use backtext_context::compute_task_fingerprint;
 use backtext_platform::DictationCaptureSession;
 
-struct TempDirGuard(std::path::PathBuf);
+pub(super) struct TempDirGuard(pub(super) std::path::PathBuf);
 
 impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)

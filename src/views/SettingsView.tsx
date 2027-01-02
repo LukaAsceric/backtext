@@ -66,6 +66,7 @@ import {
   CustomLlmEndpointsSection,
   type CustomLlmEndpointDraft,
 } from '../components/CustomLlmEndpointsSection';
+import { LiveAssistCard } from '../components/LiveAssistCard';
 import { ApiProviderOptions } from '../components/ApiProviderOptions';
 import {
   COMPAT_LLM_PROVIDERS,
@@ -3042,6 +3043,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
               </section>
+
+              <LiveAssistCard lang={lang} aiSettings={aiForm} />
 
               <section className="surface-sheet settings-card" id="calendar-card">
                 <div className="section-heading" style={{ marginBottom: 0 }}>

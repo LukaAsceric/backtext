@@ -146,6 +146,41 @@ pub fn compute_dictation_hud_placement(
     }
 }
 
+/// Width of the live answer card and the cheat sheet. Their height follows the content.
+pub const ASSIST_WIDTH: f64 = 520.0;
+pub const CHEAT_SHEET_WIDTH: f64 = 380.0;
+
+/// Limits a content height to what the overlays may cover.
+pub fn clamp_overlay_height(height: f64) -> f64 {
+    if height.is_finite() {
+        height.clamp(56.0, 560.0)
+    } else {
+        56.0
+    }
+}
+
+/// The answer card sits at the top centre, close to the camera. The cheat sheet sits in the bottom
+/// right corner, clear of the answer card and of the dictation HUD at the bottom centre.
+pub fn compute_live_overlay_placement(
+    cheat_sheet: bool,
+    monitor: MonitorLogicalArea,
+    height: f64,
+) -> (f64, f64) {
+    let wa = monitor.work_area;
+    let margin = 12.0;
+    if cheat_sheet {
+        (
+            (wa.x + wa.width - CHEAT_SHEET_WIDTH - margin).max(wa.x),
+            (wa.y + wa.height - height - margin).max(wa.y),
+        )
+    } else {
+        (
+            (wa.x + (wa.width - ASSIST_WIDTH) / 2.0).max(wa.x),
+            wa.y + margin,
+        )
+    }
+}
+
 /// Places the [`AUTO_WORD_TOAST`] right above the text cursor (below it when there is no room).
 /// Without a cursor position it falls back to the bottom of the monitor.
 pub fn compute_auto_word_toast_placement(
@@ -183,6 +218,32 @@ pub fn compute_auto_word_toast_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_overlays_do_not_cover_each_other_or_the_dictation_hud() {
+        let wa = LogicalRect {
+            x: -1440.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 800.0,
+        };
+        let monitor = MonitorLogicalArea {
+            bounds: wa,
+            work_area: wa,
+        };
+        let (ax, ay) = compute_live_overlay_placement(false, monitor, 300.0);
+        let (sx, sy) = compute_live_overlay_placement(true, monitor, 560.0);
+        assert!(ax >= wa.x && ay >= wa.y);
+        assert!(
+            ax + ASSIST_WIDTH <= sx,
+            "answer card ends left of the cheat sheet"
+        );
+        assert!(sx + CHEAT_SHEET_WIDTH <= wa.x + wa.width && sy + 560.0 <= wa.y + wa.height);
+        let hud = compute_dictation_hud_placement("detailed", monitor, None);
+        assert!(hud.x + hud_logical_size("detailed").0 <= sx);
+        assert_eq!(clamp_overlay_height(f64::NAN), 56.0);
+        assert_eq!(clamp_overlay_height(9_000.0), 560.0);
+    }
 
     fn primary_retina() -> MonitorLogicalArea {
         MonitorLogicalArea {

@@ -83,10 +83,13 @@ pub enum DualAudioStreamEvent {
         system_wav_path: Option<String>,
         system_samples: usize,
     },
+    /// Everything spoken before a flush request has been sent as chunks.
+    FlushDone,
 }
 
 pub struct DualAudioStreamSession {
     pub rx: tokio::sync::mpsc::UnboundedReceiver<DualAudioStreamEvent>,
+    flush_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -97,8 +100,20 @@ impl DualAudioStreamSession {
     ) -> Self {
         Self {
             rx,
+            flush_tx: None,
             stop_tx: Some(stop_tx),
         }
+    }
+
+    pub fn with_flush(mut self, flush_tx: tokio::sync::mpsc::UnboundedSender<()>) -> Self {
+        self.flush_tx = Some(flush_tx);
+        self
+    }
+
+    /// Sending on this hands over the audio so far at once, answered by `FlushDone`.
+    /// `None` when the recorder cannot do that.
+    pub fn flush_sender(&self) -> Option<tokio::sync::mpsc::UnboundedSender<()>> {
+        self.flush_tx.clone()
     }
 
     pub fn stop(&mut self) {
@@ -570,6 +585,10 @@ pub trait PlatformSensors: Send + Sync {
     /// window took focus during dictation. Returns `Ok(true)` if focus was switched back.
     async fn restore_app_focus(&self, _pid: i32) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    /// Whether the user shares their own screen in a meeting app right now.
+    async fn screen_share_state(&self) -> backtext_core::ScreenShareState {
+        backtext_core::ScreenShareState::Unknown
     }
     /// Process id of the frontmost app, asked in this process. `None` when it is unknown.
     async fn frontmost_app_pid(&self) -> Option<i32> {

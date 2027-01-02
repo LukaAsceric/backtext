@@ -7,6 +7,7 @@ pub mod seed;
 
 mod context_store;
 mod context_tasks;
+mod live_assist;
 mod meetings;
 mod persons;
 mod recipe_schedules;

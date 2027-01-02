@@ -354,6 +354,7 @@ impl AppController {
     }
 
     pub fn stop_recorder_for_meeting(&self, meeting_id: &str) -> Option<Arc<AtomicBool>> {
+        self.close_live_assist_overlays(meeting_id);
         if let Some((tx, done)) = self.active_recorders.lock().remove(meeting_id) {
             let _ = tx.send(());
             return Some(done);
@@ -366,7 +367,10 @@ impl AppController {
             .active_recorders
             .lock()
             .drain()
-            .map(|(_, (tx, _))| tx)
+            .map(|(mid, (tx, _))| {
+                self.close_live_assist_overlays(&mid);
+                tx
+            })
             .collect();
         for tx in drains {
             let _ = tx.send(());
@@ -438,6 +442,7 @@ impl AppController {
                 }
             };
 
+            let flush_waiters = ctrl.set_recorder_flush(&mid, session.flush_sender());
             let mut tick_idx: u64 = 0;
             let mut cached_stt = (false, String::new());
             let mut last_stt_error: Option<String> = None;
@@ -461,6 +466,11 @@ impl AppController {
                             break;
                         };
                         match ev {
+                            DualAudioStreamEvent::FlushDone => {
+                                for waiter in flush_waiters.lock().drain(..) {
+                                    let _ = waiter.send(());
+                                }
+                            }
                             DualAudioStreamEvent::Level {
                                 mic_rms,
                                 system_rms,
@@ -944,6 +954,7 @@ impl AppController {
                         // The meeting was deleted while this piece was being transcribed.
                         return Ok(added);
                     }
+                    self.match_live_cheat_sheet(&final_seg);
                     if is_update {
                         self.events
                             .publish(BacktextEvent::TranscriptSegmentUpdated(final_seg));
@@ -1080,12 +1091,17 @@ impl AppController {
                             seg_vp_model,
                             hint,
                         )?;
+                        let remote_side_heard = !rt.raw_system_utterances.is_empty();
                         let (final_seg, is_update) = coalesce_or_commit(rt, seg);
                         drop(sessions);
 
                         if !self.storage.insert_transcript_segment(&final_seg)? {
                             // The meeting was deleted while this piece was being transcribed.
                             return Ok(added);
+                        }
+                        // On site everyone speaks into the microphone, so questions arrive there.
+                        if !remote_side_heard {
+                            self.match_live_cheat_sheet(&final_seg);
                         }
                         if is_update {
                             self.events

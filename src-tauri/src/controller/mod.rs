@@ -4,6 +4,7 @@ mod dictation_learning;
 #[cfg(test)]
 mod dictation_learning_tests;
 mod favicons;
+mod live_assist;
 mod media_import;
 #[cfg(test)]
 mod media_import_tests;
@@ -231,6 +232,7 @@ pub struct AppController {
     pub(super) next_ai_run_id: Arc<AtomicU64>,
     pub(super) recent_context_screenshots: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
     pub(super) favicon_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    live_assist: Arc<Mutex<live_assist::LiveAssistRuntime>>,
     pub(super) media_import: Arc<Mutex<Option<media_import::ActiveMediaImport>>>,
     #[cfg(test)]
     pub(super) import_fakes: Arc<Mutex<media_import_tests::ImportFakes>>,
@@ -587,6 +589,7 @@ impl AppController {
             capture_status: Arc::new(Mutex::new(CaptureStatus::Active)),
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             active_recorders: Arc::new(Mutex::new(HashMap::new())),
+            live_assist: Arc::default(),
             active_dictation: Arc::new(Mutex::new(None)),
             dictation_started_at: Arc::new(Mutex::new(None)),
             dictation_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -3,6 +3,7 @@ pub mod daemon_loop;
 mod file_commands;
 pub mod http_server;
 pub mod hud_geometry;
+mod live_overlays;
 pub mod privacy_shield;
 pub mod shortcut_engine;
 pub mod updater;
@@ -343,6 +344,9 @@ struct ShortcutBindings {
     voice_typing_trigger_mode: parking_lot::Mutex<String>,
     dictation_enter: parking_lot::Mutex<Option<Shortcut>>,
     dictation_escape: parking_lot::Mutex<Option<Shortcut>>,
+    live_assist: parking_lot::Mutex<Option<Shortcut>>,
+    cheat_sheet: parking_lot::Mutex<Option<Shortcut>>,
+    live_assist_escape: parking_lot::Mutex<Option<Shortcut>>,
     radial_origin: parking_lot::Mutex<Option<RadialHudOrigin>>,
     radial_pointer_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     modifier_watcher_task: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -727,6 +731,8 @@ fn set_dictation_action_shortcuts(app: &tauri::AppHandle, keys: DictationKeys) {
         }
     }
     if enable {
+        // Escape cancels the dictation first. The answer card gets it back afterwards.
+        live_overlays::set_escape(app, &bindings, false);
         if keys == DictationKeys::EnterAndEscape && !is_hold_mode {
             let enter_sc = Shortcut::new(None, Code::Enter);
             let mut enter_guard = bindings.dictation_enter.lock();
@@ -739,8 +745,11 @@ fn set_dictation_action_shortcuts(app: &tauri::AppHandle, keys: DictationKeys) {
         if esc_guard.is_none() && gs.register(esc_sc).is_ok() {
             *esc_guard = Some(esc_sc);
         }
-    } else if let Some(sc) = bindings.dictation_escape.lock().take() {
-        let _ = gs.unregister(sc);
+    } else {
+        if let Some(sc) = bindings.dictation_escape.lock().take() {
+            let _ = gs.unregister(sc);
+        }
+        live_overlays::sync_escape(app, &bindings);
     }
 }
 
@@ -757,10 +766,14 @@ fn rebind_global_shortcuts(
 ) -> Result<(), String> {
     let mode_norm = normalize_voice_typing_trigger_mode(vt_trigger_mode);
     let plan = plan_shortcut_bindings(hover_spec, vt_spec, vt_ctx_spec, vt_enabled)?;
+    if changed_slot.is_some() {
+        live_overlays::ensure_not_used(app, &[hover_spec, vt_spec, vt_ctx_spec])?;
+    }
 
     let gs = app.global_shortcut();
     *bindings.dictation_enter.lock() = None;
     *bindings.dictation_escape.lock() = None;
+    live_overlays::forget_bindings(bindings);
     let _ = gs.unregister_all();
 
     let mut hover_err: Option<String> = None;
@@ -819,6 +832,8 @@ fn rebind_global_shortcuts(
     } else {
         *bindings.voice_typing_context.lock() = None;
     }
+
+    live_overlays::bind_shortcuts(app, bindings);
 
     *bindings.voice_typing_trigger_mode.lock() = mode_norm.to_string();
     sync_modifier_hotkey_watcher(
@@ -1041,6 +1056,11 @@ fn start_shortcut_recording(
     if let Some(prev) = bindings.voice_typing_context.lock().take() {
         let _ = app.global_shortcut().unregister(prev);
     }
+    for slot in [&bindings.live_assist, &bindings.cheat_sheet] {
+        if let Some(prev) = slot.lock().take() {
+            let _ = app.global_shortcut().unregister(prev);
+        }
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -1246,6 +1266,9 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
+                    if live_overlays::handle_shortcut(app, shortcut, event.state()) {
+                        return;
+                    }
                     let (is_hover, is_vt, is_vt_ctx, is_dict_enter, is_dict_escape, vt_is_hold) =
                         app.try_state::<ShortcutBindings>()
                             .map(|b| {
@@ -1797,6 +1820,8 @@ pub fn run() {
                                 }
                             }
 
+                            live_overlays::apply_event(&app_handle_for_events, &ev);
+
                             // Selective visibility-aware event routing so hidden WebViews
                             // (dictation HUD, hover overlay, tray-hidden main window) stay
                             // completely asleep instead of waking WKWebView on every tick.
@@ -1804,6 +1829,7 @@ pub fn run() {
                                 ev,
                                 BacktextEvent::NativeNotificationRequested { .. }
                                     | BacktextEvent::McpToolInvoked(_)
+                                    | BacktextEvent::LiveAssistUpdated(_)
                             ) {
                                 // 1. Dictation HUD: only system voice-typing events, live mic levels while open, or shortcut changes
                                 let send_to_dictation = match &ev {
@@ -1878,7 +1904,10 @@ pub fn run() {
                                 }
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // A lost event must never leave an overlay on the screen.
+                            live_overlays::resync(&app_handle_for_events);
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -1939,6 +1968,8 @@ pub fn run() {
             set_window_zoom,
             set_global_shortcut,
             set_voice_typing_shortcut,
+            live_overlays::set_live_assist_shortcut,
+            live_overlays::set_overlay_height,
             set_voice_typing_context_shortcut,
             set_voice_typing_trigger_mode,
             start_shortcut_recording,
