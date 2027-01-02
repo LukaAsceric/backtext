@@ -71,6 +71,10 @@ pub enum BacktextEvent {
     CalendarSynced {
         imported_count: usize,
     },
+    /// A scheduled recipe run started, ended or failed.
+    RecipeScheduleUpdated {
+        schedule_id: String,
+    },
     ModelDownloadProgress {
         model_id: String,
         progress_pct: u8,

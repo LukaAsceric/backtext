@@ -449,6 +449,25 @@ export interface Recipe {
   usage_count: number;
 }
 
+export interface RecipeSchedule {
+  id: string;
+  recipe_id: string;
+  /** Local time of day, `HH:MM`. */
+  time: string;
+  /** 1 = Monday … 7 = Sunday. */
+  weekdays: number[];
+  enabled: boolean;
+  created_at: string;
+  last_run_at: string | null;
+  last_status: 'ok' | 'error' | 'running' | null;
+  last_error: string | null;
+  last_thread_id: string | null;
+}
+
+export interface RecipeScheduleView extends RecipeSchedule {
+  next_run_at: string | null;
+}
+
 export interface PrivacyRule {
   id: string;
   kind: string;
@@ -849,6 +868,7 @@ export type BacktextRealtimeEvent =
   | { event: 'update_install_progress'; payload: UpdateInstallProgressPayload }
   | { event: 'granola_import_progress'; payload: GranolaImportProgressPayload }
   | { event: 'calendar_synced'; payload: { imported_count: number } }
+  | { event: 'recipe_schedule_updated'; payload: { schedule_id: string } }
   | { event: 'capture_status_changed'; payload: CaptureStatus }
   | { event: 'recording_audio_level'; payload: RecordingAudioLevel }
   | { event: 'transcript_segment_added'; payload: TranscriptSegment }

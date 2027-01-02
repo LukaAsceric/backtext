@@ -1,3 +1,4 @@
+use crate::recipe_schedules::{read_recipe_schedules, write_recipe_schedules};
 use crate::search::{decode_f32_vec, delete_memory_docs_in_conn, encode_f32_vec};
 use crate::{parse_dt, secrets, StorageEngine};
 use anyhow::Result;
@@ -664,10 +665,15 @@ impl StorageEngine {
 
     pub fn delete_recipe(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
+        let deleted = conn.execute(
             "DELETE FROM recipes WHERE id = ?1 AND is_builtin = 0",
             params![id],
         )?;
+        if deleted > 0 {
+            let mut schedules = read_recipe_schedules(&conn)?;
+            schedules.retain(|s| s.recipe_id != id);
+            write_recipe_schedules(&conn, &schedules)?;
+        }
         Ok(())
     }
 
