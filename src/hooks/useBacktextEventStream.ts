@@ -341,7 +341,7 @@ export function useBacktextEventStream({
           const delayMs =
             p.status === 'Abgebrochen'
               ? 180
-              : voiceEditPhase === 'unchanged' || p.status.startsWith('STT-Fehler')
+              : voiceEditPhase === 'unchanged' || /^(STT-Fehler|Mikrofon-|Kein aktives Mikrofon)/.test(p.status)
                 ? 2600
                 : 1000;
           vtClearTimerRef.current = window.setTimeout(() => {

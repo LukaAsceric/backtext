@@ -1722,7 +1722,14 @@ pub fn run() {
                                         {
                                             // Long enough to read why nothing was changed.
                                             2600
-                                        } else if status.starts_with("STT-Fehler") {
+                                        } else if [
+                                            "STT-Fehler",
+                                            "Mikrofon-",
+                                            "Kein aktives Mikrofon",
+                                        ]
+                                        .iter()
+                                        .any(|reason| status.starts_with(reason))
+                                        {
                                             2600
                                         } else {
                                             1000

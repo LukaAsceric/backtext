@@ -11,8 +11,9 @@ pub use providers::{
 pub use stt::{
     build_deepgram_listen_url, delete_nemotron_model, detect_crispasr_binary_path,
     detect_whisper_cli_path, detect_whisper_server_path, download_nemotron_model,
-    download_whisper_model, extract_deepgram_keyterms, list_nemotron_models, list_whisper_models,
-    stop_crispasr_server, stop_crispasr_server_if_idle, stop_whisper_server, stt_readiness_status,
+    download_whisper_model, extract_deepgram_keyterms, kill_orphaned_crispasr_servers,
+    kill_own_crispasr_servers, list_nemotron_models, list_whisper_models, stop_crispasr_server,
+    stop_crispasr_server_if_idle, stop_whisper_server, stt_readiness_status,
     transcribe_pcm_slices_via_openrouter, transcribe_wav_file, transcribe_wav_file_strict,
     TranscribedUtterance,
 };
