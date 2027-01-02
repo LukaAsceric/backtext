@@ -2,10 +2,11 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
-## v1.9.24 — Diktat ohne stumme Aufnahmen, zuverlässigere lokale Transkription
+## v1.9.24 — FaceTime-Anrufe vollständig im Transkript, Diktat verstummt nicht mehr
 
 - **Diktat verstummt nicht mehr dauerhaft:** Der Aufnahmeprozess fürs Diktat konnte still werden und blieb es bis zum Neustart von backtext. Jetzt öffnet jedes Diktat das Mikrofon neu. Kommt trotzdem kein Ton an, versucht backtext es während der Aufnahme noch einmal, meldet „Kein Ton vom Mikrofon“ und startet den Prozess für das nächste Diktat neu.
-- **Aufnahme während FaceTime und anderer Anrufe:** Solange ein Anruf läuft, kann macOS das Mikrofon viel leiser liefern. Deine Stimme galt dann als Stille und fehlte im Transkript. backtext hebt ein zu leises Mikrofon jetzt automatisch an, in Meetings und beim Diktat.
+- **Deine Stimme in FaceTime-Anrufen:** Solange ein Anruf läuft, liefert macOS das Mikrofon mit mehreren Kanälen und viel leiser. Im Meeting-Transkript fehlte deine Stimme dann ganz. backtext nimmt jetzt den richtigen Kanal und hebt ein zu leises Mikrofon automatisch an.
+- **Die Gegenseite in FaceTime- und iPhone-Anrufen:** Ihren Ton gibt macOS nicht an die Bildschirmaufnahme weiter, auch diese Spur blieb leer. backtext nimmt ihn jetzt direkt auf (ab macOS 14.2). macOS fragt dafür beim ersten Anruf einmal nach der Erlaubnis, Systemton aufzunehmen.
 - **Mikrofonwechsel während der Aufnahme:** Wechselst du mitten in Meeting oder Diktat das Mikrofon, nimmt backtext mit dem neuen weiter auf.
 - **Keine alten Engine-Server mehr:** Nach einem Absturz konnten Server der lokalen Spracherkennung weiterlaufen, Speicher belegen und statt des neuen Servers antworten. backtext beendet sie jetzt beim Start und fragt nur noch den eigenen Server.
 - **Der Grund statt nur „Fehler“:** Beim Diktat steht jetzt, ob die Spracherkennung ausgefallen ist, keine Sprache erkannt wurde oder das Mikrofon fehlt. Fällt die lokale Spracherkennung aus, wird das nicht mehr als „keine Sprache“ angezeigt.
