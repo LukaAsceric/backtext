@@ -1722,6 +1722,8 @@ pub fn run() {
                                         {
                                             // Long enough to read why nothing was changed.
                                             2600
+                                        } else if status.starts_with("STT-Fehler") {
+                                            2600
                                         } else {
                                             1000
                                         };
@@ -2003,6 +2005,7 @@ pub fn run() {
                         backtext_ai::stop_whisper_server().await;
                     },
                 ));
+                backtext_ai::kill_own_crispasr_servers();
             }
             let _ = (&app_handle, &event);
         });

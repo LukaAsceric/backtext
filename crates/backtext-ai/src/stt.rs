@@ -11,7 +11,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
-const CRISPASR_SERVER_PORT: u16 = 39423;
 pub const OPENROUTER_STT_URL: &str = "https://openrouter.ai/api/v1/audio/transcriptions";
 pub const DEFAULT_OPENROUTER_NEMOTRON_MODEL: &str = "nvidia/nemotron-3.5-transcribe";
 
@@ -19,6 +18,7 @@ struct CrispasrServerProc {
     backend: String,
     model_path: PathBuf,
     language: String,
+    port: u16,
     ready: bool,
     last_used_at: std::time::Instant,
     child: Child,
@@ -899,6 +899,56 @@ pub fn extract_nemotron_hotwords(vocabulary_prompt: &str) -> String {
     terms.join(", ")
 }
 
+/// A free port for one server process. With a fixed port, a server left over from an earlier app
+/// start kept answering (several processes can share a port) and the new one was never asked.
+fn free_local_port() -> Result<u16> {
+    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port())
+}
+
+/// Process ids of our `crispasr` servers whose parent is in `parents`, from
+/// `ps -axo pid=,ppid=,command=`.
+fn crispasr_server_pids(ps_output: &str, models_dir: &Path, parents: &[u32]) -> Vec<u32> {
+    let models_dir = models_dir.display().to_string();
+    ps_output
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (ppid, command) = rest.trim_start().split_once(char::is_whitespace)?;
+            let ours = command.contains("crispasr --server ") && command.contains(&models_dir);
+            (ours && parents.contains(&ppid.parse().ok()?)).then(|| pid.parse().ok())?
+        })
+        .collect()
+}
+
+fn kill_crispasr_servers_of(parents: &[u32]) {
+    let Ok(ps) = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+    else {
+        return;
+    };
+    let listing = String::from_utf8_lossy(&ps.stdout);
+    for pid in crispasr_server_pids(&listing, &nemotron_models_directory(), parents) {
+        tracing::warn!("Stopping left-over crispasr server (pid {pid})");
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+}
+
+/// Stops servers that outlived a crashed or killed app (their parent is launchd, pid 1). Each one
+/// holds the whole model in memory. Servers of a running app are never touched.
+pub fn kill_orphaned_crispasr_servers() {
+    kill_crispasr_servers_of(&[1]);
+}
+
+/// For app exit, when `stop_crispasr_server` cannot get the lock because a model is still loading.
+pub fn kill_own_crispasr_servers() {
+    kill_crispasr_servers_of(&[std::process::id()]);
+}
+
 /// Gracefully shuts down the persistent local `crispasr` server when idle or switching models.
 pub async fn stop_crispasr_server() {
     let mut guard = crispasr_server_lock().lock().await;
@@ -938,11 +988,9 @@ async fn ensure_crispasr_server_running(
     disable_lid: bool,
 ) -> Result<String> {
     let mut guard = crispasr_server_lock().lock().await;
-    let base_url = format!("http://127.0.0.1:{CRISPASR_SERVER_PORT}");
-    let health_url = format!("{base_url}/health");
-    let transcribe_url = format!("{base_url}/v1/audio/transcriptions");
+    let transcribe_url = |port: u16| format!("http://127.0.0.1:{port}/v1/audio/transcriptions");
 
-    let mut already_spawned = false;
+    let mut running_port = None;
     if let Some(ref mut proc) = *guard {
         let alive = matches!(proc.child.try_wait(), Ok(None));
         if alive
@@ -952,20 +1000,23 @@ async fn ensure_crispasr_server_running(
         {
             proc.last_used_at = std::time::Instant::now();
             if proc.ready {
-                return Ok(transcribe_url);
+                return Ok(transcribe_url(proc.port));
             }
             // Prior caller (e.g. live dictation preview) was aborted mid-load: keep waiting on
             // the same warm process instead of returning early with 503 or spawning a duplicate!
-            already_spawned = true;
+            running_port = Some(proc.port);
         } else {
             let _ = proc.child.kill().await;
             *guard = None;
         }
     }
 
-    if !already_spawned {
+    let port = if let Some(port) = running_port {
+        port
+    } else {
+        let port = free_local_port()?;
         let model_arg = model_path.display().to_string();
-        let port_arg = CRISPASR_SERVER_PORT.to_string();
+        let port_arg = port.to_string();
         let mut args: Vec<&str> = vec![
             "--server",
             "--backend",
@@ -997,11 +1048,14 @@ async fn ensure_crispasr_server_running(
             backend: backend.to_string(),
             model_path: model_path.to_path_buf(),
             language: server_lang.to_string(),
+            port,
             ready: false,
             last_used_at: std::time::Instant::now(),
             child,
         });
-    }
+        port
+    };
+    let health_url = format!("http://127.0.0.1:{port}/health");
 
     // Wait up to 60s for larger models or 35s for 0.6B Metal models (load + shader compile + warmup)
     let max_polls: usize = if matches!(
@@ -1031,7 +1085,7 @@ async fn ensure_crispasr_server_running(
                     proc.ready = true;
                     proc.last_used_at = std::time::Instant::now();
                 }
-                return Ok(transcribe_url);
+                return Ok(transcribe_url(port));
             }
         }
         if let Some(ref mut proc) = *guard {
@@ -1472,6 +1526,9 @@ pub async fn transcribe_wav_file(
     settings: &AiProviderSettings,
     vault: &SecretVault,
 ) -> Result<Vec<TranscribedUtterance>> {
+    if !wav_path.exists() {
+        return Ok(Vec::new());
+    }
     let run = SttRun::new(false);
     let answer = run
         .transcribe(
@@ -1483,15 +1540,15 @@ pub async fn transcribe_wav_file(
             vault,
         )
         .await;
-    match answer {
-        Err(SttFailure::NoAnswer(_)) => Ok(Vec::new()),
-        Err(SttFailure::Provider(err)) => Err(err),
-        Ok(utterances) => Ok(utterances),
-    }
+    answer.map_err(|failure| {
+        let err = failure.into_error();
+        tracing::warn!("Speech recognition failed: {err:#}");
+        err
+    })
 }
 
-/// Like [`transcribe_wav_file`], but an empty result always means "no speech": it is an error when
-/// no engine answered. Local requests get more time for long audio. For file imports.
+/// Like [`transcribe_wav_file`], but a missing file is an error too, and local requests get more
+/// time for long audio. For file imports.
 pub async fn transcribe_wav_file_strict(
     http: &reqwest::Client,
     wav_path: &Path,
@@ -2423,11 +2480,79 @@ mod tests {
         assert!(transcribe(None, wav).await.is_err());
         assert!(transcribe(None, dir.join("missing.wav")).await.is_err());
 
-        // Live and dictation still get an empty result.
+        // Live and dictation skip a missing file.
         let missing = dir.join("missing.wav");
         let live = transcribe_wav_file(&http, &missing, "", "de", &settings, &vault).await;
         assert!(live.unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: servers left over from earlier app starts sat on the fixed port and answered
+    /// every request with nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_left_over_server_on_the_old_port_is_never_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let old = tokio::net::TcpListener::bind(("127.0.0.1", 39423))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = old.accept().await {
+                let _ = socket.read(&mut [0u8; 4096]).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"text\":\"\"}")
+                    .await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("bt_old_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("a.wav");
+        // Not silent, otherwise the engine is not asked at all.
+        std::fs::write(&wav, encode_wav_pcm16_bytes(16_000, &[0.5; 16_000])).unwrap();
+        let settings = AiProviderSettings {
+            stt_provider: "local_nemotron".into(),
+            ..Default::default()
+        };
+        let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+        std::fs::write(dir.join(format!("{}.gguf", spec.id)), "model").unwrap();
+        let bin = dir.join("engine");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n[ \"$1\" = --server ] && { sleep 2; exit 1; }\nwhile [ \"$1\" != -of ]; do shift; done\n\
+             echo '{\"transcription\":[{\"text\":\"Guten Morgen\",\"offsets\":{\"from\":0,\"to\":900}}]}' > \"$2.json\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = SttRun {
+            crispasr_bin: Some(bin),
+            models_dir: dir.clone(),
+            scale_timeout: false,
+        };
+        let vault = SecretVault::open_ephemeral();
+        let heard = run
+            .transcribe(&reqwest::Client::new(), &wav, "", "de", &settings, &vault)
+            .await
+            .map_err(SttFailure::into_error)
+            .unwrap();
+        assert_eq!(heard.len(), 1);
+        assert!(heard[0].text.contains("Guten Morgen"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_our_servers_of_the_given_parents_are_stopped() {
+        let ps = "\
+ 9646     1 /Applications/backtext.app/Contents/MacOS/crispasr --server -m /Users/a/models/x.gguf --port 39423
+10800   500 /Applications/backtext.app/Contents/MacOS/crispasr --server -m /Users/a/models/x.gguf --port 50123
+10801     1 /opt/homebrew/bin/crispasr --server -m /Users/a/other/x.gguf
+10802     1 /Applications/backtext.app/Contents/MacOS/crispasr -m /Users/a/models/x.gguf -f a.wav
+  500     1 /Applications/backtext.app/Contents/MacOS/backtext-desktop
+";
+        let pids =
+            |parents: &[u32]| crispasr_server_pids(ps, Path::new("/Users/a/models"), parents);
+        assert_eq!(pids(&[1]), vec![9646]);
+        assert_eq!(pids(&[500]), vec![10800]);
     }
 
     #[test]
