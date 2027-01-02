@@ -128,6 +128,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [chatScope, setChatScope] = useState<{ scope: ChatScope; label: string } | null>(null);
   const [dockOpen, setDockOpen] = useState(false);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [scheduleNonce, setScheduleNonce] = useState(0);
+  const bumpScheduleNonce = useCallback(() => setScheduleNonce((n) => n + 1), []);
   const [dockThreads, setDockThreads] = useState<ChatThreadSummary[]>([]);
   const [workspaceThreadId, setWorkspaceThreadId] = useState<string>('global:workspace');
   const [dockThreadOverride, setDockThreadOverride] = useState<string | null>(null);
@@ -442,6 +444,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       setTasksInitialFilter(filter);
       setTasksNavNonce((n) => n + 1);
     },
+    onRecipeSchedulesChanged: bumpScheduleNonce,
+    onOpenChatThread: (threadId) => void openChatThread(threadId),
   });
 
   // In-window keyboard shortcut fallback (Alt+Space / Escape)
@@ -801,6 +805,12 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     setGlobalMessages(msgs);
     setChatScope(null);
     setScopeBroadened(true);
+  };
+
+  const openChatThread = async (threadId: string) => {
+    await handleSelectDockThread(threadId);
+    await refreshChatThreads();
+    setDockOpen(true);
   };
 
   const handleNewDockThread = () => {
@@ -1724,6 +1734,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setActiveNav('today');
               await handleRunGlobalChat(slug, slug);
             }}
+            scheduleRefreshNonce={scheduleNonce}
+            onOpenChatThread={(threadId) => void openChatThread(threadId)}
             onSaveTemplate={async (template) => {
               const templates = await callRpc('save_meeting_template', {
                 template,
