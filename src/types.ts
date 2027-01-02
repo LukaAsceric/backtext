@@ -449,6 +449,25 @@ export interface Recipe {
   usage_count: number;
 }
 
+export interface RecipeSchedule {
+  id: string;
+  recipe_id: string;
+  /** Local time, HH:MM. */
+  time: string;
+  /** 1 = Monday … 7 = Sunday. */
+  weekdays: number[];
+  enabled: boolean;
+  created_at: string;
+  last_run_at: string | null;
+  last_status: 'ok' | 'error' | 'running' | null;
+  last_error: string | null;
+  last_thread_id: string | null;
+}
+
+export interface RecipeScheduleView extends RecipeSchedule {
+  next_run_at: string | null;
+}
+
 export interface PrivacyRule {
   id: string;
   kind: string;
@@ -842,6 +861,7 @@ export type BacktextRealtimeEvent =
   | { event: 'daemon_telemetry_updated'; payload: DaemonTelemetry }
   | { event: 'context_diagnostic_logged'; payload: ContextDiagnosticEntry }
   | { event: 'context_task_updated'; payload: ContextTask }
+  | { event: 'recipe_schedule_updated'; payload: { schedule_id: string } }
   | {
       event: 'model_download_progress';
       payload: { model_id: string; progress_pct: number; installed: boolean; error: string | null };
