@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.24`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.25`**).
 
 ---
 
@@ -172,6 +172,7 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 15. **Antworthilfe im Termin (`live_assist`):**
    - Aufbau: reine Logik in `backtext-core/src/live_assist.rs` (Abgleich, Passagen-Auswahl, Zustände), Speicher und Firmenfilter in `backtext-storage/src/live_assist.rs`, Prompts in `backtext-ai/src/live_assist.rs`, Ablauf in `controller/live_assist.rs`, Fenster und Kürzel in `src-tauri/src/live_overlays.rs`. UI: `LiveAssistOverlays.tsx` (`?window=assist`, `?window=cheatsheet`), `CheatSheetTab.tsx` (`#meeting-tab-cheatsheet`, `⌥⌘5`), `LiveAssistCard.tsx` (`#live-assist-card`), `src/lib/liveAssist.ts`, `src/styles/live-assist.css`.
    - **Firmenfilter:** Inhalte anderer Meetings kommen nur über `company_passages` / `same_company_meetings` (genau dieselben externen Firmen, unbekannte Firma = nichts). Nie `search_hybrid`, das `prep_brief`, Kontext-Snapshots oder Zwischenablage verwenden, sie mischen Kunden.
+   - **Rolle nur für den Ton:** Die Rolle aus dem Profil (`<berater>`) darf nie dazu führen, dass die KI eine Frage ablehnt. Unsicheres beantwortet sie trotzdem und nennt, was zu prüfen ist. Ohne Beleg keine Angaben zu Preisen, Terminen, Zusagen, Vertrag und Recht.
    - **Bildschirmfreigabe fail-closed:** Sichtbar nur bei `ScreenShareState::NotSharing` (Sensor-Befehl `share-state`), ausser der User schaltet `hide_while_sharing` ab. `set_content_protected` allein reicht nicht, ScreenCaptureKit beachtet es ab macOS 15.4 wohl nicht mehr. Abfrage alle 2 s und nur, solange ein Overlay offen ist.
    - Antworten liegen nur im Speicher. Einstellungen und Spickzettel stehen ohne Schema-Änderung in `kv_settings` (`live_assist_settings`, `cheat_sheet:<meeting_id>`), der Spickzettel wandert über `MEETING_TABLES` mit in den Papierkorb. Live erscheinen nur Einträge mit `approved`.
    - **Sofort-Mitschrift:** `flush` an den Sensor-Stream liefert das bisherige Audio sofort und bestätigt mit `flush_done` (`DualAudioStreamEvent::FlushDone`). Gewartet wird höchstens 6 s.
@@ -197,9 +198,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.24`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.25`)
 
-### Zuletzt in `v1.9.24` ausgeliefert
+### Zuletzt in `v1.9.25` ausgeliefert
+- **Antworthilfe beantwortet auch fachfremde Fragen:** Regel in Invariante 15.
+
+### Vorher in `v1.9.24` ausgeliefert
 - **Stummer Diktat-Prozess, zuverlässigere lokale Transkription & klare Fehlergründe:** Regeln in Invarianten 4 und 16.
 
 ### Vorher in `v1.9.23` ausgeliefert

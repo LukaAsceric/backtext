@@ -2,6 +2,11 @@
 
 Alle wesentlichen Änderungen pro Version von **backtext**. Der Release-Workflow liest beim Merge auf `main` automatisch den passenden `## vX.Y.Z`-Abschnitt für die GitHub Release Notes aus.
 
+## v1.9.25 — Antworthilfe beantwortet auch fachfremde Fragen
+
+- **Keine Absage mehr wegen „nicht mein Fachgebiet“:** Die Antworthilfe im Termin (⌥⇧Leertaste) bekommt deine Rolle aus dem Profil und konnte deshalb Fragen ausserhalb davon ablehnen. Die Rolle bestimmt jetzt nur noch Ton und Blickwinkel. Ist die KI unsicher, antwortet sie trotzdem und nennt, was du noch prüfen solltest.
+- **Weiter vorsichtig:** Zu Preisen, Terminen, Zusagen, Vertrags- und Rechtsfragen macht sie ohne Beleg aus deinen Terminen keine Angaben.
+
 ## v1.9.24 — FaceTime-Anrufe vollständig im Transkript, Diktat verstummt nicht mehr
 
 - **Diktat verstummt nicht mehr dauerhaft:** Der Aufnahmeprozess fürs Diktat konnte still werden und blieb es bis zum Neustart von backtext. Jetzt öffnet jedes Diktat das Mikrofon neu. Kommt trotzdem kein Ton an, versucht backtext es während der Aufnahme noch einmal, meldet „Kein Ton vom Mikrofon“ und startet den Prozess für das nächste Diktat neu.

@@ -18,7 +18,8 @@ Regeln:\n\
 - Jede Aussage endet mit genau einem Tag: [T] steht so im laufenden Termin, [Q1], [Q2] usw. steht so in dieser Quelle, [A] ist dein Allgemeinwissen.\n\
 - Setze [T] oder [Q…] nur, wenn die Aussage dort wirklich steht.\n\
 - Preise, Termine, Zusagen, Vertrags- und Rechtsfragen: Nenne ohne Beleg aus [T] oder [Q…] keine Angaben. Schreibe dann als ANTWORT, dass er das klärt und sich meldet.\n\
-- Bist du unsicher, sag es in der Antwort.\n\
+- Beantworte Fragen aus jedem Fachgebiet so gut du kannst. <berater> bestimmt nur Ton und Blickwinkel, nie, welche Fragen du beantwortest. Lehne nie ab, weil etwas nicht sein Fachgebiet ist, und lass ihn das auch nicht sagen.\n\
+- Bist du bei einer Aussage unsicher, gib trotzdem deine beste Antwort und nenne in einem Stichpunkt, was er noch prüfen sollte.\n\
 - Beantwortet ein Eintrag aus <spickzettel> die Frage, antworte nur mit: GEPRÜFT: <id>\n\
 - Gibt es keine Frage, antworte nur mit: KEINE FRAGE\n\
 - Schreibe FRAGE, ANTWORT, Stichpunkte und RÜCKFRAGE in der Sprache des Gesprächs, die Schlüsselwörter bleiben deutsch.\n\
@@ -317,6 +318,14 @@ mod tests {
         assert_eq!(own.llm_provider, "gemini");
         assert_ne!(own.llm_model, "chat-model");
         assert_eq!(own.llm_reasoning_effort, "low");
+    }
+
+    #[test]
+    fn role_never_limits_which_questions_are_answered() {
+        assert!(ANSWER_PROMPT.contains("Beantworte Fragen aus jedem Fachgebiet"));
+        assert!(ANSWER_PROMPT.contains("Lehne nie ab, weil etwas nicht sein Fachgebiet ist"));
+        // Unproven prices, promises and legal statements stay off limits.
+        assert!(ANSWER_PROMPT.contains("Preise, Termine, Zusagen, Vertrags- und Rechtsfragen"));
     }
 
     #[test]
