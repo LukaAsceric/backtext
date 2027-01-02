@@ -7,8 +7,11 @@ use tokio::task::JoinHandle;
 #[cfg(test)]
 mod tests;
 
+const SINGLE_MEETING: &str = "Recipes für ein einzelnes Meeting lassen sich nicht planen.";
+const SCOPE_DAYS: i64 = 7;
+const SCOPE_MEETINGS: usize = 12;
 const INTERRUPTED: &str = "Durch Neustart unterbrochen";
-const NO_AI_MODEL: &str = "Kein KI-Modell erreichbar. Geplante Rezepte brauchen ein KI-Modell.";
+const NO_AI_MODEL: &str = "Kein KI-Modell erreichbar. Geplante Recipes brauchen ein KI-Modell.";
 
 impl AppController {
     pub fn recipe_schedule_views(&self) -> Result<Vec<RecipeScheduleView>> {
@@ -49,9 +52,9 @@ impl AppController {
             .list_recipes()?
             .into_iter()
             .find(|r| r.id == input.recipe_id)
-            .ok_or_else(|| anyhow::anyhow!("Rezept nicht gefunden."))?;
+            .ok_or_else(|| anyhow::anyhow!("Recipe nicht gefunden."))?;
         if recipe.scope == RecipeScope::SingleMeeting {
-            anyhow::bail!("Rezepte für ein einzelnes Meeting lassen sich nicht planen.");
+            anyhow::bail!(SINGLE_MEETING);
         }
 
         let now = Utc::now();
@@ -106,6 +109,7 @@ impl AppController {
     /// Runs a schedule immediately, without touching the planned runs.
     pub fn run_recipe_schedule_now(&self, id: &str) -> Result<(String, JoinHandle<()>)> {
         let today = Local::now().date_naive();
+        let single = self.single_meeting_recipe_ids()?;
         let claimed = self.storage.update_recipe_schedules(|list| {
             let s = list
                 .iter_mut()
@@ -113,6 +117,9 @@ impl AppController {
                 .ok_or_else(|| anyhow::anyhow!("Zeitplan nicht gefunden."))?;
             if is_running(s) {
                 anyhow::bail!("Dieser Zeitplan läuft bereits.");
+            }
+            if single.contains(&s.recipe_id) {
+                anyhow::bail!(SINGLE_MEETING);
             }
             Ok(claim(s, today))
         })?;
@@ -125,10 +132,12 @@ impl AppController {
         &self,
         now: DateTime<Tz>,
     ) -> Result<Vec<JoinHandle<()>>> {
+        let single = self.single_meeting_recipe_ids()?;
         let claimed = self.storage.update_recipe_schedules(|list| {
             Ok(list
                 .iter_mut()
-                .filter(|s| !is_running(s) && is_schedule_due(s, now.clone()))
+                .filter(|s| !is_running(s) && !single.contains(&s.recipe_id))
+                .filter(|s| is_schedule_due(s, now.clone()))
                 .map(|s| {
                     // Saved before the run starts: one run per planned moment, even after a crash.
                     s.last_run_at = Some(now.with_timezone(&Utc));
@@ -140,6 +149,35 @@ impl AppController {
             .into_iter()
             .map(|run| self.spawn_recipe_schedule_run(run))
             .collect())
+    }
+
+    fn single_meeting_recipe_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .storage
+            .list_recipes()?
+            .into_iter()
+            .filter(|r| r.scope == RecipeScope::SingleMeeting)
+            .map(|r| r.id)
+            .collect())
+    }
+
+    /// The completed meetings of the last week, newest first. Without a scope a recipe only
+    /// reads the newest meeting.
+    fn recent_meetings_scope(&self) -> Result<Option<ChatScope>> {
+        let since = Utc::now() - chrono::Duration::days(SCOPE_DAYS);
+        let meeting_ids: Vec<String> = self
+            .storage
+            .list_meetings()?
+            .into_iter()
+            .filter(|m| m.status == MeetingStatus::Completed && m.started_at >= since)
+            .take(SCOPE_MEETINGS)
+            .map(|m| m.id)
+            .collect();
+        Ok((!meeting_ids.is_empty()).then_some(ChatScope {
+            meeting_ids,
+            folder_id: None,
+            person_id: None,
+        }))
     }
 
     /// At app start nothing is running, whatever the stored status says.
@@ -168,7 +206,12 @@ impl AppController {
             .list_recipes()?
             .into_iter()
             .find(|r| r.id == run.recipe_id)
-            .ok_or_else(|| anyhow::anyhow!("Rezept nicht gefunden."))?;
+            .ok_or_else(|| anyhow::anyhow!("Recipe nicht gefunden."))?;
+        let scope = match recipe.scope {
+            RecipeScope::SingleMeeting => anyhow::bail!(SINGLE_MEETING),
+            RecipeScope::MultiMeeting => self.recent_meetings_scope()?,
+            RecipeScope::AmbientWorkspace => None,
+        };
         // Same key as a manual chat, so the stop button of this chat cancels the run.
         let (_ai_guard, mut cancel_rx) = self.register_ai_run(&format!("chat:{}", run.thread_id));
         let chat_fut = self.ai.run_chat_or_recipe_with_thread_outcome(
@@ -177,8 +220,9 @@ impl AppController {
             None,
             &recipe.slug,
             Some(&recipe.slug),
-            None,
+            scope,
             Some(&run.thread_id),
+            true,
         );
         let (reply, fallback) = tokio::select! {
             biased;

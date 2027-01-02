@@ -157,6 +157,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [zoomToastVisible, setZoomToastVisible] = useState(false);
   const zoomToastTimerRef = useRef<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [chatLoadError, setChatLoadError] = useState<string | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     (localStorage.getItem('backtext-theme') as 'light' | 'dark') || 'light',
   );
@@ -431,6 +432,29 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     refreshBootstrap,
   );
 
+  // A scheduled run stores its answer when it ends: an open chat of that schedule reads it then.
+  // Without an id (the window was shown again) every open schedule chat is read again.
+  const handleRecipeSchedulesChanged = useCallback(
+    async (scheduleId?: string) => {
+      bumpScheduleNonce();
+      const threadId = workspaceThreadIdRef.current;
+      if (!threadId.startsWith(scheduleId ? `schedule:${scheduleId}:` : 'schedule:')) return;
+      try {
+        const msgs = await callRpc('get_chat_messages', { threadId });
+        if (workspaceThreadIdRef.current === threadId) setGlobalMessages(msgs);
+      } catch {
+        // The messages shown so far stay.
+      }
+    },
+    [bumpScheduleNonce],
+  );
+
+  useEffect(() => {
+    if (!chatLoadError) return;
+    const timer = window.setTimeout(() => setChatLoadError(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [chatLoadError]);
+
   useBacktextEventStream({
     setMediaImport,
     isHoverStandalone,
@@ -451,7 +475,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       setTasksInitialFilter(filter);
       setTasksNavNonce((n) => n + 1);
     },
-    onRecipeSchedulesChanged: bumpScheduleNonce,
+    onRecipeSchedulesChanged: handleRecipeSchedulesChanged,
     onOpenChatThread: (threadId) => void openChatThread(threadId),
   });
 
@@ -815,9 +839,13 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   };
 
   const openChatThread = async (threadId: string) => {
-    await handleSelectDockThread(threadId);
-    await refreshChatThreads();
-    setDockOpen(true);
+    try {
+      await handleSelectDockThread(threadId);
+      await refreshChatThreads();
+      setDockOpen(true);
+    } catch (err) {
+      setChatLoadError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleNewDockThread = () => {
@@ -2446,6 +2474,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       />
 
       {zoomToastEl}
+      {chatLoadError && (
+        <div id="chat-load-error" className="ui-zoom-toast" role="alert">
+          {lang === 'de' ? 'Chat nicht geladen' : 'Chat not loaded'}: {chatLoadError}
+        </div>
+      )}
     </div>
   );
 };

@@ -2144,13 +2144,15 @@ impl HybridAiEngine {
                 explicit_recipe_slug,
                 scope,
                 thread_id_override,
+                false,
             )
             .await?;
         Ok(reply)
     }
 
     /// Like `run_chat_or_recipe_with_thread_streaming`, but also tells the caller when no
-    /// LLM answered and the reply is the offline fallback.
+    /// LLM answered and the reply is the offline fallback. With `recipe_in_scope` the recipe's
+    /// prompt and context also apply when the scope spans several meetings.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_chat_or_recipe_with_thread_outcome(
         &self,
@@ -2161,6 +2163,7 @@ impl HybridAiEngine {
         explicit_recipe_slug: Option<&str>,
         scope: Option<ChatScope>,
         thread_id_override: Option<&str>,
+        recipe_in_scope: bool,
     ) -> Result<(ChatMessage, Option<LlmFallback>)> {
         let profile = storage.get_user_profile()?;
         let vocab = storage.list_vocabulary()?;
@@ -2437,10 +2440,27 @@ impl HybridAiEngine {
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n---\n\n");
-            format!(
+            let multi_prompt = format!(
                 "MULTI-MEETING-SCOPE: {scope_label} ({} Meetings)\nFrage / Auftrag: {trimmed}\n\nBeziehe dich präzise auf die einzelnen Meetings (nenne jeweils den Meeting-Titel) und fasse Muster, Entscheidungen sowie offene Zusagen zusammen.\n\n{multi_ctx}",
                 scoped_meetings.len()
-            )
+            );
+            match matched_recipe.as_ref().filter(|_| recipe_in_scope) {
+                Some(recipe) => {
+                    let recipe_prompt = render_recipe_or_query(
+                        Some(recipe),
+                        trimmed,
+                        &profile,
+                        meeting_detail.as_ref(),
+                        &recent_snapshots,
+                        &episodes,
+                        &clipboard,
+                        &memory_hits,
+                        &dossier,
+                    );
+                    format!("{recipe_prompt}\n\n{multi_prompt}")
+                }
+                None => multi_prompt,
+            }
         } else {
             render_recipe_or_query(
                 matched_recipe.as_ref(),
