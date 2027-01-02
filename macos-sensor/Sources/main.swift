@@ -4108,7 +4108,6 @@ final class CallAudioTap {
     private var latestRms: Double = 0.0
     private var heardSignal: Bool = false
     private var gotBuffers: Bool = false
-    private var maxRms: Double = 0.0
     private var permissionMissing: Bool = false
     private var lastError: String?
     /// Everything that talks to Core Audio; the permission prompt may block it.
@@ -4231,7 +4230,7 @@ final class CallAudioTap {
         return AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     }
 
-    private static func activeCallProcesses() -> [AudioObjectID] {
+    static func activeCallProcesses() -> [AudioObjectID] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var listAddr = address(kAudioHardwarePropertyProcessObjectList)
         var size: UInt32 = 0
@@ -4263,12 +4262,6 @@ final class CallAudioTap {
             self.permissionMissing = systemAudioRecordingAllowed() == false
             self.lock.unlock()
         }
-    }
-
-    func loudestRms() -> Double {
-        lock.lock()
-        defer { lock.unlock() }
-        return maxRms
     }
 
     private func setUp(_ description: CATapDescription) -> String? {
@@ -4315,7 +4308,6 @@ final class CallAudioTap {
             self.lock.lock()
             self.samples.append(contentsOf: converted)
             self.latestRms = rms
-            self.maxRms = max(self.maxRms, rms)
             self.gotBuffers = true
             if converter.hadSignal {
                 self.heardSignal = true
@@ -4353,58 +4345,96 @@ final class CallAudioTap {
     }
 }
 
-/// Diagnosis: which process really plays the other side of a call? Taps every process that uses audio on
-/// its own, plus everything together, and prints only the loudest level of each. Records nothing.
+/// Diagnosis during a FaceTime call: does the tap still hear the other side once the microphone and
+/// ScreenCaptureKit record as well? Prints levels only, records nothing to disk.
 @available(macOS 14.2, *)
 func handleProbeCallAudio(seconds: Double) {
-    let system = AudioObjectID(kAudioObjectSystemObject)
-    func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-        return AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    let processes = CallAudioTap.activeCallProcesses()
+    guard !processes.isEmpty else {
+        JSONOut.emit(["error": "no call"])
+        return
     }
-    func flag(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> Int {
-        var value: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var addr = address(selector)
-        return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr ? Int(value) : -1
-    }
-    var listAddr = address(kAudioHardwarePropertyProcessObjectList)
-    var size: UInt32 = 0
-    AudioObjectGetPropertyDataSize(system, &listAddr, 0, nil, &size)
-    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-    if !ids.isEmpty {
-        AudioObjectGetPropertyData(system, &listAddr, 0, nil, &size, &ids)
-    }
-
-    var probes: [(name: String, input: Int, output: Int, tap: CallAudioTap)] = []
-    for id in ids where flag(id, kAudioProcessPropertyIsRunning) == 1 {
-        let pid = pid_t(flag(id, kAudioProcessPropertyPID))
-        guard pid != getpid() else { continue }
-        var path = [CChar](repeating: 0, count: 4096)
-        proc_pidpath(pid, &path, UInt32(path.count))
+    func newTap() -> CallAudioTap {
         let tap = CallAudioTap()
-        tap.startProbe(CATapDescription(monoMixdownOfProcesses: [id]))
-        probes.append((
-            (String(cString: path) as NSString).lastPathComponent,
-            flag(id, kAudioProcessPropertyIsRunningInput),
-            flag(id, kAudioProcessPropertyIsRunningOutput),
-            tap
-        ))
+        tap.startProbe(CATapDescription(monoMixdownOfProcesses: processes))
+        return tap
     }
-    let everything = CallAudioTap()
-    everything.startProbe(CATapDescription(monoGlobalTapButExcludeProcesses: []))
-    probes.append(("everything", -1, -1, everything))
-
-    Thread.sleep(forTimeInterval: seconds)
-    for probe in probes {
+    func measure(_ step: String, _ tap: CallAudioTap) {
+        Thread.sleep(forTimeInterval: 1.0)
+        _ = tap.drainSamples()
+        Thread.sleep(forTimeInterval: seconds)
+        let samples = tap.drainSamples()
+        let window = 1600
+        let levels = stride(from: 0, to: samples.count - window, by: window).map {
+            computeRmsNormalized(Array(samples[$0..<($0 + window)]))
+        }
         JSONOut.emit([
-            "process": probe.name,
-            "input": probe.input,
-            "output": probe.output,
-            "status": probe.tap.status(),
-            "loudest": probe.tap.loudestRms()
+            "step": step,
+            "status": tap.status(),
+            "seconds": Double(samples.count) / 16000.0,
+            "loudest": levels.max() ?? 0.0,
+            "speech_share": levels.isEmpty ? 0.0 : Double(levels.filter { $0 >= 0.005 }.count) / Double(levels.count)
         ])
-        probe.tap.stop()
     }
+
+    var tap = newTap()
+    measure("1 tap", tap)
+
+    let mic = ContinuousMicRecorder()
+    mic.start(bufferSize: 2048)
+    measure("2 tap, then mic", tap)
+    tap.stop()
+    tap = newTap()
+    measure("3 mic, then tap", tap)
+
+    var stream: SCStream?
+    let collector = SystemAudioCollector()
+    let started = DispatchSemaphore(value: 0)
+    Task {
+        if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+           let display = content.displays.first {
+            let cfg = SCStreamConfiguration()
+            cfg.capturesAudio = true
+            cfg.excludesCurrentProcessAudio = true
+            cfg.sampleRate = 48000
+            cfg.channelCount = 1
+            cfg.width = 2
+            cfg.height = 2
+            cfg.minimumFrameInterval = CMTime(value: 5, timescale: 1)
+            cfg.showsCursor = false
+            cfg.queueDepth = 3
+            let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+            let candidate = SCStream(filter: filter, configuration: cfg, delegate: nil)
+            try? candidate.addStreamOutput(collector, type: .audio, sampleHandlerQueue: DispatchQueue(label: "ai.backtext.sck.probe"))
+            if (try? await candidate.startCapture()) != nil {
+                stream = candidate
+            }
+        }
+        started.signal()
+    }
+    _ = started.wait(timeout: .now() + 4)
+    JSONOut.emit(["screen_capture": stream != nil])
+    measure("4 mic, tap, then screen", tap)
+    tap.stop()
+    tap = newTap()
+    measure("5 mic, screen, then tap", tap)
+
+    mic.stop()
+    tap.stop()
+    tap = newTap()
+    measure("6 screen, then tap", tap)
+    if let running = stream {
+        let stopped = DispatchSemaphore(value: 0)
+        Task {
+            try? await running.stopCapture()
+            stopped.signal()
+        }
+        _ = stopped.wait(timeout: .now() + 2)
+    }
+    tap.stop()
+    tap = newTap()
+    measure("7 tap", tap)
+    tap.stop()
 }
 
 /// Adds `extra` to `base`. Both run up to now, so they are aligned at the end.
@@ -7837,7 +7867,7 @@ case "record-dictation":
     handleRecordDictation(outPath: outWav)
 case "probe-call-audio":
     if #available(macOS 14.2, *) {
-        handleProbeCallAudio(seconds: args.count > 2 ? (Double(args[2]) ?? 20.0) : 20.0)
+        handleProbeCallAudio(seconds: args.count > 2 ? (Double(args[2]) ?? 5.0) : 5.0)
     }
 case "self-test-mic-downmix":
     handleSelfTestMicDownmix()
