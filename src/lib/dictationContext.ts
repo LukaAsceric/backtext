@@ -36,6 +36,11 @@ const AUTO_LEARN: Record<NonNullable<DictationContextInfo['auto_learn']>, Record
 export function describeDictationContext(ctx: DictationContextInfo, lang: Lang): string[] {
   const de = lang === 'de';
   const parts: string[] = [];
+  if (ctx.edited_selection) {
+    parts.push(de ? 'Anweisung für markierten Text' : 'Instruction for selected text');
+    if (ctx.site) parts.push(ctx.site);
+    return parts;
+  }
   if (ctx.status === 'off') {
     parts.push(de ? 'Smart Context aus' : 'Smart Context off');
   } else {

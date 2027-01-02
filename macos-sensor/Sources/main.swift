@@ -1610,6 +1610,101 @@ func handleReadFocusedText(expectedPid: Int32) {
     JSONOut.emit(payload)
 }
 
+/// Emits the complete selection of the focused field (up to 8000 UTF-16 units) while
+/// `expectedPid` is the frontmost app. `selected_text` stays empty whenever the field, its role
+/// or its privacy state cannot be read, so the caller never edits on incomplete information.
+func handleReadSelection(expectedPid: Int32) {
+    let front = NSWorkspace.shared.frontmostApplication
+    var payload: [String: Any] = [
+        "pid": Int(front?.processIdentifier ?? 0),
+        "app_bundle_id": front?.bundleIdentifier ?? "",
+        "app_name": front?.localizedName ?? "",
+        "window_title": "",
+        "browser_url": NSNull(),
+        "is_secure_field": false,
+        "is_private_browsing": false,
+        "selected_text": "",
+        "truncated": false
+    ]
+    guard expectedPid > 0,
+          let app = front,
+          app.processIdentifier == expectedPid,
+          isAccessibilityGranted()
+    else {
+        JSONOut.emit(payload)
+        return
+    }
+    let bundleID = app.bundleIdentifier ?? "unknown"
+    let appName = app.localizedName ?? "macOS App"
+
+    let appEl = AXUIElementCreateApplication(expectedPid)
+    if needsManualAccessibility(app, bundleID: bundleID, appName: appName) {
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    var focusedElRef: AnyObject?
+    guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedElRef) == .success,
+          let focObj = focusedElRef,
+          CFGetTypeID(focObj) == AXUIElementGetTypeID()
+    else {
+        JSONOut.emit(payload)
+        return
+    }
+    let field = focObj as! AXUIElement
+    guard let role = axStringAttr(field, kAXRoleAttribute), !role.isEmpty else {
+        JSONOut.emit(payload)
+        return
+    }
+    if role == "AXSecureTextField" || axStringAttr(field, "AXSubrole") == "AXSecureTextField" {
+        payload["is_secure_field"] = true
+        JSONOut.emit(payload)
+        return
+    }
+
+    var axWin: AXUIElement? = nil
+    var windowTitle = ""
+    var focusedWinRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+       let winObj = focusedWinRef,
+       CFGetTypeID(winObj) == AXUIElementGetTypeID() {
+        let win = winObj as! AXUIElement
+        axWin = win
+        windowTitle = axStringAttr(win, kAXTitleAttribute) ?? ""
+    }
+    if windowTitle.isEmpty {
+        windowTitle = frontmostCGWindowTitle(for: expectedPid)
+    }
+    payload["window_title"] = windowTitle
+    if isBrowserBundleID(bundleID.lowercased()) && axWin == nil {
+        // Safari shows a private window only in its toolbar: without the window it stays unknown.
+        JSONOut.emit(payload)
+        return
+    }
+    if detectPrivateBrowserWindow(bundleID: bundleID, windowTitle: windowTitle, axWin: axWin) {
+        payload["is_private_browsing"] = true
+        JSONOut.emit(payload)
+        return
+    }
+
+    var selected = axStringAttr(field, kAXSelectedTextAttribute) ?? ""
+    if selected.isEmpty,
+       let range = axSelectedTextRange(field), range.location >= 0, range.length > 0,
+       let value = focusedFieldText(field) {
+        let ns = value as NSString
+        if range.location <= ns.length, range.length <= ns.length - range.location {
+            selected = ns.substring(with: NSRange(location: range.location, length: range.length))
+        }
+    }
+    if !selected.isEmpty {
+        payload["browser_url"] = jsonNullable(
+            queryBrowserURL(bundleID: bundleID, appName: appName, axWin: axWin, osaTimeoutMs: 250)
+        )
+        payload["truncated"] = (selected as NSString).length > 8000
+        payload["selected_text"] = safeUTF16Prefix(selected, maxUnits: 8000)
+    }
+    JSONOut.emit(payload)
+}
+
 func runOsaWithTimeout(_ script: String, timeoutMs: Int = 1200) -> String {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -3412,13 +3507,11 @@ func handleCalendar() {
     JSONOut.emit(["authorized": true, "events": mapped])
 }
 
-func writeMono16kWav(samples: [Int16], to path: String) throws {
-    let sampleCount: Int = samples.count
+func mono16kWavHeader(dataSize: UInt32) -> Data {
     var data = Data()
     let sampleRate: UInt32 = 16000
     let numChannels: UInt16 = 1
     let bitsPerSample: UInt16 = 16
-    let dataSize = UInt32(sampleCount * 2)
     let chunkSize = 36 + dataSize
     let byteRate = sampleRate * UInt32(numChannels) * UInt32(bitsPerSample / 8)
     let blockAlign = numChannels * (bitsPerSample / 8)
@@ -3441,6 +3534,12 @@ func writeMono16kWav(samples: [Int16], to path: String) throws {
     appendLE(bitsPerSample)
     data.append("data".data(using: .ascii)!)
     appendLE(dataSize)
+    return data
+}
+
+func writeMono16kWav(samples: [Int16], to path: String) throws {
+    let sampleCount: Int = samples.count
+    var data = mono16kWavHeader(dataSize: UInt32(sampleCount * 2))
     if sampleCount > 0 {
         samples.withUnsafeBufferPointer { buf in
             if let base = buf.baseAddress {
@@ -4807,6 +4906,130 @@ func handleRecordMic(outPath: String, seconds: Double) {
     let sampleCount: Int = samples.count
     let ok = (try? writeMono16kWav(samples: samples, to: outPath)) != nil && sampleCount > 0
     let payload: [String: Any] = ["ok": ok, "wav_path": outPath, "samples": sampleCount]
+    JSONOut.emit(payload)
+}
+
+/// `convert-media`: writes the audio of an audio/video file as 16 kHz mono PCM16 WAV.
+/// Streams buffer by buffer; the parent process limits the total time and can kill us.
+func handleConvertMedia(inPath: String, outPath: String) {
+    let maxSecs: Double = 4 * 60 * 60
+    let maxBytes: Int = 4 * 60 * 60 * 16000 * 2
+    let unreadable = "Die Datei konnte nicht gelesen werden."
+    let tooLong = "Die Datei ist länger als 4 Stunden."
+
+    func fail(_ message: String, detail: Error? = nil) {
+        if let detail = detail {
+            FileHandle.standardError.write(Data("\(detail)\n".utf8))
+        }
+        let payload: [String: Any] = ["ok": false, "error": message]
+        JSONOut.emit(payload)
+    }
+
+    guard !inPath.isEmpty, !outPath.isEmpty, FileManager.default.isReadableFile(atPath: inPath) else {
+        fail(unreadable)
+        return
+    }
+    let asset = AVURLAsset(url: URL(fileURLWithPath: inPath))
+    guard asset.isReadable else {
+        fail(unreadable)
+        return
+    }
+    let allTracks: [AVAssetTrack] = asset.tracks(withMediaType: .audio)
+    // Alternative languages are disabled tracks; enabled ones (e.g. mic + system audio) belong together.
+    let enabledTracks = allTracks.filter { $0.isEnabled }
+    let tracks = enabledTracks.isEmpty ? Array(allTracks.prefix(1)) : enabledTracks
+    guard !tracks.isEmpty else {
+        fail("Die Datei hat keine Tonspur.")
+        return
+    }
+    let estimatedSecs = CMTimeGetSeconds(asset.duration)
+    if estimatedSecs.isFinite && estimatedSecs > maxSecs {
+        fail(tooLong)
+        return
+    }
+
+    let reader: AVAssetReader
+    do {
+        reader = try AVAssetReader(asset: asset)
+    } catch {
+        fail(unreadable, detail: error)
+        return
+    }
+    let settings: [String: Any] = [
+        AVFormatIDKey: Int(kAudioFormatLinearPCM),
+        AVSampleRateKey: 16000.0,
+        AVNumberOfChannelsKey: 1,
+        AVLinearPCMBitDepthKey: 16,
+        AVLinearPCMIsFloatKey: false,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsNonInterleaved: false
+    ]
+    let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: settings)
+    output.alwaysCopiesSampleData = false
+    guard reader.canAdd(output) else {
+        fail(unreadable)
+        return
+    }
+    reader.add(output)
+
+    let writeFailed = "Die Tonspur konnte nicht gespeichert werden."
+    // Zeros keep the place of the header, which needs the final size.
+    let headerSize = mono16kWavHeader(dataSize: 0).count
+    guard FileManager.default.createFile(
+        atPath: outPath,
+        contents: Data(count: headerSize),
+        attributes: [.posixPermissions: NSNumber(value: 0o600)]
+    ), let file = FileHandle(forWritingAtPath: outPath) else {
+        fail(writeFailed)
+        return
+    }
+    defer { try? file.close() }
+
+    guard reader.startReading() else {
+        fail(unreadable, detail: reader.error)
+        return
+    }
+    var dataBytes: Int = 0
+    do {
+        try file.seek(toOffset: UInt64(headerSize))
+        var hasMore = true
+        while hasMore && dataBytes <= maxBytes {
+            hasMore = try autoreleasepool { () throws -> Bool in
+                guard let sample = output.copyNextSampleBuffer() else { return false }
+                guard let block = CMSampleBufferGetDataBuffer(sample) else { return true }
+                let length: Int = CMBlockBufferGetDataLength(block)
+                guard length > 0 else { return true }
+                var pcm = Data(count: length)
+                let status: OSStatus = pcm.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> OSStatus in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: base)
+                }
+                guard status == noErr else {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: nil)
+                }
+                try file.write(contentsOf: pcm)
+                dataBytes += length
+                return true
+            }
+        }
+        if dataBytes > maxBytes {
+            reader.cancelReading()
+            fail(tooLong)
+            return
+        }
+        // The loop also ends when reading breaks off in the middle of the file.
+        guard reader.status == .completed else {
+            fail(unreadable, detail: reader.error)
+            return
+        }
+        try file.seek(toOffset: 0)
+        try file.write(contentsOf: mono16kWavHeader(dataSize: UInt32(dataBytes)))
+    } catch {
+        reader.cancelReading()
+        fail(writeFailed, detail: error)
+        return
+    }
+    let payload: [String: Any] = ["ok": true, "duration_ms": dataBytes * 1000 / (16000 * 2)]
     JSONOut.emit(payload)
 }
 
@@ -6936,6 +7159,8 @@ case "observe-dictation-context":
 case "read-focused-text":
     let expectedPid = Int32(argValue("--pid", defaultVal: "0")) ?? 0
     handleReadFocusedText(expectedPid: expectedPid)
+case "read-selection":
+    handleReadSelection(expectedPid: Int32(argValue("--pid", defaultVal: "0")) ?? 0)
 case "audio-env":
     handleAudioEnvironment()
 case "capture-window-ocr":
@@ -6983,6 +7208,8 @@ case "record-mic":
     let outWav = args.count > 2 ? args[2] : secureTempFilePath("backtext-self.wav")
     let secs = args.count > 3 ? (Double(args[3]) ?? 6.0) : 6.0
     handleRecordMic(outPath: outWav, seconds: secs)
+case "convert-media":
+    handleConvertMedia(inPath: argValue("--in"), outPath: argValue("--out"))
 case "audio-duck":
     handleAudioDuck(mode: argValue("--mode", defaultVal: "duck"))
 case "audio-restore":

@@ -1327,6 +1327,56 @@ fn independent_models_media_ducking_and_meeting_mute_settings_persist_and_normal
 }
 
 #[test]
+fn task_overview_limits_only_suggestions_and_completed_tasks() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let now = Utc::now();
+    let add = |id: String, status: &str, age_days: i64, completed: Option<i64>, expired: bool| {
+        let task: ContextTask = serde_json::from_value(serde_json::json!({
+            "id": id, "task": id, "owner": "Ich", "status": status, "confidence": 1.0,
+            "direction": "self_commitment", "extraction_mode": "manual", "rationale": "",
+            "evidence_quote": "", "source_kind": "manual", "source_app": "backtext",
+            "source_window_title": "", "fingerprint_hash": id,
+            "created_at": now - chrono::Duration::days(age_days),
+            "updated_at": now,
+            "expires_at": expired.then(|| now - chrono::Duration::hours(1)),
+            "completed_at": completed.map(|d| now - chrono::Duration::days(d)),
+        }))
+        .unwrap();
+        store.upsert_context_task(&task, &[]).unwrap();
+    };
+    for i in 0..5 {
+        add(format!("accepted_{i}"), "accepted", 90 + i, None, false);
+        add(format!("suggested_{i}"), "suggested", i, None, false);
+        add(format!("completed_{i}"), "completed", 1, Some(i + 1), false);
+    }
+    // An old task that was checked off just now.
+    add("just_done".into(), "completed", 200, Some(0), false);
+    add("expired".into(), "suggested", 0, None, true);
+    add("dismissed".into(), "dismissed", 0, None, false);
+
+    let ids: Vec<String> = store
+        .list_context_tasks_overview(2)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "suggested_0",
+            "suggested_1",
+            "accepted_0",
+            "accepted_1",
+            "accepted_2",
+            "accepted_3",
+            "accepted_4",
+            "completed_0",
+            "just_done"
+        ]
+    );
+}
+
+#[test]
 fn context_tasks_migration_crud_dedup_notifications_and_selective_purge_work() {
     let store = StorageEngine::open_in_memory().unwrap();
     let now = Utc::now();
@@ -2404,6 +2454,53 @@ fn trash_restores_a_contact_with_voiceprint_and_links() {
 
     store.restore_trash_item(&item.id).unwrap();
     assert_eq!(state(&store), before);
+}
+
+/// Slow work (AI summary, import, a last audio piece) can end after the user deleted the meeting.
+#[test]
+fn late_writes_do_not_bring_back_a_trashed_meeting() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let id = "mtg_arch_sync";
+    let before = store.get_meeting_detail(id).unwrap().unwrap();
+    assert!(!before.transcript.is_empty() && !before.screenshares.is_empty());
+    let item = store.trash_meeting(id).unwrap().unwrap();
+
+    assert!(!store.update_meeting(&before.meeting).unwrap());
+    assert!(!store
+        .insert_transcript_segment(&before.transcript[0])
+        .unwrap());
+    store
+        .replace_system_transcript_segments(id, &before.transcript, &before.meeting.participants)
+        .unwrap();
+    store
+        .insert_screenshare_frame(&before.screenshares[0])
+        .unwrap();
+    assert!(store
+        .record_meeting_note_revision(id, "neu", "neu", "general", "x", "enhance", None)
+        .unwrap()
+        .is_none());
+
+    {
+        let conn = store.conn.lock();
+        let rows = |sql: &str| conn.query_row(sql, [id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(rows("SELECT COUNT(*) FROM meetings WHERE id = ?1"), 0);
+        for table in [
+            "transcript_segments",
+            "meeting_participants",
+            "screenshare_frames",
+            "meeting_note_revisions",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE meeting_id = ?1");
+            assert_eq!(rows(&sql), 0, "{table}");
+        }
+        let docs =
+            "SELECT COUNT(*) FROM memory_vectors WHERE metadata_json LIKE '%' || ?1 || '\"%'";
+        assert_eq!(rows(docs), 0);
+    }
+    assert!(store.restore_trash_item(&item.id).unwrap());
+    let after = store.get_meeting_detail(id).unwrap().unwrap();
+    assert_eq!(after.transcript.len(), before.transcript.len());
+    assert!(store.update_meeting(&after.meeting).unwrap());
 }
 
 #[test]

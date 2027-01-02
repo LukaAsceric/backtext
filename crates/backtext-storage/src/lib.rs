@@ -9,6 +9,7 @@ mod context_store;
 mod context_tasks;
 mod meetings;
 mod persons;
+mod recipe_schedules;
 mod search;
 mod settings;
 #[cfg(test)]
@@ -24,6 +25,8 @@ use secrets::SecretVault;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub use context_tasks::ContextTaskEdit;
 
 const SQLITE_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
 

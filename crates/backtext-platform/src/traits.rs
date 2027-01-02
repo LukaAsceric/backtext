@@ -540,6 +540,14 @@ pub trait PlatformSensors: Send + Sync {
     ) -> anyhow::Result<Option<FocusedFieldSnapshot>> {
         Ok(None)
     }
+    /// Reads the complete selection of the focused field while `pid` is the frontmost app.
+    /// Returns `Ok(None)` when unavailable.
+    async fn read_selection(
+        &self,
+        _pid: i32,
+    ) -> anyhow::Result<Option<crate::selection::SelectionSnapshot>> {
+        Ok(None)
+    }
     /// Ducks or mutes system media output during dictation and returns a snapshot for exact restoration.
     async fn duck_system_audio(&self, _mode: &str) -> anyhow::Result<AudioDuckSnapshot> {
         Ok(AudioDuckSnapshot::default())
@@ -563,8 +571,21 @@ pub trait PlatformSensors: Send + Sync {
     async fn restore_app_focus(&self, _pid: i32) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Process id of the frontmost app, asked in this process. `None` when it is unknown.
+    async fn frontmost_app_pid(&self) -> Option<i32> {
+        None
+    }
     async fn paste_text_at_cursor(&self, text: &str) -> anyhow::Result<bool>;
     async fn record_mic_wav(&self, out_path: &str, duration_secs: u64) -> anyhow::Result<bool>;
+    /// Writes the audio of a media file to `output` as 16 kHz mono PCM16 WAV.
+    /// Without a native converter only PCM16 WAV input works, and it is copied as it is.
+    async fn convert_media_to_wav(
+        &self,
+        input: &std::path::Path,
+        output: &std::path::Path,
+    ) -> anyhow::Result<crate::MediaConversion> {
+        crate::media::copy_pcm16_wav(input, output)
+    }
     async fn upcoming_calendar_events(&self) -> anyhow::Result<Vec<CalendarMeetingEvent>>;
     async fn read_safe_clipboard(&self) -> anyhow::Result<Option<SafeClipboardObservation>>;
     async fn run_vision_ocr_on_image_path(&self, image_path: &str) -> anyhow::Result<String>;
@@ -802,6 +823,7 @@ mod dictation_context_tests {
         );
         assert_eq!(sensors.observe_dictation_context(None).await.unwrap(), None);
         assert_eq!(sensors.read_focused_field_text(1234).await.unwrap(), None);
+        assert_eq!(sensors.read_selection(1234).await.unwrap(), None);
     }
 
     #[test]

@@ -61,6 +61,9 @@ import { useMeetingTextMatches } from '../hooks/useTextSearch';
 import { MeetingMoreMenu, type MeetingMenuItem } from '../components/MeetingMoreMenu';
 import { handleTitlebarMouseDown } from '../lib/ipc';
 import { buildNotesExport, buildTranscriptExport } from '../lib/meetingExport';
+import { MediaImportButton } from '../components/MediaImportButton';
+import { MediaImportProgress } from '../components/MediaImportProgress';
+import { isImportRunning, type MediaImportControls } from '../hooks/useMediaImport';
 
 export interface MeetingTemplateDraft {
   id?: string;
@@ -152,6 +155,7 @@ interface MeetingWorkspaceProps {
   onRemoveParticipant: (meetingId: string, speakerLabel: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenGranolaImport?: () => void;
+  mediaImport?: MediaImportControls;
 }
 
 const FOLDER_COLORS = ['#2F6B53', '#B85838', '#B87C2E', '#4F6D8A', '#7A5488'];
@@ -356,6 +360,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   onRemoveParticipant,
   onOpenSettings,
   onOpenGranolaImport,
+  mediaImport,
 }) => {
   const current = selectedDetail?.meeting ?? null;
   const isLive = current?.status === 'live';
@@ -909,6 +914,13 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     <Upload size={12} />
                   </button>
                 )}
+                {mediaImport && (
+                  <MediaImportButton
+                    lang={lang}
+                    disabled={mediaImport.recording || isImportRunning(mediaImport.state)}
+                    onImport={mediaImport.onImport}
+                  />
+                )}
                 <button
                   type="button"
                   id="toggle-multiselect-btn"
@@ -937,6 +949,15 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                 </button>
               </div>
             </div>
+
+            {mediaImport && (
+              <MediaImportProgress
+                lang={lang}
+                state={mediaImport.state}
+                onCancel={mediaImport.onCancel}
+                onDismiss={mediaImport.onDismiss}
+              />
+            )}
 
             {/* Live Meeting Search */}
             <div className="sidebar-search-box">

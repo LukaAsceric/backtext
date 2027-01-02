@@ -200,6 +200,12 @@ export function subscribeOpenRoute(handler: (route: string) => void): () => void
   };
 }
 
+/** Opens the native file dialog. Returns null when it was closed without a choice or outside Tauri. */
+export async function pickMediaFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<string | null>('pick_media_file');
+}
+
 export async function setNativeAutostart(enabled: boolean): Promise<boolean> {
   if (isTauriRuntime()) {
     return await invoke<boolean>('set_autostart_enabled', { enabled });

@@ -1,0 +1,63 @@
+/* Aufgaben anlegen und bearbeiten: Felder im Dialog, Stift in der Zeile */
+.task-edit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.task-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.task-edit-field .textarea-field {
+  resize: vertical;
+}
+
+.task-edit-due-note,
+.task-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.task-edit-actions {
+  justify-content: flex-end;
+}
+
+.task-edit-error {
+  font-size: 12.5px;
+  color: var(--accent-terracotta-text);
+}
+
+.tasks-row-edit-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-tertiary);
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--transition-fast), color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.tasks-row:hover .tasks-row-edit-btn,
+.tasks-row:focus-within .tasks-row-edit-btn,
+.tasks-row-edit-btn:focus-visible {
+  opacity: 1;
+}
+
+.tasks-row-edit-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}

@@ -49,6 +49,7 @@ import { UsageStatsNotice } from './components/UsageStatsNotice';
 import { AppSidebar } from './components/AppSidebar';
 import { VoiceTypingWebPill } from './components/VoiceTypingWebPill';
 import { useBacktextEventStream } from './hooks/useBacktextEventStream';
+import { useMediaImport } from './hooks/useMediaImport';
 import { TodayView } from './views/TodayView';
 import { TasksView } from './views/TasksView';
 import type { TaskStatusFilter } from './lib/tasksViewModel';
@@ -128,6 +129,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [chatScope, setChatScope] = useState<{ scope: ChatScope; label: string } | null>(null);
   const [dockOpen, setDockOpen] = useState(false);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [scheduleNonce, setScheduleNonce] = useState(0);
+  const bumpScheduleNonce = useCallback(() => setScheduleNonce((n) => n + 1), []);
   const [dockThreads, setDockThreads] = useState<ChatThreadSummary[]>([]);
   const [workspaceThreadId, setWorkspaceThreadId] = useState<string>('global:workspace');
   const [dockThreadOverride, setDockThreadOverride] = useState<string | null>(null);
@@ -154,6 +157,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const [zoomToastVisible, setZoomToastVisible] = useState(false);
   const zoomToastTimerRef = useRef<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [chatLoadError, setChatLoadError] = useState<string | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     (localStorage.getItem('backtext-theme') as 'light' | 'dark') || 'light',
   );
@@ -423,7 +427,37 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     return () => window.removeEventListener('focus', onFocus);
   }, [isHoverStandalone, refreshPermissions]);
 
+  const { setState: setMediaImport, ...mediaImport } = useMediaImport(
+    !isHoverStandalone,
+    refreshBootstrap,
+    selectedMeetingIdRef,
+  );
+
+  // A scheduled run stores its answer when it ends: an open chat of that schedule reads it then.
+  // Without an id (the window was shown again) every open schedule chat is read again.
+  const handleRecipeSchedulesChanged = useCallback(
+    async (scheduleId?: string) => {
+      bumpScheduleNonce();
+      const threadId = workspaceThreadIdRef.current;
+      if (!threadId.startsWith(scheduleId ? `schedule:${scheduleId}:` : 'schedule:')) return;
+      try {
+        const msgs = await callRpc('get_chat_messages', { threadId });
+        if (workspaceThreadIdRef.current === threadId) setGlobalMessages(msgs);
+      } catch {
+        // The messages shown so far stay.
+      }
+    },
+    [bumpScheduleNonce],
+  );
+
+  useEffect(() => {
+    if (!chatLoadError) return;
+    const timer = window.setTimeout(() => setChatLoadError(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [chatLoadError]);
+
   useBacktextEventStream({
+    setMediaImport,
     isHoverStandalone,
     refreshBootstrap,
     refreshAmbientBootstrap,
@@ -442,6 +476,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       setTasksInitialFilter(filter);
       setTasksNavNonce((n) => n + 1);
     },
+    onRecipeSchedulesChanged: handleRecipeSchedulesChanged,
+    onOpenChatThread: (threadId) => void openChatThread(threadId),
   });
 
   // In-window keyboard shortcut fallback (Alt+Space / Escape)
@@ -803,6 +839,16 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
     setScopeBroadened(true);
   };
 
+  const openChatThread = async (threadId: string) => {
+    try {
+      await handleSelectDockThread(threadId);
+      await refreshChatThreads();
+      setDockOpen(true);
+    } catch (err) {
+      setChatLoadError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleNewDockThread = () => {
     const freshId = `chat:${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     setWorkspaceThreadId(freshId);
@@ -859,7 +905,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
             target_app: null,
             with_screen_context: withScreenContext,
           }
-        : res.entry
+        : // The status of a voice edit arrives as an event and says more than the entry.
+          res.entry && !res.entry.context?.edited_selection
           ? {
               active: false,
               mode: 'system',
@@ -1093,6 +1140,69 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               const context_tasks = await callRpc('delete_context_task', { id });
               setData((prev) => (prev ? { ...prev, context_tasks } : prev));
             }}
+            onCreateTask={async ({ task, dueHint, owner, projectTag }) => {
+              const created = await callRpc('create_manual_task', {
+                task,
+                dueDate: dueHint,
+                owner,
+                projectTag,
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      context_tasks: [
+                        created,
+                        ...(prev.context_tasks ?? []).filter((t) => t.id !== created.id),
+                      ],
+                    }
+                  : prev,
+              );
+              return created;
+            }}
+            onEditTask={async (item, { task, dueHint, owner, projectTag }) => {
+              if (item.contextTaskId) {
+                const edited = await callRpc('edit_context_task', {
+                  id: item.contextTaskId,
+                  task,
+                  dueHint,
+                  owner,
+                  projectTag,
+                });
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        context_tasks: (prev.context_tasks ?? []).map((t) =>
+                          t.id === edited.id ? edited : t,
+                        ),
+                      }
+                    : prev,
+                );
+              } else if (item.meetingId && item.actionId) {
+                const { meetingId, actionId } = item;
+                const detail = await callRpc('edit_action_item', {
+                  meetingId,
+                  actionId,
+                  task,
+                  dueHint,
+                  owner,
+                });
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        meetings: prev.meetings.map((m) =>
+                          m.id === meetingId ? detail.meeting : m,
+                        ),
+                      }
+                    : prev,
+                );
+                if (selectedMeeting?.meeting.id === meetingId) {
+                  setSelectedMeeting(detail);
+                }
+              }
+            }}
             onLoadContextTaskScreenshot={async (id) => {
               const res = await callRpc('get_context_task_screenshot', { id });
               return res?.image_data_url ?? null;
@@ -1129,6 +1239,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
 
         {activeNav === 'meetings' && (
           <MeetingWorkspace
+            mediaImport={{ ...mediaImport, recording: status.mode === 'recording_meeting' }}
             lang={lang}
             platform={data.permissions.platform}
             contentWidth={meetingContentWidth}
@@ -1661,6 +1772,8 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
               setActiveNav('today');
               await handleRunGlobalChat(slug, slug);
             }}
+            scheduleRefreshNonce={scheduleNonce}
+            onOpenChatThread={(threadId) => void openChatThread(threadId)}
             onSaveTemplate={async (template) => {
               const templates = await callRpc('save_meeting_template', {
                 template,
@@ -2362,6 +2475,11 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
       />
 
       {zoomToastEl}
+      {chatLoadError && (
+        <div id="chat-load-error" className="ui-zoom-toast" role="alert">
+          {lang === 'de' ? 'Chat nicht geladen' : 'Chat not loaded'}: {chatLoadError}
+        </div>
+      )}
     </div>
   );
 };

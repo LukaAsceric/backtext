@@ -26,6 +26,118 @@ pub struct StreamCompletionOutcome {
     pub last_error: Option<String>,
 }
 
+/// What the caller does with an answer that stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerMode {
+    /// Chat, notes, polish: show what arrived.
+    BestEffort,
+    /// A cut-off answer is an error, and the request leaves enough room for a long answer.
+    CompleteOnly,
+}
+
+/// Room for the longest editable selection plus the reasoning of thinking models.
+const COMPLETE_ANSWER_MAX_TOKENS: u32 = 16_000;
+
+impl AnswerMode {
+    fn timeout(self, best_effort_secs: u64) -> Duration {
+        Duration::from_secs(match self {
+            Self::BestEffort => best_effort_secs,
+            Self::CompleteOnly => best_effort_secs.max(180),
+        })
+    }
+
+    fn check(self, end: &AnswerEnd) -> Result<()> {
+        if self == Self::CompleteOnly && !end.is_normal() {
+            bail!("Die Antwort ist unvollständig.");
+        }
+        Ok(())
+    }
+}
+
+/// How the provider ended an answer.
+#[derive(Debug, Default)]
+struct AnswerEnd {
+    /// The provider's own word for it (`finish_reason`, `stop_reason`, …).
+    reason: Option<String>,
+    /// The protocol's last message arrived.
+    end_marker: bool,
+    failed: bool,
+}
+
+impl AnswerEnd {
+    fn set_reason(&mut self, reason: &serde_json::Value) {
+        if let Some(reason) = reason.as_str().filter(|r| !r.is_empty()) {
+            self.reason = Some(reason.to_lowercase());
+        }
+    }
+
+    /// Unknown reasons count as cut off. Without a reason the end marker decides.
+    fn is_normal(&self) -> bool {
+        !self.failed
+            && match self.reason.as_deref() {
+                Some(reason) => matches!(
+                    reason,
+                    "stop"
+                        | "stop_sequence"
+                        | "end_turn"
+                        | "eos"
+                        | "eos_token"
+                        | "complete"
+                        | "completed"
+                ),
+                None => self.end_marker,
+            }
+    }
+}
+
+/// The body in chunks. `CompleteOnly` must not miss an end marker that has no final newline.
+fn answer_chunks(
+    resp: reqwest::Response,
+    mode: AnswerMode,
+) -> impl futures_util::Stream<Item = reqwest::Result<impl AsRef<[u8]>>> + Unpin {
+    let newline = (mode == AnswerMode::CompleteOnly).then(|| Ok("\n".into()));
+    resp.bytes_stream()
+        .chain(futures_util::stream::iter(newline))
+}
+
+/// Sends `body`. When the model allows fewer tokens than `limit_field` asks for, the request is
+/// repeated with `fallback_limit`, or without a limit; a cut-off answer is still noticed.
+async fn send_with_output_limit(
+    build: impl Fn(&serde_json::Value) -> reqwest::RequestBuilder,
+    mut body: serde_json::Value,
+    limit_field: &str,
+    fallback_limit: Option<u32>,
+) -> Result<reqwest::Response> {
+    body[limit_field] = COMPLETE_ANSWER_MAX_TOKENS.into();
+    let resp = build(&body).send().await?;
+    if !matches!(resp.status().as_u16(), 400 | 402 | 413 | 422) {
+        return check_http_status(resp).await;
+    }
+    match (fallback_limit, body.as_object_mut()) {
+        (Some(limit), _) => body[limit_field] = limit.into(),
+        (None, Some(fields)) => {
+            fields.remove(limit_field);
+        }
+        (None, None) => {}
+    }
+    check_http_status(build(&body).send().await?).await
+}
+
+/// Ollama's default context is small and it silently drops what does not fit, so the prompt and an
+/// answer of about the same length (plus reasoning) must fit. Two bytes per token is a safe guess.
+fn ollama_room_for_answer(prompt_bytes: usize) -> serde_json::Value {
+    let prompt_tokens = prompt_bytes / 2;
+    let num_ctx = (prompt_tokens * 2 + 4096).clamp(8192, 32_768);
+    let num_ctx = num_ctx.next_multiple_of(8192);
+    serde_json::json!({
+        "num_ctx": num_ctx,
+        // Stops with `length` before the context would push the prompt out.
+        "num_predict": num_ctx.saturating_sub(prompt_tokens).max(1),
+    })
+}
+
+const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
+const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const PRIMALABS_BASE_URL: &str = "https://api.primalabs.ai/v1";
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
@@ -852,6 +964,7 @@ async fn stream_compat_provider(
     user_prompt: &str,
     valid_image: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let endpoint = format!("{}/chat/completions", provider.base_url);
     let options = OpenAiRequestOptions {
@@ -870,6 +983,7 @@ async fn stream_compat_provider(
         user_prompt,
         valid_image,
         stream_ctx,
+        mode,
     )
     .await;
     if attempt.is_err() && valid_image.is_some() {
@@ -884,6 +998,7 @@ async fn stream_compat_provider(
             user_prompt,
             None,
             stream_ctx,
+            mode,
         )
         .await;
     }
@@ -1329,6 +1444,52 @@ pub async fn stream_completion_with_image(
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
 ) -> StreamCompletionOutcome {
+    run_completion(
+        http,
+        settings,
+        vault,
+        system_prompt,
+        user_prompt,
+        image_data_url,
+        stream_ctx,
+        AnswerMode::BestEffort,
+    )
+    .await
+}
+
+/// Like `stream_completion`, but returns only answers that the provider finished normally. For
+/// callers that replace existing text with the answer, where a cut-off answer would lose text.
+pub(crate) async fn complete_answer(
+    http: &reqwest::Client,
+    settings: &AiProviderSettings,
+    vault: &SecretVault,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> StreamCompletionOutcome {
+    run_completion(
+        http,
+        settings,
+        vault,
+        system_prompt,
+        user_prompt,
+        None,
+        None,
+        AnswerMode::CompleteOnly,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_completion(
+    http: &reqwest::Client,
+    settings: &AiProviderSettings,
+    vault: &SecretVault,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_data_url: Option<&str>,
+    stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
+) -> StreamCompletionOutcome {
     let valid_image = image_data_url.filter(|url| parse_image_data_url(url).is_some());
 
     if let Some(ep_id) = parse_custom_provider_id(&settings.llm_provider) {
@@ -1368,6 +1529,7 @@ pub async fn stream_completion_with_image(
             user_prompt,
             valid_image,
             stream_ctx,
+            mode,
         )
         .await
         {
@@ -1442,6 +1604,7 @@ pub async fn stream_completion_with_image(
                 user_prompt,
                 valid_image,
                 stream_ctx,
+                mode,
             )
             .await
             {
@@ -1470,6 +1633,7 @@ pub async fn stream_completion_with_image(
                         user_prompt,
                         valid_image,
                         stream_ctx,
+                        mode,
                     )
                     .await;
                     if attempt.is_err() && valid_image.is_some() {
@@ -1481,6 +1645,7 @@ pub async fn stream_completion_with_image(
                             user_prompt,
                             None,
                             stream_ctx,
+                            mode,
                         )
                         .await;
                     }
@@ -1521,6 +1686,7 @@ pub async fn stream_completion_with_image(
                         user_prompt,
                         valid_image,
                         stream_ctx,
+                        mode,
                     )
                     .await;
                     if attempt.is_err() && valid_image.is_some() {
@@ -1535,6 +1701,7 @@ pub async fn stream_completion_with_image(
                             user_prompt,
                             None,
                             stream_ctx,
+                            mode,
                         )
                         .await;
                     }
@@ -1573,6 +1740,7 @@ pub async fn stream_completion_with_image(
                         user_prompt,
                         valid_image,
                         stream_ctx,
+                        mode,
                     )
                     .await;
                     if attempt.is_err() && valid_image.is_some() {
@@ -1587,6 +1755,7 @@ pub async fn stream_completion_with_image(
                             user_prompt,
                             None,
                             stream_ctx,
+                            mode,
                         )
                         .await;
                     }
@@ -1613,7 +1782,7 @@ pub async fn stream_completion_with_image(
                     let omit_temp = should_omit_temperature("openai", model);
                     let mut attempt = stream_openai_compatible(
                         http,
-                        "https://api.openai.com/v1/chat/completions",
+                        OPENAI_CHAT_URL,
                         Some(&key),
                         model,
                         &[],
@@ -1622,12 +1791,13 @@ pub async fn stream_completion_with_image(
                         user_prompt,
                         valid_image,
                         stream_ctx,
+                        mode,
                     )
                     .await;
                     if attempt.is_err() && valid_image.is_some() {
                         attempt = stream_openai_compatible(
                             http,
-                            "https://api.openai.com/v1/chat/completions",
+                            OPENAI_CHAT_URL,
                             Some(&key),
                             model,
                             &[],
@@ -1636,6 +1806,7 @@ pub async fn stream_completion_with_image(
                             user_prompt,
                             None,
                             stream_ctx,
+                            mode,
                         )
                         .await;
                     }
@@ -1661,23 +1832,27 @@ pub async fn stream_completion_with_image(
                     let model = select_model_for_provider("gemini", settings);
                     let mut attempt = stream_gemini(
                         http,
+                        GEMINI_BASE_URL,
                         &key,
                         model,
                         system_prompt,
                         user_prompt,
                         valid_image,
                         stream_ctx,
+                        mode,
                     )
                     .await;
                     if attempt.is_err() && valid_image.is_some() {
                         attempt = stream_gemini(
                             http,
+                            GEMINI_BASE_URL,
                             &key,
                             model,
                             system_prompt,
                             user_prompt,
                             None,
                             stream_ctx,
+                            mode,
                         )
                         .await;
                     }
@@ -1716,6 +1891,7 @@ pub async fn stream_completion_with_image(
                             system_prompt,
                             user_prompt,
                             stream_ctx,
+                            mode,
                         )
                         .await
                         {
@@ -1764,6 +1940,7 @@ pub async fn stream_completion_with_image(
                         user_prompt,
                         valid_image,
                         stream_ctx,
+                        mode,
                     )
                     .await
                     {
@@ -1786,6 +1963,7 @@ pub async fn stream_completion_with_image(
                     user_prompt,
                     valid_image,
                     stream_ctx,
+                    mode,
                 )
                 .await;
                 if attempt.is_err() && valid_image.is_some() {
@@ -1797,6 +1975,7 @@ pub async fn stream_completion_with_image(
                         user_prompt,
                         None,
                         stream_ctx,
+                        mode,
                     )
                     .await;
                 }
@@ -1859,6 +2038,7 @@ fn extract_sse_data_json(line: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_anthropic(
     http: &reqwest::Client,
     api_key: &str,
@@ -1867,6 +2047,7 @@ async fn stream_anthropic(
     user_prompt: &str,
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     stream_anthropic_endpoint(
         http,
@@ -1877,6 +2058,7 @@ async fn stream_anthropic(
         user_prompt,
         image_data_url,
         stream_ctx,
+        mode,
     )
     .await
 }
@@ -1891,6 +2073,7 @@ async fn stream_anthropic_endpoint(
     user_prompt: &str,
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let user_content = if let Some((mime, b64)) = image_data_url.and_then(parse_image_data_url) {
         serde_json::json!([
@@ -1913,30 +2096,39 @@ async fn stream_anthropic_endpoint(
     } else {
         (2048, 60)
     };
-    let mut req = http
-        .post(endpoint_url)
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .timeout(Duration::from_secs(timeout_secs))
-        .json(&serde_json::json!({
-            "model": model,
-            "max_tokens": max_tokens,
-            "stream": true,
-            "system": system_prompt,
-            "messages": [{ "role": "user", "content": user_content }]
-        }));
-    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header("x-api-key", k);
-    }
-    let resp = check_http_status(req.send().await?).await?;
+    let body = serde_json::json!({
+        "model": model,
+        "max_tokens": max_tokens,
+        "stream": true,
+        "system": system_prompt,
+        "messages": [{ "role": "user", "content": user_content }]
+    });
+    let build = |body: &serde_json::Value| {
+        let req = http
+            .post(endpoint_url)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .timeout(mode.timeout(timeout_secs))
+            .json(body);
+        match api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => req.header("x-api-key", k),
+            None => req,
+        }
+    };
+    let resp = if mode == AnswerMode::CompleteOnly && max_tokens < COMPLETE_ANSWER_MAX_TOKENS {
+        send_with_output_limit(build, body, "max_tokens", Some(max_tokens)).await?
+    } else {
+        check_http_status(build(&body).send().await?).await?
+    };
 
     let mut full = String::new();
     let mut raw_body = String::new();
     let mut buf = String::new();
-    let mut stream = resp.bytes_stream();
+    let mut end = AnswerEnd::default();
+    let mut stream = answer_chunks(resp, mode);
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        let text_chunk = String::from_utf8_lossy(&bytes);
+        let text_chunk = String::from_utf8_lossy(bytes.as_ref());
         if raw_body.len() < 128_000 {
             raw_body.push_str(&text_chunk);
         }
@@ -1946,6 +2138,12 @@ async fn stream_anthropic_endpoint(
             buf = buf[pos + 1..].to_string();
             if let Some(json_str) = extract_sse_data_json(&line) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                    match v["type"].as_str() {
+                        Some("message_delta") => end.set_reason(&v["delta"]["stop_reason"]),
+                        Some("message_stop") => end.end_marker = true,
+                        Some("error") => end.failed = true,
+                        _ => {}
+                    }
                     if v["type"] == "content_block_delta" {
                         if let Some(delta) = v["delta"]["text"].as_str() {
                             full.push_str(delta);
@@ -1958,6 +2156,8 @@ async fn stream_anthropic_endpoint(
     }
     if full.is_empty() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body.trim()) {
+            end.set_reason(&v["stop_reason"]);
+            end.end_marker = true;
             if let Some(arr) = v["content"].as_array() {
                 for block in arr {
                     if block["type"].as_str() == Some("text") || block["text"].is_string() {
@@ -1973,6 +2173,7 @@ async fn stream_anthropic_endpoint(
         }
     }
     emit_delta(stream_ctx, "", true);
+    mode.check(&end)?;
     Ok(full)
 }
 
@@ -2040,11 +2241,12 @@ async fn stream_openai_compatible(
     user_prompt: &str,
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let options = OpenAiRequestOptions {
         omit_temperature,
         extra_fields: None,
-        timeout: Duration::from_secs(75),
+        timeout: mode.timeout(75),
     };
     stream_openai_compatible_with(
         http,
@@ -2057,6 +2259,7 @@ async fn stream_openai_compatible(
         user_prompt,
         image_data_url,
         stream_ctx,
+        mode,
     )
     .await
 }
@@ -2073,6 +2276,7 @@ async fn stream_openai_compatible_with(
     user_prompt: &str,
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let user_content =
         if let Some(url) = image_data_url.filter(|u| parse_image_data_url(u).is_some()) {
@@ -2100,24 +2304,31 @@ async fn stream_openai_compatible_with(
         }
     }
 
-    let mut req = http.post(endpoint_url).timeout(options.timeout).json(&body);
-
-    req = with_api_key(req, endpoint_url, api_key);
-
-    for (h_key, h_val) in extra_headers {
-        req = req.header(*h_key, *h_val);
-    }
-
-    let resp = check_http_status(req.send().await?).await?;
+    let build = |body: &serde_json::Value| {
+        let mut req = http.post(endpoint_url).timeout(options.timeout).json(body);
+        req = with_api_key(req, endpoint_url, api_key);
+        for (h_key, h_val) in extra_headers {
+            req = req.header(*h_key, *h_val);
+        }
+        req
+    };
+    // OpenAI itself uses the model maximum without a limit and rejects `max_tokens`. Other hosts
+    // can have a low default.
+    let resp = if mode == AnswerMode::CompleteOnly && endpoint_url != OPENAI_CHAT_URL {
+        send_with_output_limit(build, body, "max_tokens", None).await?
+    } else {
+        check_http_status(build(&body).send().await?).await?
+    };
 
     let mut full = String::new();
     let mut think_filter = LeadingThinkFilter::default();
     let mut raw_body = String::new();
     let mut buf = String::new();
-    let mut stream = resp.bytes_stream();
+    let mut end = AnswerEnd::default();
+    let mut stream = answer_chunks(resp, mode);
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        let text_chunk = String::from_utf8_lossy(&bytes);
+        let text_chunk = String::from_utf8_lossy(bytes.as_ref());
         if raw_body.len() < 128_000 {
             raw_body.push_str(&text_chunk);
         }
@@ -2127,9 +2338,12 @@ async fn stream_openai_compatible_with(
             buf = buf[pos + 1..].to_string();
             if let Some(json_str) = extract_sse_data_json(&line) {
                 if json_str == "[DONE]" {
+                    end.end_marker = true;
                     break;
                 }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                    end.set_reason(&v["choices"][0]["finish_reason"]);
+                    end.failed |= !v["error"].is_null();
                     // Only stream visible assistant answer tokens (`delta.content`),
                     // skipping reasoning traces (`delta.reasoning_content`) on PrimaLabs/OpenRouter.
                     if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
@@ -2150,6 +2364,8 @@ async fn stream_openai_compatible_with(
     }
     if full.is_empty() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body.trim()) {
+            end.set_reason(&v["choices"][0]["finish_reason"]);
+            end.end_marker = true;
             if let Some(content) = v["choices"][0]["message"]["content"].as_str() {
                 let mut json_filter = LeadingThinkFilter::default();
                 let visible = json_filter.push(content) + &json_filter.finish();
@@ -2161,6 +2377,7 @@ async fn stream_openai_compatible_with(
         }
     }
     emit_delta(stream_ctx, "", true);
+    mode.check(&end)?;
     Ok(full)
 }
 
@@ -2201,6 +2418,7 @@ async fn stream_openai_responses(
     user_prompt: &str,
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let user_input = if let Some(url) = image_data_url.filter(|u| parse_image_data_url(u).is_some())
     {
@@ -2228,7 +2446,7 @@ async fn stream_openai_responses(
 
     let mut req = http
         .post(endpoint_url)
-        .timeout(Duration::from_secs(75))
+        .timeout(mode.timeout(75))
         .json(&body);
     req = with_api_key(req, endpoint_url, api_key);
     let resp = check_http_status(req.send().await?).await?;
@@ -2236,10 +2454,11 @@ async fn stream_openai_responses(
     let mut full = String::new();
     let mut raw_body = String::new();
     let mut buf = String::new();
-    let mut stream = resp.bytes_stream();
+    let mut end = AnswerEnd::default();
+    let mut stream = answer_chunks(resp, mode);
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        let text_chunk = String::from_utf8_lossy(&bytes);
+        let text_chunk = String::from_utf8_lossy(bytes.as_ref());
         if raw_body.len() < 128_000 {
             raw_body.push_str(&text_chunk);
         }
@@ -2249,10 +2468,16 @@ async fn stream_openai_responses(
             buf = buf[pos + 1..].to_string();
             if let Some(json_str) = extract_sse_data_json(&line) {
                 if json_str == "[DONE]" {
+                    end.end_marker = true;
                     break;
                 }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
                     let ev_type = v["type"].as_str().unwrap_or("");
+                    match ev_type {
+                        "response.completed" => end.end_marker = true,
+                        "response.incomplete" | "response.failed" | "error" => end.failed = true,
+                        _ => {}
+                    }
                     if ev_type == "response.output_text.delta" {
                         if let Some(delta) = v["delta"].as_str() {
                             if !delta.is_empty() {
@@ -2273,6 +2498,8 @@ async fn stream_openai_responses(
     }
     if full.is_empty() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body.trim()) {
+            end.set_reason(&v["status"]);
+            end.end_marker = true;
             let parsed = extract_responses_completed_text(&v);
             if !parsed.is_empty() {
                 full.push_str(&parsed);
@@ -2281,6 +2508,7 @@ async fn stream_openai_responses(
         }
     }
     emit_delta(stream_ctx, "", true);
+    mode.check(&end)?;
     Ok(full)
 }
 
@@ -2294,6 +2522,7 @@ async fn stream_custom_endpoint(
     user_prompt: &str,
     valid_image: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let (inference_url, _) = resolve_custom_endpoint_urls(&ep.base_url, &ep.api_format)?;
     let fmt = normalize_custom_llm_api_format(&ep.api_format);
@@ -2310,6 +2539,7 @@ async fn stream_custom_endpoint(
                 user_prompt,
                 valid_image,
                 stream_ctx,
+                mode,
             )
             .await
         }
@@ -2323,6 +2553,7 @@ async fn stream_custom_endpoint(
                 user_prompt,
                 valid_image,
                 stream_ctx,
+                mode,
             )
             .await
         }
@@ -2338,6 +2569,7 @@ async fn stream_custom_endpoint(
                 user_prompt,
                 valid_image,
                 stream_ctx,
+                mode,
             )
             .await
         }
@@ -2355,6 +2587,7 @@ async fn stream_custom_endpoint(
                     user_prompt,
                     None,
                     stream_ctx,
+                    mode,
                 )
                 .await
             }
@@ -2368,6 +2601,7 @@ async fn stream_custom_endpoint(
                     user_prompt,
                     None,
                     stream_ctx,
+                    mode,
                 )
                 .await
             }
@@ -2383,6 +2617,7 @@ async fn stream_custom_endpoint(
                     user_prompt,
                     None,
                     stream_ctx,
+                    mode,
                 )
                 .await
             }
@@ -2391,18 +2626,19 @@ async fn stream_custom_endpoint(
     attempt
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_gemini(
     http: &reqwest::Client,
+    base_url: &str,
     api_key: &str,
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
-    );
+    let url = format!("{base_url}/models/{model}:streamGenerateContent?alt=sse");
     let user_parts = if let Some((mime, b64)) = image_data_url.and_then(parse_image_data_url) {
         serde_json::json!([
             { "inline_data": { "mime_type": mime, "data": b64 } },
@@ -2414,7 +2650,7 @@ async fn stream_gemini(
     let resp = http
         .post(&url)
         .header("x-goog-api-key", api_key)
-        .timeout(Duration::from_secs(60))
+        .timeout(mode.timeout(60))
         .json(&serde_json::json!({
             "system_instruction": { "parts": [{ "text": system_prompt }] },
             "contents": [{ "role": "user", "parts": user_parts }]
@@ -2425,28 +2661,44 @@ async fn stream_gemini(
 
     let mut full = String::new();
     let mut buf = String::new();
-    let mut stream = resp.bytes_stream();
+    let mut end = AnswerEnd::default();
+    let mut stream = answer_chunks(resp, mode);
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        buf.push_str(&String::from_utf8_lossy(bytes.as_ref()));
         while let Some(pos) = buf.find('\n') {
             let line = buf[..pos].trim().to_string();
             buf = buf[pos + 1..].to_string();
             if let Some(json_str) = line.strip_prefix("data: ") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if let Some(delta) = v["candidates"][0]["content"]["parts"][0]["text"].as_str()
-                    {
-                        full.push_str(delta);
-                        emit_delta(stream_ctx, delta, false);
+                    let candidate = &v["candidates"][0];
+                    end.set_reason(&candidate["finishReason"]);
+                    end.failed |= !v["error"].is_null();
+                    let parts = candidate["content"]["parts"].as_array();
+                    let parts = parts.map(Vec::as_slice).unwrap_or_default();
+                    let used = match mode {
+                        AnswerMode::BestEffort => &parts[..parts.len().min(1)],
+                        AnswerMode::CompleteOnly => parts,
+                    };
+                    for part in used {
+                        if mode == AnswerMode::CompleteOnly && part["thought"] == true {
+                            continue;
+                        }
+                        if let Some(delta) = part["text"].as_str() {
+                            full.push_str(delta);
+                            emit_delta(stream_ctx, delta, false);
+                        }
                     }
                 }
             }
         }
     }
     emit_delta(stream_ctx, "", true);
+    mode.check(&end)?;
     Ok(full)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_ollama(
     http: &reqwest::Client,
     ollama_url: &str,
@@ -2455,6 +2707,7 @@ async fn stream_ollama(
     user_prompt: &str,
     image_data_url: Option<&str>,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let base = validate_http_url(ollama_url)?;
     let url = format!("{base}/api/chat");
@@ -2463,27 +2716,32 @@ async fn stream_ollama(
     } else {
         serde_json::json!({ "role": "user", "content": user_prompt })
     };
+    let mut body = serde_json::json!({
+        "model": model,
+        "stream": true,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            user_msg
+        ]
+    });
+    if mode == AnswerMode::CompleteOnly {
+        body["options"] = ollama_room_for_answer(system_prompt.len() + user_prompt.len());
+    }
     let resp = http
         .post(&url)
-        .timeout(Duration::from_secs(45))
-        .json(&serde_json::json!({
-            "model": model,
-            "stream": true,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                user_msg
-            ]
-        }))
+        .timeout(mode.timeout(45))
+        .json(&body)
         .send()
         .await?;
     let resp = check_http_status(resp).await?;
 
     let mut full = String::new();
     let mut buf = String::new();
-    let mut stream = resp.bytes_stream();
+    let mut end = AnswerEnd::default();
+    let mut stream = answer_chunks(resp, mode);
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        buf.push_str(&String::from_utf8_lossy(bytes.as_ref()));
         while let Some(pos) = buf.find('\n') {
             let line = buf[..pos].trim().to_string();
             buf = buf[pos + 1..].to_string();
@@ -2491,6 +2749,9 @@ async fn stream_ollama(
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                end.set_reason(&v["done_reason"]);
+                end.end_marker |= v["done"] == true;
+                end.failed |= !v["error"].is_null();
                 if let Some(delta) = v["message"]["content"].as_str() {
                     full.push_str(delta);
                     emit_delta(stream_ctx, delta, false);
@@ -2499,6 +2760,11 @@ async fn stream_ollama(
         }
     }
     emit_delta(stream_ctx, "", true);
+    mode.check(&end)?;
+    if mode == AnswerMode::CompleteOnly {
+        let mut think_filter = LeadingThinkFilter::default();
+        full = think_filter.push(&full) + &think_filter.finish();
+    }
     Ok(full)
 }
 
@@ -2666,6 +2932,7 @@ async fn run_subscription_cli_once(
     user_prompt: &str,
     strict_isolation: bool,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2783,6 +3050,13 @@ async fn run_subscription_cli_once(
             let _ = err_stream.read_to_string(&mut err_buf).await;
         }
 
+        if mode == AnswerMode::CompleteOnly && !status.success() {
+            // The output may be cut off. `stream_subscription_cli` reads the message to retry
+            // without flags that an older CLI does not know.
+            let snippet: String = err_buf.trim().chars().take(220).collect();
+            bail!("CLI beendet mit Status {status}: {snippet}");
+        }
+
         if let Some(ref out_path) = codex_out_file {
             let file_text = tokio::fs::read_to_string(out_path)
                 .await
@@ -2819,6 +3093,7 @@ async fn run_subscription_cli_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_subscription_cli(
     provider: &str,
     bin_path: &std::path::Path,
@@ -2827,6 +3102,7 @@ async fn stream_subscription_cli(
     system_prompt: &str,
     user_prompt: &str,
     stream_ctx: Option<(&EventBus, &str, &str)>,
+    mode: AnswerMode,
 ) -> Result<String> {
     let isolated_sys = build_isolated_cli_system_prompt(system_prompt);
 
@@ -2839,6 +3115,7 @@ async fn stream_subscription_cli(
         user_prompt,
         true,
         stream_ctx,
+        mode,
     )
     .await
     {
@@ -2863,6 +3140,7 @@ async fn stream_subscription_cli(
                 user_prompt,
                 true,
                 stream_ctx,
+                mode,
             )
             .await
         }
@@ -2879,6 +3157,7 @@ async fn stream_subscription_cli(
                 user_prompt,
                 false,
                 stream_ctx,
+                mode,
             )
             .await
             {
@@ -2895,6 +3174,7 @@ async fn stream_subscription_cli(
                         user_prompt,
                         false,
                         stream_ctx,
+                        mode,
                     )
                     .await
                 }
@@ -2911,6 +3191,7 @@ async fn stream_subscription_cli(
                 user_prompt,
                 true,
                 stream_ctx,
+                mode,
             )
             .await
         }
@@ -4032,6 +4313,7 @@ model = \"gpt-6-luna\"
             "hi",
             Some("data:image/png;base64,AAAA"),
             None,
+            AnswerMode::BestEffort,
         )
         .await
         .unwrap();
@@ -4072,6 +4354,300 @@ model = \"gpt-6-luna\"
             stream_completion(&reqwest::Client::new(), &settings, &vault, "s", "u", None).await;
         assert!(out.result.is_none());
         assert!(out.last_error.unwrap().contains("Kein Cerebras API-Key"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One request to `adapter` with a canned `reply`; returns the answer and the request bodies.
+    async fn ask(
+        adapter: &str,
+        mode: AnswerMode,
+        replies: Vec<(&'static str, &'static str)>,
+    ) -> (Result<String>, Vec<serde_json::Value>) {
+        let http = reqwest::Client::new();
+        let (base, server) = mock_server(replies).await;
+        let answer = match adapter {
+            "anthropic" => {
+                stream_anthropic_endpoint(&http, &base, None, "m", "s", "u", None, None, mode).await
+            }
+            "openai" => {
+                stream_openai_compatible(
+                    &http,
+                    &base,
+                    None,
+                    "m",
+                    &[],
+                    true,
+                    "s",
+                    "u",
+                    None,
+                    None,
+                    mode,
+                )
+                .await
+            }
+            "responses" => {
+                stream_openai_responses(&http, &base, None, "m", true, "s", "u", None, None, mode)
+                    .await
+            }
+            "gemini" => stream_gemini(&http, &base, "k", "m", "s", "u", None, None, mode).await,
+            "ollama" => stream_ollama(&http, &base, "m", "s", "u", None, None, mode).await,
+            other => panic!("{other}"),
+        };
+        let bodies = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|raw| serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap())
+            .collect();
+        (answer, bodies)
+    }
+
+    #[tokio::test]
+    async fn complete_only_accepts_normal_ends_and_refuses_cut_off_answers() {
+        const CUT: Option<&str> = None;
+        // (adapter, name, reply, answer when only complete answers count)
+        let cases: Vec<(&str, &str, &'static str, Option<&str>)> = vec![
+            (
+                "openai",
+                "normal",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"neu\"},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n",
+                Some("neu"),
+            ),
+            (
+                "openai",
+                "length",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"neu\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                CUT,
+            ),
+            (
+                "openai",
+                "content filter",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"neu\"},\"finish_reason\":\"content_filter\"}]}\n\n\
+                 data: [DONE]\n\n",
+                CUT,
+            ),
+            (
+                "openai",
+                "no end marker",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"neu\"}}]}\n\n",
+                CUT,
+            ),
+            (
+                "openai",
+                "error inside the stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"neu\"}}]}\n\n\
+                 data: {\"error\":{\"message\":\"overloaded\"}}\n\ndata: [DONE]\n\n",
+                CUT,
+            ),
+            (
+                "openai",
+                "only [DONE], without a final newline",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"neu\"}}]}\n\ndata: [DONE]",
+                Some("neu"),
+            ),
+            (
+                "openai",
+                "plain JSON without a reason",
+                "{\"choices\":[{\"message\":{\"content\":\"neu\"}}]}",
+                Some("neu"),
+            ),
+            (
+                "openai",
+                "plain JSON length",
+                "{\"choices\":[{\"message\":{\"content\":\"neu\"},\"finish_reason\":\"length\"}]}",
+                CUT,
+            ),
+            (
+                "anthropic",
+                "normal",
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"neu\"}}\n\n\
+                 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+                 data: {\"type\":\"message_stop\"}\n\n",
+                Some("neu"),
+            ),
+            (
+                "anthropic",
+                "max_tokens",
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"neu\"}}\n\n\
+                 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n\
+                 data: {\"type\":\"message_stop\"}\n\n",
+                CUT,
+            ),
+            (
+                "anthropic",
+                "no end marker",
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"neu\"}}\n\n",
+                CUT,
+            ),
+            (
+                "anthropic",
+                "plain JSON max_tokens",
+                "{\"content\":[{\"type\":\"text\",\"text\":\"neu\"}],\"stop_reason\":\"max_tokens\"}",
+                CUT,
+            ),
+            (
+                "responses",
+                "normal",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"neu\"}\n\n\
+                 data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                Some("neu"),
+            ),
+            (
+                "responses",
+                "incomplete",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"neu\"}\n\n\
+                 data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n\n",
+                CUT,
+            ),
+            (
+                "responses",
+                "no end marker",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"neu\"}\n\n",
+                CUT,
+            ),
+            (
+                "responses",
+                "plain JSON incomplete",
+                "{\"status\":\"incomplete\",\"output_text\":\"neu\"}",
+                CUT,
+            ),
+            (
+                "gemini",
+                "normal, several parts",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true},\
+                 {\"text\":\"ne\"},{\"text\":\"u\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n",
+                Some("neu"),
+            ),
+            (
+                "gemini",
+                "max tokens",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"neu\"}]},\
+                 \"finishReason\":\"MAX_TOKENS\"}]}\r\n\r\n",
+                CUT,
+            ),
+            (
+                "gemini",
+                "no end marker",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"neu\"}]}}]}\r\n\r\n",
+                CUT,
+            ),
+            (
+                "ollama",
+                "normal with thinking",
+                "{\"message\":{\"content\":\"<think>hm\"},\"done\":false}\n\
+                 {\"message\":{\"content\":\"</think>\\nneu\"},\"done\":false}\n\
+                 {\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+                Some("neu"),
+            ),
+            (
+                "ollama",
+                "old server without a reason",
+                "{\"message\":{\"content\":\"neu\"},\"done\":false}\n{\"done\":true}",
+                Some("neu"),
+            ),
+            (
+                "ollama",
+                "length",
+                "{\"message\":{\"content\":\"neu\"},\"done\":true,\"done_reason\":\"length\"}\n",
+                CUT,
+            ),
+            (
+                "ollama",
+                "no end marker",
+                "{\"message\":{\"content\":\"neu\"},\"done\":false}\n{\"error\":\"out of memory\"}\n",
+                CUT,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (adapter, name, reply, expected) in cases {
+            let ok = vec![("200 OK", reply)];
+            let (answer, _) = ask(adapter, AnswerMode::CompleteOnly, ok.clone()).await;
+            if answer.as_ref().ok().map(String::as_str) != expected {
+                wrong.push(format!("{adapter} / {name}: {answer:?}"));
+            }
+            // Every other caller still gets whatever arrived.
+            let (answer, _) = ask(adapter, AnswerMode::BestEffort, ok).await;
+            assert!(!answer.unwrap().is_empty(), "{adapter} / {name}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn complete_only_asks_for_enough_room() {
+        const REPLY: &str = "{\"choices\":[{\"message\":{\"content\":\"neu\"}}]}";
+        let (_, sent) = ask("openai", AnswerMode::BestEffort, vec![("200 OK", REPLY)]).await;
+        assert!(sent[0].get("max_tokens").is_none());
+
+        // A model that allows less rejects the limit and is asked again without it.
+        let (answer, sent) = ask(
+            "openai",
+            AnswerMode::CompleteOnly,
+            vec![("400 Bad Request", "{}"), ("200 OK", REPLY)],
+        )
+        .await;
+        assert_eq!(answer.unwrap(), "neu");
+        assert_eq!(sent[0]["max_tokens"], 16_000);
+        assert!(sent[1].get("max_tokens").is_none());
+
+        const MESSAGE: &str = "{\"content\":[{\"type\":\"text\",\"text\":\"neu\"}]}";
+        let replies = vec![("200 OK", MESSAGE)];
+        let (_, sent) = ask("anthropic", AnswerMode::BestEffort, replies.clone()).await;
+        assert_eq!(sent[0]["max_tokens"], 2048);
+        let (_, sent) = ask("anthropic", AnswerMode::CompleteOnly, replies).await;
+        assert_eq!(sent[0]["max_tokens"], 16_000);
+
+        let done = vec![(
+            "200 OK",
+            "{\"message\":{\"content\":\"neu\"},\"done\":true}\n",
+        )];
+        let (_, sent) = ask("ollama", AnswerMode::BestEffort, done.clone()).await;
+        assert!(sent[0].get("options").is_none());
+        let (_, sent) = ask("ollama", AnswerMode::CompleteOnly, done).await;
+        assert_eq!(sent[0]["options"]["num_ctx"], 8192);
+    }
+
+    #[test]
+    fn ollama_context_holds_the_prompt_and_an_answer_of_the_same_size() {
+        for (prompt_bytes, num_ctx) in [(0, 8192), (9_500, 16_384), (33_000, 32_768)] {
+            let options = ollama_room_for_answer(prompt_bytes);
+            assert_eq!(options["num_ctx"], num_ctx, "{prompt_bytes}");
+            let predict = options["num_predict"].as_u64().unwrap() as usize;
+            // The prompt never has to be shifted out of the context.
+            assert!(predict + prompt_bytes / 2 <= num_ctx, "{prompt_bytes}");
+            assert!(predict >= 4096);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn complete_only_refuses_cli_output_with_a_failed_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("backtext_cli_t_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |provider: &'static str, exit: u8, mode: AnswerMode| {
+            let bin = dir.join(format!("{provider}_{exit}"));
+            // codex writes its answer to the file after `-o`.
+            let script = format!(
+                "#!/bin/sh\ncat >/dev/null\necho neu\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = -o ] && echo neu > \"$2\"; shift; done\nexit {exit}\n"
+            );
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            async move {
+                stream_subscription_cli(provider, &bin, "default", None, "s", "u", None, mode).await
+            }
+        };
+        for provider in ["claude_cli", "codex_cli", "antigravity_cli"] {
+            let ok = run(provider, 0, AnswerMode::CompleteOnly).await;
+            assert_eq!(ok.unwrap(), "neu", "{provider}");
+            let failed = run(provider, 1, AnswerMode::CompleteOnly).await;
+            assert!(failed.is_err(), "{provider}: {failed:?}");
+            let shown = run(provider, 1, AnswerMode::BestEffort).await;
+            assert_eq!(shown.unwrap(), "neu", "{provider}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

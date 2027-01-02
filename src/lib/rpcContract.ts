@@ -20,6 +20,7 @@ import type {
   LearnedPreference,
   McpAuditEntry,
   McpGovernancePolicy,
+  MediaImportState,
   Meeting,
   MeetingDetail,
   MeetingFolder,
@@ -32,6 +33,7 @@ import type {
   PrivacyShieldState,
   ProviderTestResult,
   Recipe,
+  RecipeScheduleView,
   ScrubberPreview,
   TextSearchHit,
   TrashItem,
@@ -156,6 +158,16 @@ export interface RpcContract {
     args: { meetingId: string; actionId: string };
     result: MeetingDetail;
   };
+  edit_action_item: {
+    args: {
+      meetingId: string;
+      actionId: string;
+      task: string;
+      dueHint: string | null;
+      owner: string;
+    };
+    result: MeetingDetail;
+  };
   delete_action_item: {
     args: { meetingId: string; actionId: string };
     result: MeetingDetail;
@@ -268,6 +280,21 @@ export interface RpcContract {
   delete_chat_thread: { args: { threadId: string }; result: ChatThreadSummary[] };
   save_recipe: { args: { recipe: Recipe }; result: Recipe[] };
   delete_recipe: { args: { id: string }; result: Recipe[] };
+  list_recipe_schedules: { args: EmptyRpcArgs; result: RecipeScheduleView[] };
+  save_recipe_schedule: {
+    args: {
+      schedule: {
+        id?: string;
+        recipe_id: string;
+        time: string;
+        weekdays: number[];
+        enabled: boolean;
+      };
+    };
+    result: RecipeScheduleView[];
+  };
+  delete_recipe_schedule: { args: { id: string }; result: RecipeScheduleView[] };
+  run_recipe_schedule_now: { args: { id: string }; result: { thread_id: string } };
   search_memory: {
     args: { query: string; sourceKind?: string; project?: string };
     result: MemorySearchHit[];
@@ -459,6 +486,25 @@ export interface RpcContract {
     args: { id: string; status: string };
     result: ContextTask[];
   };
+  create_manual_task: {
+    args: {
+      task: string;
+      dueDate?: string | null;
+      owner?: string | null;
+      projectTag?: string | null;
+    };
+    result: ContextTask;
+  };
+  edit_context_task: {
+    args: {
+      id: string;
+      task: string;
+      dueHint: string | null;
+      owner: string;
+      projectTag: string | null;
+    };
+    result: ContextTask;
+  };
   delete_context_task: {
     args: { id: string };
     result: ContextTask[];
@@ -499,6 +545,18 @@ export interface RpcContract {
   get_context_task_screenshot: {
     args: { id: string };
     result: { image_data_url: string | null };
+  };
+  start_media_import: {
+    args: { path: string };
+    result: { meeting_id: string };
+  };
+  cancel_media_import: {
+    args: EmptyRpcArgs;
+    result: { cancelled: boolean };
+  };
+  get_media_import: {
+    args: EmptyRpcArgs;
+    result: MediaImportState | null;
   };
   cancel_ai_run: {
     args: { scope?: 'chat' | 'meeting' | 'all' | string; targetId?: string | null };

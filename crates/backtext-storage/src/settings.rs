@@ -1,3 +1,4 @@
+use crate::recipe_schedules::{read_recipe_schedules, write_recipe_schedules};
 use crate::search::{decode_f32_vec, delete_memory_docs_in_conn, encode_f32_vec};
 use crate::{parse_dt, secrets, StorageEngine};
 use anyhow::Result;
@@ -650,6 +651,9 @@ impl StorageEngine {
                 ],
             )?;
         }
+        if recipe.scope == RecipeScope::SingleMeeting {
+            disable_schedules_of_single_meeting_recipes(&conn)?;
+        }
         Ok(())
     }
 
@@ -664,10 +668,15 @@ impl StorageEngine {
 
     pub fn delete_recipe(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
+        let deleted = conn.execute(
             "DELETE FROM recipes WHERE id = ?1 AND is_builtin = 0",
             params![id],
         )?;
+        if deleted > 0 {
+            let mut schedules = read_recipe_schedules(&conn)?;
+            schedules.retain(|s| s.recipe_id != id);
+            write_recipe_schedules(&conn, &schedules)?;
+        }
         Ok(())
     }
 
@@ -1237,6 +1246,29 @@ impl StorageEngine {
         )?;
         Ok(())
     }
+}
+
+/// A recipe for one meeting cannot run on a schedule, as nobody chooses the meeting. Looked up
+/// in the table, because saving may keep the id of an older recipe with the same slug.
+fn disable_schedules_of_single_meeting_recipes(conn: &Connection) -> Result<()> {
+    let ids = conn
+        .prepare("SELECT id FROM recipes WHERE scope = ?1")?
+        .query_map(params![RecipeScope::SingleMeeting.as_str()], |row| {
+            row.get(0)
+        })?
+        .collect::<rusqlite::Result<HashSet<String>>>()?;
+    let mut schedules = read_recipe_schedules(conn)?;
+    let mut changed = false;
+    for s in schedules.iter_mut().filter(|s| s.enabled) {
+        if ids.contains(&s.recipe_id) {
+            s.enabled = false;
+            changed = true;
+        }
+    }
+    if changed {
+        write_recipe_schedules(conn, &schedules)?;
+    }
+    Ok(())
 }
 
 fn read_usage_stats_state(conn: &Connection) -> Result<UsageStatsState> {
