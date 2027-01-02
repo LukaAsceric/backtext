@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 pub(crate) const SCHEMA_SQL: &str = include_str!("../migrations/0001_initial_schema.sql");
-pub const LATEST_SCHEMA_VERSION: u32 = 8;
+pub const LATEST_SCHEMA_VERSION: u32 = 9;
 
 struct Migration {
     version: u32,
@@ -54,6 +54,24 @@ const MIGRATIONS: &[Migration] = &[
                 conn,
                 "ALTER TABLE dictation_history ADD COLUMN context_json TEXT",
             )
+        },
+    },
+    Migration {
+        version: 9,
+        name: "0009_trash_items",
+        apply: |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS trash_items (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_trash_deleted ON trash_items(deleted_at DESC);",
+            )?;
+            Ok(())
         },
     },
 ];

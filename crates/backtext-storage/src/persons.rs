@@ -1686,18 +1686,13 @@ impl StorageEngine {
         self.get_person_by_id(person_id)
     }
 
+    /// Deletes a contact for good. User-facing deletes go through `trash_person` instead.
     pub fn delete_person(&self, person_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let _ = conn.execute(
-            "UPDATE meeting_participants SET person_id = NULL WHERE person_id = ?1",
-            params![person_id],
-        );
-        let _ = conn.execute(
-            "UPDATE transcript_segments SET person_id = NULL WHERE person_id = ?1",
-            params![person_id],
-        );
-        let affected = conn.execute("DELETE FROM persons WHERE id = ?1", params![person_id])?;
-        Ok(affected > 0)
+        let tx = conn.unchecked_transaction()?;
+        let deleted = crate::trash::delete_person_rows(&tx, person_id)?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn add_meeting_participant(

@@ -1,0 +1,338 @@
+/* App-wide search, trash with undo, export menu, data settings and the print view */
+.global-search {
+  width: min(680px, 92vw);
+}
+
+.global-search-row {
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.global-search-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-secondary);
+}
+
+.global-search-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.global-search-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.global-search-excerpt {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.global-search-excerpt mark {
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.trash-undo-toast {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  z-index: 9980;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(520px, 92vw);
+  padding: 8px 10px 8px 14px;
+  border-radius: 10px;
+  background: var(--accent-ink);
+  color: var(--text-inverse);
+  font-size: 13px;
+  box-shadow: var(--shadow-lg);
+  transform: translateX(-50%);
+}
+
+.trash-undo-toast > svg {
+  flex-shrink: 0;
+}
+
+.trash-undo-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trash-undo-toast button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.trash-undo-toast #trash-undo-btn {
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.trash-undo-toast button:hover {
+  background: color-mix(in srgb, var(--text-inverse) 16%, transparent);
+}
+
+.trash-undo-toast button:focus-visible {
+  outline: 2px solid var(--text-inverse);
+  outline-offset: -2px;
+}
+
+.meeting-export {
+  position: relative;
+  display: inline-flex;
+}
+
+.transcript-list > .meeting-export {
+  align-self: flex-end;
+}
+
+.meeting-export-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.meeting-export-menu,
+.meeting-export-error {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 40;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.meeting-export-menu {
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  padding: 5px;
+}
+
+.meeting-export-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.meeting-export-menu button:hover,
+.meeting-export-menu button:focus-visible {
+  outline: none;
+  background: var(--bg-surface-hover);
+}
+
+.meeting-export-error {
+  width: 260px;
+  padding: 9px 11px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.data-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.data-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.data-card-hint,
+.data-card-error {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.data-card-error {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.data-card-actions,
+.trash-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.trash-confirm > span {
+  margin-right: auto;
+}
+
+.data-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 62ch;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.data-row-text strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.retention-select {
+  flex-shrink: 0;
+  width: auto;
+  min-width: 130px;
+}
+
+.backup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 420px;
+}
+
+.trash-list {
+  max-height: 340px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.trash-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.trash-row:last-child {
+  border-bottom: none;
+}
+
+.trash-row-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.trash-row-text strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#print-root {
+  display: none;
+}
+
+@media print {
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+
+  #root {
+    display: none !important;
+  }
+
+  #print-root {
+    display: block;
+    color: #111;
+    font-family: var(--font-sans);
+    font-size: 11pt;
+    line-height: 1.5;
+  }
+
+  #print-root h1 {
+    margin: 0 0 4pt;
+    font-size: 19pt;
+    line-height: 1.25;
+  }
+
+  #print-root h2 {
+    margin: 16pt 0 5pt;
+    font-size: 13.5pt;
+  }
+
+  #print-root h3,
+  #print-root h4 {
+    margin: 12pt 0 4pt;
+    font-size: 11.5pt;
+  }
+
+  #print-root h1,
+  #print-root h2,
+  #print-root h3,
+  #print-root h4 {
+    break-after: avoid;
+  }
+
+  #print-root p,
+  #print-root ul,
+  #print-root ol {
+    margin: 0 0 7pt;
+  }
+
+  #print-root li {
+    break-inside: avoid;
+  }
+
+  #print-root img {
+    max-width: 100%;
+  }
+}

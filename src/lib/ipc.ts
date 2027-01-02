@@ -226,6 +226,39 @@ export async function setNativeWindowZoom(scale: number): Promise<number> {
   return clamped;
 }
 
+/** Asks where to save and writes the file. False when the user cancels. */
+export async function saveMarkdownFile(title: string, content: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return (await invoke<string | null>('save_markdown_file', { title, content })) !== null;
+  }
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/markdown' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${title.replace(/[/\\:*?"<>|]/g, '-')}.md`;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return true;
+}
+
+/** WKWebView ignores `window.print()`, so the desktop app prints through the native side. */
+export async function printWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>('print_window');
+  } else {
+    window.print();
+  }
+}
+
+/** Returns the path of the backup, or null when the user cancels. Desktop app only. */
+export async function createBackup(password: string): Promise<string | null> {
+  return await invoke<string | null>('create_backup', { password });
+}
+
+/** Restarts the app after a successful restore. False when the user cancels. Desktop app only. */
+export async function restoreBackup(password: string): Promise<boolean> {
+  return await invoke<boolean>('restore_backup', { password });
+}
+
 export async function setNativeGlobalShortcut(shortcut: string): Promise<string> {
   if (isTauriRuntime()) {
     return await invoke<string>('set_global_shortcut', { shortcut });

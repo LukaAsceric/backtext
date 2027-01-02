@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod cloud_sync;
 pub mod granola_import;
 pub mod migrations;
@@ -12,6 +13,7 @@ mod search;
 mod settings;
 #[cfg(test)]
 mod tests;
+pub mod trash;
 
 use anyhow::{Context, Result};
 use backtext_core::*;

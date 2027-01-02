@@ -1652,11 +1652,16 @@ fn schema_v7_migrates_legacy_v5_vocabulary_preserving_rows_and_defaults() {
 
     assert_eq!(migrations::read_schema_version(&conn).unwrap(), 5);
     let ver = migrations::apply_schema_migrations(&conn).unwrap();
-    assert_eq!(ver, 8);
-    assert_eq!(migrations::LATEST_SCHEMA_VERSION, 8);
-    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 8);
+    assert_eq!(ver, crate::migrations::LATEST_SCHEMA_VERSION);
+    assert_eq!(
+        migrations::read_schema_version(&conn).unwrap(),
+        crate::migrations::LATEST_SCHEMA_VERSION
+    );
     // Re-running migrations at v7 must stay idempotent
-    assert_eq!(migrations::apply_schema_migrations(&conn).unwrap(), 8);
+    assert_eq!(
+        migrations::apply_schema_migrations(&conn).unwrap(),
+        migrations::LATEST_SCHEMA_VERSION
+    );
 
     let store = StorageEngine {
         db_path: PathBuf::from(":memory:"),
@@ -2265,7 +2270,10 @@ fn schema_v7_upgrades_shipped_v6_database_without_vocabulary_columns() {
 
     migrations::apply_schema_migrations(&conn).unwrap();
 
-    assert_eq!(migrations::read_schema_version(&conn).unwrap(), 8);
+    assert_eq!(
+        migrations::read_schema_version(&conn).unwrap(),
+        migrations::LATEST_SCHEMA_VERSION
+    );
     conn.query_row(
         "SELECT COUNT(misspellings_json) + COUNT(source) + COUNT(use_count) + COUNT(last_used_at)
          FROM custom_vocabulary",
@@ -2299,4 +2307,225 @@ fn ai_settings_report_connected_providers_and_replace_retired_models() {
     assert_eq!(loaded.llm_model, "claude-sonnet-5-6");
     assert_eq!(loaded.chat_llm_model, "claude-haiku-5-5");
     assert_eq!(loaded.voice_typing_llm_model, "claude-sonnet-4-20250514");
+}
+
+#[test]
+fn trash_restores_a_meeting_exactly_and_hides_it_meanwhile() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let before = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+    let snapshot = |s: &StorageEngine| {
+        let conn = s.conn.lock();
+        [
+            "transcript_segments",
+            "screenshare_frames",
+            "meeting_participants",
+            "meeting_folder_links",
+            "meeting_note_revisions",
+            "memory_vectors",
+            "memory_fts",
+        ]
+        .map(|t| {
+            conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    let counts = snapshot(&store);
+    let hits = store.search_text("Zwischenablage", &[], 50).unwrap().len();
+    let semantic = |s: &StorageEngine| {
+        s.search_hybrid("ScreenCaptureKit", 50, None, None, None)
+            .unwrap()
+            .iter()
+            .filter(|h| h.metadata["meeting_id"] == "mtg_arch_sync")
+            .count()
+    };
+    let semantic_before = semantic(&store);
+    assert!(semantic_before > 0);
+
+    let item = store.trash_meeting("mtg_arch_sync").unwrap().unwrap();
+    assert!(store.get_meeting_detail("mtg_arch_sync").unwrap().is_none());
+    assert_eq!(semantic(&store), 0);
+    assert_eq!(store.list_trash().unwrap().len(), 1);
+    assert!(store.purge_expired_trash().unwrap().is_empty());
+
+    assert!(store.restore_trash_item(&item.id).unwrap());
+    let after = store.get_meeting_detail("mtg_arch_sync").unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&before).unwrap(),
+        serde_json::to_value(&after).unwrap()
+    );
+    assert_eq!(snapshot(&store), counts);
+    assert_eq!(semantic(&store), semantic_before);
+    assert_eq!(
+        store.search_text("Zwischenablage", &[], 50).unwrap().len(),
+        hits
+    );
+    assert!(store.list_trash().unwrap().is_empty());
+    assert!(!store.restore_trash_item(&item.id).unwrap());
+    assert!(store.trash_meeting("gibt_es_nicht").unwrap().is_none());
+}
+
+#[test]
+fn trash_restores_a_contact_with_voiceprint_and_links() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let person = store
+        .list_persons()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.full_name == "Anna Weber")
+        .unwrap();
+    let state = |s: &StorageEngine| {
+        s.conn
+            .lock()
+            .query_row(
+                "SELECT (SELECT count(*) FROM meeting_participants WHERE person_id = ?1),
+                        (SELECT count(*) FROM transcript_segments WHERE person_id = ?1),
+                        (SELECT hex(voiceprint_blob) FROM persons WHERE id = ?1)",
+                [&person.id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let before = state(&store);
+    assert!(before.0 > 0 && before.1 > 0);
+    let item = store.trash_person(&person.id).unwrap().unwrap();
+    assert_eq!(state(&store), (0, 0, None));
+
+    // A meeting deleted and restored meanwhile must not keep a link to a missing contact
+    let meeting = store.trash_meeting("mtg_arch_sync").unwrap().unwrap();
+    store.restore_trash_item(&meeting.id).unwrap();
+
+    store.restore_trash_item(&item.id).unwrap();
+    assert_eq!(state(&store), before);
+}
+
+#[test]
+fn trash_expires_and_can_be_emptied() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let old = store.trash_meeting("mtg_arch_sync").unwrap().unwrap();
+    store.trash_meeting("mtg_arch_sync_prev").unwrap().unwrap();
+    store
+        .conn
+        .lock()
+        .execute(
+            "UPDATE trash_items SET deleted_at = ?2 WHERE id = ?1",
+            params![old.id, (Utc::now() - Duration::days(31)).to_rfc3339()],
+        )
+        .unwrap();
+    let purged = store.purge_expired_trash().unwrap();
+    assert_eq!(purged.len(), 1);
+    assert_eq!(purged[0].item_id, "mtg_arch_sync");
+    assert_eq!(store.delete_trash(None).unwrap().len(), 1);
+    assert!(store.list_trash().unwrap().is_empty());
+}
+
+#[test]
+fn restoring_a_live_meeting_finishes_it() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let mut meeting = store
+        .get_meeting_detail("mtg_arch_sync")
+        .unwrap()
+        .unwrap()
+        .meeting;
+    meeting.status = MeetingStatus::Live;
+    meeting.ended_at = None;
+    store.save_meeting(&meeting).unwrap();
+    let item = store.trash_meeting(&meeting.id).unwrap().unwrap();
+    store.restore_trash_item(&item.id).unwrap();
+    let restored = store.get_meeting_detail(&meeting.id).unwrap().unwrap();
+    assert_eq!(restored.meeting.status, MeetingStatus::Completed);
+    assert!(restored.meeting.ended_at.is_some());
+}
+
+#[test]
+fn text_search_finds_transcripts_and_ai_notes_but_nothing_unrelated() {
+    let store = StorageEngine::open_in_memory().unwrap();
+    let segment = store
+        .get_meeting_detail("mtg_arch_sync")
+        .unwrap()
+        .unwrap()
+        .transcript[0]
+        .clone();
+    let words: Vec<&str> = segment
+        .text
+        .split_whitespace()
+        .filter(|w| w.chars().all(char::is_alphabetic))
+        .take(3)
+        .collect();
+    let hits = store
+        .search_text(&words.join(" "), &["transcript"], 20)
+        .unwrap();
+    let hit = hits
+        .iter()
+        .find(|h| h.doc_id == format!("transcript:{}", segment.id))
+        .unwrap();
+    assert_eq!(hit.metadata["meeting_id"], "mtg_arch_sync");
+    assert!(hit.excerpt.contains('\u{2}'));
+    assert!(store
+        .search_text("hamming", &["meeting"], 20)
+        .unwrap()
+        .iter()
+        .any(|h| h.doc_id == "meeting:mtg_arch_sync"));
+    assert!(store
+        .search_text("hamming quarkkuchen", &[], 20)
+        .unwrap()
+        .is_empty());
+    for odd in ["", "  ", "\" OR *", "title:x (", "NEAR("] {
+        store.search_text(odd, &[], 20).unwrap();
+    }
+}
+
+#[test]
+fn backup_round_trip_works_with_a_different_master_key() {
+    let dir = std::env::temp_dir().join(format!("bt_backup_{}", uuid::Uuid::new_v4()));
+    let (a_path, b_path) = (dir.join("a/backtext.db"), dir.join("b/backtext.db"));
+    let file = dir.join("sicherung's.btbackup");
+    let a = StorageEngine::open_replica(&a_path).unwrap();
+    a.ensure_defaults_seeded().unwrap();
+    a.update_meeting_title("mtg_arch_sync", "Nur in der Sicherung")
+        .unwrap();
+    let hits = a.search_text("hamming", &[], 50).unwrap().len();
+    assert!(hits > 0);
+
+    assert!(a.create_backup(&file, "kurz").is_err());
+    a.create_backup(&file, "x'geheim \"1\"").unwrap();
+    let raw = std::fs::read(&file).unwrap();
+    assert!(!raw.starts_with(b"SQLite format 3"));
+    assert!(!raw.windows(20).any(|w| w == b"Nur in der Sicherung"));
+
+    let b = StorageEngine::open_replica(&b_path).unwrap();
+    assert!(b.stage_restore(&file, "falsches Passwort").is_err());
+    assert!(b.stage_restore(&a_path, "x'geheim \"1\"").is_err());
+    assert!(!StorageEngine::apply_pending_restore(&b_path).unwrap());
+    b.stage_restore(&file, "x'geheim \"1\"").unwrap();
+    drop(b);
+    assert!(StorageEngine::apply_pending_restore(&b_path).unwrap());
+    assert!(!StorageEngine::apply_pending_restore(&b_path).unwrap());
+
+    let b = StorageEngine::open_replica(&b_path).unwrap();
+    assert_eq!(
+        b.schema_version().unwrap(),
+        crate::migrations::LATEST_SCHEMA_VERSION
+    );
+    assert_eq!(b.search_text("hamming", &[], 50).unwrap().len(), hits);
+    assert_eq!(
+        b.get_meeting_detail("mtg_arch_sync")
+            .unwrap()
+            .unwrap()
+            .meeting
+            .title,
+        "Nur in der Sicherung"
+    );
+    assert!(dir.join("b/backtext.db.before-restore").exists());
+    b.purge_replaced_database();
+    assert!(dir.join("b/backtext.db.before-restore").exists());
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&dir);
 }
