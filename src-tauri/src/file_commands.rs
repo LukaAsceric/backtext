@@ -1,7 +1,6 @@
 //! Commands that need a native file dialog, the system print dialog or an app restart. They are
 //! Tauri commands on purpose: the local HTTP bridge must not reach files or backups.
 use crate::controller::{AppController, MEDIA_IMPORT_EXTENSIONS};
-use backtext_core::CaptureStatus;
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
@@ -120,16 +119,7 @@ pub async fn restore_backup(
 ) -> Result<bool, String> {
     let ctrl = controller.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ensure_not_recording = || {
-            if matches!(
-                ctrl.current_capture_status(),
-                CaptureStatus::RecordingMeeting { .. }
-            ) {
-                return Err("Bitte zuerst die laufende Aufnahme beenden.".to_string());
-            }
-            Ok(())
-        };
-        ensure_not_recording()?;
+        ctrl.ensure_restore_allowed().map_err(text_error)?;
         let Some(picked) = app
             .dialog()
             .file()
@@ -139,7 +129,7 @@ pub async fn restore_backup(
             return Ok(false);
         };
         let path = picked.into_path().map_err(text_error)?;
-        ensure_not_recording()?;
+        ctrl.ensure_restore_allowed().map_err(text_error)?;
         ctrl.storage
             .stage_restore(&path, &password)
             .map_err(text_error)?;

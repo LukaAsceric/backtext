@@ -430,6 +430,7 @@ const MainApp: React.FC<{ isHoverStandalone: boolean }> = ({ isHoverStandalone }
   const { setState: setMediaImport, ...mediaImport } = useMediaImport(
     !isHoverStandalone,
     refreshBootstrap,
+    selectedMeetingIdRef,
   );
 
   // A scheduled run stores its answer when it ends: an open chat of that schedule reads it then.

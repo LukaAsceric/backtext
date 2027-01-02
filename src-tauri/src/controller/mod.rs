@@ -877,6 +877,20 @@ impl AppController {
         })
     }
 
+    /// Restoring a backup restarts the app, so it must not cut off a recording or an import.
+    pub fn ensure_restore_allowed(&self) -> Result<()> {
+        if matches!(
+            self.current_capture_status(),
+            CaptureStatus::RecordingMeeting { .. }
+        ) {
+            anyhow::bail!("Bitte zuerst die laufende Aufnahme beenden.");
+        }
+        if self.get_media_import().is_some() {
+            anyhow::bail!("Bitte zuerst den laufenden Datei-Import beenden.");
+        }
+        Ok(())
+    }
+
     pub fn current_capture_status(&self) -> CaptureStatus {
         let mut guard = self.capture_status.lock();
         if let CaptureStatus::Paused {

@@ -4,7 +4,7 @@ use anyhow::Result;
 use backtext_ai::TranscribedUtterance;
 use backtext_ai::{
     stop_crispasr_server, stop_whisper_server, stt_readiness_status, transcribe_wav_file,
-    EnhancedMeetingResult,
+    transcribe_wav_file_strict, EnhancedMeetingResult,
 };
 use backtext_context::{check_privacy_gate_with_shield, RawContextCandidate};
 use backtext_core::*;
@@ -17,6 +17,7 @@ use backtext_meeting::{
 use backtext_platform::DualAudioStreamEvent;
 use backtext_storage::StorageEngine;
 use chrono::Utc;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -750,11 +751,17 @@ impl AppController {
         };
 
         // Preload both WAV tracks so we can suppress loudspeaker bleed from the mic track BEFORE STT
-        let sys_loaded = system_wav_path.as_ref().and_then(|p| {
-            read_wav_and_spans(PathBuf::from(p))
-                .ok()
-                .map(|d| (PathBuf::from(p), d))
-        });
+        // (a live piece without readable audio is skipped, in a file it would be a silent gap).
+        let sys_loaded = match system_wav_path.map(PathBuf::from) {
+            Some(path) => match (read_wav_and_spans(&path), timing) {
+                (Ok(audio), _) => Some((path, audio)),
+                (Err(_), AudioTiming::Live) => None,
+                (Err(err), AudioTiming::File { .. }) => {
+                    return Err(err.context("Ein Teil der Tonspur konnte nicht gelesen werden."))
+                }
+            },
+            None => None,
+        };
         let mic_loaded = mic_wav_path.as_ref().and_then(|p| {
             read_wav_and_spans(PathBuf::from(p))
                 .ok()
@@ -838,7 +845,13 @@ impl AppController {
                 let (chunk_vp, chunk_vp_model) = extract_best_voiceprint_256(samples, *sr, false);
                 let sys_prompt = build_rolling_stt_prompt(&vocab_prompt, &sys_tail_snapshot);
                 let mut utterances = self
-                    .transcribe_system_wav(sys_path, &sys_prompt, &profile_lang, &ai_settings)
+                    .transcribe_system_wav(
+                        sys_path,
+                        &sys_prompt,
+                        &profile_lang,
+                        &ai_settings,
+                        timing,
+                    )
                     .await?;
                 self.correct_transcribed_misspellings(&mut utterances, &vocab);
 
@@ -1103,12 +1116,13 @@ impl AppController {
         Ok(added)
     }
 
-    async fn transcribe_system_wav(
+    pub(super) async fn transcribe_system_wav(
         &self,
         wav_path: &std::path::Path,
         prompt: &str,
         profile_lang: &str,
         ai_settings: &AiProviderSettings,
+        timing: AudioTiming,
     ) -> Result<Vec<backtext_ai::TranscribedUtterance>> {
         #[cfg(test)]
         {
@@ -1117,15 +1131,18 @@ impl AppController {
                 return fake(wav_path.to_path_buf()).await;
             }
         }
-        transcribe_wav_file(
-            self.ai.http_client(),
-            wav_path,
-            prompt,
-            profile_lang,
-            ai_settings,
-            self.storage.secrets(),
-        )
-        .await
+        let http = self.ai.http_client();
+        let vault = self.storage.secrets();
+        match timing {
+            AudioTiming::Live => {
+                transcribe_wav_file(http, wav_path, prompt, profile_lang, ai_settings, vault).await
+            }
+            // A failed engine must not look like a part without speech.
+            AudioTiming::File { .. } => {
+                transcribe_wav_file_strict(http, wav_path, prompt, profile_lang, ai_settings, vault)
+                    .await
+            }
+        }
     }
 
     /// Records a single dual-channel audio turn (Mic + ScreenCaptureKit System Audio),
@@ -1311,7 +1328,8 @@ impl AppController {
 
         let finished_runtime = self.live_sessions.lock().remove(meeting_id);
         if let Some(rt) = finished_runtime {
-            self.diarize_finished_audio(meeting_id, rt).await;
+            self.diarize_finished_audio(meeting_id, rt, Arc::default())
+                .await;
         }
 
         if let Some(mut detail) = self.storage.get_meeting_detail(meeting_id)? {
@@ -1349,7 +1367,13 @@ impl AppController {
 
     /// Recording-wide neural speaker diarization (`speakrs` CoreML/CPU -> CMVN fallback).
     /// Runs BEFORE optional LLM transcript correction and AI summarization!
-    pub(super) async fn diarize_finished_audio(&self, meeting_id: &str, rt: LiveMeetingRuntime) {
+    /// Keeps running when the future is dropped; setting `stopped` to true makes it write nothing.
+    pub(super) async fn diarize_finished_audio(
+        &self,
+        meeting_id: &str,
+        rt: LiveMeetingRuntime,
+        stopped: Arc<Mutex<bool>>,
+    ) {
         if rt.raw_system_utterances.len() < 2
             || rt.sys_pcm_full.len() < (rt.sys_sample_rate as usize * 2)
         {
@@ -1358,8 +1382,25 @@ impl AppController {
         let storage_clone = self.storage.clone();
         let rec_dir = self.meeting_recordings_dir(meeting_id);
         let mid = meeting_id.to_string();
+        #[cfg(test)]
+        let fake = self.import_fakes.lock().diarization.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            finalize_recording_wide_diarization(&storage_clone, &rec_dir, &mid, rt, false)
+            let run = move || {
+                finalize_recording_wide_diarization(
+                    &storage_clone,
+                    &rec_dir,
+                    &mid,
+                    rt,
+                    false,
+                    &stopped,
+                )
+            };
+            #[cfg(test)]
+            if let Some(fake) = fake {
+                fake(Box::new(|| drop(run())));
+                return Ok(0);
+            }
+            run()
         })
         .await;
         let tel = self.get_telemetry();
@@ -1624,6 +1665,7 @@ pub(super) fn finalize_recording_wide_diarization(
     meeting_id: &str,
     rt: LiveMeetingRuntime,
     force_rewrite: bool,
+    stopped: &Mutex<bool>,
 ) -> Result<usize> {
     let min_utts = if force_rewrite { 1 } else { 2 };
     if rt.raw_system_utterances.len() < min_utts || rt.sys_pcm_full.is_empty() {
@@ -1841,6 +1883,13 @@ pub(super) fn finalize_recording_wide_diarization(
         confidence: f32,
         talk_time_ms: u64,
         centroid: Option<(Vec<f32>, String)>,
+    }
+
+    // From here on only quick work and writes. Holding the lock means: once `stopped` is set,
+    // nothing is written any more.
+    let stopped = stopped.lock();
+    if *stopped {
+        return Ok(0);
     }
 
     let mut resolved: Vec<ResolvedSpeaker> = Vec::with_capacity(num_speakers);

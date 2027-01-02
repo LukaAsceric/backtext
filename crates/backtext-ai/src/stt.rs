@@ -1472,176 +1472,313 @@ pub async fn transcribe_wav_file(
     settings: &AiProviderSettings,
     vault: &SecretVault,
 ) -> Result<Vec<TranscribedUtterance>> {
-    if !wav_path.exists() {
-        return Ok(Vec::new());
+    let run = SttRun::new(false);
+    let answer = run
+        .transcribe(
+            http,
+            wav_path,
+            vocabulary_prompt,
+            profile_lang_code,
+            settings,
+            vault,
+        )
+        .await;
+    match answer {
+        Err(SttFailure::NoAnswer(_)) => Ok(Vec::new()),
+        Err(SttFailure::Provider(err)) => Err(err),
+        Ok(utterances) => Ok(utterances),
     }
-    let language = resolve_stt_language(settings, profile_lang_code);
+}
 
-    match settings.stt_provider.as_str() {
-        "openrouter_nemotron" => {
-            if let Some(key) = vault.get_secret(KEY_OPENROUTER) {
-                let model = if settings.openrouter_stt_model.trim().is_empty() {
-                    DEFAULT_OPENROUTER_NEMOTRON_MODEL
-                } else {
-                    settings.openrouter_stt_model.trim()
-                };
-                return transcribe_openrouter(
-                    http,
-                    wav_path,
-                    model,
-                    vocabulary_prompt,
-                    &language,
-                    &key,
-                )
-                .await;
-            }
+/// Like [`transcribe_wav_file`], but an empty result always means "no speech": it is an error when
+/// no engine answered. Local requests get more time for long audio. For file imports.
+pub async fn transcribe_wav_file_strict(
+    http: &reqwest::Client,
+    wav_path: &Path,
+    vocabulary_prompt: &str,
+    profile_lang_code: &str,
+    settings: &AiProviderSettings,
+    vault: &SecretVault,
+) -> Result<Vec<TranscribedUtterance>> {
+    SttRun::new(true)
+        .transcribe(
+            http,
+            wav_path,
+            vocabulary_prompt,
+            profile_lang_code,
+            settings,
+            vault,
+        )
+        .await
+        .map_err(SttFailure::into_error)
+}
+
+enum SttFailure {
+    /// No engine gave an answer; holds the last error of the local engine, if it was tried.
+    NoAnswer(Option<anyhow::Error>),
+    Provider(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SttFailure {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Provider(err)
+    }
+}
+
+impl SttFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Provider(err) => err,
+            Self::NoAnswer(Some(err)) => err.context("Die lokale Spracherkennung ist ausgefallen."),
+            Self::NoAnswer(None) => anyhow::anyhow!("Die Spracherkennung ist nicht verfügbar."),
         }
-        "local_nemotron" | "local_whisper" => {
-            let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
-            let model_path = nemotron_models_directory().join(format!("{}.gguf", spec.id));
-            let server_lang =
-                resolve_crispasr_backend_language(&spec.backend, &language, profile_lang_code);
-            if model_path.exists() {
-                if let Some(crispasr_bin) = detect_crispasr_binary_path() {
-                    if let Ok(endpoint) = ensure_crispasr_server_running(
+    }
+}
+
+struct SttRun {
+    crispasr_bin: Option<PathBuf>,
+    models_dir: PathBuf,
+    scale_timeout: bool,
+}
+
+impl SttRun {
+    fn new(scale_timeout: bool) -> Self {
+        Self {
+            crispasr_bin: detect_crispasr_binary_path(),
+            models_dir: nemotron_models_directory(),
+            scale_timeout,
+        }
+    }
+
+    async fn transcribe(
+        &self,
+        http: &reqwest::Client,
+        wav_path: &Path,
+        vocabulary_prompt: &str,
+        profile_lang_code: &str,
+        settings: &AiProviderSettings,
+        vault: &SecretVault,
+    ) -> Result<Vec<TranscribedUtterance>, SttFailure> {
+        if !wav_path.exists() {
+            return Err(SttFailure::NoAnswer(None));
+        }
+        let mut local_err = None;
+        let language = resolve_stt_language(settings, profile_lang_code);
+
+        match settings.stt_provider.as_str() {
+            "openrouter_nemotron" => {
+                if let Some(key) = vault.get_secret(KEY_OPENROUTER) {
+                    let model = if settings.openrouter_stt_model.trim().is_empty() {
+                        DEFAULT_OPENROUTER_NEMOTRON_MODEL
+                    } else {
+                        settings.openrouter_stt_model.trim()
+                    };
+                    return Ok(transcribe_openrouter(
                         http,
-                        &crispasr_bin,
-                        &spec.backend,
-                        &model_path,
-                        &server_lang,
-                        spec.disable_lid,
+                        wav_path,
+                        model,
+                        vocabulary_prompt,
+                        &language,
+                        &key,
                     )
-                    .await
-                    {
-                        if let Ok(utts) = transcribe_via_crispasr_server(
-                            http,
-                            &endpoint,
+                    .await?);
+                }
+            }
+            "local_nemotron" | "local_whisper" => {
+                let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+                let model_path = self.models_dir.join(format!("{}.gguf", spec.id));
+                let server_lang =
+                    resolve_crispasr_backend_language(&spec.backend, &language, profile_lang_code);
+                if model_path.exists() {
+                    if let Some(crispasr_bin) = self.crispasr_bin.as_deref() {
+                        if let Ok(utts) = self
+                            .transcribe_on_server(
+                                http,
+                                crispasr_bin,
+                                &spec,
+                                &model_path,
+                                wav_path,
+                                vocabulary_prompt,
+                                &server_lang,
+                            )
+                            .await
+                        {
+                            return Ok(utts);
+                        }
+                        match transcribe_local_crispasr_cli(
+                            crispasr_bin,
                             &spec.backend,
+                            &model_path,
                             wav_path,
-                            vocabulary_prompt,
                             &server_lang,
-                            spec.supports_hotwords,
                             spec.disable_lid,
                         )
                         .await
                         {
-                            return Ok(utts);
+                            Ok(utts) => return Ok(utts),
+                            Err(err) => local_err = Some(err),
                         }
                     }
-                    if let Ok(utts) = transcribe_local_crispasr_cli(
-                        &crispasr_bin,
-                        &spec.backend,
+                }
+            }
+            "deepgram" => {
+                if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
+                    return Ok(transcribe_deepgram(
+                        http,
+                        wav_path,
+                        vocabulary_prompt,
+                        &language,
+                        &key,
+                    )
+                    .await?);
+                }
+            }
+            "openai_audio" => {
+                if let Some(key) = vault.get_secret(KEY_OPENAI) {
+                    return Ok(transcribe_openai_compatible(
+                        http,
+                        "https://api.openai.com/v1/audio/transcriptions",
+                        "whisper-1",
+                        wav_path,
+                        vocabulary_prompt,
+                        &language,
+                        &key,
+                    )
+                    .await?);
+                }
+            }
+            "groq_whisper" => {
+                if let Some(key) = vault.get_secret(KEY_GROQ) {
+                    return Ok(transcribe_openai_compatible(
+                        http,
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        "whisper-large-v3-turbo",
+                        wav_path,
+                        vocabulary_prompt,
+                        &language,
+                        &key,
+                    )
+                    .await?);
+                }
+            }
+            _ => {}
+        }
+
+        // Fallback to any installed local High-Accuracy Metal (crispasr) model before cloud keys
+        if let Some(crispasr_bin) = self.crispasr_bin.as_deref() {
+            let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+            let model_path = self.models_dir.join(format!("{}.gguf", spec.id));
+            if model_path.exists() {
+                let server_lang =
+                    resolve_crispasr_backend_language(&spec.backend, &language, profile_lang_code);
+                match self
+                    .transcribe_on_server(
+                        http,
+                        crispasr_bin,
+                        &spec,
                         &model_path,
                         wav_path,
+                        vocabulary_prompt,
                         &server_lang,
-                        spec.disable_lid,
                     )
                     .await
-                    {
-                        return Ok(utts);
-                    }
-                }
-            }
-        }
-        "deepgram" => {
-            if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
-                return transcribe_deepgram(http, wav_path, vocabulary_prompt, &language, &key)
-                    .await;
-            }
-        }
-        "openai_audio" => {
-            if let Some(key) = vault.get_secret(KEY_OPENAI) {
-                return transcribe_openai_compatible(
-                    http,
-                    "https://api.openai.com/v1/audio/transcriptions",
-                    "whisper-1",
-                    wav_path,
-                    vocabulary_prompt,
-                    &language,
-                    &key,
-                )
-                .await;
-            }
-        }
-        "groq_whisper" => {
-            if let Some(key) = vault.get_secret(KEY_GROQ) {
-                return transcribe_openai_compatible(
-                    http,
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
-                    "whisper-large-v3-turbo",
-                    wav_path,
-                    vocabulary_prompt,
-                    &language,
-                    &key,
-                )
-                .await;
-            }
-        }
-        _ => {}
-    }
-
-    // Fallback to any installed local High-Accuracy Metal (crispasr) model before cloud keys
-    if let Some(crispasr_bin) = detect_crispasr_binary_path() {
-        let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
-        let model_path = nemotron_models_directory().join(format!("{}.gguf", spec.id));
-        if model_path.exists() {
-            let server_lang =
-                resolve_crispasr_backend_language(&spec.backend, &language, profile_lang_code);
-            if let Ok(endpoint) = ensure_crispasr_server_running(
-                http,
-                &crispasr_bin,
-                &spec.backend,
-                &model_path,
-                &server_lang,
-                spec.disable_lid,
-            )
-            .await
-            {
-                if let Ok(utts) = transcribe_via_crispasr_server(
-                    http,
-                    &endpoint,
-                    &spec.backend,
-                    wav_path,
-                    vocabulary_prompt,
-                    &server_lang,
-                    spec.supports_hotwords,
-                    spec.disable_lid,
-                )
-                .await
                 {
-                    return Ok(utts);
+                    Ok(utts) => return Ok(utts),
+                    Err(err) => local_err = local_err.or(Some(err)),
                 }
             }
         }
+
+        // Opportunistic fallback if user stored OpenRouter / Deepgram / OpenAI keys
+        if let Some(key) = vault.get_secret(KEY_OPENROUTER) {
+            let model = if settings.openrouter_stt_model.trim().is_empty() {
+                DEFAULT_OPENROUTER_NEMOTRON_MODEL
+            } else {
+                settings.openrouter_stt_model.trim()
+            };
+            return Ok(transcribe_openrouter(
+                http,
+                wav_path,
+                model,
+                vocabulary_prompt,
+                &language,
+                &key,
+            )
+            .await?);
+        }
+        if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
+            return Ok(
+                transcribe_deepgram(http, wav_path, vocabulary_prompt, &language, &key).await?,
+            );
+        }
+        if let Some(key) = vault.get_secret(KEY_OPENAI) {
+            return Ok(transcribe_openai_compatible(
+                http,
+                "https://api.openai.com/v1/audio/transcriptions",
+                "whisper-1",
+                wav_path,
+                vocabulary_prompt,
+                &language,
+                &key,
+            )
+            .await?);
+        }
+
+        Err(SttFailure::NoAnswer(local_err))
     }
 
-    // Opportunistic fallback if user stored OpenRouter / Deepgram / OpenAI keys
-    if let Some(key) = vault.get_secret(KEY_OPENROUTER) {
-        let model = if settings.openrouter_stt_model.trim().is_empty() {
-            DEFAULT_OPENROUTER_NEMOTRON_MODEL
-        } else {
-            settings.openrouter_stt_model.trim()
-        };
-        return transcribe_openrouter(http, wav_path, model, vocabulary_prompt, &language, &key)
-            .await;
-    }
-    if let Some(key) = vault.get_secret(KEY_DEEPGRAM) {
-        return transcribe_deepgram(http, wav_path, vocabulary_prompt, &language, &key).await;
-    }
-    if let Some(key) = vault.get_secret(KEY_OPENAI) {
-        return transcribe_openai_compatible(
+    #[allow(clippy::too_many_arguments)]
+    async fn transcribe_on_server(
+        &self,
+        http: &reqwest::Client,
+        crispasr_bin: &Path,
+        spec: &crate::stt_catalog::DynamicCrispasrModelSpec,
+        model_path: &Path,
+        wav_path: &Path,
+        vocabulary_prompt: &str,
+        server_lang: &str,
+    ) -> Result<Vec<TranscribedUtterance>> {
+        let endpoint = ensure_crispasr_server_running(
             http,
-            "https://api.openai.com/v1/audio/transcriptions",
-            "whisper-1",
+            crispasr_bin,
+            &spec.backend,
+            model_path,
+            server_lang,
+            spec.disable_lid,
+        )
+        .await?;
+        transcribe_via_crispasr_server(
+            http,
+            &endpoint,
+            &spec.backend,
             wav_path,
             vocabulary_prompt,
-            &language,
-            &key,
+            server_lang,
+            spec.supports_hotwords,
+            spec.disable_lid,
+            self.scale_timeout,
         )
-        .await;
+        .await
     }
+}
 
-    Ok(Vec::new())
+/// Time a local request may take. Imported pieces are up to 60 s long, so with `scale` the limit
+/// grows with the audio; live and dictation keep the fixed limits.
+fn crispasr_timeout(backend: &str, audio_ms: u64, scale: bool) -> std::time::Duration {
+    let base_secs = if matches!(
+        backend,
+        "cohere" | "cohere_v2" | "voxtral" | "voxtral4b" | "qwen3" | "granite" | "canary-qwen"
+    ) {
+        60
+    } else {
+        30
+    };
+    let secs = if scale {
+        base_secs + base_secs * audio_ms.div_ceil(1000) / 15
+    } else {
+        base_secs
+    };
+    std::time::Duration::from_secs(secs)
 }
 
 const DEEPGRAM_MAX_KEYTERMS: usize = 50;
@@ -2122,6 +2259,7 @@ async fn transcribe_via_crispasr_server(
     server_lang: &str,
     supports_hotwords: bool,
     disable_lid: bool,
+    scale_timeout: bool,
 ) -> Result<Vec<TranscribedUtterance>> {
     let bytes = tokio::fs::read(wav_path).await?;
     // Guard against Cohere hallucinating filler text on pure digital silence
@@ -2152,18 +2290,10 @@ async fn transcribe_via_crispasr_server(
         }
     }
 
-    let timeout_secs = if matches!(
-        backend,
-        "cohere" | "cohere_v2" | "voxtral" | "voxtral4b" | "qwen3" | "granite" | "canary-qwen"
-    ) {
-        60
-    } else {
-        30
-    };
     let resp = http
         .post(endpoint)
         .multipart(form)
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .timeout(crispasr_timeout(backend, dur_ms, scale_timeout))
         .send()
         .await?
         .error_for_status()?;
@@ -2239,6 +2369,78 @@ async fn transcribe_local_crispasr_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_local_engine_differs_from_audio_without_speech() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bt_stt_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("a.wav");
+        std::fs::write(&wav, [0u8; 64]).unwrap();
+        let settings = AiProviderSettings {
+            stt_provider: "local_nemotron".into(),
+            ..Default::default()
+        };
+        let spec = find_crispasr_model_spec(&settings.nemotron_model_id);
+        std::fs::write(dir.join(format!("{}.gguf", spec.id)), "model").unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        // The server mode never starts; only the one-shot call can answer.
+        let broken = script("broken", "echo 'metal crashed' >&2; exit 3");
+        let silent = script(
+            "silent",
+            "[ \"$1\" = --server ] && exit 1\nwhile [ \"$1\" != -of ]; do shift; done\n\
+             echo '{\"transcription\":[]}' > \"$2.json\"",
+        );
+        let vault = SecretVault::open_ephemeral();
+        let http = reqwest::Client::new();
+        let transcribe = |bin: Option<PathBuf>, wav: PathBuf| {
+            let run = SttRun {
+                crispasr_bin: bin,
+                models_dir: dir.clone(),
+                scale_timeout: true,
+            };
+            let (http, settings, vault) = (&http, &settings, &vault);
+            async move {
+                run.transcribe(http, &wav, "", "de", settings, vault)
+                    .await
+                    .map_err(|err| format!("{:#}", err.into_error()))
+            }
+        };
+
+        let err = transcribe(Some(broken), wav.clone()).await.unwrap_err();
+        assert!(err.contains("lokale Spracherkennung"), "{err}");
+        assert!(err.contains("metal crashed"), "the cause is kept: {err}");
+        assert!(transcribe(Some(silent), wav.clone())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(transcribe(None, wav).await.is_err());
+        assert!(transcribe(None, dir.join("missing.wav")).await.is_err());
+
+        // Live and dictation still get an empty result.
+        let missing = dir.join("missing.wav");
+        let live = transcribe_wav_file(&http, &missing, "", "de", &settings, &vault).await;
+        assert!(live.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_imports_get_more_time_for_long_audio() {
+        let secs = |backend, ms, scale| crispasr_timeout(backend, ms, scale).as_secs();
+        for ms in [3_000, 60_000] {
+            assert_eq!(secs("nemotron", ms, false), 30);
+            assert_eq!(secs("cohere", ms, false), 60);
+        }
+        assert_eq!(secs("nemotron", 60_000, true), 150);
+        assert_eq!(secs("cohere", 60_000, true), 300);
+        assert!(secs("nemotron", 0, true) >= 30);
+    }
 
     #[test]
     fn whisper_hallucination_filter_drops_subtitles_and_keeps_real_speech() {
