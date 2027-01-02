@@ -181,7 +181,7 @@ const SETUP_STEPS: SetupGuideStepDef[] = [
     subtitleDe: 'API-Key, lokales Ollama oder bestehendes CLI-Abo',
     subtitleEn: 'API key, local Ollama, or existing CLI subscription',
     bodyDe:
-      'Für KI-Meeting-Notizen, Chat über deine Meetings und Rezepte verbindest du einen API-Key (z. B. OpenRouter, Anthropic, OpenAI, Gemini, DeepSeek, Mistral) oder nutzt dein lokales Claude/Codex/Antigravity-CLI bzw. Ollama.',
+      'Für KI-Meeting-Notizen, Chat über deine Meetings und Recipes verbindest du einen API-Key (z. B. OpenRouter, Anthropic, OpenAI, Gemini, DeepSeek, Mistral) oder nutzt dein lokales Claude/Codex/Antigravity-CLI bzw. Ollama.',
     bodyEn:
       'For AI meeting notes, chat across meetings, and recipes, add an API key (OpenRouter, Anthropic, OpenAI, Gemini, DeepSeek, Mistral) or use a local Claude/Codex/Antigravity CLI or Ollama.',
     actionPromptDe:

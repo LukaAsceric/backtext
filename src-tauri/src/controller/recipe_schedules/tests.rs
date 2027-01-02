@@ -86,10 +86,16 @@ fn notifications(
 }
 
 /// Points the chat at a local OpenAI-compatible server that always gives the same reply.
-async fn use_llm(ctrl: &AppController, status: &'static str, body: &'static str) {
+async fn use_llm(
+    ctrl: &AppController,
+    status: &'static str,
+    body: &'static str,
+) -> Arc<Mutex<Vec<String>>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut raw = Vec::new();
@@ -107,6 +113,7 @@ async fn use_llm(ctrl: &AppController, status: &'static str, body: &'static str)
                     rest.len() >= len
                 });
                 if complete || n == 0 {
+                    seen.lock().push(text.into_owned());
                     break;
                 }
             }
@@ -129,15 +136,16 @@ async fn use_llm(ctrl: &AppController, status: &'static str, body: &'static str)
         api_key_set: false,
     }];
     ctrl.storage.save_ai_settings(&ai).unwrap();
+    requests
 }
 
-async fn use_working_llm(ctrl: &AppController) {
+async fn use_working_llm(ctrl: &AppController) -> Arc<Mutex<Vec<String>>> {
     use_llm(
         ctrl,
         "200 OK",
         "data: {\"choices\":[{\"delta\":{\"content\":\"## Zusagen\\n- **Anna** schickt das Angebot\"}}]}\n\ndata: [DONE]\n\n",
     )
-    .await;
+    .await
 }
 
 #[tokio::test]
@@ -243,7 +251,7 @@ async fn a_run_without_any_ai_model_is_an_error() {
     assert_eq!(failed.last_status.as_deref(), Some("error"));
     assert_eq!(
         failed.last_error.as_deref(),
-        Some("Kein KI-Modell erreichbar. Geplante Rezepte brauchen ein KI-Modell.")
+        Some("Kein KI-Modell erreichbar. Geplante Recipes brauchen ein KI-Modell.")
     );
     assert!(body.contains("KI-Modell"), "{body}");
 }
@@ -393,4 +401,168 @@ async fn only_a_changed_plan_resets_the_reference_time() {
         .await
         .unwrap();
     assert_eq!(res, serde_json::json!([]));
+}
+
+fn set_scope(ctrl: &AppController, slug: &str, scope: RecipeScope) {
+    let id = recipe_id(ctrl, slug);
+    let mut recipe = ctrl
+        .storage
+        .list_recipes()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    recipe.scope = scope;
+    ctrl.storage.upsert_recipe(&recipe).unwrap();
+}
+
+#[tokio::test]
+async fn saving_a_recipe_for_a_single_meeting_switches_its_schedules_off() {
+    let (ctrl, _db) = controller();
+    let mut recipe = ctrl
+        .storage
+        .list_recipes()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.slug == "/weekly-commitments")
+        .unwrap();
+    store(&ctrl, "s1", &recipe.id, true);
+    store(&ctrl, "s2", &recipe_id(&ctrl, "/morning-brief"), true);
+
+    recipe.scope = RecipeScope::SingleMeeting;
+    ctrl.dispatch_rpc("save_recipe", serde_json::json!({ "recipe": recipe }))
+        .await
+        .unwrap();
+
+    assert!(!stored(&ctrl, "s1").enabled);
+    assert!(stored(&ctrl, "s2").enabled);
+}
+
+#[tokio::test]
+async fn a_single_meeting_recipe_is_never_claimed_or_run() {
+    let (ctrl, _db) = controller();
+    let single = recipe_id(&ctrl, "/follow-up-email");
+    // Enabled although the recipe needs one meeting, as an older list might be.
+    store(&ctrl, "s1", &single, true);
+
+    assert!(ctrl
+        .check_due_recipe_schedules(monday_morning())
+        .unwrap()
+        .is_empty());
+    assert!(ctrl.run_recipe_schedule_now("s1").is_err());
+    assert_eq!(stored(&ctrl, "s1").last_status, None);
+    assert_eq!(stored(&ctrl, "s1").last_run_at, None);
+}
+
+#[tokio::test]
+async fn a_scope_change_after_the_claim_stops_the_run() {
+    let (ctrl, _db) = controller();
+    store(&ctrl, "s1", &recipe_id(&ctrl, "/weekly-commitments"), true);
+    let requests = use_working_llm(&ctrl).await;
+
+    let runs = ctrl.check_due_recipe_schedules(monday_morning()).unwrap();
+    set_scope(&ctrl, "/weekly-commitments", RecipeScope::SingleMeeting);
+    for run in runs {
+        run.await.unwrap();
+    }
+
+    assert_eq!(stored(&ctrl, "s1").last_status.as_deref(), Some("error"));
+    assert!(requests.lock().is_empty());
+}
+
+fn add_meeting(ctrl: &AppController, id: &str, days_ago: i64, status: MeetingStatus) {
+    let started_at = Utc::now() - chrono::Duration::days(days_ago) - chrono::Duration::hours(1);
+    let meeting: Meeting = serde_json::from_value(serde_json::json!({
+        "id": id, "title": id, "detected_app": "Test", "started_at": started_at,
+        "status": status, "template_id": "general", "raw_user_notes": "",
+        "executive_summary": "", "enhanced_markdown": "", "action_items": [],
+        "participants": [], "transcript_count": 0, "screenshare_count": 0, "folder_ids": []
+    }))
+    .unwrap();
+    ctrl.storage.save_meeting(&meeting).unwrap();
+}
+
+/// Runs the recipe by hand and returns the meetings its answer is based on, plus the request.
+async fn run_and_collect(ctrl: &AppController, slug: &str) -> (Vec<String>, String) {
+    store(ctrl, slug, &recipe_id(ctrl, slug), true);
+    let requests = use_working_llm(ctrl).await;
+    let (thread, run) = ctrl.run_recipe_schedule_now(slug).unwrap();
+    run.await.unwrap();
+    assert_eq!(stored(ctrl, slug).last_status.as_deref(), Some("ok"));
+    let sources = ctrl.storage.list_chat_messages(&thread).unwrap()[1]
+        .sources
+        .iter()
+        .filter(|s| s.kind == "meeting")
+        .map(|s| s.ref_id.clone())
+        .collect();
+    let request = requests.lock().join("\n");
+    (sources, request)
+}
+
+fn remove_all_meetings(ctrl: &AppController) {
+    for m in ctrl.storage.list_meetings().unwrap() {
+        ctrl.storage.delete_meeting(&m.id).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_cross_meeting_recipe_reads_the_meetings_of_the_last_week() {
+    let (ctrl, _db) = controller();
+    remove_all_meetings(&ctrl);
+    for i in 0..14 {
+        // Several per day, newest first by id.
+        add_meeting(&ctrl, &format!("m{i:02}"), i / 3, MeetingStatus::Completed);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    add_meeting(&ctrl, "old", 8, MeetingStatus::Completed);
+    add_meeting(&ctrl, "planned", 1, MeetingStatus::Scheduled);
+    add_meeting(&ctrl, "trashed", 0, MeetingStatus::Completed);
+    ctrl.storage.trash_meeting("trashed").unwrap();
+
+    let (sources, request) = run_and_collect(&ctrl, "/weekly-commitments").await;
+
+    let started: Vec<_> = sources
+        .iter()
+        .map(|id| {
+            let meetings = ctrl.storage.list_meetings().unwrap();
+            meetings.iter().find(|m| &m.id == id).unwrap().started_at
+        })
+        .collect();
+    assert_eq!(sources.len(), 12);
+    assert!(started.windows(2).all(|w| w[0] > w[1]), "{sources:?}");
+    for left_out in ["old", "planned", "trashed"] {
+        assert!(!sources.iter().any(|id| id == left_out), "{sources:?}");
+    }
+    assert!(request.contains("MULTI-MEETING-SCOPE"), "{request}");
+    assert!(
+        request.contains("Prüfe alle jüngsten Meetings"),
+        "{request}"
+    );
+}
+
+#[tokio::test]
+async fn the_recipe_prompt_keeps_its_active_context_across_meetings() {
+    let (ctrl, _db) = controller();
+    add_meeting(&ctrl, "recent", 1, MeetingStatus::Completed);
+
+    let (_, request) = run_and_collect(&ctrl, "/person-briefing").await;
+
+    assert!(request.contains("MULTI-MEETING-SCOPE"), "{request}");
+    assert!(request.contains("60-Sekunden-Vorbereitungsbriefing"));
+    assert!(request.contains("<active_context>"));
+}
+
+#[tokio::test]
+async fn without_meetings_this_week_and_for_work_context_recipes_there_is_no_scope() {
+    let (ctrl, _db) = controller();
+    remove_all_meetings(&ctrl);
+    add_meeting(&ctrl, "old", 8, MeetingStatus::Completed);
+
+    let (sources, request) = run_and_collect(&ctrl, "/weekly-commitments").await;
+    assert_eq!(sources, vec!["old".to_string()]);
+    assert!(!request.contains("MULTI-MEETING-SCOPE"));
+
+    add_meeting(&ctrl, "recent", 1, MeetingStatus::Completed);
+    let (_, request) = run_and_collect(&ctrl, "/morning-brief").await;
+    assert!(!request.contains("MULTI-MEETING-SCOPE"));
 }

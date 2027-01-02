@@ -18,7 +18,12 @@ pub(crate) fn read_recipe_schedules(conn: &Connection) -> Result<Vec<RecipeSched
         .optional()?;
     // An unreadable list must not keep the app from starting.
     Ok(raw
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(|s| {
+            serde_json::from_str(&s).unwrap_or_else(|err| {
+                eprintln!("[backtext-storage] Failed to parse recipe_schedules JSON, using an empty list: {err}");
+                Vec::new()
+            })
+        })
         .unwrap_or_default())
 }
 

@@ -7,9 +7,20 @@ import type { Recipe, RecipeScheduleView } from '../types';
 
 const rpc = vi.hoisted(() => vi.fn());
 const route = vi.hoisted(() => ({ handler: (_route: string) => {} }));
+const events = vi.hoisted(() => {
+  const handlers = new Set<(event: { event: string; payload: unknown }) => void>();
+  return {
+    handlers,
+    emit: (event: { event: string; payload: unknown }) => handlers.forEach((h) => h(event)),
+  };
+});
 vi.mock('../lib/ipc', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../lib/ipc')>()),
   callRpc: rpc,
+  subscribeBacktextEvents: (handler: typeof events.emit) => {
+    events.handlers.add(handler);
+    return () => events.handlers.delete(handler);
+  },
   subscribeOpenRoute: (handler: (r: string) => void) => {
     route.handler = handler;
     return () => {};
@@ -224,10 +235,84 @@ describe('recipe schedules', () => {
     expect($<HTMLButtonElement>('#recipe-schedule-abc-run').disabled).toBe(false);
   });
 
-  it('opens the chat of a schedule from its notification', async () => {
+  async function renderApp(messages: () => unknown) {
     rpc.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_bootstrap') {
-        return {
+      if (cmd === 'get_bootstrap') return bootstrap();
+      if (cmd === 'get_chat_messages') return messages();
+      return [];
+    });
+    localStorage.setItem('backtext-setup-guide-v1-dismissed', '1');
+    await render(<App />);
+  }
+
+  const message = (content: string) => ({
+    id: content,
+    thread_id: 'schedule:abc:2027-01-04',
+    meeting_id: null,
+    role: 'assistant',
+    content,
+    recipe_slug: null,
+    sources: [],
+    created_at: NEXT,
+  });
+  const updated = (scheduleId: string) =>
+    act(async () =>
+      events.emit({ event: 'recipe_schedule_updated', payload: { schedule_id: scheduleId } }),
+    );
+
+  it('opens the chat of a schedule from its notification', async () => {
+    await renderApp(() => []);
+    await act(async () => route.handler('chat:schedule:abc:2027-01-04'));
+    expect(rpc).toHaveBeenCalledWith('get_chat_messages', {
+      threadId: 'schedule:abc:2027-01-04',
+    });
+    expect($('#unified-command-sheet')).not.toBeNull();
+  });
+
+  it('shows the answer of a run that ends while its chat is open', async () => {
+    let messages: unknown[] = [];
+    await renderApp(() => messages);
+    await act(async () => route.handler('chat:schedule:abc:2027-01-04'));
+    messages = [message('Die Zusagen der Woche')];
+
+    await updated('other');
+    expect(document.body.textContent).not.toContain('Die Zusagen der Woche');
+    await updated('abc');
+    expect($('#unified-command-sheet').textContent).toContain('Die Zusagen der Woche');
+  });
+
+  it('says so when a chat cannot be loaded', async () => {
+    await renderApp(() => []);
+    rpc.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_chat_messages') throw 'Datenbank gesperrt';
+      return [];
+    });
+    await act(async () => route.handler('chat:schedule:abc:2027-01-04'));
+    expect($('#chat-load-error').textContent).toContain('Datenbank gesperrt');
+  });
+
+  it('keeps old times of a single-meeting recipe deletable', async () => {
+    stored = [schedule({ recipe_id: 'solo', enabled: false, next_run_at: null })];
+    await open('solo');
+    expect($('#add-recipe-schedule-btn')).toBeNull();
+    expect($('#recipe-schedule-abc').textContent).toContain('08:00');
+    expect($('#recipe-schedule-abc-run')).toBeNull();
+    expect($('#recipe-schedule-abc-enabled')).toBeNull();
+    await click('#recipe-schedule-abc-delete');
+    expect(rpc).toHaveBeenLastCalledWith('delete_recipe_schedule', { id: 'abc' });
+  });
+
+  it('offers no last result while the run is still going', async () => {
+    stored = [
+      schedule({ last_status: 'running', last_thread_id: 'schedule:abc:2027-01-04' }),
+    ];
+    await open('week');
+    expect($('#recipe-schedule-abc-open')).toBeNull();
+  });
+});
+
+function bootstrap() {
+  return {
           permissions: {
             platform: 'macos',
             accessibility_granted: true,
@@ -251,16 +336,4 @@ describe('recipe schedules', () => {
           folders: [],
           context_tasks: [],
         };
-      }
-      if (cmd === 'get_chat_messages') return [];
-      return [];
-    });
-    localStorage.setItem('backtext-setup-guide-v1-dismissed', '1');
-    await render(<App />);
-    await act(async () => route.handler('chat:schedule:abc:2027-01-04'));
-    expect(rpc).toHaveBeenCalledWith('get_chat_messages', {
-      threadId: 'schedule:abc:2027-01-04',
-    });
-    expect($('#unified-command-sheet')).not.toBeNull();
-  });
-});
+}

@@ -49,7 +49,7 @@ interface UseBacktextEventStreamOptions {
   setUpdateInfo: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
   onOpenContextTasks?: () => void;
   onOpenTasksRoute?: (filter: 'suggested' | 'completed') => void;
-  onRecipeSchedulesChanged?: () => void;
+  onRecipeSchedulesChanged?: (scheduleId?: string) => void;
   onOpenChatThread?: (threadId: string) => void;
 }
 
@@ -496,7 +496,7 @@ export function useBacktextEventStream({
             : prev,
         );
       } else if (ev.event === 'recipe_schedule_updated') {
-        onRecipeSchedulesChanged?.();
+        onRecipeSchedulesChanged?.((ev.payload as { schedule_id: string }).schedule_id);
       } else if (ev.event === 'context_task_updated') {
         const updated = ev.payload as ContextTask;
         setData((prev) => {
