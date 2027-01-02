@@ -4108,6 +4108,7 @@ final class CallAudioTap {
     private var latestRms: Double = 0.0
     private var heardSignal: Bool = false
     private var gotBuffers: Bool = false
+    private var maxRms: Double = 0.0
     private var permissionMissing: Bool = false
     private var lastError: String?
     /// Everything that talks to Core Audio; the permission prompt may block it.
@@ -4211,7 +4212,7 @@ final class CallAudioTap {
             retryDelay = min(120.0, retryDelay * 2.0)
         }
         tearDown()
-        let error = setUp(active)
+        let error = setUp(CATapDescription(monoMixdownOfProcesses: active))
         if error != nil {
             tearDown()
         }
@@ -4252,8 +4253,25 @@ final class CallAudioTap {
         }.sorted()
     }
 
-    private func setUp(_ processes: [AudioObjectID]) -> String? {
-        let description = CATapDescription(monoMixdownOfProcesses: processes)
+    /// For `probe-call-audio`: one fixed tap, without following calls.
+    func startProbe(_ description: CATapDescription) {
+        controlQueue.async {
+            let error = self.setUp(description)
+            self.lock.lock()
+            self.lastError = error
+            self.startedFlag = error == nil
+            self.permissionMissing = systemAudioRecordingAllowed() == false
+            self.lock.unlock()
+        }
+    }
+
+    func loudestRms() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return maxRms
+    }
+
+    private func setUp(_ description: CATapDescription) -> String? {
         description.uuid = UUID()
         description.isPrivate = true
         description.muteBehavior = .unmuted
@@ -4297,6 +4315,7 @@ final class CallAudioTap {
             self.lock.lock()
             self.samples.append(contentsOf: converted)
             self.latestRms = rms
+            self.maxRms = max(self.maxRms, rms)
             self.gotBuffers = true
             if converter.hadSignal {
                 self.heardSignal = true
@@ -4331,6 +4350,60 @@ final class CallAudioTap {
         startedFlag = false
         lastError = nil
         lock.unlock()
+    }
+}
+
+/// Diagnosis: which process really plays the other side of a call? Taps every process that uses audio on
+/// its own, plus everything together, and prints only the loudest level of each. Records nothing.
+@available(macOS 14.2, *)
+func handleProbeCallAudio(seconds: Double) {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        return AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+    func flag(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> Int {
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = address(selector)
+        return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr ? Int(value) : -1
+    }
+    var listAddr = address(kAudioHardwarePropertyProcessObjectList)
+    var size: UInt32 = 0
+    AudioObjectGetPropertyDataSize(system, &listAddr, 0, nil, &size)
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    if !ids.isEmpty {
+        AudioObjectGetPropertyData(system, &listAddr, 0, nil, &size, &ids)
+    }
+
+    var probes: [(name: String, input: Int, output: Int, tap: CallAudioTap)] = []
+    for id in ids where flag(id, kAudioProcessPropertyIsRunning) == 1 {
+        let pid = pid_t(flag(id, kAudioProcessPropertyPID))
+        guard pid != getpid() else { continue }
+        var path = [CChar](repeating: 0, count: 4096)
+        proc_pidpath(pid, &path, UInt32(path.count))
+        let tap = CallAudioTap()
+        tap.startProbe(CATapDescription(monoMixdownOfProcesses: [id]))
+        probes.append((
+            (String(cString: path) as NSString).lastPathComponent,
+            flag(id, kAudioProcessPropertyIsRunningInput),
+            flag(id, kAudioProcessPropertyIsRunningOutput),
+            tap
+        ))
+    }
+    let everything = CallAudioTap()
+    everything.startProbe(CATapDescription(monoGlobalTapButExcludeProcesses: []))
+    probes.append(("everything", -1, -1, everything))
+
+    Thread.sleep(forTimeInterval: seconds)
+    for probe in probes {
+        JSONOut.emit([
+            "process": probe.name,
+            "input": probe.input,
+            "output": probe.output,
+            "status": probe.tap.status(),
+            "loudest": probe.tap.loudestRms()
+        ])
+        probe.tap.stop()
     }
 }
 
@@ -7762,6 +7835,10 @@ case "stream-dual-audio":
 case "record-dictation":
     let outWav = args.count > 2 ? args[2] : secureTempFilePath("backtext-dictation.wav")
     handleRecordDictation(outPath: outWav)
+case "probe-call-audio":
+    if #available(macOS 14.2, *) {
+        handleProbeCallAudio(seconds: args.count > 2 ? (Double(args[2]) ?? 20.0) : 20.0)
+    }
 case "self-test-mic-downmix":
     handleSelfTestMicDownmix()
 case "dictation-daemon":
