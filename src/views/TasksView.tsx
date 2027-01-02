@@ -1033,7 +1033,8 @@ export const TasksView: React.FC<TasksViewProps> = ({
               : undefined
           }
           anchor={editing.item?.createdAt}
-          ownerPlaceholder={currentUserName}
+          // A blank owner keeps the stored one on edit, and means the user on create
+          ownerPlaceholder={editing.item ? editing.item.owner : currentUserName}
           showProject={editing.item?.origin !== 'meeting'}
           onSave={handleSaveTask}
           onClose={() => setEditing(null)}

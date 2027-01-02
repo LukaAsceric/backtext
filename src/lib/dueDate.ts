@@ -159,7 +159,10 @@ function calendarDay(year: number, month: number, day: number): ResolvedDueDate 
   return { date, explicit: true };
 }
 
-/** A date written without a year means the occurrence closest to its anchor. */
+/**
+ * A date written without a year is the first such day from 30 days before its anchor on: a
+ * deadline lies ahead, or only shortly behind.
+ */
 function explicitDay(
   yearRaw: string | undefined,
   month: number,
@@ -170,13 +173,20 @@ function explicitDay(
     const year = yearRaw.length === 2 ? 2000 + Number(yearRaw) : Number(yearRaw);
     return calendarDay(year, month, day);
   }
-  const distance = (r: ResolvedDueDate) => Math.abs(r.date.getTime() - anchor.getTime());
-  const candidates = [-1, 0, 1]
-    .map((offset) => calendarDay(anchor.getFullYear() + offset, month, day))
-    .filter((r): r is ResolvedDueDate => r !== null)
-    .sort((a, b) => distance(a) - distance(b));
-  return candidates[0] ?? null;
+  const earliest = addLocalDays(anchor, -30);
+  // Eight years reach the next 29 February even across a century without one
+  for (let offset = 0; offset <= 8; offset += 1) {
+    const candidate = calendarDay(earliest.getFullYear() + offset, month, day);
+    if (candidate && candidate.date >= earliest) return candidate;
+  }
+  return null;
 }
+
+/**
+ * "2.4" or "2/4" alone may be a version or a ratio. Without a year it counts as a date only with
+ * a trailing dot, or if the hint is nothing but that date.
+ */
+const BARE_DATE_HINT = /^(?:(?:bis zum|bis|am|by|until|on)\s+)?\d{1,2}[./]\d{1,2}$/;
 
 /**
  * Resolves a due hint to a calendar day. Relative hints (`"Heute"`, `"Freitag"`) count from
@@ -203,15 +213,15 @@ export function resolveDueDate(
 
   // 2. German/European dotted date: DD.MM.YYYY, DD.MM.YY, or DD.MM(.)
   const eu = clean.match(/\b(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\.?(?!\d)/);
-  if (eu) {
+  if (eu && (eu[3] || eu[0].endsWith('.') || BARE_DATE_HINT.test(clean))) {
     const d = Number(eu[1]);
     const m = Number(eu[2]);
     if (m >= 1 && m <= 12 && d >= 1 && d <= 31) return explicitDay(eu[3], m, d, base);
   }
 
   // 3. Slash date: DD/MM/YYYY or MM/DD/YYYY (when year or day/month present)
-  const slash = clean.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
-  if (slash) {
+  const slash = clean.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b\.?/);
+  if (slash && (slash[3] || slash[0].endsWith('.') || BARE_DATE_HINT.test(clean))) {
     const a = Number(slash[1]);
     const b = Number(slash[2]);
     const isUsOrder = b > 12 && a <= 12;

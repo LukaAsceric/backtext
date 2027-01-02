@@ -132,6 +132,24 @@ describe('dueDate', () => {
     expect(resolveDueDate('6. Januar', NOW, LAST_WEEK)?.date).toEqual(new Date(2027, 0, 6));
   });
 
+  it('takes the first day on or after 30 days before the anchor if no year is given', () => {
+    const day = (hint: string, anchor: Date) => toIsoDay(resolveDueDate(hint, anchor, anchor)!.date);
+    const january = new Date(2027, 0, 2);
+    expect(day('bis 30.9.', january)).toBe('2027-09-30');
+    expect(day('15.12.', january)).toBe('2026-12-15');
+    expect(day('31.12.', january)).toBe('2026-12-31');
+    expect(day('31.01.', new Date(2026, 6, 20))).toBe('2027-01-31');
+    expect(day('29.2.', january)).toBe('2028-02-29');
+  });
+
+  it('does not read version numbers or ratios as dates', () => {
+    expect(resolveDueDate('nach Release 2.4', NOW)).toBeNull();
+    expect(resolveDueDate('Kapitel 3/4 fertig', NOW)).toBeNull();
+    for (const hint of ['bis 2.4', '2.4.', 'bis zum 2.4', 'by 2/4', 'Release am 2.4.']) {
+      expect(resolveDueDate(hint, NOW)?.date, hint).toEqual(new Date(2027, 3, 2));
+    }
+  });
+
   it.each(['Europe/Berlin', 'America/Los_Angeles'])('keeps the local day in %s', (tz) => {
     vi.stubEnv('TZ', tz);
     expect(new Date(2027, 2, 28, 12).getTimezoneOffset()).toBe(tz === 'Europe/Berlin' ? -120 : 420);
@@ -338,6 +356,29 @@ describe('task dialog', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     expect($('#task-edit-dialog')).toBeNull();
+  });
+
+  it('shows the stored owner, not the user, behind an emptied owner field', async () => {
+    await renderTasks({ contextTasks: [task({ owner: 'Anna' })] });
+    await click('#task-detail-edit-btn');
+    await type('#task-edit-owner', '');
+    expect($<HTMLInputElement>('#task-edit-owner').placeholder).toBe('Anna');
+  });
+
+  it('leaves Enter on a button inside a row to that button', async () => {
+    await renderTasks({
+      contextTasks: [
+        task({ id: 'first', due_hint: '2027-01-02' }),
+        task({ id: 'second', due_hint: '2027-01-03' }),
+      ],
+    });
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    await act(async () => {
+      $('[data-edit-task-key="ctx:second"]').dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(false);
+    expect($('[data-task-key="ctx:first"]').className).toContain('selected');
+    expect($('[data-task-key="ctx:second"]').className).not.toContain('selected');
   });
 
   it('labels manual tasks and hides empty provenance', async () => {
