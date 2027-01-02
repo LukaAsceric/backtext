@@ -15,6 +15,29 @@ pub struct ScreenRect {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaImportStage {
+    Converting,
+    Transcribing,
+    Summarizing,
+    Done,
+    Error,
+    Cancelled,
+}
+
+/// Progress of the one running audio/video import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaImportState {
+    /// The meeting exists from the `transcribing` stage on.
+    pub meeting_id: String,
+    pub file_name: String,
+    pub stage: MediaImportStage,
+    /// Progress of the whole import, not of the stage.
+    pub progress_pct: u8,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "payload", rename_all = "snake_case")]
 pub enum BacktextEvent {
@@ -72,6 +95,10 @@ pub enum BacktextEvent {
     CalendarSynced {
         imported_count: usize,
     },
+    /// A scheduled recipe run started, ended or failed.
+    RecipeScheduleUpdated {
+        schedule_id: String,
+    },
     ModelDownloadProgress {
         model_id: String,
         progress_pct: u8,
@@ -128,6 +155,7 @@ pub enum BacktextEvent {
         message: String,
         error: Option<String>,
     },
+    MediaImportProgress(MediaImportState),
     GranolaImportProgress {
         stage: String,
         current_meeting: usize,

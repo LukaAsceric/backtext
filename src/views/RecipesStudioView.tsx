@@ -21,6 +21,7 @@ import type {
 } from '../types';
 import { DEFAULT_DICTATION_POLISH_TEMPLATES } from '../components/RadialDictationHud';
 import type { MeetingTemplateDraft } from './MeetingWorkspace';
+import { RecipeScheduleSection } from '../components/RecipeScheduleSection';
 
 export type RecipesStudioTab = 'recipes' | 'templates' | 'polish';
 
@@ -35,6 +36,8 @@ interface RecipesStudioViewProps {
   onSaveRecipe: (recipe: Recipe) => Promise<void>;
   onDeleteRecipe: (id: string) => Promise<void>;
   onRunRecipeInToday: (slug: string) => Promise<void>;
+  scheduleRefreshNonce?: number;
+  onOpenChatThread?: (threadId: string) => void;
   onSaveTemplate: (tpl: MeetingTemplateDraft) => Promise<void>;
   onDeleteTemplate: (id: string) => Promise<void>;
   onResetTemplate: (id: string) => Promise<void>;
@@ -96,6 +99,8 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
   onSaveRecipe,
   onDeleteRecipe,
   onRunRecipeInToday,
+  scheduleRefreshNonce = 0,
+  onOpenChatThread = () => {},
   onSaveTemplate,
   onDeleteTemplate,
   onResetTemplate,
@@ -190,6 +195,8 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
       );
     });
   }, [recipes, scopeFilter, recipeSearch]);
+
+  const savedRecipe = recipes.find((r) => r.id === selectedRecipeId);
 
   const visibleTemplates = useMemo(() => {
     const q = templateSearch.trim().toLowerCase();
@@ -712,6 +719,16 @@ export const RecipesStudioView: React.FC<RecipesStudioViewProps> = ({
                 )}
               </div>
             </form>
+
+            {savedRecipe && (
+              <RecipeScheduleSection
+                key={savedRecipe.id}
+                lang={lang}
+                recipe={savedRecipe}
+                refreshNonce={scheduleRefreshNonce}
+                onOpenThread={onOpenChatThread}
+              />
+            )}
           </section>
         </div>
       )}

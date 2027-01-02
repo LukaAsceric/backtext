@@ -3,14 +3,14 @@ use backtext_ai::TranscribedUtterance;
 use backtext_platform::{
     ActiveWindowObservation, AudioEnvironmentSignal, CalendarMeetingEvent, DictationCaptureResult,
     DictationCaptureSession, DictationTargetContext, DualAudioCaptureChunk, DualAudioStreamSession,
-    FocusedFieldSnapshot, SafeClipboardObservation, WindowScreenshotOcr,
+    FocusedFieldSnapshot, SafeClipboardObservation, SelectionSnapshot, WindowScreenshotOcr,
 };
 use std::collections::VecDeque;
 use std::time::Duration;
 
-const PID: i32 = 424_242;
+pub(super) const PID: i32 = 424_242;
 
-struct TempDir(std::path::PathBuf);
+pub(super) struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {
@@ -18,14 +18,26 @@ impl Drop for TempDir {
     }
 }
 
+pub(super) type Hook = Box<dyn FnOnce(&mut Script) + Send>;
+
 #[derive(Default)]
-struct Script {
-    spoken: String,
-    context: Option<DictationTargetContext>,
+pub(super) struct Script {
+    pub(super) spoken: String,
+    pub(super) context: Option<DictationTargetContext>,
     /// Successive field reads; the last one repeats.
     fields: VecDeque<FocusedFieldSnapshot>,
-    field_reads: usize,
-    pasted: Vec<String>,
+    pub(super) field_reads: usize,
+    /// Successive selection reads; the last one repeats.
+    pub(super) selections: VecDeque<Option<SelectionSnapshot>>,
+    pub(super) selection_reads: usize,
+    /// Runs inside the second selection read, the one right before the paste.
+    pub(super) during_recheck: Option<Hook>,
+    pub(super) selection_check_crashes: bool,
+    /// Process id of the frontmost app; `restore_app_focus` changes it.
+    pub(super) frontmost: Option<i32>,
+    pub(super) focus_changes: Vec<i32>,
+    pub(super) screenshots: usize,
+    pub(super) pasted: Vec<String>,
 }
 
 struct ScriptedSensors {
@@ -48,6 +60,7 @@ impl PlatformSensors for ScriptedSensors {
         self.inner.observe_active_window().await
     }
     async fn capture_window_screenshot_ocr(&self, image: bool) -> Result<WindowScreenshotOcr> {
+        self.script.lock().screenshots += 1;
         self.inner.capture_window_screenshot_ocr(image).await
     }
     async fn observe_audio_environment(&self) -> Result<AudioEnvironmentSignal> {
@@ -95,8 +108,35 @@ impl PlatformSensors for ScriptedSensors {
             Ok(script.fields.front().cloned())
         }
     }
-    async fn restore_app_focus(&self, _pid: i32) -> Result<bool> {
-        Ok(false)
+    async fn read_selection(&self, pid: i32) -> Result<Option<SelectionSnapshot>> {
+        let mut script = self.script.lock();
+        script.selection_reads += 1;
+        assert!(!script.selection_check_crashes, "scripted crash");
+        // Like the sensor: only the frontmost app is read.
+        if script.frontmost != Some(pid) {
+            return Ok(None);
+        }
+        if script.selection_reads == 2 {
+            if let Some(hook) = script.during_recheck.take() {
+                hook(&mut script);
+            }
+        }
+        if script.selections.len() > 1 {
+            Ok(script.selections.pop_front().flatten())
+        } else {
+            Ok(script.selections.front().cloned().flatten())
+        }
+    }
+    async fn frontmost_app_pid(&self) -> Option<i32> {
+        self.script.lock().frontmost
+    }
+    async fn restore_app_focus(&self, pid: i32) -> Result<bool> {
+        let mut script = self.script.lock();
+        let changed = script.frontmost.replace(pid) != Some(pid);
+        if changed {
+            script.focus_changes.push(pid);
+        }
+        Ok(changed)
     }
     async fn paste_text_at_cursor(&self, text: &str) -> Result<bool> {
         self.script.lock().pasted.push(text.to_string());
@@ -119,12 +159,13 @@ impl PlatformSensors for ScriptedSensors {
     }
 }
 
-fn setup(name: &str, spoken: &str) -> (TempDir, AppController, Arc<Mutex<Script>>) {
+pub(super) fn setup(name: &str, spoken: &str) -> (TempDir, AppController, Arc<Mutex<Script>>) {
     let dir = TempDir(std::env::temp_dir().join(format!("{name}_{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let mut ctrl = AppController::open_at(dir.0.join("backtext.db")).unwrap();
     let script = Arc::new(Mutex::new(Script {
         spoken: spoken.into(),
+        frontmost: Some(PID),
         ..Default::default()
     }));
     ctrl.sensors = Arc::new(ScriptedSensors {
@@ -142,7 +183,7 @@ fn setup(name: &str, spoken: &str) -> (TempDir, AppController, Arc<Mutex<Script>
     (dir, ctrl, script)
 }
 
-fn edit_settings(ctrl: &AppController, edit: impl FnOnce(&mut AiProviderSettings)) {
+pub(super) fn edit_settings(ctrl: &AppController, edit: impl FnOnce(&mut AiProviderSettings)) {
     let mut settings = ctrl.storage.get_ai_settings().unwrap();
     edit(&mut settings);
     ctrl.storage.save_ai_settings(&settings).unwrap();

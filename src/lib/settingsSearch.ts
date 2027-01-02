@@ -57,6 +57,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   entry('shortcuts', 'Musik & Medien beim Diktat', 'Music & media while dictating', 'leiser stumm duck mute lautstärke', '#vt-media-behavior-control'),
   entry('shortcuts', 'Im Meeting stummschalten beim Diktat', 'Mute meeting while dictating', 'mikrofon teams zoom mute', '#vt-meeting-mute-control'),
   entry('shortcuts', 'Shortcut für Diktat mit Bildschirm-Kontext', 'Screen-context dictation shortcut', 'ocr vision taste hotkey tastenkürzel', '#vt-context-shortcut-section'),
+  entry('shortcuts', 'Markierten Text per Sprache ändern', 'Change selected text by voice', 'auswahl bearbeiten umschreiben kürzen übersetzen edit selection rewrite', '#voice-edit-selection-toggle'),
   entry('shortcuts', 'Shortcut für den Hover-Assistenten', 'Hover assistant shortcut', 'kontext chat overlay taste hotkey tastenkürzel', '#hover-shortcut-picker'),
   entry('shortcuts', 'KI-Feinschliff für Diktate', 'AI polish for dictations', 'füllwörter grammatik engine ollama', '#voice-typing-polish-controls'),
   entry('shortcuts', 'KI-Modell für Diktate', 'AI model for dictations', 'llm provider feinschliff polish', '#vt-llm-override-section', '#voice-typing-polish-controls'),

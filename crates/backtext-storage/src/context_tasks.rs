@@ -5,7 +5,7 @@ use crate::{parse_dt, StorageEngine};
 use anyhow::{bail, Result};
 use backtext_core::*;
 use chrono::{Duration, Utc};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
 fn row_to_context_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextTask> {
     Ok(ContextTask {
@@ -47,6 +47,38 @@ const CONTEXT_TASK_COLUMNS: &str =
     fingerprint_hash, notified_at, created_at, updated_at, expires_at,
     completed_at, completion_source, completion_evidence, completion_app,
     (screenshot_data_url IS NOT NULL AND screenshot_data_url != '') AS has_screenshot";
+
+/// User-editable fields of a context task; provenance and completion data stay untouched.
+pub struct ContextTaskEdit {
+    pub task: String,
+    pub due_hint: Option<String>,
+    pub owner: String,
+    pub project_tag: Option<String>,
+}
+
+/// Writes an accepted task into the memory index, replacing its previous entry.
+fn index_context_task_in_conn(conn: &Connection, task: &ContextTask) {
+    let body = format!(
+        "Aufgabe: {}\nZuständig: {}\nQuelle: {} ({})\nEvidenz: {}",
+        task.task, task.owner, task.source_app, task.source_window_title, task.evidence_quote
+    );
+    let _ = index_memory_document_in_conn(
+        conn,
+        &format!("context_task:{}", task.id),
+        "context_task",
+        &format!("Aufgabe · {}", task.source_app),
+        &body,
+        &task.task,
+        task.updated_at,
+        task.project_tag.as_deref(),
+        &serde_json::json!({
+            "task_id": task.id,
+            "source_kind": task.source_kind,
+            "source_app": task.source_app,
+            "confidence": task.confidence,
+        }),
+    );
+}
 
 impl StorageEngine {
     pub fn upsert_context_task(&self, task: &ContextTask, embedding: &[f32]) -> Result<()> {
@@ -137,34 +169,10 @@ impl StorageEngine {
             ],
         )?;
 
-        let doc_id = format!("context_task:{}", task.id);
         if task.status == "accepted" {
-            let body = format!(
-                "Aufgabe: {}\nZuständig: {}\nQuelle: {} ({})\nEvidenz: {}",
-                task.task,
-                task.owner,
-                task.source_app,
-                task.source_window_title,
-                task.evidence_quote
-            );
-            let _ = index_memory_document_in_conn(
-                &conn,
-                &doc_id,
-                "context_task",
-                &format!("Aufgabe · {}", task.source_app),
-                &body,
-                &task.task,
-                task.updated_at,
-                task.project_tag.as_deref(),
-                &serde_json::json!({
-                    "task_id": task.id,
-                    "source_kind": task.source_kind,
-                    "source_app": task.source_app,
-                    "confidence": task.confidence,
-                }),
-            );
+            index_context_task_in_conn(&conn, task);
         } else if task.status == "dismissed" {
-            let _ = delete_memory_docs_in_conn(&conn, &[doc_id]);
+            let _ = delete_memory_docs_in_conn(&conn, &[format!("context_task:{}", task.id)]);
         }
         Ok(())
     }
@@ -215,6 +223,37 @@ impl StorageEngine {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         }
+    }
+
+    /// The task list of the app: every accepted task, and the newest `limit` suggestions and
+    /// completed tasks each.
+    pub fn list_context_tasks_overview(&self, limit: usize) -> Result<Vec<ContextTask>> {
+        let now_str = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {CONTEXT_TASK_COLUMNS}
+             FROM context_tasks
+             WHERE status = 'accepted'
+                OR id IN (
+                    SELECT id FROM context_tasks
+                    WHERE status = 'suggested' AND (expires_at IS NULL OR expires_at >= ?1)
+                    ORDER BY created_at DESC LIMIT ?2)
+                OR id IN (
+                    SELECT id FROM context_tasks
+                    WHERE status = 'completed'
+                    ORDER BY COALESCE(completed_at, updated_at) DESC LIMIT ?2)
+             ORDER BY CASE status
+                WHEN 'suggested' THEN 0
+                WHEN 'accepted' THEN 1
+                ELSE 2
+             END ASC,
+             created_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![now_str, limit as i64], row_to_context_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn list_unnotified_context_tasks(
@@ -321,37 +360,59 @@ impl StorageEngine {
             .optional()?;
 
         if let Some(ref task) = task_opt {
-            let doc_id = format!("context_task:{}", task.id);
             if task.status == "accepted" {
-                let body = format!(
-                    "Aufgabe: {}\nZuständig: {}\nQuelle: {} ({})\nEvidenz: {}",
-                    task.task,
-                    task.owner,
-                    task.source_app,
-                    task.source_window_title,
-                    task.evidence_quote
-                );
-                let _ = index_memory_document_in_conn(
-                    &conn,
-                    &doc_id,
-                    "context_task",
-                    &format!("Aufgabe · {}", task.source_app),
-                    &body,
-                    &task.task,
-                    task.updated_at,
-                    task.project_tag.as_deref(),
-                    &serde_json::json!({
-                        "task_id": task.id,
-                        "source_kind": task.source_kind,
-                        "source_app": task.source_app,
-                        "confidence": task.confidence,
-                    }),
-                );
+                index_context_task_in_conn(&conn, task);
             } else if task.status == "dismissed" || task.status == "completed" {
-                let _ = delete_memory_docs_in_conn(&conn, &[doc_id]);
+                let _ = delete_memory_docs_in_conn(&conn, &[format!("context_task:{}", task.id)]);
             }
         }
         Ok(task_opt)
+    }
+
+    pub fn get_context_task(&self, task_id: &str) -> Result<Option<ContextTask>> {
+        let conn = self.conn.lock();
+        let sql = format!("SELECT {CONTEXT_TASK_COLUMNS} FROM context_tasks WHERE id = ?1");
+        let task = conn
+            .prepare(&sql)?
+            .query_row(params![task_id], row_to_context_task)
+            .optional()?;
+        Ok(task)
+    }
+
+    /// Applies a user edit. Returns `None` if no task has this id.
+    pub fn edit_context_task(
+        &self,
+        task_id: &str,
+        edit: &ContextTaskEdit,
+    ) -> Result<Option<ContextTask>> {
+        let emb_blob = encode_f32_vec(&embed_text_local_256(&edit.task));
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "UPDATE context_tasks
+             SET task = ?2, due_hint = ?3, owner = ?4, project_tag = ?5,
+                 embedding_blob = ?6, updated_at = ?7
+             WHERE id = ?1",
+            params![
+                task_id,
+                edit.task,
+                edit.due_hint,
+                edit.owner,
+                edit.project_tag,
+                emb_blob,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let sql = format!("SELECT {CONTEXT_TASK_COLUMNS} FROM context_tasks WHERE id = ?1");
+        let task = conn
+            .prepare(&sql)?
+            .query_row(params![task_id], row_to_context_task)?;
+        if task.status == "accepted" {
+            index_context_task_in_conn(&conn, &task);
+        }
+        Ok(Some(task))
     }
 
     /// Automatically marks an open (`accepted`) context task as completed with verbatim provenance.

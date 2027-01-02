@@ -83,7 +83,7 @@ const CATEGORY_OPTIONS: CategoryOption[] = [
   },
   {
     key: 'include_recipes',
-    labelDe: 'Rezepte / Prompt-Vorlagen',
+    labelDe: 'Recipes / Prompt-Vorlagen',
     labelEn: 'Recipes / prompt templates',
     countOf: (c) => c.recipes,
   },

@@ -5,11 +5,19 @@ mod dictation_learning;
 mod dictation_learning_tests;
 mod favicons;
 mod live_assist;
+mod media_import;
+#[cfg(test)]
+mod media_import_tests;
+mod recipe_schedules;
 mod recording;
 mod rpc;
+mod tasks;
 #[cfg(test)]
 mod tests;
 mod usage_stats;
+mod voice_edit;
+#[cfg(test)]
+mod voice_edit_tests;
 
 use anyhow::Result;
 use backtext_ai::{
@@ -42,6 +50,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+pub use media_import::MEDIA_IMPORT_EXTENSIONS;
+pub use voice_edit::{VOICE_EDIT_UNCHANGED_SUFFIX, VOICE_EDIT_WORKING_STATUS};
 
 pub const AI_RUN_CANCELLED_ERR: &str = "AI_RUN_CANCELLED";
 
@@ -158,6 +169,7 @@ pub(super) struct ActiveDictationState {
         Option<tokio::task::JoinHandle<Option<backtext_ai::DictationScreenContext>>>,
     pub(super) smart_context_handle:
         Option<tokio::task::JoinHandle<Option<backtext_ai::DictationSmartContext>>>,
+    pub(super) voice_edit_handle: Option<tokio::task::JoinHandle<voice_edit::VoiceEditCheck>>,
     pub(super) audio_duck_handle:
         Option<tokio::task::JoinHandle<Option<backtext_platform::AudioDuckSnapshot>>>,
     pub(super) meeting_mute_handle:
@@ -204,7 +216,10 @@ pub struct AppController {
     pub(super) recently_undone_terms: Arc<Mutex<std::collections::HashSet<String>>>,
     pub(super) dictation_started_at: Arc<Mutex<Option<std::time::Instant>>>,
     pub(super) dictation_starting: Arc<AtomicBool>,
+    /// Only meaningful while `dictation_starting` is set.
+    pub(super) dictation_starting_in_chat: Arc<AtomicBool>,
     pub(super) pending_hold_release: Arc<AtomicBool>,
+    pub(super) voice_edit_generation: Arc<voice_edit::VoiceEditGeneration>,
     pub(super) telemetry: Arc<Mutex<DaemonTelemetry>>,
     pub(super) context_diagnostics: Arc<Mutex<std::collections::VecDeque<ContextDiagnosticEntry>>>,
     pub(super) pending_call_decline: Arc<Mutex<bool>>,
@@ -218,6 +233,9 @@ pub struct AppController {
     pub(super) recent_context_screenshots: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
     pub(super) favicon_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
     live_assist: Arc<Mutex<live_assist::LiveAssistRuntime>>,
+    pub(super) media_import: Arc<Mutex<Option<media_import::ActiveMediaImport>>>,
+    #[cfg(test)]
+    pub(super) import_fakes: Arc<Mutex<media_import_tests::ImportFakes>>,
 }
 
 pub(super) struct CachedOllamaModels {
@@ -575,7 +593,9 @@ impl AppController {
             active_dictation: Arc::new(Mutex::new(None)),
             dictation_started_at: Arc::new(Mutex::new(None)),
             dictation_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dictation_starting_in_chat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_hold_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            voice_edit_generation: Arc::new(tokio::sync::watch::channel(0).0),
             telemetry: Arc::new(Mutex::new(initial_telemetry)),
             context_diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(
                 64,
@@ -594,6 +614,9 @@ impl AppController {
             active_auto_learn_handle: Arc::new(Mutex::new(None)),
             recently_undone_terms: Arc::new(Mutex::new(std::collections::HashSet::new())),
             favicon_cache: Arc::new(Mutex::new(HashMap::new())),
+            media_import: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            import_fakes: Arc::new(Mutex::new(Default::default())),
         };
         ctrl.sync_ocr_custom_words();
         Ok(ctrl)
@@ -857,9 +880,28 @@ impl AppController {
             mcp_snippets: self.mcp.client_config_snippets(bin_hint.as_deref())?,
             mcp_audit_logs: self.storage.list_mcp_audit_logs(40)?,
             ai_settings,
-            context_tasks: self.storage.list_context_tasks(None, 50)?,
+            context_tasks: self.context_tasks_overview()?,
             context_diagnostics: self.list_context_diagnostics(),
         })
+    }
+
+    /// Every list the UI gets comes from here, so that no open task is ever cut off.
+    pub(super) fn context_tasks_overview(&self) -> Result<Vec<ContextTask>> {
+        self.storage.list_context_tasks_overview(50)
+    }
+
+    /// Restoring a backup restarts the app, so it must not cut off a recording or an import.
+    pub fn ensure_restore_allowed(&self) -> Result<()> {
+        if matches!(
+            self.current_capture_status(),
+            CaptureStatus::RecordingMeeting { .. }
+        ) {
+            anyhow::bail!("Bitte zuerst die laufende Aufnahme beenden.");
+        }
+        if self.get_media_import().is_some() {
+            anyhow::bail!("Bitte zuerst den laufenden Datei-Import beenden.");
+        }
+        Ok(())
     }
 
     pub fn current_capture_status(&self) -> CaptureStatus {
@@ -1143,6 +1185,14 @@ impl AppController {
         })
     }
 
+    /// Saves changes to a meeting that was read before. Fails when it was deleted meanwhile.
+    pub(super) fn update_existing_meeting(&self, meeting: &Meeting) -> Result<()> {
+        if !self.storage.update_meeting(meeting)? {
+            anyhow::bail!("Meeting nicht gefunden");
+        }
+        Ok(())
+    }
+
     pub fn toggle_action_item(&self, meeting_id: &str, action_id: &str) -> Result<MeetingDetail> {
         let mut detail = self
             .storage
@@ -1166,7 +1216,7 @@ impl AppController {
                 updated_item = Some(item.clone());
             }
         }
-        self.storage.save_meeting(&detail.meeting)?;
+        self.update_existing_meeting(&detail.meeting)?;
         if let Some(ai) = updated_item {
             self.events
                 .publish(BacktextEvent::MeetingActionItemUpdated {
@@ -1187,7 +1237,7 @@ impl AppController {
         let before = detail.meeting.action_items.len();
         detail.meeting.action_items.retain(|a| a.id != action_id);
         if detail.meeting.action_items.len() != before {
-            self.storage.save_meeting(&detail.meeting)?;
+            self.update_existing_meeting(&detail.meeting)?;
             self.events
                 .publish(BacktextEvent::MeetingActionItemDeleted {
                     meeting_id: meeting_id.to_string(),
@@ -1222,7 +1272,9 @@ impl AppController {
             }
         }
         if let Some(ref ai) = updated_item {
-            self.storage.save_meeting(&detail.meeting)?;
+            if !self.storage.update_meeting(&detail.meeting)? {
+                return Ok(None);
+            }
             self.events
                 .publish(BacktextEvent::MeetingActionItemUpdated {
                     meeting_id: meeting_id.to_string(),
@@ -1327,6 +1379,25 @@ impl AppController {
             &profile,
             &vocab,
         ))
+    }
+
+    /// Dictation and file imports use the local STT server; an import may pause between two pieces.
+    pub(crate) fn may_stop_idle_stt_server(&self) -> bool {
+        !self.is_dictation_active_or_starting() && self.get_media_import().is_none()
+    }
+
+    /// Like `is_dictation_active_or_starting`, but only for the dictation that owns the HUD and
+    /// the global keys. A dictation into the chat uses neither.
+    pub fn is_system_dictation_active_or_starting(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // The session is stored before the starting flag is cleared, so check the flag first.
+        (self.dictation_starting.load(Ordering::SeqCst)
+            && !self.dictation_starting_in_chat.load(Ordering::SeqCst))
+            || self
+                .active_dictation
+                .lock()
+                .as_ref()
+                .is_some_and(|d| d.mode == "system")
     }
 
     pub fn is_dictation_active_or_starting(&self) -> bool {

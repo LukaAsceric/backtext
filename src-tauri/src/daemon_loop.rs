@@ -7,7 +7,7 @@ use backtext_context::{
 use backtext_core::*;
 use backtext_meeting::{DetectorPhase, DetectorTransition, MeetingDetector};
 use backtext_platform::{CalendarMeetingEvent, PermissionStatus};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -48,6 +48,39 @@ pub fn compute_daemon_sleep_secs(
         8
     } else {
         4
+    }
+}
+
+/// Keeps scheduled recipes waiting after app start and after sleep until the network had time to
+/// come back, because each planned moment gets only one run.
+struct WakeGuard {
+    awake_since: Instant,
+    last_seen: (Instant, DateTime<Utc>),
+}
+
+impl WakeGuard {
+    const GRACE: Duration = Duration::from_secs(60);
+    /// Larger than any usual correction of the clock.
+    const SLEEP_JUMP_SECS: i64 = 10;
+
+    fn new(at: Instant, wall: DateTime<Utc>) -> Self {
+        Self {
+            awake_since: at,
+            last_seen: (at, wall),
+        }
+    }
+
+    /// Call it on every tick. `Instant` stands still while the Mac sleeps, the wall clock does
+    /// not, so a slow tick is not mistaken for sleep.
+    fn is_settled(&mut self, at: Instant, wall: DateTime<Utc>) -> bool {
+        let (last_at, last_wall) = self.last_seen;
+        self.last_seen = (at, wall);
+        let wall_secs = (wall - last_wall).num_seconds();
+        let awake_secs = at.duration_since(last_at).as_secs() as i64;
+        if wall_secs - awake_secs > Self::SLEEP_JUMP_SECS {
+            self.awake_since = at;
+        }
+        at.duration_since(self.awake_since) >= Self::GRACE
     }
 }
 
@@ -1004,15 +1037,18 @@ impl TelemetryPublishState {
 /// Spawns the autonomous background context capture, meeting auto-detection,
 /// and periodic calendar synchronization loop.
 pub fn spawn_background_daemon(controller: AppController) {
+    let _ = controller.recover_interrupted_recipe_schedules();
     tokio::spawn(async move {
         let mut detector = MeetingDetector::default();
         let mut ambient_state = AmbientTickState::default();
         let mut notified_meeting_ids: HashSet<String> = HashSet::new();
         let mut last_notified_update_version: Option<String> = None;
         let mut last_cloud_sync_check: Option<Instant> = None;
+        let mut last_recipe_schedule_check: Option<Instant> = None;
         let mut tick_count: u64 = 0;
 
         let start_instant = Instant::now();
+        let mut wake_guard = WakeGuard::new(start_instant, Utc::now());
         let mut last_calendar_sync: Option<Instant> = None;
         let mut last_prune_meetings: Option<Instant> = None;
         let mut did_initial_update_check = false;
@@ -1121,6 +1157,18 @@ pub fn spawn_background_daemon(controller: AppController) {
                 }
             }
 
+            // Scheduled recipes; the runs themselves are spawned and never block this loop
+            let settled = wake_guard.is_settled(Instant::now(), Utc::now());
+            if settled
+                && last_recipe_schedule_check
+                    .is_none_or(|t| tick_started.duration_since(t) >= Duration::from_secs(30))
+            {
+                last_recipe_schedule_check = Some(tick_started);
+                if let Err(e) = controller.check_due_recipe_schedules(chrono::Local::now()) {
+                    tracing::warn!("Recipe schedule check failed: {e}");
+                }
+            }
+
             // Anonymous user count: looks once an hour whether this month is still uncounted
             let usage_ping_due = last_usage_ping_check.map_or(tick_count >= 5, |t| {
                 tick_started.duration_since(t) >= Duration::from_secs(3_600)
@@ -1219,7 +1267,7 @@ pub fn spawn_background_daemon(controller: AppController) {
                 .unwrap_or(true);
             if crispasr_check_due {
                 last_crispasr_idle_check = Some(tick_started);
-                if !is_recording_meeting && !controller.is_dictation_active_or_starting() {
+                if !is_recording_meeting && controller.may_stop_idle_stt_server() {
                     let _ =
                         backtext_ai::stop_crispasr_server_if_idle(Duration::from_secs(180)).await;
                 }
@@ -1557,6 +1605,40 @@ pub fn spawn_background_daemon(controller: AppController) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_recipes_wait_after_start_and_after_sleep() {
+        let (at, wall) = (Instant::now(), Utc::now());
+        let mut guard = WakeGuard::new(at, wall);
+        // (seconds awake, seconds on the wall clock, settled)
+        for (awake, clock, settled) in [
+            (0, 0, false),
+            (59, 59, false),
+            (60, 60, true),
+            // One slow tick without sleep.
+            (360, 361, true),
+            // Two hours of sleep.
+            (364, 7_564, false),
+            (423, 7_623, false),
+            (424, 7_624, true),
+            // A second sleep during the wait starts it again.
+            (428, 9_000, false),
+            (460, 9_100, false),
+            (519, 9_159, false),
+            (520, 9_160, true),
+            // The clock is set back.
+            (524, 9_000, true),
+        ] {
+            assert_eq!(
+                guard.is_settled(
+                    at + Duration::from_secs(awake),
+                    wall + chrono::Duration::seconds(clock)
+                ),
+                settled,
+                "{awake} {clock}"
+            );
+        }
+    }
 
     #[test]
     fn pwa_chrome_only_ax_triggers_vision_ocr_even_above_120_chars() {

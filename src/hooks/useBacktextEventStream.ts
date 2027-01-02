@@ -6,6 +6,7 @@ import type {
   CaptureStatus,
   ContextTask,
   GranolaImportProgressPayload,
+  MediaImportState,
   MeetingDetail,
   MeetingParticipant,
   RecordingAudioLevel,
@@ -23,6 +24,7 @@ import {
   subscribeOpenMeeting,
   subscribeOpenRoute,
 } from '../lib/ipc';
+import { parseVoiceEditStatus } from '../lib/voiceEditStatus';
 import type { GuideNavKey } from '../components/SetupGuide';
 import type { SettingsTab } from '../views/SettingsView';
 
@@ -41,11 +43,14 @@ interface UseBacktextEventStreamOptions {
   setGranolaImportProgress: React.Dispatch<
     React.SetStateAction<GranolaImportProgressPayload | null>
   >;
+  setMediaImport?: React.Dispatch<React.SetStateAction<MediaImportState | null>>;
   setActiveNav: React.Dispatch<React.SetStateAction<GuideNavKey>>;
   setSettingsInitialTab: React.Dispatch<React.SetStateAction<SettingsTab | undefined>>;
   setUpdateInfo: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
   onOpenContextTasks?: () => void;
   onOpenTasksRoute?: (filter: 'suggested' | 'completed') => void;
+  onRecipeSchedulesChanged?: (scheduleId?: string) => void;
+  onOpenChatThread?: (threadId: string) => void;
 }
 
 export function useBacktextEventStream({
@@ -59,11 +64,14 @@ export function useBacktextEventStream({
   setVoiceTypingState,
   setUpdateProgress,
   setGranolaImportProgress,
+  setMediaImport,
   setActiveNav,
   setSettingsInitialTab,
   setUpdateInfo,
   onOpenContextTasks,
   onOpenTasksRoute,
+  onRecipeSchedulesChanged,
+  onOpenChatThread,
 }: UseBacktextEventStreamOptions): void {
   const vtClearTimerRef = useRef<number | null>(null);
   const ambientRefreshTimerRef = useRef<number | null>(null);
@@ -124,6 +132,7 @@ export function useBacktextEventStream({
             ambientRefreshTimerRef.current = null;
           }
           runAmbientRefresh();
+          onRecipeSchedulesChanged?.();
         });
 
     const unsub = subscribeBacktextEvents((ev) => {
@@ -322,8 +331,15 @@ export function useBacktextEventStream({
           window.clearTimeout(vtClearTimerRef.current);
           vtClearTimerRef.current = null;
         }
-        if (!p.active && !p.status.includes('Transkribiert & bereinigt')) {
-          const delayMs = p.status === 'Abgebrochen' ? 180 : 1000;
+        const voiceEditPhase = parseVoiceEditStatus(p)?.phase;
+        if (
+          !p.active &&
+          !p.status.includes('Transkribiert & bereinigt') &&
+          voiceEditPhase !== 'working'
+        ) {
+          // The reason why nothing was changed needs as long as in the HUD (`src-tauri/src/lib.rs`).
+          const delayMs =
+            p.status === 'Abgebrochen' ? 180 : voiceEditPhase === 'unchanged' ? 2600 : 1000;
           vtClearTimerRef.current = window.setTimeout(() => {
             vtClearTimerRef.current = null;
             setVoiceTypingState((cur) => (cur && !cur.active ? null : cur));
@@ -359,6 +375,14 @@ export function useBacktextEventStream({
         setUpdateProgress(ev.payload as UpdateInstallProgressPayload);
       } else if (ev.event === 'granola_import_progress') {
         setGranolaImportProgress(ev.payload as GranolaImportProgressPayload);
+      } else if (ev.event === 'media_import_progress') {
+        const state = ev.payload as MediaImportState;
+        setMediaImport?.(state);
+        // A failed or cancelled import may have deleted its meeting; the refresh then
+        // drops it from the list and clears the selection.
+        if (state.stage === 'done' || state.stage === 'error' || state.stage === 'cancelled') {
+          void refreshBootstrap();
+        }
       } else if (ev.event === 'model_download_progress') {
         const p = ev.payload as {
           model_id: string;
@@ -474,6 +498,8 @@ export function useBacktextEventStream({
               }
             : prev,
         );
+      } else if (ev.event === 'recipe_schedule_updated') {
+        onRecipeSchedulesChanged?.((ev.payload as { schedule_id: string }).schedule_id);
       } else if (ev.event === 'context_task_updated') {
         const updated = ev.payload as ContextTask;
         setData((prev) => {
@@ -513,10 +539,12 @@ export function useBacktextEventStream({
     };
   }, [
     isHoverStandalone,
+    onRecipeSchedulesChanged,
     refreshAmbientBootstrap,
     refreshBootstrap,
     setData,
     setGranolaImportProgress,
+    setMediaImport,
     setRecordingLevel,
     setSelectedMeeting,
     setStreamingByThread,
@@ -562,10 +590,13 @@ export function useBacktextEventStream({
       } else if (route === 'tasks:completed') {
         setActiveNav('tasks');
         onOpenTasksRoute?.('completed');
+      } else if (route.startsWith('chat:')) {
+        onOpenChatThread?.(route.slice('chat:'.length));
       }
     });
   }, [
     isHoverStandalone,
+    onOpenChatThread,
     onOpenContextTasks,
     onOpenTasksRoute,
     setActiveNav,

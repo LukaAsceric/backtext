@@ -322,6 +322,8 @@ export interface DictationContextInfo {
     | 'text_not_found'
     | 'blocked'
     | null;
+  /** The entry is a spoken instruction for selected text. */
+  edited_selection?: boolean;
 }
 
 export interface VoiceTypingStatePayload {
@@ -447,6 +449,25 @@ export interface Recipe {
   is_builtin: boolean;
   is_favorite: boolean;
   usage_count: number;
+}
+
+export interface RecipeSchedule {
+  id: string;
+  recipe_id: string;
+  /** Local time of day, `HH:MM`. */
+  time: string;
+  /** 1 = Monday … 7 = Sunday. */
+  weekdays: number[];
+  enabled: boolean;
+  created_at: string;
+  last_run_at: string | null;
+  last_status: 'ok' | 'error' | 'running' | null;
+  last_error: string | null;
+  last_thread_id: string | null;
+}
+
+export interface RecipeScheduleView extends RecipeSchedule {
+  next_run_at: string | null;
 }
 
 export interface PrivacyRule {
@@ -607,6 +628,7 @@ export interface AiProviderSettings {
   voice_typing_templates?: DictationPolishTemplate[];
   voice_typing_smart_context?: boolean;
   voice_typing_auto_add_words?: boolean;
+  voice_typing_edit_selection?: boolean;
   voice_typing_app_styles?: DictationAppStyles;
   voice_typing_replacements?: DictationReplacement[];
   default_meeting_template_id?: string;
@@ -777,6 +799,24 @@ export interface GranolaImportResult {
   imported_meeting_ids: string[];
 }
 
+export type MediaImportStage =
+  | 'converting'
+  | 'transcribing'
+  | 'summarizing'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export interface MediaImportState {
+  /** The meeting exists from the `transcribing` stage on. */
+  meeting_id: string;
+  file_name: string;
+  stage: MediaImportStage;
+  /** Progress of the whole import, not of the stage. */
+  progress_pct: number;
+  error: string | null;
+}
+
 export interface GranolaImportProgressPayload {
   stage: string;
   current_meeting: number;
@@ -916,8 +956,10 @@ export type BacktextRealtimeEvent =
       payload: { model_id: string; progress_pct: number; installed: boolean; error: string | null };
     }
   | { event: 'update_install_progress'; payload: UpdateInstallProgressPayload }
+  | { event: 'media_import_progress'; payload: MediaImportState }
   | { event: 'granola_import_progress'; payload: GranolaImportProgressPayload }
   | { event: 'calendar_synced'; payload: { imported_count: number } }
+  | { event: 'recipe_schedule_updated'; payload: { schedule_id: string } }
   | { event: 'capture_status_changed'; payload: CaptureStatus }
   | { event: 'recording_audio_level'; payload: RecordingAudioLevel }
   | { event: 'transcript_segment_added'; payload: TranscriptSegment }

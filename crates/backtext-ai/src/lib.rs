@@ -2,6 +2,7 @@ pub mod live_assist;
 pub mod providers;
 pub mod stt;
 pub mod stt_catalog;
+pub mod voice_edit;
 
 pub use providers::{
     compute_embedding_256, detect_subscription_cli_path, list_ollama_models, list_provider_models,
@@ -12,7 +13,8 @@ pub use stt::{
     detect_whisper_cli_path, detect_whisper_server_path, download_nemotron_model,
     download_whisper_model, extract_deepgram_keyterms, list_nemotron_models, list_whisper_models,
     stop_crispasr_server, stop_crispasr_server_if_idle, stop_whisper_server, stt_readiness_status,
-    transcribe_pcm_slices_via_openrouter, transcribe_wav_file, TranscribedUtterance,
+    transcribe_pcm_slices_via_openrouter, transcribe_wav_file, transcribe_wav_file_strict,
+    TranscribedUtterance,
 };
 pub use stt_catalog::{
     add_custom_gguf_model, list_crispasr_backends, refresh_remote_stt_catalog,
@@ -342,7 +344,9 @@ impl HybridAiEngine {
             updated.enhanced_markdown = cleaned_md.clone();
             // Always trust LLM's parsed action items (even if empty -> replaces stale false positives!)
             updated.action_items = parsed_llm_actions;
-            storage.save_meeting(&updated)?;
+            if !storage.update_meeting(&updated)? {
+                anyhow::bail!("Meeting not found");
+            }
             let tpl_note = format!("Template: {template_name}");
             let _ = storage.record_meeting_note_revision(
                 meeting_id,
@@ -511,7 +515,9 @@ impl HybridAiEngine {
         updated.executive_summary = executive_summary.clone();
         updated.enhanced_markdown = md.clone();
         updated.action_items = extracted_actions;
-        storage.save_meeting(&updated)?;
+        if !storage.update_meeting(&updated)? {
+            anyhow::bail!("Meeting not found");
+        }
         let tpl_note = format!("Template: {template_name}");
         let _ = storage.record_meeting_note_revision(
             meeting_id,
@@ -653,7 +659,9 @@ impl HybridAiEngine {
         }
         updated.enhanced_markdown = cleaned_md.clone();
         updated.action_items = next_actions;
-        storage.save_meeting(&updated)?;
+        if !storage.update_meeting(&updated)? {
+            anyhow::bail!("Meeting not found");
+        }
         let _ = storage.record_meeting_note_revision(
             meeting_id,
             &cleaned_md,
@@ -782,6 +790,13 @@ pub fn resolve_dictation_template_prompt(
             "Entferne Füllwörter (äh, ähm, halt), korrigiere Zeichensetzung und Groß-/Kleinschreibung, glätte den Satzbau leicht für klare, natürliche Formulierungen nahe am Gesprochenen und wende das Fachwörterbuch an.".to_string()
         }
     }
+}
+
+/// Why a chat reply is the offline fallback instead of an LLM answer.
+#[derive(Debug, Clone)]
+pub struct LlmFallback {
+    /// `None` if no provider reported an error, e.g. because none is set up.
+    pub provider_error: Option<String>,
 }
 
 /// Resolves the effective `AiProviderSettings` for AI Chat & Recipes, applying
@@ -2122,6 +2137,36 @@ impl HybridAiEngine {
         scope: Option<ChatScope>,
         thread_id_override: Option<&str>,
     ) -> Result<ChatMessage> {
+        let (reply, _fallback) = self
+            .run_chat_or_recipe_with_thread_outcome(
+                storage,
+                events,
+                meeting_id,
+                user_input,
+                explicit_recipe_slug,
+                scope,
+                thread_id_override,
+                false,
+            )
+            .await?;
+        Ok(reply)
+    }
+
+    /// Like `run_chat_or_recipe_with_thread_streaming`, but also tells the caller when no
+    /// LLM answered and the reply is the offline fallback. With `recipe_in_scope` the recipe's
+    /// prompt and context also apply when the scope spans several meetings.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_chat_or_recipe_with_thread_outcome(
+        &self,
+        storage: &StorageEngine,
+        events: Option<&EventBus>,
+        meeting_id: Option<&str>,
+        user_input: &str,
+        explicit_recipe_slug: Option<&str>,
+        scope: Option<ChatScope>,
+        thread_id_override: Option<&str>,
+        recipe_in_scope: bool,
+    ) -> Result<(ChatMessage, Option<LlmFallback>)> {
         let profile = storage.get_user_profile()?;
         let vocab = storage.list_vocabulary()?;
         let prefs = storage.list_learned_preferences()?;
@@ -2223,7 +2268,7 @@ impl HybridAiEngine {
                         created_at: Utc::now(),
                     };
                     storage.insert_chat_message(&assistant_msg)?;
-                    return Ok(assistant_msg);
+                    return Ok((assistant_msg, None));
                 }
             }
         }
@@ -2397,10 +2442,27 @@ impl HybridAiEngine {
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n---\n\n");
-            format!(
+            let multi_prompt = format!(
                 "MULTI-MEETING-SCOPE: {scope_label} ({} Meetings)\nFrage / Auftrag: {trimmed}\n\nBeziehe dich präzise auf die einzelnen Meetings (nenne jeweils den Meeting-Titel) und fasse Muster, Entscheidungen sowie offene Zusagen zusammen.\n\n{multi_ctx}",
                 scoped_meetings.len()
-            )
+            );
+            match matched_recipe.as_ref().filter(|_| recipe_in_scope) {
+                Some(recipe) => {
+                    let recipe_prompt = render_recipe_or_query(
+                        Some(recipe),
+                        trimmed,
+                        &profile,
+                        meeting_detail.as_ref(),
+                        &recent_snapshots,
+                        &episodes,
+                        &clipboard,
+                        &memory_hits,
+                        &dossier,
+                    );
+                    format!("{recipe_prompt}\n\n{multi_prompt}")
+                }
+                None => multi_prompt,
+            }
         } else {
             render_recipe_or_query(
                 matched_recipe.as_ref(),
@@ -2429,6 +2491,9 @@ impl HybridAiEngine {
         )
         .await;
 
+        let fallback = outcome.result.is_none().then(|| LlmFallback {
+            provider_error: outcome.last_error.clone(),
+        });
         let reply_markdown = if let Some((ext_reply, _provider)) = outcome.result {
             ext_reply
         } else {
@@ -2509,7 +2574,7 @@ impl HybridAiEngine {
             created_at: Utc::now(),
         };
         storage.insert_chat_message(&assistant_msg)?;
-        Ok(assistant_msg)
+        Ok((assistant_msg, fallback))
     }
 
     pub async fn run_chat_or_recipe(

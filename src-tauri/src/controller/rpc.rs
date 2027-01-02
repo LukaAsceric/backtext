@@ -390,6 +390,15 @@ impl AppController {
                     "meetings": meetings
                 }))
             }
+            "start_media_import" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let meeting_id = self.start_media_import(path).await?;
+                Ok(serde_json::json!({ "meeting_id": meeting_id }))
+            }
+            "cancel_media_import" => {
+                Ok(serde_json::json!({ "cancelled": self.cancel_media_import() }))
+            }
+            "get_media_import" => Ok(serde_json::to_value(self.get_media_import())?),
             "enhance_meeting" => {
                 let id = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let res = self.enhance_meeting(id).await?;
@@ -404,6 +413,16 @@ impl AppController {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
                 let aid = args.get("actionId").and_then(|v| v.as_str()).unwrap_or("");
                 Ok(serde_json::to_value(self.delete_action_item(mid, aid)?)?)
+            }
+            "edit_action_item" => {
+                let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
+                let aid = args.get("actionId").and_then(|v| v.as_str()).unwrap_or("");
+                let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                let due_hint = args.get("dueHint").and_then(|v| v.as_str());
+                let owner = args.get("owner").and_then(|v| v.as_str());
+                Ok(serde_json::to_value(
+                    self.edit_action_item(mid, aid, task, due_hint, owner)?,
+                )?)
             }
             "assign_speaker" => {
                 let mid = args.get("meetingId").and_then(|v| v.as_str()).unwrap_or("");
@@ -879,6 +898,21 @@ impl AppController {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 self.storage.delete_recipe(id)?;
                 Ok(serde_json::to_value(self.storage.list_recipes()?)?)
+            }
+            "list_recipe_schedules" => Ok(serde_json::to_value(self.recipe_schedule_views()?)?),
+            "save_recipe_schedule" => {
+                let input: RecipeScheduleInput =
+                    serde_json::from_value(args.get("schedule").cloned().unwrap_or_default())?;
+                Ok(serde_json::to_value(self.save_recipe_schedule(input)?)?)
+            }
+            "delete_recipe_schedule" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(serde_json::to_value(self.delete_recipe_schedule(id)?)?)
+            }
+            "run_recipe_schedule_now" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let (thread_id, _run) = self.run_recipe_schedule_now(id)?;
+                Ok(serde_json::json!({ "thread_id": thread_id }))
             }
             "search_memory" => {
                 let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -1850,9 +1884,36 @@ impl AppController {
                     self.events
                         .publish(BacktextEvent::ContextTaskUpdated(Box::new(updated)));
                 }
-                Ok(serde_json::to_value(
-                    self.storage.list_context_tasks(None, 50)?,
-                )?)
+                Ok(serde_json::to_value(self.context_tasks_overview()?)?)
+            }
+            "create_manual_task" => {
+                let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                let due_date = args.get("dueDate").and_then(|v| v.as_str());
+                let owner = args.get("owner").and_then(|v| v.as_str());
+                let project_tag = args.get("projectTag").and_then(|v| v.as_str());
+                Ok(serde_json::to_value(self.create_manual_task(
+                    task,
+                    due_date,
+                    owner,
+                    project_tag,
+                )?)?)
+            }
+            "edit_context_task" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
+                let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                let due_hint = args.get("dueHint").and_then(|v| v.as_str());
+                let owner = args.get("owner").and_then(|v| v.as_str());
+                let project_tag = args.get("projectTag").and_then(|v| v.as_str());
+                Ok(serde_json::to_value(self.edit_context_task(
+                    id,
+                    task,
+                    due_hint,
+                    owner,
+                    project_tag,
+                )?)?)
             }
             "delete_context_task" => {
                 let id = args
@@ -1860,13 +1921,11 @@ impl AppController {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing id"))?;
                 self.storage.delete_context_task(id)?;
-                Ok(serde_json::to_value(
-                    self.storage.list_context_tasks(None, 50)?,
-                )?)
+                Ok(serde_json::to_value(self.context_tasks_overview()?)?)
             }
             "scan_context_tasks_now" => {
                 let (created, completed_count) = self.scan_recent_context_for_tasks_now().await?;
-                let tasks = self.storage.list_context_tasks(None, 50)?;
+                let tasks = self.context_tasks_overview()?;
                 let meetings = self.storage.list_meetings()?;
                 Ok(serde_json::json!({
                     "created": created,
@@ -1877,7 +1936,7 @@ impl AppController {
             }
             "purge_expired_context_tasks" => {
                 let purged = self.storage.purge_expired_context_tasks()?;
-                let tasks = self.storage.list_context_tasks(None, 50)?;
+                let tasks = self.context_tasks_overview()?;
                 Ok(serde_json::json!({
                     "purged": purged,
                     "tasks": tasks

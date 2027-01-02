@@ -1,4 +1,5 @@
 import type { ContextTask, Language, Meeting } from '../types';
+import { isOverdue, resolveDueDate, toIsoDay } from './dueDate';
 import { isActionAssignedToUser } from './todayActions';
 
 export type TaskStatusFilter = 'open' | 'suggested' | 'completed' | 'dismissed' | 'all';
@@ -13,6 +14,10 @@ export interface UnifiedTaskItem {
   assignedToMe: boolean;
   requester: string | null;
   dueHint: string | null;
+  /** Calendar day (`YYYY-MM-DD`) the hint resolves to, `null` if it names none. */
+  dueDate: string | null;
+  /** Open, explicitly dated and in the past. */
+  overdue: boolean;
   projectTag: string | null;
   createdAt: string | null;
   updatedAt: string | null;
@@ -62,8 +67,21 @@ export function buildUnifiedTasks(
   contextTasks: ContextTask[],
   currentUserName?: string | null,
   currentUserEmail?: string | null,
+  now: Date = new Date(),
 ): UnifiedTaskItem[] {
   const items: UnifiedTaskItem[] = [];
+  const dueFields = (
+    hint: string | null | undefined,
+    anchor: string | null | undefined,
+    status: UnifiedTaskItem['status'],
+  ) => {
+    const due = resolveDueDate(hint, now, anchor);
+    return {
+      dueHint: hint ?? null,
+      dueDate: due ? toIsoDay(due.date) : null,
+      overdue: status === 'open' && isOverdue(hint, now, anchor),
+    };
+  };
 
   for (const m of meetings) {
     const selfAliases = (m.participants ?? [])
@@ -81,7 +99,7 @@ export function buildUnifiedTasks(
         owner,
         assignedToMe: isActionAssignedToUser(owner, currentUserName, selfAliases, currentUserEmail),
         requester: null,
-        dueHint: a.due_hint ?? null,
+        ...dueFields(a.due_hint, m.started_at, a.completed ? 'completed' : 'open'),
         projectTag: m.project_tag ?? null,
         createdAt: m.started_at ?? null,
         updatedAt: a.completed_at ?? m.ended_at ?? m.started_at ?? null,
@@ -120,7 +138,7 @@ export function buildUnifiedTasks(
         !ct.owner?.trim() ||
         isActionAssignedToUser(owner, currentUserName, [], currentUserEmail),
       requester: ct.requester ?? null,
-      dueHint: ct.due_hint ?? null,
+      ...dueFields(ct.due_hint, ct.created_at, mappedStatus),
       projectTag: ct.project_tag ?? null,
       createdAt: ct.created_at ?? null,
       updatedAt: ct.updated_at ?? ct.created_at ?? null,
@@ -153,6 +171,12 @@ export function buildUnifiedTasks(
   items.sort((a, b) => {
     const rd = statusRank(a.status) - statusRank(b.status);
     if (rd !== 0) return rd;
+    // Open tasks by due day, undated ones last and in the order below
+    if (a.status === 'open' && a.dueDate !== b.dueDate) {
+      if (a.dueDate === null) return 1;
+      if (b.dueDate === null) return -1;
+      return a.dueDate.localeCompare(b.dueDate);
+    }
     const at = a.updatedAt || a.createdAt || '';
     const bt = b.updatedAt || b.createdAt || '';
     return bt.localeCompare(at);
@@ -210,6 +234,8 @@ export function directionLabel(direction: string | undefined, lang: Language): s
 
 export function sourceKindLabel(kind: string | undefined, lang: Language): string {
   switch (kind) {
+    case 'manual':
+      return lang === 'de' ? 'Selbst angelegt' : 'Added by you';
     case 'email':
       return 'E-Mail';
     case 'chat':

@@ -25,6 +25,8 @@ import type {
 } from '../types';
 import { t } from '../lib/i18n';
 import { filterTodayActionItems } from '../lib/todayActions';
+import { formatDueHint, isOverdue, resolveDueDate } from '../lib/dueDate';
+import { sourceKindLabel } from '../lib/tasksViewModel';
 import { resolveMeetingCompanies } from '../lib/peopleMatching';
 import { CompanyLogoBadge } from '../components/CompanyLogoBadge';
 
@@ -169,16 +171,25 @@ export const TodayView: React.FC<TodayViewProps> = ({
       .slice(0, 6);
   }, [meetings]);
 
-  // Show only open action items assigned to the current user that are either undated or due today
+  // Show only open action items assigned to the current user that are undated, due today or overdue
   const openActionItems = useMemo(
     () => filterTodayActionItems(meetings, currentUserName, new Date(), 8),
     [meetings, currentUserName],
   );
 
-  const acceptedContextTasks = useMemo(
-    () => contextTasks.filter((task) => task.status === 'accepted'),
-    [contextTasks],
-  );
+  // Accepted tasks with an explicit date wait until that day
+  const acceptedContextTasks = useMemo(() => {
+    const now = new Date();
+    return contextTasks.filter((task) => {
+      if (task.status !== 'accepted') return false;
+      const due = resolveDueDate(task.due_hint, now, task.created_at);
+      return !(due?.explicit && due.date > now);
+    });
+  }, [contextTasks]);
+
+  const dueLabel = (hint: string | null, anchor: string) =>
+    formatDueHint(hint, new Date(), lang, anchor);
+  const overdueLabel = lang === 'de' ? 'Überfällig' : 'Overdue';
 
   const suggestedContextTasks = useMemo(
     () => contextTasks.filter((task) => task.status === 'suggested'),
@@ -547,8 +558,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     <div className="today-action-body">
                       <div className="today-action-text">{item.task}</div>
                       <div className="today-action-meta">
-                        {item.hasTodayDate && item.dueHint && (
-                          <span className="pill pill-ochre">{item.dueHint}</span>
+                        {item.overdue && (
+                          <span className="pill pill-terracotta">{overdueLabel}</span>
+                        )}
+                        {(item.hasTodayDate || item.overdue) && (
+                          <span className="pill pill-ochre">
+                            {dueLabel(
+                              item.dueHint,
+                              meetings.find((m) => m.id === item.meetingId)?.started_at ?? '',
+                            )}
+                          </span>
                         )}
                         <button
                           type="button"
@@ -587,8 +606,19 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     <div className="today-action-body">
                       <div className="today-action-text">{ct.task}</div>
                       <div className="today-action-meta">
-                        {ct.due_hint && <span className="pill pill-ochre">{ct.due_hint}</span>}
-                        <span className="pill">{ct.source_app}</span>
+                        {isOverdue(ct.due_hint, new Date(), ct.created_at) && (
+                          <span className="pill pill-terracotta">{overdueLabel}</span>
+                        )}
+                        {ct.due_hint && (
+                          <span className="pill pill-ochre">
+                            {dueLabel(ct.due_hint, ct.created_at)}
+                          </span>
+                        )}
+                        <span className="pill">
+                          {ct.source_kind === 'manual'
+                            ? sourceKindLabel(ct.source_kind, lang)
+                            : ct.source_app}
+                        </span>
                         {ct.evidence_quote && (
                           <span className="mono-ts truncate" title={ct.evidence_quote}>
                             „{ct.evidence_quote}“
@@ -670,7 +700,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
                           <span className="pill pill-sage">{confPct}%</span>
                           <span className="pill">{directionLabel}</span>
                           <span className="mono-ts">{ct.source_app}</span>
-                          {ct.due_hint && <span className="pill pill-ochre">{ct.due_hint}</span>}
+                          {ct.due_hint && (
+                            <span className="pill pill-ochre">
+                              {dueLabel(ct.due_hint, ct.created_at)}
+                            </span>
+                          )}
                         </div>
                       </div>
                       <div className="context-task-actions">
