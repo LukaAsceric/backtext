@@ -790,6 +790,7 @@ func handlePermissions() {
         "microphone_granted": mic,
         "accessibility_granted": ax,
         "calendar_granted": cal,
+        "system_audio_granted": jsonNullable(systemAudioRecordingAllowed()),
         "idle_seconds": idleSecs,
         "screen_locked": screenLocked
     ]
@@ -4082,6 +4083,16 @@ final class SystemAudioCollector: NSObject, SCStreamOutput {
     }
 }
 
+/// Whether macOS lets this app record system audio through a tap. There is no public API for it, and
+/// without the permission a tap delivers zeros and no error. `nil` when macOS does not say.
+func systemAudioRecordingAllowed() -> Bool? {
+    typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
+    guard let tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW),
+          let symbol = dlsym(tcc, "TCCAccessPreflight") else { return nil }
+    let preflight = unsafeBitCast(symbol, to: Preflight.self)
+    return preflight("kTCCServiceAudioCapture" as CFString, nil) == 0
+}
+
 /// The other side of FaceTime and iPhone calls.
 ///
 /// ScreenCaptureKit only hears apps. These calls are played by system processes, so its track stays
@@ -4096,6 +4107,8 @@ final class CallAudioTap {
     private var samples: [Int16] = []
     private var latestRms: Double = 0.0
     private var heardSignal: Bool = false
+    private var gotBuffers: Bool = false
+    private var permissionMissing: Bool = false
     private var lastError: String?
     /// Everything that talks to Core Audio; the permission prompt may block it.
     private let controlQueue = DispatchQueue(label: "ai.backtext.call-tap.control")
@@ -4150,13 +4163,25 @@ final class CallAudioTap {
         return out
     }
 
-    /// `off`, `silent` (also when the permission is missing), `running` or the error.
+    /// `off`, `waiting` (no buffer yet), `silent` (only zeros), `denied`, `running` or the error.
     func status() -> String {
         lock.lock()
         defer { lock.unlock() }
         if let error = lastError { return error }
         if heardSignal { return "running" }
-        return startedFlag ? "silent" : "off"
+        guard startedFlag else { return "off" }
+        if permissionMissing { return "denied" }
+        return gotBuffers ? "silent" : "waiting"
+    }
+
+    /// What the user should know while the other side is missing.
+    func problem() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if heardSignal { return nil }
+        if let error = lastError { return "Die Gegenseite des Anrufs wird nicht aufgenommen (\(error))." }
+        guard startedFlag && permissionMissing else { return nil }
+        return "Die Gegenseite des Anrufs fehlt. Erlaube backtext die Aufnahme von Systemton unter Systemeinstellungen → Datenschutz & Sicherheit → Bildschirm- & Systemaudioaufnahme."
     }
     private var startedFlag: Bool = false
 
@@ -4171,10 +4196,17 @@ final class CallAudioTap {
         }
         lock.lock()
         let heard = heardSignal
+        let wasMissing = permissionMissing
         lock.unlock()
-        // Zeros only: the permission may have been granted after the start.
-        let retry = !heard && Date().timeIntervalSince(startedAt) >= retryDelay
-        guard active != tappedProcesses || retry else { return }
+        let isMissing = !heard && systemAudioRecordingAllowed() == false
+        // A tap from before the permission was granted keeps delivering zeros.
+        let retry = !heard && ((wasMissing && !isMissing) || Date().timeIntervalSince(startedAt) >= retryDelay)
+        guard active != tappedProcesses || retry else {
+            lock.lock()
+            permissionMissing = isMissing
+            lock.unlock()
+            return
+        }
         if retry {
             retryDelay = min(120.0, retryDelay * 2.0)
         }
@@ -4185,7 +4217,10 @@ final class CallAudioTap {
         }
         tappedProcesses = active
         startedAt = Date()
+        // Asked again: starting the tap may have shown the permission prompt.
+        let stillMissing = systemAudioRecordingAllowed() == false
         lock.lock()
+        permissionMissing = stillMissing
         lastError = error
         startedFlag = error == nil
         lock.unlock()
@@ -4262,6 +4297,7 @@ final class CallAudioTap {
             self.lock.lock()
             self.samples.append(contentsOf: converted)
             self.latestRms = rms
+            self.gotBuffers = true
             if converter.hadSignal {
                 self.heardSignal = true
             }
@@ -4290,6 +4326,8 @@ final class CallAudioTap {
         lock.lock()
         latestRms = 0.0
         heardSignal = false
+        gotBuffers = false
+        permissionMissing = false
         startedFlag = false
         lastError = nil
         lock.unlock()
@@ -4541,12 +4579,14 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
             sysRms = collector.currentRms()
         }
         var callTapStatus = "off"
+        var callTapProblem: String? = nil
         if #available(macOS 14.2, *), let tap = callTap as? CallAudioTap {
             if loopIter % 10 == 1 {
                 tap.update()
             }
             sysRms = max(sysRms, tap.currentRms())
             callTapStatus = tap.status()
+            callTapProblem = tap.problem()
         }
 
         let peakRms = max(micRms, sysRms)
@@ -4561,7 +4601,7 @@ func handleStreamDualAudio(outDir: String, chunkSecs: Double) {
         }
 
         if loopIter % 2 == 0 {
-            let combinedErr: String? = micRec.errorMessage ?? sysError
+            let combinedErr: String? = micRec.errorMessage ?? sysError ?? callTapProblem
             let levelPayload: [String: Any] = [
                 "type": "level",
                 "mic_rms": micRms,
