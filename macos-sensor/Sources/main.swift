@@ -4211,7 +4211,7 @@ final class CallAudioTap {
             retryDelay = min(120.0, retryDelay * 2.0)
         }
         tearDown()
-        let error = setUp(CATapDescription(monoMixdownOfProcesses: active))
+        let error = setUp(active)
         if error != nil {
             tearDown()
         }
@@ -4230,7 +4230,7 @@ final class CallAudioTap {
         return AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     }
 
-    static func activeCallProcesses() -> [AudioObjectID] {
+    private static func activeCallProcesses() -> [AudioObjectID] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var listAddr = address(kAudioHardwarePropertyProcessObjectList)
         var size: UInt32 = 0
@@ -4252,19 +4252,8 @@ final class CallAudioTap {
         }.sorted()
     }
 
-    /// For `probe-call-audio`: one fixed tap, without following calls.
-    func startProbe(_ description: CATapDescription) {
-        controlQueue.async {
-            let error = self.setUp(description)
-            self.lock.lock()
-            self.lastError = error
-            self.startedFlag = error == nil
-            self.permissionMissing = systemAudioRecordingAllowed() == false
-            self.lock.unlock()
-        }
-    }
-
-    private func setUp(_ description: CATapDescription) -> String? {
+    private func setUp(_ processes: [AudioObjectID]) -> String? {
+        let description = CATapDescription(monoMixdownOfProcesses: processes)
         description.uuid = UUID()
         description.isPrivate = true
         description.muteBehavior = .unmuted
@@ -4343,98 +4332,6 @@ final class CallAudioTap {
         lastError = nil
         lock.unlock()
     }
-}
-
-/// Diagnosis during a FaceTime call: does the tap still hear the other side once the microphone and
-/// ScreenCaptureKit record as well? Prints levels only, records nothing to disk.
-@available(macOS 14.2, *)
-func handleProbeCallAudio(seconds: Double) {
-    let processes = CallAudioTap.activeCallProcesses()
-    guard !processes.isEmpty else {
-        JSONOut.emit(["error": "no call"])
-        return
-    }
-    func newTap() -> CallAudioTap {
-        let tap = CallAudioTap()
-        tap.startProbe(CATapDescription(monoMixdownOfProcesses: processes))
-        return tap
-    }
-    func measure(_ step: String, _ tap: CallAudioTap) {
-        Thread.sleep(forTimeInterval: 1.0)
-        _ = tap.drainSamples()
-        Thread.sleep(forTimeInterval: seconds)
-        let samples = tap.drainSamples()
-        let window = 1600
-        let levels = stride(from: 0, to: samples.count - window, by: window).map {
-            computeRmsNormalized(Array(samples[$0..<($0 + window)]))
-        }
-        JSONOut.emit([
-            "step": step,
-            "status": tap.status(),
-            "seconds": Double(samples.count) / 16000.0,
-            "loudest": levels.max() ?? 0.0,
-            "speech_share": levels.isEmpty ? 0.0 : Double(levels.filter { $0 >= 0.005 }.count) / Double(levels.count)
-        ])
-    }
-
-    var tap = newTap()
-    measure("1 tap", tap)
-
-    let mic = ContinuousMicRecorder()
-    mic.start(bufferSize: 2048)
-    measure("2 tap, then mic", tap)
-    tap.stop()
-    tap = newTap()
-    measure("3 mic, then tap", tap)
-
-    var stream: SCStream?
-    let collector = SystemAudioCollector()
-    let started = DispatchSemaphore(value: 0)
-    Task {
-        if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
-           let display = content.displays.first {
-            let cfg = SCStreamConfiguration()
-            cfg.capturesAudio = true
-            cfg.excludesCurrentProcessAudio = true
-            cfg.sampleRate = 48000
-            cfg.channelCount = 1
-            cfg.width = 2
-            cfg.height = 2
-            cfg.minimumFrameInterval = CMTime(value: 5, timescale: 1)
-            cfg.showsCursor = false
-            cfg.queueDepth = 3
-            let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-            let candidate = SCStream(filter: filter, configuration: cfg, delegate: nil)
-            try? candidate.addStreamOutput(collector, type: .audio, sampleHandlerQueue: DispatchQueue(label: "ai.backtext.sck.probe"))
-            if (try? await candidate.startCapture()) != nil {
-                stream = candidate
-            }
-        }
-        started.signal()
-    }
-    _ = started.wait(timeout: .now() + 4)
-    JSONOut.emit(["screen_capture": stream != nil])
-    measure("4 mic, tap, then screen", tap)
-    tap.stop()
-    tap = newTap()
-    measure("5 mic, screen, then tap", tap)
-
-    mic.stop()
-    tap.stop()
-    tap = newTap()
-    measure("6 screen, then tap", tap)
-    if let running = stream {
-        let stopped = DispatchSemaphore(value: 0)
-        Task {
-            try? await running.stopCapture()
-            stopped.signal()
-        }
-        _ = stopped.wait(timeout: .now() + 2)
-    }
-    tap.stop()
-    tap = newTap()
-    measure("7 tap", tap)
-    tap.stop()
 }
 
 /// Adds `extra` to `base`. Both run up to now, so they are aligned at the end.
@@ -7865,10 +7762,6 @@ case "stream-dual-audio":
 case "record-dictation":
     let outWav = args.count > 2 ? args[2] : secureTempFilePath("backtext-dictation.wav")
     handleRecordDictation(outPath: outWav)
-case "probe-call-audio":
-    if #available(macOS 14.2, *) {
-        handleProbeCallAudio(seconds: args.count > 2 ? (Double(args[2]) ?? 5.0) : 5.0)
-    }
 case "self-test-mic-downmix":
     handleSelfTestMicDownmix()
 case "dictation-daemon":
