@@ -853,7 +853,57 @@ export interface BootstrapPayload {
   context_diagnostics?: ContextDiagnosticEntry[];
 }
 
+export interface LiveAssistSettings {
+  shortcut: string;
+  cheat_sheet_shortcut: string;
+  hide_while_sharing: boolean;
+  /** Empty = same as the chat. */
+  llm_provider: string;
+  llm_model: string;
+}
+
+export interface CheatSheetEntry {
+  id: string;
+  question: string;
+  answer: string;
+  points: string[];
+  keywords: string[];
+  source: string;
+  approved: boolean;
+}
+
+export interface CheatSheet {
+  meeting_id: string;
+  entries: CheatSheetEntry[];
+  generated_at: string | null;
+}
+
+export type ScreenShareState = 'not_sharing' | 'sharing' | 'unknown';
+
+export interface LiveAssistState {
+  run_id: number;
+  visible: boolean;
+  meeting_id: string | null;
+  phase: 'idle' | 'listening' | 'answering' | 'done' | 'no_question' | 'error';
+  text: string;
+  sources: Array<{ tag: string; label: string }>;
+  verified: CheatSheetEntry | null;
+  error: string | null;
+  blocked: ScreenShareState | null;
+  first_text_ms: number | null;
+}
+
+export interface CheatSheetOverlayState {
+  visible: boolean;
+  meeting_id: string | null;
+  entries: CheatSheetEntry[];
+  matched_id: string | null;
+  blocked: ScreenShareState | null;
+}
+
 export type BacktextRealtimeEvent =
+  | { event: 'live_assist_updated'; payload: LiveAssistState }
+  | { event: 'cheat_sheet_overlay_updated'; payload: CheatSheetOverlayState }
   | {
       event: 'chat_stream_delta';
       payload: { thread_id: string; message_id: string; delta: string; done: boolean };

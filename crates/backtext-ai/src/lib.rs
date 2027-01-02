@@ -1,3 +1,4 @@
+pub mod live_assist;
 pub mod providers;
 pub mod stt;
 pub mod stt_catalog;

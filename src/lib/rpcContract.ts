@@ -7,6 +7,8 @@ import type {
   ChatMessage,
   ChatScope,
   ChatThreadSummary,
+  CheatSheet,
+  CheatSheetOverlayState,
   CloudSyncRunResult,
   CloudSyncSettings,
   CloudSyncStateResponse,
@@ -17,7 +19,10 @@ import type {
   DictationEntry,
   GranolaImportFile,
   GranolaImportResult,
+  Language,
   LearnedPreference,
+  LiveAssistSettings,
+  LiveAssistState,
   McpAuditEntry,
   McpGovernancePolicy,
   Meeting,
@@ -225,6 +230,24 @@ export interface RpcContract {
   delete_person: {
     args: { personId: string };
     result: { trash_item: TrashItem | null; persons: Person[] };
+  };
+  get_live_assist_state: {
+    args: EmptyRpcArgs;
+    result: { answer: LiveAssistState; cheat_sheet: CheatSheetOverlayState; language: Language };
+  };
+  start_live_assist: { args: { force_ai?: boolean }; result: { started: boolean } };
+  close_live_assist: { args: EmptyRpcArgs; result: { closed: boolean } };
+  toggle_cheat_sheet_overlay: {
+    args: { meeting_id?: string };
+    result: CheatSheetOverlayState;
+  };
+  get_cheat_sheet: { args: { meeting_id: string }; result: CheatSheet };
+  save_cheat_sheet: { args: { sheet: CheatSheet }; result: CheatSheet };
+  generate_cheat_sheet: { args: { meeting_id: string }; result: CheatSheet };
+  get_live_assist_settings: { args: EmptyRpcArgs; result: LiveAssistSettings };
+  save_live_assist_settings: {
+    args: { settings: LiveAssistSettings };
+    result: LiveAssistSettings;
   };
   list_trash: { args: EmptyRpcArgs; result: TrashItem[] };
   restore_trash_item: {

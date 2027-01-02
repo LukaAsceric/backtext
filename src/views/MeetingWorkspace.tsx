@@ -57,6 +57,8 @@ import { FormattedMarkdown } from '../components/FormattedMarkdown';
 import { RichNotepad } from '../components/RichNotepad';
 import { PersonCombobox } from '../components/PersonCombobox';
 import { MeetingExportMenu } from '../components/MeetingExportMenu';
+import { CheatSheetTab } from '../components/CheatSheetTab';
+import type { MeetingTabKey } from '../lib/appShortcuts';
 import { useMeetingTextMatches } from '../hooks/useTextSearch';
 import { MeetingMoreMenu, type MeetingMenuItem } from '../components/MeetingMoreMenu';
 import { handleTitlebarMouseDown } from '../lib/ipc';
@@ -380,7 +382,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth > 1060 && !isLive : true,
   );
-  const [activeTab, setActiveTab] = useState<'notes' | 'enhanced' | 'transcript' | 'slides'>('notes');
+  const [activeTab, setActiveTab] = useState<MeetingTabKey>('notes');
   const [draftNotes, setDraftNotes] = useState('');
   const [draftEnhanced, setDraftEnhanced] = useState('');
   const [editingEnhanced, setEditingEnhanced] = useState(false);
@@ -1336,7 +1338,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                   </button>
                 )}
 
-                {/* Clean 4-pill view switcher */}
+                {/* View switcher */}
                 <div className="tab-strip">
                   <button
                     type="button"
@@ -1378,6 +1380,14 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     onClick={() => setActiveTab('slides')}
                   >
                     {t(lang, 'slidesTab')} ({selectedDetail.screenshares.length})
+                  </button>
+                  <button
+                    type="button"
+                    id="meeting-tab-cheatsheet"
+                    className={`tab-btn ${activeTab === 'cheatsheet' ? 'active' : ''}`}
+                    onClick={() => setActiveTab('cheatsheet')}
+                  >
+                    {t(lang, 'cheatSheetTab')}
                   </button>
                 </div>
               </div>
@@ -2845,6 +2855,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                     });
                   })()}
                 </div>
+              )}
+
+              {activeTab === 'cheatsheet' && (
+                <CheatSheetTab key={current.id} lang={lang} meetingId={current.id} />
               )}
 
               {activeTab === 'slides' && (

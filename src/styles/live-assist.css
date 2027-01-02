@@ -1,0 +1,280 @@
+/* Antworthilfe: zwei Overlay-Fenster, Spickzettel im Meeting, Einstellungen */
+.assist-window {
+  box-sizing: border-box;
+  padding: 6px;
+}
+
+.assist-card {
+  display: flex;
+  flex-direction: column;
+  max-height: 548px;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  user-select: none;
+}
+
+.assist-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 9px 0 14px;
+  cursor: default;
+}
+
+.assist-title {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 3px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.assist-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.assist-icon-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.assist-body {
+  padding: 4px 14px 12px;
+  overflow-y: auto;
+}
+
+.assist-answer {
+  margin: 4px 0 0;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.42;
+}
+
+.assist-points {
+  margin: 8px 0 0;
+  padding-left: 17px;
+  list-style: disc;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.assist-follow-up {
+  margin: 9px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.assist-origin {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.assist-origin.general {
+  color: var(--accent-ochre-text);
+}
+
+.assist-origin.verified {
+  color: var(--accent-sage-text);
+  font-weight: 500;
+}
+
+.assist-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.assist-status.error {
+  color: var(--accent-terracotta-text);
+}
+
+.assist-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 10px;
+}
+
+.assist-sheet {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.assist-sheet > li {
+  margin: 0 -8px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+}
+
+.assist-sheet > li.matched {
+  background: var(--accent-sage-soft);
+}
+
+.assist-sheet > li > button {
+  appearance: none;
+  width: 100%;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.assist-sheet > li.matched > button,
+.assist-sheet > li > button:hover {
+  color: var(--text-primary);
+}
+
+.assist-sheet .assist-answer {
+  margin: 0;
+  padding-bottom: 8px;
+  font-size: 14.5px;
+}
+
+.assist-sheet .assist-points {
+  margin: 0;
+  padding-bottom: 8px;
+}
+
+/* Reiter „Spickzettel“ im Meeting */
+.cheat-sheet-bar,
+.cheat-sheet-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cheat-sheet-foot .mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cheat-sheet-hint {
+  flex: 1 1 220px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.cheat-sheet-note {
+  margin: 10px 0 0;
+  color: var(--accent-ochre-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.cheat-sheet-list {
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cheat-sheet-entry {
+  padding: 12px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cheat-sheet-question {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cheat-sheet-check {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.cheat-sheet-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 0 -7px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  resize: vertical;
+  field-sizing: content;
+}
+
+.cheat-sheet-input.question {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.cheat-sheet-input:hover {
+  border-color: var(--border-subtle);
+}
+
+.cheat-sheet-input:focus {
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+  outline: none;
+}
+
+.cheat-sheet-entry summary {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cheat-sheet-source {
+  margin-left: 12px;
+}
+
+.live-assist-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.live-assist-row > :nth-child(2) {
+  width: 100%;
+}

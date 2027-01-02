@@ -1,6 +1,6 @@
 # AGENTS.md — Leitfaden für KI-Coding-Agents (`backtext`)
 
-Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.21`**).
+Dieses Dokument bündelt Architektur, harte Invarianten, Build-/Test-Befehle, bekannte Fallstricke und die aktuelle UI-/Feature-Roadmap für alle Coding-Agents in diesem Repository (`backtext`, aktuell **`v1.9.23`**).
 
 ---
 
@@ -133,6 +133,15 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
    - Dateidialoge, Drucken und Backup sind bewusst Tauri-Befehle und **keine** RPCs: Die lokale HTTP-Bridge darf keine Dateien oder Backups erreichen.
    - Firmenlogos kommen nur von der Website der Firma, nie über Google oder andere Logo-Dienste. Bei `#company-logos-toggle` aus stellt `get_company_favicons` keine einzige Anfrage.
 
+12. **Antworthilfe im Termin (`live_assist`):**
+   - Aufbau: reine Logik in `backtext-core/src/live_assist.rs` (Abgleich, Passagen-Auswahl, Zustände), Speicher und Firmenfilter in `backtext-storage/src/live_assist.rs`, Prompts in `backtext-ai/src/live_assist.rs`, Ablauf in `controller/live_assist.rs`, Fenster und Kürzel in `src-tauri/src/live_overlays.rs`. UI: `LiveAssistOverlays.tsx` (`?window=assist`, `?window=cheatsheet`), `CheatSheetTab.tsx` (`#meeting-tab-cheatsheet`, `⌥⌘5`), `LiveAssistCard.tsx` (`#live-assist-card`), `src/lib/liveAssist.ts`, `src/styles/live-assist.css`.
+   - **Firmenfilter:** Inhalte anderer Meetings kommen nur über `company_passages` / `same_company_meetings` (genau dieselben externen Firmen, unbekannte Firma = nichts). Nie `search_hybrid`, das `prep_brief`, Kontext-Snapshots oder Zwischenablage verwenden, sie mischen Kunden.
+   - **Bildschirmfreigabe fail-closed:** Sichtbar nur bei `ScreenShareState::NotSharing` (Sensor-Befehl `share-state`), ausser der User schaltet `hide_while_sharing` ab. `set_content_protected` allein reicht nicht, ScreenCaptureKit beachtet es ab macOS 15.4 wohl nicht mehr. Abfrage alle 2 s und nur, solange ein Overlay offen ist.
+   - Antworten liegen nur im Speicher. Einstellungen und Spickzettel stehen ohne Schema-Änderung in `kv_settings` (`live_assist_settings`, `cheat_sheet:<meeting_id>`), der Spickzettel wandert über `MEETING_TABLES` mit in den Papierkorb. Live erscheinen nur Einträge mit `approved`.
+   - **Sofort-Mitschrift:** `flush` an den Sensor-Stream liefert das bisherige Audio sofort und bestätigt mit `flush_done` (`DualAudioStreamEvent::FlushDone`). Gewartet wird höchstens 6 s.
+   - Kürzel sind nur Tastenkombinationen und scheitern nie zulasten von Hover oder Diktat. `Esc` gehört der Karte nur, solange sie sichtbar ist und kein Diktat läuft. Die Fenster haben `"create": false`, entstehen beim Aufnahmestart und verschwinden danach.
+   - `LiveAssistUpdated` geht nur an das Fenster `assist`, nie ans Hauptfenster oder in den Chat.
+
 ---
 
 ## 5. CI-, Runner- & Release-Workflow (`.github/workflows/ci-and-macos-release.yml`)
@@ -146,9 +155,12 @@ bash scripts/build-crispasr.sh    # baut statisches Metal-crispasr
 
 ---
 
-## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.21`)
+## 6. Aktueller Stand & geplante nächste Schritte (Stand `v1.9.23`)
 
-### Zuletzt in `v1.9.21` ausgeliefert
+### Zuletzt in `v1.9.23` ausgeliefert
+- **Antworthilfe im Termin (Antwort per Tastendruck und Spickzettel):** Aufbau und Regeln in Invariante 12. Eine automatische Fragenerkennung (Variante B) ist bewusst zurückgestellt.
+
+### Vorher in `v1.9.21` ausgeliefert
 - **Papierkorb mit Rückgängig, Export, Backup, Suche über alles, Aufbewahrung und Firmenlogos ohne Google:** Regeln in Invariante 11, Aufbau in Abschnitt 2.
 - **Aufgeräumte Oberfläche:** Eine Leiste im Meeting-Kopf mit „⋯“-Menü, lesbarere Schrift, weniger Fachbegriffe. Gestaltungsregeln in Abschnitt 2.
 

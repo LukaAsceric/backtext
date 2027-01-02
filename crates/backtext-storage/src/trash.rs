@@ -24,6 +24,7 @@ const MEETING_TABLES: &[(&str, &str)] = &[
         "chat_messages",
         "meeting_id = ?1 OR thread_id = 'meeting:' || ?1",
     ),
+    ("kv_settings", "key = 'cheat_sheet:' || ?1"),
 ];
 
 fn read_rows(conn: &Connection, table: &str, filter: &str, id: &str) -> Result<Vec<Value>> {

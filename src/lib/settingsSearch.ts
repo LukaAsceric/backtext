@@ -73,6 +73,10 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   entry('meetings', 'Meetings automatisch starten & beenden', 'Start & stop meetings automatically', 'aufnahme teams zoom meet facetime recording', '#auto-record-meetings-toggle'),
   entry('meetings', 'Einwilligungs-Erinnerung', 'Consent reminder', 'zustimmung aufnahme datenschutz', '#consent-reminder-toggle'),
   entry('meetings', 'Breite der Meeting-Seite', 'Meeting page width', 'layout standard breit füllen wide', '#settings-width-control'),
+  entry('meetings', 'Antworthilfe im Termin', 'Live answer help', 'overlay frage kunde antwort ki tastenkürzel shortcut hotkey', '#live-assist-card'),
+  entry('meetings', 'Spickzettel-Tastenkürzel', 'Cheat sheet shortcut', 'overlay shortcut hotkey notizen', '#cheat-sheet-shortcut-row'),
+  entry('meetings', 'Overlays bei Bildschirmfreigabe ausblenden', 'Hide overlays while sharing', 'teilen freigabe screen share privat', '#live-assist-hide-toggle', '#live-assist-card'),
+  entry('meetings', 'Modell der Antworthilfe', 'Answer help model', 'provider anbieter schnell llm', '#live-assist-provider-select', '#live-assist-card'),
   entry('meetings', 'Kalender (EventKit & ICS)', 'Calendar (EventKit & ICS)', 'google outlook feed abonnieren sync termine', '#calendar-card'),
   entry('meetings', 'Granola importieren', 'Import from Granola', 'export csv zip', '#settings-open-granola-import-btn'),
 

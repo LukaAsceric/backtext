@@ -289,6 +289,20 @@ export async function setNativeVoiceTypingContextShortcut(shortcut: string): Pro
   return res.display;
 }
 
+/** Global shortcuts of the live answer help exist only in the desktop app. */
+export async function setLiveAssistShortcut(
+  slot: 'answer' | 'cheat_sheet',
+  shortcut: string,
+): Promise<string> {
+  if (!isTauriRuntime()) throw new Error('Nur in der Desktop-App verfügbar.');
+  return await invoke<string>('set_live_assist_shortcut', { slot, shortcut });
+}
+
+/** Fits the calling overlay window to its content. */
+export function setOverlayHeight(height: number): void {
+  if (isTauriRuntime()) void invoke('set_overlay_height', { height }).catch(() => {});
+}
+
 export async function setNativeVoiceTypingTriggerMode(
   mode: 'toggle' | 'hold',
 ): Promise<'toggle' | 'hold'> {

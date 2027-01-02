@@ -6,6 +6,7 @@ import './styles/shortcuts.css';
 import './styles/settings-search.css';
 import './styles/search-trash-export.css';
 import './styles/meeting-header.css';
+import './styles/live-assist.css';
 import { App } from './App';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

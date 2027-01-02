@@ -1,7 +1,7 @@
 use crate::traits::*;
 use anyhow::Result;
 use async_trait::async_trait;
-use backtext_core::ExtractionMethod;
+use backtext_core::{ExtractionMethod, ScreenShareState};
 use chrono::{Duration, Utc};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ struct SimState {
     active_window: ActiveWindowObservation,
     audio_signal: AudioEnvironmentSignal,
     clipboard: Option<SafeClipboardObservation>,
+    screen_share: ScreenShareState,
 }
 
 impl Default for SimulatorPlatformSensors {
@@ -49,6 +50,7 @@ impl SimulatorPlatformSensors {
                     has_call_controls_ui: false,
                 },
                 clipboard: None,
+                screen_share: ScreenShareState::NotSharing,
             })),
         }
     }
@@ -59,6 +61,10 @@ impl SimulatorPlatformSensors {
 
     pub fn inject_audio_signal(&self, sig: AudioEnvironmentSignal) {
         self.state.lock().audio_signal = sig;
+    }
+
+    pub fn inject_screen_share(&self, state: ScreenShareState) {
+        self.state.lock().screen_share = state;
     }
 
     pub fn inject_clipboard(&self, clip: Option<SafeClipboardObservation>) {
@@ -169,6 +175,10 @@ impl PlatformSensors for SimulatorPlatformSensors {
         })
     }
 
+    async fn screen_share_state(&self) -> ScreenShareState {
+        self.state.lock().screen_share
+    }
+
     async fn start_dual_audio_stream(
         &self,
         out_dir: &str,
@@ -178,6 +188,7 @@ impl PlatformSensors for SimulatorPlatformSensors {
         let interval_ticks = (chunk_secs.clamp(4, 20) * 2) as usize; // 500ms ticks
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (flush_tx, mut flush_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -186,6 +197,9 @@ impl PlatformSensors for SimulatorPlatformSensors {
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
+                    Some(()) = flush_rx.recv() => {
+                        let _ = tx.send(DualAudioStreamEvent::FlushDone);
+                    }
                     _ = ticker.tick() => {
                         tick += 1;
                         let phase = tick as f32 * 0.7;
@@ -222,7 +236,7 @@ impl PlatformSensors for SimulatorPlatformSensors {
             }
         });
 
-        Ok(DualAudioStreamSession::new(rx, stop_tx))
+        Ok(DualAudioStreamSession::new(rx, stop_tx).with_flush(flush_tx))
     }
 
     async fn start_dictation_capture(&self, out_wav_path: &str) -> Result<DictationCaptureSession> {

@@ -261,6 +261,32 @@ pub fn plan_shortcut_bindings(
     })
 }
 
+/// Checks a shortcut of the live answer help. These only support key combinations: the native
+/// modifier watcher belongs to dictation. `taken` holds `(spec, name)` of everything else in use.
+pub fn plan_live_assist_shortcut(
+    spec: &str,
+    taken: &[(&str, &str)],
+) -> Result<Option<Shortcut>, String> {
+    if spec.trim().is_empty() {
+        return Ok(None);
+    }
+    let shortcut = parse_carbon_shortcut(spec).map_err(|_| {
+        "Bitte eine Kombination aus Zusatztaste und Taste wählen, zum Beispiel ⌥⇧Leertaste."
+            .to_string()
+    })?;
+    if shortcut.mods.is_empty() {
+        return Err("Bitte mindestens eine Zusatztaste wie ⌥ oder ⌘ verwenden.".into());
+    }
+    let key = canonical_conflict_key(spec);
+    if let Some((_, name)) = taken
+        .iter()
+        .find(|(other, _)| key.is_some() && canonical_conflict_key(other) == key)
+    {
+        return Err(format!("Dieser Shortcut ist bereits für {name} belegt."));
+    }
+    Ok(Some(shortcut))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarbonShortcutAction {
     ToggleHover,
@@ -1427,6 +1453,25 @@ pub fn all_picker_non_mod_key_tokens() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_assist_shortcuts_need_a_free_key_combination() {
+        let taken = [("Alt+Space", "Hover"), ("Alt+Shift+D", "Diktat")];
+        for spec in [
+            backtext_core::DEFAULT_LIVE_ASSIST_SHORTCUT,
+            backtext_core::DEFAULT_CHEAT_SHEET_SHORTCUT,
+        ] {
+            assert!(matches!(
+                plan_live_assist_shortcut(spec, &taken),
+                Ok(Some(_))
+            ));
+        }
+        assert_eq!(plan_live_assist_shortcut(" ", &taken), Ok(None));
+        for spec in ["Shift+Alt+D", "Modifier:Fn", "DoubleTap:Option", "A"] {
+            assert!(plan_live_assist_shortcut(spec, &taken).is_err(), "{spec}");
+        }
+    }
+
     use crate::controller::format_shortcut_display;
 
     fn slot(spec: &str, prefix: &str, hold: bool) -> ModifierSlotMachine {

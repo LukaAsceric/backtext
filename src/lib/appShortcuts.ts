@@ -12,7 +12,7 @@ export const NAV_SHORTCUT_ORDER: GuideNavKey[] = [
   'personalization',
 ];
 
-export const MEETING_TAB_ORDER = ['notes', 'enhanced', 'transcript', 'slides'] as const;
+export const MEETING_TAB_ORDER = ['notes', 'enhanced', 'transcript', 'slides', 'cheatsheet'] as const;
 export type MeetingTabKey = (typeof MEETING_TAB_ORDER)[number];
 
 export type AppShortcutAction =
@@ -128,9 +128,9 @@ export function getShortcutHelp(lang: Language): ShortcutHelpGroup[] {
         { label: de ? 'Aufnahme beenden' : 'Stop recording', keys: ['⇧⌘E'] },
         {
           label: de
-            ? 'Notizen, KI-Notizen, Transkript, Captures'
-            : 'Notes, AI notes, transcript, captures',
-          keys: ['⌥⌘1', '–', '4'],
+            ? 'Notizen, KI-Notizen, Transkript, Captures, Spickzettel'
+            : 'Notes, AI notes, transcript, captures, cheat sheet',
+          keys: ['⌥⌘1', '–', '5'],
         },
       ],
     },
