@@ -4,6 +4,7 @@ use crate::cache::{
     is_self_app_identity, resolve_dictation_target, ActiveWindowObservationCache,
     CachedStaticPermissions, FrontmostWindowProbe,
 };
+use crate::media::{parse_media_conversion, MediaConversion};
 use crate::traits::*;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -2728,6 +2729,38 @@ JSON.stringify({ bundleId, appName, pid, winTitle: appName });
             return Ok(v["ok"].as_bool().unwrap_or(false));
         }
         Ok(false)
+    }
+
+    async fn convert_media_to_wav(
+        &self,
+        input: &std::path::Path,
+        output: &std::path::Path,
+    ) -> Result<MediaConversion> {
+        // A 4 h video on a slow disk; also ends the sensor if AVFoundation never answers.
+        const CONVERT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+        let bin = self
+            .sensor_bin
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Die Datei konnte nicht umgewandelt werden."))?;
+        let run = Command::new(bin)
+            .arg("convert-media")
+            .arg("--in")
+            .arg(input)
+            .arg("--out")
+            .arg(output)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(CONVERT_TIMEOUT, run)
+            .await
+            .map_err(|_| anyhow::anyhow!("Das Umwandeln der Datei hat zu lange gedauert."))??;
+        if !out.stderr.is_empty() {
+            tracing::warn!(
+                "backtext-macos-sensor `convert-media`: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        parse_media_conversion(&out.stdout)
     }
 
     async fn upcoming_calendar_events(&self) -> Result<Vec<CalendarMeetingEvent>> {

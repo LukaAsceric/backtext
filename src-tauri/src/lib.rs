@@ -10,7 +10,10 @@ pub mod updater;
 mod scheduled_meeting_matching_tests;
 
 use backtext_core::BacktextEvent;
-use controller::{format_shortcut_display, normalize_voice_typing_trigger_mode, AppController};
+use controller::{
+    format_shortcut_display, normalize_voice_typing_trigger_mode, AppController,
+    MEDIA_IMPORT_EXTENSIONS,
+};
 use serde_json::Value;
 use shortcut_engine::{
     plan_shortcut_bindings, resolve_carbon_shortcut_action, CarbonShortcutAction, ShortcutSlot,
@@ -27,6 +30,7 @@ use tauri::{
     Emitter, Manager, State,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
 use tauri_plugin_notification::NotificationExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -117,6 +121,22 @@ fn hide_hover_overlay(app: tauri::AppHandle) -> Result<(), String> {
         win.hide().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Opens the native file dialog for the media import. `None` when it was closed without a choice.
+#[tauri::command]
+async fn pick_media_file(window: tauri::WebviewWindow) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .add_filter("Audio & Video", MEDIA_IMPORT_EXTENSIONS)
+        .pick_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let path = rx.await.ok().flatten()?.into_path().ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -1209,9 +1229,12 @@ pub fn run() {
 
     let controller = AppController::open_default().expect("Failed to initialize backtext storage");
     let setup_controller = controller.clone();
+    // Left over when the app was quit during an import.
+    controller.remove_media_import_files();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--silent-launch"]),
@@ -1898,6 +1921,7 @@ pub fn run() {
             backtext_rpc,
             toggle_hover_overlay,
             hide_hover_overlay,
+            pick_media_file,
             set_autostart_enabled,
             set_dock_icon_hidden,
             set_window_zoom,
@@ -1921,6 +1945,9 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = event {
+                if let Some(ctrl) = app_handle.try_state::<AppController>() {
+                    ctrl.remove_media_import_files();
+                }
                 let _ = tauri::async_runtime::block_on(tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     async {

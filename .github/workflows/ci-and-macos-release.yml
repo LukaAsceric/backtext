@@ -303,6 +303,22 @@ jobs:
           ./macos-sensor/build/backtext-macos-sensor permissions
           ./macos-sensor/build/backtext-macos-sensor watch-hotkey --hover none --voice none | grep -q '"event":"idle"'
 
+          # Media import: m4a -> 16 kHz mono WAV, and a clear refusal for a file without audio
+          MEDIA_DIR="$(mktemp -d)"
+          trap 'rm -rf "$MEDIA_DIR"' EXIT
+          say -o "$MEDIA_DIR/speech.aiff" "This is a short test recording."
+          afconvert -f m4af -d aac "$MEDIA_DIR/speech.aiff" "$MEDIA_DIR/speech.m4a"
+          CONVERTED="$(./macos-sensor/build/backtext-macos-sensor convert-media --in "$MEDIA_DIR/speech.m4a" --out "$MEDIA_DIR/speech.wav")"
+          echo "$CONVERTED"
+          grep -q '"ok":true' <<< "$CONVERTED"
+          WAV_INFO="$(afinfo "$MEDIA_DIR/speech.wav")"
+          echo "$WAV_INFO"
+          grep -Eq '1 ch, +16000 Hz' <<< "$WAV_INFO"
+          echo "no audio" > "$MEDIA_DIR/text.mp3"
+          REFUSED="$(./macos-sensor/build/backtext-macos-sensor convert-media --in "$MEDIA_DIR/text.mp3" --out "$MEDIA_DIR/text.wav")"
+          echo "$REFUSED"
+          grep -q '"ok":false' <<< "$REFUSED"
+
       - name: Cache Self-Contained Apple Silicon Metal crispasr
         id: cache-crispasr
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

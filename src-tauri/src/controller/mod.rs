@@ -4,6 +4,9 @@ mod dictation_learning;
 #[cfg(test)]
 mod dictation_learning_tests;
 mod favicons;
+mod media_import;
+#[cfg(test)]
+mod media_import_tests;
 mod recording;
 mod rpc;
 mod tasks;
@@ -42,6 +45,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+pub use media_import::MEDIA_IMPORT_EXTENSIONS;
 
 pub const AI_RUN_CANCELLED_ERR: &str = "AI_RUN_CANCELLED";
 
@@ -217,6 +222,9 @@ pub struct AppController {
     pub(super) next_ai_run_id: Arc<AtomicU64>,
     pub(super) recent_context_screenshots: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
     pub(super) favicon_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    pub(super) media_import: Arc<Mutex<Option<media_import::ActiveMediaImport>>>,
+    #[cfg(test)]
+    pub(super) import_fakes: Arc<Mutex<media_import_tests::ImportFakes>>,
 }
 
 pub(super) struct CachedOllamaModels {
@@ -589,6 +597,9 @@ impl AppController {
             active_auto_learn_handle: Arc::new(Mutex::new(None)),
             recently_undone_terms: Arc::new(Mutex::new(std::collections::HashSet::new())),
             favicon_cache: Arc::new(Mutex::new(HashMap::new())),
+            media_import: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            import_fakes: Arc::new(Mutex::new(Default::default())),
         };
         ctrl.sync_ocr_custom_words();
         Ok(ctrl)

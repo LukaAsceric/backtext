@@ -20,6 +20,7 @@ import type {
   LearnedPreference,
   McpAuditEntry,
   McpGovernancePolicy,
+  MediaImportState,
   Meeting,
   MeetingDetail,
   MeetingFolder,
@@ -510,6 +511,18 @@ export interface RpcContract {
   get_context_task_screenshot: {
     args: { id: string };
     result: { image_data_url: string | null };
+  };
+  start_media_import: {
+    args: { path: string };
+    result: { meeting_id: string };
+  };
+  cancel_media_import: {
+    args: EmptyRpcArgs;
+    result: { cancelled: boolean };
+  };
+  get_media_import: {
+    args: EmptyRpcArgs;
+    result: MediaImportState | null;
   };
   cancel_ai_run: {
     args: { scope?: 'chat' | 'meeting' | 'all' | string; targetId?: string | null };
